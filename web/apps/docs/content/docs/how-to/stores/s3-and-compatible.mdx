@@ -247,6 +247,37 @@ re-upload.
 
 <SourceLink file="nativelink-config/src/stores.rs" symbol="CommonObjectSpec" />
 
+### Reading through a proxy [#reading-through-a-proxy]
+
+`read_proxy` sends reads through an HTTP read proxy, such as a node-local or
+peer-to-peer cache, so that many workers fetching the same inputs do not each
+pull them from the bucket. For every read the store presigns a `GET` for the
+object and requests `url_prefix` followed by that URL from the proxy, with a
+`Range` header. The `aws` and `r2` providers support it; `ontap` refuses to
+start with it set.
+
+```json5
+experimental_cloud_object_store: {
+  provider: "aws",
+  region: "us-east-1",
+  bucket: "my-nativelink-cas",
+  read_proxy: {
+    url_prefix: "http://127.0.0.1:19090/dart/",
+    min_size_bytes: "64kb",
+  },
+},
+```
+
+Only reads of content-addressed blobs go through the proxy. Uploads, existence
+checks and reads of keys that are not digests still go straight to the bucket,
+so a blob the proxy has cached is never taken as proof that the bucket still
+holds it. A read that breaks off is
+retried through the proxy from the first byte not yet delivered. Once retries
+are used up the read fails, unless `fallback: "direct"` is set, in which case
+the store reads the rest from the bucket. The default is `"none"` because a
+proxy outage would otherwise send every worker to the bucket at once.
+Presigned URLs carry credentials and never appear in logs or errors.
+
 ## Steps [#steps]
 
 <Steps>

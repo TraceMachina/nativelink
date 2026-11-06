@@ -33,6 +33,7 @@ use crate::fast_slow_store::FastSlowStore;
 use crate::filesystem_store::FilesystemStore;
 use crate::gcs_store::GcsStore;
 use crate::grpc_store::GrpcStore;
+use crate::http_read_proxy::reject_read_proxy;
 use crate::memory_store::MemoryStore;
 use crate::mongo_store::ExperimentalMongoStore;
 use crate::noop_store::NoopStore;
@@ -68,12 +69,15 @@ pub fn store_factory<'a>(
                     S3Store::new(aws_config, SystemTime::now).await?
                 }
                 ExperimentalCloudObjectSpec::Ontap(ontap_config) => {
+                    reject_read_proxy(&ontap_config.common, "ontap")?;
                     OntapS3Store::new(ontap_config, SystemTime::now).await?
                 }
                 ExperimentalCloudObjectSpec::Gcs(gcs_config) => {
+                    reject_read_proxy(&gcs_config.common, "gcs")?;
                     GcsStore::new(gcs_config, SystemTime::now).await?
                 }
                 ExperimentalCloudObjectSpec::Azure(azure_config) => {
+                    reject_read_proxy(&azure_config.common, "azure")?;
                     AzureBlobStore::new(azure_config, SystemTime::now)?
                 }
                 ExperimentalCloudObjectSpec::R2(r2_config) => {

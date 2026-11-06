@@ -27,6 +27,7 @@ use aws_sdk_s3::config::{Credentials, Region};
 use aws_sdk_s3::operation::create_multipart_upload::CreateMultipartUploadOutput;
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
+use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream; // SdkBody
 use aws_sdk_s3::types::builders::{CompletedMultipartUploadBuilder, CompletedPartBuilder};
 use aws_smithy_runtime_api::client::http::HttpClient as SmithyHttpClient;
@@ -34,7 +35,7 @@ use aws_smithy_types::body::SdkBody;
 use futures::future::FusedFuture;
 use futures::stream::{FuturesUnordered, unfold};
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
-use nativelink_config::stores::ExperimentalAwsSpec;
+use nativelink_config::stores::{ExperimentalAwsSpec, ReadProxyFallback};
 // Note: S3 store should be very careful about the error codes it returns
 // when in a retryable wrapper. Always prefer Code::Aborted or another
 // retryable code over Code::InvalidArgument or make_input_err!().
@@ -53,10 +54,11 @@ use nativelink_util::store_trait::{
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::cas_utils::is_zero_digest;
 use crate::common_s3_utils::{BodyWrapper, TlsClient};
+use crate::http_read_proxy::{HttpReadProxy, PresignedGetUrl};
 
 // S3 object cannot be larger than this number. See:
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html
@@ -98,6 +100,7 @@ pub struct S3Store<NowFn> {
     max_retry_buffer_per_request: usize,
     #[metric(help = "The number of concurrent uploads allowed for multipart uploads")]
     multipart_max_concurrent_uploads: usize,
+    read_proxy: Option<HttpReadProxy>,
 
     remove_callbacks: Mutex<Vec<RemoveCallback>>,
 }
@@ -212,6 +215,12 @@ where
                 .common
                 .multipart_max_concurrent_uploads
                 .unwrap_or(DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS),
+            read_proxy: spec
+                .common
+                .read_proxy
+                .as_ref()
+                .map(|read_proxy| HttpReadProxy::new(read_proxy, &spec.common.retry))
+                .transpose()?,
             remove_callbacks: Mutex::new(Vec::new()),
         }))
     }
@@ -281,6 +290,33 @@ where
                 }
             }))
             .await
+    }
+}
+
+#[async_trait]
+impl<I, NowFn> PresignedGetUrl for S3Store<NowFn>
+where
+    I: InstantWrapper,
+    NowFn: Fn() -> I + Send + Sync + Unpin + 'static,
+{
+    async fn presigned_get_url(
+        &self,
+        key: &StoreKey<'_>,
+        expires_in: Duration,
+    ) -> Result<String, Error> {
+        let config = PresigningConfig::expires_in(expires_in)
+            .map_err(|e| Error::from_std_err(Code::InvalidArgument, &e))?;
+        let request = self
+            .s3_client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(self.make_s3_path(key))
+            .presigned(config)
+            .await
+            .map_err(|e| {
+                Error::from_std_err(Code::Internal, &e).append("Failed to presign S3 GetObject")
+            })?;
+        Ok(request.uri().to_string())
     }
 }
 
@@ -638,6 +674,24 @@ where
                 .send_eof()
                 .err_tip(|| "Failed to send zero EOF in filesystem store get_part")?;
             return Ok(());
+        }
+
+        if let Some(read_proxy) = self.read_proxy.as_ref().filter(|p| p.should_proxy(&key)) {
+            match read_proxy
+                .get_part(self.get_ref(), &key, writer, offset, length)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                // The direct read below resumes from the bytes the proxy
+                // already delivered.
+                Err(e)
+                    if e.code != Code::NotFound
+                        && read_proxy.fallback() == ReadProxyFallback::Direct =>
+                {
+                    warn!(key = %key.as_str(), ?e, "Read proxy failed, reading from S3 directly");
+                }
+                Err(e) => return Err(e),
+            }
         }
 
         let s3_path = &self.make_s3_path(&key);
