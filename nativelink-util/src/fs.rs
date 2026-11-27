@@ -427,6 +427,12 @@ pub async fn ensure_dir_writable_mode(dir: impl AsRef<Path>) -> Result<(), Error
     sys::ensure_dir_writable_mode(dir.as_ref()).await
 }
 
+/// Makes `dir` read-only (`0o555` on Unix, no-op on Windows) so a sealed cache
+/// entry cannot gain or lose names.
+pub async fn set_dir_readonly(dir: impl AsRef<Path>) -> Result<(), Error> {
+    sys::set_dir_readonly(dir.as_ref()).await
+}
+
 /// Whether `file`'s executable variant must be a private inode.
 ///
 /// macOS returns true for a Mach-O main executable. Every other file, and

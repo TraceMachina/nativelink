@@ -85,6 +85,12 @@ pub(crate) async fn ensure_dir_writable_mode(_dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Windows has no Unix directory mode to seal a cache entry with.
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) async fn set_dir_readonly(_dir: &Path) -> Result<(), Error> {
+    Ok(())
+}
+
 /// Clears `FILE_ATTRIBUTE_READONLY` on `path`.
 #[allow(clippy::permissions_set_readonly_false)]
 pub(crate) async fn set_dir_writable(path: &Path, metadata: &Metadata) -> Result<(), Error> {
