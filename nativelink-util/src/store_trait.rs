@@ -1011,6 +1011,26 @@ pub trait SchedulerStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<<K as SchedulerStoreDecodeTo>::DecodeOutput>, Error>> + Send
     where
         K: SchedulerStoreKeyProvider + SchedulerStoreDecodeTo + Send;
+
+    /// Reads a bounded batch in key order. Missing entries and decode errors
+    /// belong to their own key. Backends may pipeline the reads on one
+    /// connection; the default deliberately reads serially.
+    fn get_many_and_decode<K>(
+        &self,
+        keys: Vec<K>,
+    ) -> impl Future<Output = Vec<Result<Option<K::DecodeOutput>, Error>>> + Send
+    where
+        K: SchedulerStoreKeyProvider + SchedulerStoreDecodeTo + Send,
+        K::DecodeOutput: Send,
+    {
+        async move {
+            let mut results = Vec::with_capacity(keys.len());
+            for key in keys {
+                results.push(self.get_and_decode(key).await);
+            }
+            results
+        }
+    }
 }
 
 /// A type that is used to let the scheduler store know what

@@ -413,11 +413,9 @@ impl<A: AwaitedActionDb> AwaitedActionDb for GatedQueueDb<A> {
         let items = self
             .inner
             .get_range_of_actions(state, start, end, desc)
-            .await?
-            .collect::<Vec<_>>()
-            .await;
+            .await?;
         let gate = matches!(state, SortedAwaitedActionState::Queued).then(|| self.gate.clone());
-        Ok(futures::stream::iter(items).then(move |item| {
+        Ok(items.then(move |item| {
             let gate = gate.clone();
             async move {
                 if let Some(gate) = gate {

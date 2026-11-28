@@ -30,6 +30,7 @@ use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::UpdateForWorker;
 use nativelink_scheduler::api_worker_scheduler::ApiWorkerScheduler;
+use nativelink_scheduler::match_outcome::MatchOutcome;
 use nativelink_scheduler::platform_property_manager::PlatformPropertyManager;
 use nativelink_scheduler::simple_scheduler_state_manager::OnWorker;
 use nativelink_scheduler::worker::{ActionInfoWithProps, Worker};
@@ -40,7 +41,7 @@ use nativelink_util::common::DigestInfo;
 use nativelink_util::operation_state_manager::{UpdateOperationType, WorkerStateManager};
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::PlatformProperties;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use utils::scheduler_utils::make_base_action_info;
 
 mod utils {
@@ -48,6 +49,121 @@ mod utils {
 }
 
 const NOW: u64 = 10_000;
+
+#[derive(MetricsComponent)]
+struct GatedStateManager {
+    started: Semaphore,
+    release: Semaphore,
+}
+
+#[async_trait]
+impl WorkerStateManager for GatedStateManager {
+    async fn update_operation(
+        &self,
+        _operation_id: &OperationId,
+        _worker_id: &WorkerId,
+        _update: UpdateOperationType,
+    ) -> Result<(), Error> {
+        self.started.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+        Ok(())
+    }
+
+    async fn is_executing_on_worker(
+        &self,
+        _operation_id: &OperationId,
+        _worker_id: &WorkerId,
+    ) -> Result<bool, Error> {
+        Ok(true)
+    }
+}
+
+fn gated_state_manager() -> Arc<GatedStateManager> {
+    Arc::new(GatedStateManager {
+        started: Semaphore::new(0),
+        release: Semaphore::new(0),
+    })
+}
+
+fn completed() -> UpdateOperationType {
+    UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(ActionResult::default()))
+}
+
+#[nativelink_test]
+async fn completion_writes_overlap_and_leave_the_worker_pool_unlocked() -> Result<(), Error> {
+    let manager = gated_state_manager();
+    let mut f = fixture_with_state_manager(manager.clone()).await?;
+    f.dispatch_to(&f.first).await?;
+    let first_operation = f.operation_id.clone();
+    f.operation_id = OperationId::default();
+    f.dispatch_to(&f.second).await?;
+    let first = f
+        .scheduler
+        .update_action(&f.first, &first_operation, completed());
+    let second = f
+        .scheduler
+        .update_action(&f.second, &f.operation_id, completed());
+    let inspect = async {
+        // Both writes must reach the store before either can finish.
+        manager.started.acquire_many(2).await.unwrap().forget();
+        assert!(matches!(
+            f.on_worker(&f.second).await,
+            Some(OnWorker::ResultHeld(_))
+        ));
+        assert!(matches!(
+            f.scheduler
+                .find_worker_for_action(
+                    &PlatformProperties::default(),
+                    false,
+                    SystemTime::UNIX_EPOCH,
+                    None,
+                )
+                .await,
+            MatchOutcome::Matched(_)
+        ));
+        // Removing the worker while its result is being written must not
+        // requeue the completed action or wait for another store operation.
+        f.scheduler.remove_worker(&f.first).await?;
+        manager.release.add_permits(2);
+        Ok::<(), Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        futures::try_join!(first, second, inspect)
+    })
+    .await??;
+    assert!(matches!(
+        f.on_worker(&f.second).await,
+        Some(OnWorker::NotRunning)
+    ));
+    Ok(())
+}
+
+#[nativelink_test]
+async fn cancelling_a_completion_write_keeps_its_result_for_the_sweep() -> Result<(), Error> {
+    let manager = gated_state_manager();
+    let f = fixture_with_state_manager(manager.clone()).await?;
+    f.dispatch_to(&f.first).await?;
+    let mut completion = Box::pin(f.scheduler.update_action(
+        &f.first,
+        &f.operation_id,
+        completed(),
+    ));
+    assert!(futures::poll!(&mut completion).is_pending());
+    manager.started.try_acquire().unwrap().forget();
+    drop(completion);
+    assert!(matches!(
+        f.on_worker(&f.first).await,
+        Some(OnWorker::ResultHeld(_))
+    ));
+    f.scheduler
+        .settle_held_result(&f.first, &f.operation_id, true)
+        .await;
+    assert!(matches!(
+        f.on_worker(&f.first).await,
+        Some(OnWorker::NotRunning)
+    ));
+    Ok(())
+}
 
 /// Refuses every result while `refusing` is set, as a store at its memory
 /// ceiling does.
@@ -122,10 +238,11 @@ impl Fixture {
 
 /// Two connected workers; the first ran the operation and the store refused
 /// its result.
-async fn first_workers_result_refused() -> Result<Fixture, Error> {
-    let state_manager = Arc::new(RefusingStateManager::default());
+async fn fixture_with_state_manager(
+    state_manager: Arc<dyn WorkerStateManager>,
+) -> Result<Fixture, Error> {
     let scheduler = ApiWorkerScheduler::new(
-        state_manager.clone(),
+        state_manager,
         Arc::new(PlatformPropertyManager::new(HashMap::new())),
         WorkerAllocationStrategy::default(),
         None,
@@ -166,8 +283,13 @@ async fn first_workers_result_refused() -> Result<Fixture, Error> {
         operation_id: OperationId::default(),
         _streams: streams,
     };
-    fixture.dispatch_to(&fixture.first).await?;
+    Ok(fixture)
+}
 
+async fn first_workers_result_refused() -> Result<Fixture, Error> {
+    let state_manager = Arc::new(RefusingStateManager::default());
+    let fixture = fixture_with_state_manager(state_manager.clone()).await?;
+    fixture.dispatch_to(&fixture.first).await?;
     state_manager.refusing.store(true, Ordering::Release);
     let refused = fixture
         .scheduler

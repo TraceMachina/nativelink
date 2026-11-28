@@ -332,6 +332,9 @@ where
     NowFn: Fn() -> I + Clone + Send + Unpin + Sync + 'static,
 {
     awaited_action_sub: U,
+    /// A matching listing's immutable snapshot. The version used to assign
+    /// must be the one whose properties were offered to the worker.
+    listed: Option<AwaitedAction>,
     simple_scheduler_state_manager: Weak<SimpleSchedulerStateManager<T, I, NowFn>>,
     no_event_action_timeout: Duration,
     now_fn: NowFn,
@@ -351,9 +354,17 @@ where
     ) -> Self {
         Self {
             awaited_action_sub,
+            listed: None,
             simple_scheduler_state_manager,
             no_event_action_timeout,
             now_fn,
+        }
+    }
+
+    async fn borrow(&self) -> Result<AwaitedAction, Error> {
+        match &self.listed {
+            Some(listed) => Ok(listed.clone()),
+            None => self.awaited_action_sub.borrow().await,
         }
     }
 }
@@ -368,7 +379,6 @@ where
 {
     async fn as_state(&self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error> {
         let awaited_action = self
-            .awaited_action_sub
             .borrow()
             .await
             .err_tip(|| "In MatchingEngineActionStateResult::as_state")?;
@@ -380,7 +390,6 @@ where
 
     async fn client_last_seen(&self) -> Result<Option<SystemTime>, Error> {
         let awaited_action = self
-            .awaited_action_sub
             .borrow()
             .await
             .err_tip(|| "In MatchingEngineActionStateResult::client_last_seen")?;
@@ -389,7 +398,6 @@ where
 
     async fn dispatch_facts(&self) -> Result<DispatchFacts, Error> {
         let awaited_action = self
-            .awaited_action_sub
             .borrow()
             .await
             .err_tip(|| "In MatchingEngineActionStateResult::dispatch_facts")?;
@@ -398,6 +406,42 @@ where
             avoid_node_names: awaited_action.avoid_node_names().to_vec(),
             queued_since: Some(awaited_action.state().last_transition_timestamp),
         })
+    }
+
+    async fn try_assign_to(&self, worker_id: &WorkerId) -> Result<bool, Error> {
+        let Some(mut action) = self.listed.clone() else {
+            return Ok(false);
+        };
+        if !matches!(action.state().stage, ActionStage::Queued) {
+            return Err(make_err!(
+                Code::Aborted,
+                "Listed action is no longer queued"
+            ));
+        }
+        let manager = self
+            .simple_scheduler_state_manager
+            .upgrade()
+            .err_tip(|| "State manager gone while assigning a listed action")?;
+        let now = (self.now_fn)().now();
+        action.set_worker_id(Some(worker_id.clone()), now);
+        action.worker_set_state(
+            Arc::new(ActionState {
+                stage: ActionStage::Executing,
+                client_operation_id: action.operation_id().clone(),
+                action_digest: action.action_info().digest(),
+                last_transition_timestamp: now,
+            }),
+            now,
+        );
+        // A conflict means the listed properties may have changed (for
+        // example after escalation), so rematch on the next pass. Never
+        // retry this assignment using a different version's properties.
+        manager
+            .action_db
+            .update_awaited_action(action.clone())
+            .await?;
+        record_execution_metrics(&action, false);
+        Ok(true)
     }
 
     async fn changed(&mut self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error> {
@@ -471,7 +515,6 @@ where
 
     async fn as_action_info(&self) -> Result<(Arc<ActionInfo>, Option<OriginMetadata>), Error> {
         let awaited_action = self
-            .awaited_action_sub
             .borrow()
             .await
             .err_tip(|| "In MatchingEngineActionStateResult::as_action_info")?;
@@ -1878,7 +1921,7 @@ where
         to_action_state_result: F,
     ) -> Result<ActionStateResultStream<'a>, Error>
     where
-        F: Fn(T::Subscriber) -> Box<dyn ActionStateResult> + Send + Sync + 'a,
+        F: Fn(T::Subscriber, AwaitedAction) -> Box<dyn ActionStateResult> + Send + Sync + 'a,
     {
         const fn sorted_awaited_action_state_for_flags(
             stage: OperationStageFlags,
@@ -1912,7 +1955,7 @@ where
                 return Ok(Box::pin(stream::empty()));
             }
             return Ok(Box::pin(stream::once(async move {
-                to_action_state_result(subscriber)
+                to_action_state_result(subscriber, awaited_action)
             })));
         }
         if let Some(client_operation_id) = &filter.client_operation_id {
@@ -1935,7 +1978,7 @@ where
                 return Ok(Box::pin(stream::empty()));
             }
             return Ok(Box::pin(stream::once(async move {
-                to_action_state_result(subscriber)
+                to_action_state_result(subscriber, awaited_action)
             })));
         }
 
@@ -1957,7 +2000,7 @@ where
                         Ok(self
                             .apply_filter_predicate(&awaited_action, &subscriber, &filter)
                             .await
-                            .then_some((subscriber, awaited_action.sort_key())))
+                            .then_some((subscriber, awaited_action)))
                     }
                 })
                 .try_collect()
@@ -1966,15 +2009,15 @@ where
 
             #[allow(clippy::unnecessary_sort_by)]
             match filter.order_by_priority_direction {
-                Some(OrderDirection::Asc) => all_items.sort_unstable_by(|(_, a), (_, b)| a.cmp(b)),
-                Some(OrderDirection::Desc) => all_items.sort_unstable_by(|(_, a), (_, b)| b.cmp(a)),
+                Some(OrderDirection::Asc) => all_items.sort_unstable_by_key(|(_, a)| a.sort_key()),
+                Some(OrderDirection::Desc) => {
+                    all_items.sort_unstable_by_key(|(_, a)| core::cmp::Reverse(a.sort_key()));
+                }
                 None => {}
             }
-            return Ok(Box::pin(stream::iter(
-                all_items
-                    .into_iter()
-                    .map(move |(subscriber, _)| to_action_state_result(subscriber)),
-            )));
+            return Ok(Box::pin(stream::iter(all_items.into_iter().map(
+                move |(subscriber, action)| to_action_state_result(subscriber, action),
+            ))));
         };
 
         let desc = matches!(
@@ -2001,13 +2044,15 @@ where
                     Ok(self
                         .apply_filter_predicate(&awaited_action, &subscriber, &filter)
                         .await
-                        .then_some(subscriber))
+                        .then_some((subscriber, awaited_action)))
                 }
             })
             .map(move |result| -> Box<dyn ActionStateResult> {
                 result.map_or_else(
                     |e| -> Box<dyn ActionStateResult> { Box::new(ErrorActionStateResult(e)) },
-                    |v| -> Box<dyn ActionStateResult> { to_action_state_result(v) },
+                    |(subscriber, action)| -> Box<dyn ActionStateResult> {
+                        to_action_state_result(subscriber, action)
+                    },
                 )
             });
         Ok(Box::pin(stream))
@@ -2085,7 +2130,7 @@ where
         &'a self,
         filter: OperationFilter,
     ) -> Result<ActionStateResultStream<'a>, Error> {
-        self.inner_filter_operations(filter, move |rx| {
+        self.inner_filter_operations(filter, move |rx, _| {
             Box::new(ClientActionStateResult::new(
                 rx,
                 self.weak_self.clone(),
@@ -2166,13 +2211,15 @@ where
         &'a self,
         filter: OperationFilter,
     ) -> Result<ActionStateResultStream<'a>, Error> {
-        self.inner_filter_operations(filter, |rx| {
-            Box::new(MatchingEngineActionStateResult::new(
+        self.inner_filter_operations(filter, |rx, action| {
+            let mut result = MatchingEngineActionStateResult::new(
                 rx,
                 self.weak_self.clone(),
                 self.no_event_action_timeout,
                 self.now_fn.clone(),
-            ))
+            );
+            result.listed = Some(action);
+            Box::new(result)
         })
         .await
     }

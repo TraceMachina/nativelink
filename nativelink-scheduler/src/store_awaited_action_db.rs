@@ -58,6 +58,11 @@ const MAX_RETRIES_FOR_CLIENT_KEEPALIVE: u32 = 8;
 /// Use separate non-versioned Redis key for client keepalives.
 const USE_SEPARATE_CLIENT_KEEPALIVE_KEY: bool = true;
 
+/// At most this many keepalive keys share one pipeline. `ready_chunks`
+/// also flushes at a pending cursor read, so the first page need not wait
+/// for a later page and the whole queue is never buffered.
+const LISTING_KEEPALIVE_BATCH_SIZE: usize = 128;
+
 /// How often the actions in each stage are recounted for
 /// `execution.active.count`.
 const ACTIVE_COUNT_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
@@ -162,6 +167,27 @@ where
 
     /// Serves `borrow` from the record a listing already read.
     fn listed(mut self, awaited_action: AwaitedAction) -> Self {
+        self.listed = Some(awaited_action);
+        self
+    }
+
+    /// The listing has already fetched this record's separate keepalive.
+    fn listed_with_keepalive(mut self, mut awaited_action: AwaitedAction, ts: Option<u64>) -> Self {
+        if let Some(ts) = ts {
+            let timestamp = UNIX_EPOCH + Duration::from_secs(ts);
+            if timestamp > awaited_action.last_client_keepalive_timestamp() {
+                awaited_action.update_client_keep_alive(timestamp);
+            }
+        }
+        self.last_known_keepalive_ts.store(
+            awaited_action
+                .last_client_keepalive_timestamp()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            Ordering::Release,
+        );
+        self.listed_with_keepalive = OnceCell::new_with(Some(awaited_action.clone()));
         self.listed = Some(awaited_action);
         self
     }
@@ -967,6 +993,55 @@ where
     I: InstantWrapper,
     NowFn: Fn() -> I + Send + Sync + Clone + 'static,
 {
+    fn listing_subscribers(
+        &self,
+        rows: impl Stream<Item = Result<AwaitedAction, Error>> + Send,
+    ) -> impl Stream<Item = Result<OperationSubscriber<S, I, NowFn>, Error>> + Send
+    where
+        F: Sync,
+    {
+        rows.ready_chunks(LISTING_KEEPALIVE_BATCH_SIZE)
+            .then(move |page| async move {
+                let keys = page
+                    .iter()
+                    .filter_map(|row| row.as_ref().ok())
+                    .map(|action| ClientKeepaliveKey(action.operation_id()))
+                    .collect();
+                let keepalives = if USE_SEPARATE_CLIENT_KEEPALIVE_KEY {
+                    self.store.get_many_and_decode(keys).await
+                } else {
+                    Vec::new()
+                };
+                let mut keepalives = keepalives.into_iter();
+                page.into_iter()
+                    .map(|row| {
+                        row.map(|awaited_action| {
+                            let subscriber = OperationSubscriber::new(
+                                None,
+                                OperationIdToAwaitedAction(Cow::Owned(
+                                    awaited_action.operation_id().clone(),
+                                )),
+                                Arc::downgrade(&self.store),
+                                self.now_fn.clone(),
+                                self.retain_completed_for,
+                                self.client_keepalive_ttl,
+                            );
+                            if USE_SEPARATE_CLIENT_KEEPALIVE_KEY {
+                                // As with an individual borrow, an absent or
+                                // unreadable keepalive leaves the timestamp
+                                // from the record in force.
+                                let ts = keepalives.next().and_then(Result::ok).flatten();
+                                subscriber.listed_with_keepalive(awaited_action, ts)
+                            } else {
+                                subscriber.listed(awaited_action)
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .flat_map(futures::stream::iter)
+    }
+
     pub async fn new(
         store: Arc<S>,
         task_change_publisher: Arc<Notify>,
@@ -1434,42 +1509,22 @@ where
                 "Ascending order is not supported in RedisAwaitedActionDb::get_range_of_actions",
             ));
         }
-        Ok(self
+        let rows = self
             .store
             .search_by_index_prefix(SearchStateToAwaitedAction(get_state_prefix(state)))
             .await
-            .err_tip(|| "In RedisAwaitedActionDb::get_range_of_actions")?
-            .map_ok(move |awaited_action| {
-                OperationSubscriber::new(
-                    None,
-                    OperationIdToAwaitedAction(Cow::Owned(awaited_action.operation_id().clone())),
-                    Arc::downgrade(&self.store),
-                    self.now_fn.clone(),
-                    self.retain_completed_for,
-                    self.client_keepalive_ttl,
-                )
-                .listed(awaited_action)
-            }))
+            .err_tip(|| "In RedisAwaitedActionDb::get_range_of_actions")?;
+        Ok(self.listing_subscribers(rows))
     }
 
     async fn get_all_awaited_actions(
         &self,
     ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>>, Error> {
-        Ok(self
+        let rows = self
             .store
             .search_by_index_prefix(SearchStateToAwaitedAction(""))
             .await
-            .err_tip(|| "In RedisAwaitedActionDb::get_range_of_actions")?
-            .map_ok(move |awaited_action| {
-                OperationSubscriber::new(
-                    None,
-                    OperationIdToAwaitedAction(Cow::Owned(awaited_action.operation_id().clone())),
-                    Arc::downgrade(&self.store),
-                    self.now_fn.clone(),
-                    self.retain_completed_for,
-                    self.client_keepalive_ttl,
-                )
-                .listed(awaited_action)
-            }))
+            .err_tip(|| "In RedisAwaitedActionDb::get_range_of_actions")?;
+        Ok(self.listing_subscribers(rows))
     }
 }
