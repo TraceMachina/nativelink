@@ -30,7 +30,10 @@ pub(crate) struct FtAggregateCursor {
 
 #[derive(Debug)]
 pub(crate) struct FtAggregateOptions {
+    /// Small fields whose values must be captured before sorting.
     pub load: Vec<String>,
+    /// Large fields loaded only as each sorted cursor page is consumed.
+    pub load_after_sort: Vec<String>,
     pub cursor: FtAggregateCursor,
     pub sort_by: Vec<String>,
     /// Sort direction for every key in `sort_by`.
@@ -98,6 +101,12 @@ where
         // sweep retired 10 a minute, and the provisioner read demand as
         // 10. MAX is the sort's bound, so it has to cover the whole set.
         ft_aggregate_cmd = ft_aggregate_cmd.arg("MAX").arg(FT_AGGREGATE_SORT_MAX);
+    }
+    if !options.load_after_sort.is_empty() {
+        ft_aggregate_cmd = ft_aggregate_cmd
+            .arg("LOAD")
+            .arg(options.load_after_sort.len())
+            .arg(&options.load_after_sort);
     }
     let res = ft_aggregate_cmd
         .query_async::<Value>(&mut connection_manager)

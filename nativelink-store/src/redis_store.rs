@@ -17,7 +17,6 @@ use core::fmt::Debug;
 use core::marker::PhantomData;
 use core::ops::{Bound, RangeBounds};
 use core::pin::Pin;
-use core::str::FromStr;
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -2027,7 +2026,8 @@ const VERSION_FIELD_NAME: &str = "version";
 ///   ARGV[1]: The expected version.
 ///   ARGV[2]: TTL in seconds, or 0 for forever
 ///   ARGV[3]: The new data.
-///   ARGV[4*]: Key-value pairs of additional data to include.
+///   ARGV[4]: Change-notice channel, or an empty string to disable notices.
+///   ARGV[5*]: Key-value pairs of additional data to include.
 /// Returns:
 ///   The new version if the version matches. nil is returned if the
 ///   value was not set.
@@ -2037,6 +2037,7 @@ local key = KEYS[1]
 local expected_version = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
 local new_data = ARGV[3]
+local channel = ARGV[4]
 local new_version = redis.call('HINCRBY', key, '{VERSION_FIELD_NAME}', 1)
 local i
 local indexes = {{}}
@@ -2055,10 +2056,10 @@ if new_version-1 ~= expected_version then
     end
     return {{ 0, new_version-1 }}
 end
--- Skip first 3 argvs, as they are known inputs.
+-- Skip first 4 argvs, as they are known inputs.
 -- Remember: Lua is 1-indexed.
-for i=4, #ARGV do
-    indexes[i-3] = ARGV[i]
+for i=5, #ARGV do
+    indexes[i-4] = ARGV[i]
 end
 
 -- In testing we witnessed redis sometimes not update our FT indexes
@@ -2069,6 +2070,11 @@ redis.call('HSET', key, '{DATA_FIELD_NAME}', new_data, '{VERSION_FIELD_NAME}', n
 
 if ttl ~= 0 then
     redis.call('EXPIRE', key, ttl)
+end
+-- The write has committed. A denied notification must not make its caller
+-- retry the write; subscribers also poll when a notice cannot be delivered.
+if channel ~= '' then
+    redis.pcall('PUBLISH', channel, key)
 end
 return {{ 1, new_version }}
 "
@@ -2724,7 +2730,12 @@ where
                     format!("@{}:{{ {} }}", K::INDEX_NAME, index_value)
                 },
                 FtAggregateOptions {
-                    load: vec![DATA_FIELD_NAME.into(), VERSION_FIELD_NAME.into()],
+                    // Retain the version observed when the index was sorted,
+                    // but do not retain every action body in the sort buffer.
+                    // If a body changes before its page is read, a later CAS
+                    // using this earlier version must still reject it.
+                    load: vec![VERSION_FIELD_NAME.into()],
+                    load_after_sort: vec![DATA_FIELD_NAME.into()],
                     cursor: FtAggregateCursor {
                         count: self.max_count_per_cursor,
                         max_idle: CURSOR_IDLE_MS,
@@ -2896,7 +2907,8 @@ where
             let mut script_invocation = script
                 .arg(format!("{current_version}"))
                 .arg(expiry.unwrap_or(Duration::ZERO).as_secs())
-                .arg(data.to_vec());
+                .arg(data.to_vec())
+                .arg(self.pub_sub_channel.as_deref().unwrap_or_default());
             for (name, value) in maybe_index {
                 script_invocation = script_invocation.arg(name).arg(value.to_vec());
             }
@@ -2949,15 +2961,6 @@ where
                 %new_version,
                 "Updated redis key to new version"
             );
-            // If we have a publish channel configured, send a notice that the key has been set.
-            if let Some(pub_sub_channel) = &self.pub_sub_channel
-                && let Err(err) = client
-                    .connection_manager
-                    .publish::<_, _, ()>(pub_sub_channel, redis_key.as_ref())
-                    .await
-            {
-                warn_publish_failed(redis_key.as_ref(), &err);
-            }
             Ok(Some(new_version))
         } else {
             let data = data.try_into_bytes().err_tip(|| {
@@ -3228,6 +3231,99 @@ where
         }
     }
 
+    async fn get_many_and_decode<K>(
+        &self,
+        keys: Vec<K>,
+    ) -> Vec<Result<Option<K::DecodeOutput>, Error>>
+    where
+        K: SchedulerStoreKeyProvider + SchedulerStoreDecodeTo + Send,
+        K::DecodeOutput: Send,
+    {
+        // One permit and one pipeline at a time, even if a caller supplies
+        // more than a page. Do not turn a queue burst into one independently
+        // pending request per action on the multiplexed connection.
+        const BATCH_SIZE: usize = 128;
+        let keys: Vec<_> = keys.into_iter().map(|key| key.get_key()).collect();
+        let mut results = Vec::with_capacity(keys.len());
+        for batch in keys.chunks(BATCH_SIZE) {
+            let mut pipeline = pipe();
+            for key in batch {
+                pipeline
+                    .cmd("HMGET")
+                    .arg(self.encode_key(key).as_ref())
+                    .arg(&[VERSION_FIELD_NAME, DATA_FIELD_NAME]);
+            }
+            let read = async {
+                let mut client = self.get_client().await?;
+                let mut separate_commands = false;
+                for attempt in 1..=MAX_REDIS_RETRY_ATTEMPTS {
+                    let response = async {
+                        if separate_commands {
+                            // Cluster connections can reject a pipeline
+                            // spanning hash slots. Preserve the existing
+                            // per-key routing without changing key names or
+                            // acquiring another permit while holding this one.
+                            let mut values = Vec::with_capacity(batch.len());
+                            for command in pipeline.cmd_iter() {
+                                values.push(
+                                    command
+                                        .query_async::<Vec<Value>>(&mut client.connection_manager)
+                                        .await?,
+                                );
+                            }
+                            Ok(values)
+                        } else {
+                            pipeline
+                                .query_async::<Vec<Vec<Value>>>(&mut client.connection_manager)
+                                .await
+                        }
+                    }
+                    .await;
+                    match response {
+                        Ok(values) => return Ok(values),
+                        Err(err)
+                            if !separate_commands
+                                && attempt < MAX_REDIS_RETRY_ATTEMPTS
+                                && err.kind()
+                                    == redis::ErrorKind::Server(
+                                        redis::ServerErrorKind::CrossSlot,
+                                    ) =>
+                        {
+                            separate_commands = true;
+                        }
+                        Err(err)
+                            if attempt < MAX_REDIS_RETRY_ATTEMPTS
+                                && is_retryable_redis_error(&err) =>
+                        {
+                            client.reconnect(&self.connection_manager).await?;
+                            sleep(Duration::from_secs_f32(DEFAULT_RETRY_DELAY)).await;
+                        }
+                        Err(err) => return Err(Error::from(err)),
+                    }
+                }
+                unreachable!("the last attempt returns its error")
+            }
+            .await;
+            match read {
+                Ok(values) if values.len() == batch.len() => {
+                    results.extend(
+                        values
+                            .iter()
+                            .map(|value| decode_scheduler_value::<K>(value)),
+                    );
+                }
+                Ok(_) => results.extend((0..batch.len()).map(|_| {
+                    Err(make_err!(
+                        Code::Internal,
+                        "Wrong number of batched Redis read replies"
+                    ))
+                })),
+                Err(err) => results.extend((0..batch.len()).map(|_| Err(err.clone()))),
+            }
+        }
+        results
+    }
+
     async fn get_and_decode<K>(
         &self,
         key: K,
@@ -3268,30 +3364,26 @@ where
                 }
             }
         };
-        let Some(Value::BulkString(data)) = results.get(1) else {
-            return Ok(None);
-        };
-        #[allow(clippy::get_first)]
-        let version = if let Some(raw_v) = results.get(0) {
-            match raw_v {
-                Value::Int(v) => *v,
-                Value::BulkString(v) => i64::from_str(str::from_utf8(v).expect("utf-8 bulkstring"))
-                    .expect("integer bulkstring"),
-                Value::Nil => 0,
-                _ => {
-                    warn!(?raw_v, "Non-integer version!");
-                    0
-                }
-            }
-        } else {
-            0
-        };
-        Ok(Some(
-            K::decode(version, Bytes::from(data.clone())).err_tip(|| {
-                format!("In RedisStore::get_with_version::notversioned::decode {key}")
-            })?,
-        ))
+        decode_scheduler_value::<K>(&results)
+            .err_tip(|| format!("In RedisStore::get_and_decode {key}"))
     }
+}
+
+fn decode_scheduler_value<K: SchedulerStoreDecodeTo>(
+    results: &[Value],
+) -> Result<Option<K::DecodeOutput>, Error> {
+    let Some(Value::BulkString(data)) = results.get(1) else {
+        return Ok(None);
+    };
+    let version = match results.first() {
+        Some(Value::Int(version)) => *version,
+        Some(Value::BulkString(version)) => str::from_utf8(version)
+            .err_tip(|| "Non-UTF8 scheduler version")?
+            .parse::<i64>()
+            .err_tip(|| "Non-integer scheduler version")?,
+        _ => 0,
+    };
+    K::decode(version, Bytes::from(data.clone())).map(Some)
 }
 
 #[cfg(test)]

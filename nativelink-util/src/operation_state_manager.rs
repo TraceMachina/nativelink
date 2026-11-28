@@ -64,6 +64,15 @@ pub trait ActionStateResult: Send + Sync + 'static {
     async fn dispatch_facts(&self) -> Result<DispatchFacts, Error> {
         Ok(DispatchFacts::default())
     }
+
+    /// Assigns the queued record this result describes, using its listed
+    /// version. `true` means assigned; `false` means this implementation
+    /// needs the matching state manager's ordinary assignment path.
+    /// A stale version returns `Aborted`: callers must rematch a new
+    /// snapshot, never dispatch the stale action's resource requirements.
+    async fn try_assign_to(&self, _worker_id: &WorkerId) -> Result<bool, Error> {
+        Ok(false)
+    }
 }
 
 /// The facts a matching pass reads of a queued action, together, so a pass

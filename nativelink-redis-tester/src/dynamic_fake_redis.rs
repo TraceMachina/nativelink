@@ -183,7 +183,7 @@ impl<S: SubscriptionManagerNotify> fmt::Debug for FakeRedisBackend<S> {
     }
 }
 
-const FAKE_SCRIPT_SHA: &str = "d89e3573a1f9689c22115e8a41bd332d0c7c2643";
+const FAKE_SCRIPT_SHA: &str = "065838e2b5a021af46720d30fa4c51ec05070fe8";
 
 impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
     pub fn new() -> Self {
@@ -467,12 +467,19 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                         };
                         // Lazy implementation making assumptions.
                         assert_eq!(
-                            args[load_offset..load_offset + 4],
+                            args[load_offset..load_offset + 3],
                             vec![
                                 OwnedFrame::BulkString(b"LOAD".to_vec()),
-                                OwnedFrame::BulkString(b"2".to_vec()),
-                                OwnedFrame::BulkString(b"data".to_vec()),
+                                OwnedFrame::BulkString(b"1".to_vec()),
                                 OwnedFrame::BulkString(b"version".to_vec())
+                            ]
+                        );
+                        assert_eq!(
+                            &args[args.len() - 3..],
+                            &[
+                                OwnedFrame::BulkString(b"LOAD".to_vec()),
+                                OwnedFrame::BulkString(b"1".to_vec()),
+                                OwnedFrame::BulkString(b"data".to_vec()),
                             ]
                         );
                         let mut results = vec![Value::Int(0)];
@@ -586,7 +593,7 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                             "data".into(),
                             Value::BulkString(args[5].as_bytes().unwrap().to_vec()),
                         );
-                        for pair in args[6..].chunks(2) {
+                        for pair in args[7..].chunks(2) {
                             value.insert(
                                 str::from_utf8(pair[0].as_bytes().expect("Field name not bytes"))
                                     .expect("Unable to parse field name as string")
@@ -673,6 +680,12 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                                 self.clear_ttl(&key);
                             } else {
                                 self.set_ttl(&key, expiry);
+                            }
+                            if !args[6].as_bytes().unwrap().is_empty()
+                                && let Some(subscription_manager) =
+                                    self.subscription_manager.lock().unwrap().as_ref()
+                            {
+                                subscription_manager.notify_for_test(key);
                             }
                             Value::Array(vec![Value::Int(1), Value::Int(version)])
                         }

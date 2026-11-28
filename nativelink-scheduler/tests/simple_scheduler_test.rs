@@ -5079,15 +5079,15 @@ async fn check_room_opening_mid_pass(
     );
 
     if let Some(fake_redis) = &built.fake_redis {
-        // The pass listed the queue once and read each record once; the
-        // action it assigned costs a few reads more. A pass that read every
-        // record again for each action it placed would be far over this.
-        const READS_FOR_AN_ASSIGNMENT: u64 = 4;
+        // Keepalive reads can run ahead by one bounded page. Assignment
+        // uses the listed record without reading it again. A pass that
+        // reread the whole queue per dispatch would be far over this.
+        const KEEPALIVE_PAGE_SIZE: u64 = 128;
         let counts = fake_redis.command_counts();
         let count_of = |command: &str| counts.get(command).copied().unwrap_or_default();
         assert_eq!(count_of("FT.AGGREGATE"), 1, "{case}: one listing a pass");
         assert!(
-            count_of("HMGET") <= read_before_room as u64 + READS_FOR_AN_ASSIGNMENT,
+            count_of("HMGET") <= read_before_room as u64 + KEEPALIVE_PAGE_SIZE,
             "{case}: {} record reads for {read_before_room} actions read",
             count_of("HMGET")
         );
@@ -5422,7 +5422,7 @@ impl<A: AwaitedActionDb> AwaitedActionDb for AssignmentRaceDb<A> {
     }
 }
 
-async fn check_lost_assignment_skips_shape(park_first: bool) -> Result<(), Error> {
+async fn check_lost_assignment_skips_only_the_action(park_first: bool) -> Result<(), Error> {
     MockClock::set_time(Duration::from_secs(NOW_TIME));
     let notify = Arc::new(Notify::new());
     let listing_gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -5527,30 +5527,27 @@ async fn check_lost_assignment_skips_shape(park_first: bool) -> Result<(), Error
         .await
         .unwrap()
         .unwrap();
-    // The first action belongs to the peer. The second has the same shape
-    // and waits; the third uses a different amount of CPU and still runs.
+    // The first action belongs to the peer. Both remaining actions run
+    // in this pass, including the one with the same property shape.
+    assert_eq!(
+        start_execute_digest(worker_rx.try_recv().unwrap()).1,
+        digests[1]
+    );
     assert_eq!(
         start_execute_digest(worker_rx.try_recv().unwrap()).1,
         digests[2]
     );
     assert_eq!(worker_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-    assert_eq!(listeners[1].as_state().await?.0.stage, ActionStage::Queued);
-    listing_gate.add_permits(1);
-    gate.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(5), pass_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
     assert_eq!(
-        start_execute_digest(worker_rx.try_recv().unwrap()).1,
-        digests[1]
+        listeners[1].as_state().await?.0.stage,
+        ActionStage::Executing
     );
     Ok(())
 }
 
 #[nativelink_test]
-async fn lost_assignment_skips_only_its_shape_until_the_next_pass() -> Result<(), Error> {
-    check_lost_assignment_skips_shape(false).await?;
+async fn lost_assignment_skips_only_the_lost_action() -> Result<(), Error> {
+    check_lost_assignment_skips_only_the_action(false).await?;
     // The listing gate allows only one query per pass; enabling diagnostics
     // must not issue another queue or executing listing before it finishes.
     assert!(logs_contain("Oldest actions in the matching pass"));
@@ -5558,8 +5555,8 @@ async fn lost_assignment_skips_only_its_shape_until_the_next_pass() -> Result<()
 }
 
 #[nativelink_test]
-async fn lost_parked_assignment_skips_its_shape_until_the_next_pass() -> Result<(), Error> {
-    check_lost_assignment_skips_shape(true).await
+async fn lost_parked_assignment_skips_only_the_lost_action() -> Result<(), Error> {
+    check_lost_assignment_skips_only_the_action(true).await
 }
 
 /// Drives `future` while the mock clock moves forward in 100 ms steps, for

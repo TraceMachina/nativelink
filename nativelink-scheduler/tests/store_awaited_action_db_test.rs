@@ -762,6 +762,8 @@ async fn index_keys_from_both_versions_serve_older_entries_first() -> Result<(),
 struct ListingStore {
     encoded_actions: Vec<Bytes>,
     reads_by_prefix: Mutex<HashMap<String, usize>>,
+    batch_sizes: Mutex<Vec<usize>>,
+    keepalive: Option<u64>,
 }
 
 impl ListingStore {
@@ -772,6 +774,8 @@ impl ListingStore {
                 .map(|action| Bytes::from(serde_json::to_vec(action).expect("serialize")))
                 .collect(),
             reads_by_prefix: Mutex::new(HashMap::new()),
+            batch_sizes: Mutex::new(Vec::new()),
+            keepalive: None,
         }
     }
 }
@@ -836,9 +840,94 @@ impl SchedulerStore for ListingStore {
     {
         let key = key.get_key().as_str().to_string();
         let prefix = key.split('_').next().unwrap_or("").to_string();
-        *self.reads_by_prefix.lock().await.entry(prefix).or_default() += 1;
-        Ok(None)
+        *self
+            .reads_by_prefix
+            .lock()
+            .await
+            .entry(prefix.clone())
+            .or_default() += 1;
+        match self.keepalive.filter(|_| prefix == "ck") {
+            Some(ts) => K::decode(0, Bytes::from(ts.to_string())).map(Some),
+            None => Ok(None),
+        }
     }
+
+    async fn get_many_and_decode<K>(
+        &self,
+        keys: Vec<K>,
+    ) -> Vec<Result<Option<K::DecodeOutput>, Error>>
+    where
+        K: SchedulerStoreKeyProvider + SchedulerStoreDecodeTo + Send,
+        K::DecodeOutput: Send,
+    {
+        self.batch_sizes.lock().await.push(keys.len());
+        let mut results = Vec::with_capacity(keys.len());
+        for key in keys {
+            results.push(self.get_and_decode(key).await);
+        }
+        results
+    }
+}
+
+/// A deep listing reads keepalives in bounded pages, yields its first
+/// action before reading the rest, and never rereads a listed record.
+#[nativelink_test]
+async fn deep_listing_batches_keepalives_and_preserves_order() -> Result<(), Error> {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+    let actions: Vec<_> = (0..5_000)
+        .map(|i| {
+            AwaitedAction::new(
+                OperationId::from(format!("batch-{i}")),
+                make_cacheable_action_info(),
+                now,
+            )
+        })
+        .collect();
+    let mut store = ListingStore::new(&actions);
+    store.keepalive = Some(10_030);
+    let store = Arc::new(store);
+    let db = StoreAwaitedActionDb::new(
+        store.clone(),
+        Arc::new(Notify::new()),
+        MockInstantWrapped::default,
+        OperationId::default,
+        60,
+        60,
+        false,
+    )
+    .await?;
+    let stream = db
+        .get_range_of_actions(
+            SortedAwaitedActionState::Queued,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            true,
+        )
+        .await?;
+    let mut stream = core::pin::pin!(stream);
+    for (index, expected) in actions.iter().enumerate() {
+        let subscriber = stream.next().await.unwrap()?;
+        if index == 0 {
+            assert_eq!(*store.batch_sizes.lock().await, vec![128]);
+        }
+        for _ in 0..3 {
+            let action = subscriber.borrow().await?;
+            assert_eq!(action.operation_id(), expected.operation_id());
+            assert_eq!(
+                serde_json::to_value(&action).unwrap()["last_client_keepalive_timestamp"],
+                serde_json::to_value(now + Duration::from_secs(30)).unwrap(),
+            );
+        }
+    }
+    assert!(stream.next().await.is_none());
+    let batches = store.batch_sizes.lock().await;
+    assert_eq!(batches.len(), 40);
+    assert_eq!(batches.iter().sum::<usize>(), 5_000);
+    assert!(batches.iter().all(|size| *size <= 128));
+    let reads = store.reads_by_prefix.lock().await;
+    assert_eq!(reads.get("ck"), Some(&5_000));
+    assert_eq!(reads.get("aa"), None);
+    Ok(())
 }
 
 /// A listing already loads every record it returns, so borrowing a listed
