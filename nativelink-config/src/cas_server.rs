@@ -262,8 +262,24 @@ mod with_instance_name {
             &mut self,
             seed: V,
         ) -> Result<V::Value, Self::Error> {
-            self.map.next_value_seed(seed)
+            buffered(&mut self.map, seed)
         }
+    }
+
+    /// Reads the next value into a [`serde_json::Value`] and deserializes
+    /// `seed` from that, instead of straight from the config parser.
+    ///
+    /// `#[serde(flatten)]` buffered values the same way, and `serde_json5`
+    /// is looser than a buffer when read directly: it reads an enum from the
+    /// first key of a map and drops the rest, casts `-5` or `1.7` to an
+    /// integer field, and panics on some values. The cost is that an error
+    /// inside a value is reported at the entry's position, as before.
+    pub(super) fn buffered<'de, A: MapAccess<'de>, V: DeserializeSeed<'de>>(
+        map: &mut A,
+        seed: V,
+    ) -> Result<V::Value, A::Error> {
+        let value: serde_json::Value = map.next_value()?;
+        seed.deserialize(value).map_err(de::Error::custom)
     }
 }
 
@@ -3936,11 +3952,12 @@ mod tests {
     }
 
     #[test]
-    fn wrong_type_in_a_service_field_keeps_its_position() {
+    fn wrong_type_in_a_service_field_names_the_problem() {
         // This used to be "data did not match any variant of untagged enum".
+        // The position is the entry's, as it was under `flatten`.
         assert_eq!(
             parse_error(&with_services("      cas: [{ cas_store: 5 }],")),
-            "line 6, column 26 - invalid type: integer `5`, expected a string"
+            "line 6, column 13 - invalid type: integer `5`, expected a string"
         );
     }
 
@@ -3980,13 +3997,58 @@ mod tests {
     }
 
     #[test]
-    fn unknown_field_does_not_move_a_type_error() {
-        // The type error keeps its own position; the unknown key is only
-        // attached to an error found after the whole entry was read.
+    fn unknown_field_is_not_blamed_for_a_type_error() {
+        // The unknown key is only attached to an error found after the
+        // whole entry was read, such as a missing field.
         assert_eq!(
             parse_error(&with_services("      cas: [{ typo: 1, cas_store: 5 }],")),
-            "line 6, column 35 - invalid type: integer `5`, expected a string"
+            "line 6, column 13 - invalid type: integer `5`, expected a string"
         );
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Probe {
+        #[serde(default)]
+        count: u64,
+        #[serde(default)]
+        kind: Option<ProbeKind>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum ProbeKind {
+        First {},
+        Second {},
+    }
+
+    #[test]
+    fn values_in_an_entry_are_as_strict_as_under_flatten() {
+        // Read straight from serde_json5, these parse: the integer is cast,
+        // and the enum takes the first key and drops the second.
+        for (json, expected) in [
+            (
+                "[{ count: -5 }]",
+                "invalid value: integer `-5`, expected u64",
+            ),
+            (
+                "[{ count: 1.7 }]",
+                "invalid type: floating point `1.7`, expected u64",
+            ),
+            (
+                "[{ kind: { first: {}, second: {} } }]",
+                "invalid value: map, expected map with a single key",
+            ),
+        ] {
+            let err = serde_json5::from_str::<Vec<WithInstanceName<Probe>>>(json)
+                .expect_err(json)
+                .to_string();
+            assert!(err.contains(expected), "{json}: {err}");
+        }
+        let entries: Vec<WithInstanceName<Probe>> =
+            serde_json5::from_str("[{ count: 3, kind: { second: {} } }]").unwrap();
+        assert_eq!(entries[0].count, 3);
+        assert!(matches!(entries[0].kind, Some(ProbeKind::Second {})));
     }
 
     #[test]
