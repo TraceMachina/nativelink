@@ -27,7 +27,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use nativelink_config::schedulers::{HistoricalResourceSpec, SizeClassSpec, TimeoutClassSpec};
+use nativelink_config::schedulers::{
+    HistoricalResourceSpec, MAX_REPLICA_ID_BYTES, SizeClassSpec, TimeoutClassSpec,
+};
 use nativelink_error::{Code, Error, ResultExt, make_input_err};
 use nativelink_metric::{
     MetricFieldData, MetricKind, MetricPublishKnownKindData, MetricsComponent, RootMetricsComponent,
@@ -60,7 +62,6 @@ use crate::resource_sketch::{
 pub const SNAPSHOT_KEY_PREFIX: &str = "historical_resource_sketch/";
 const SNAPSHOT_KEY_PREFIX_END: &str = "historical_resource_sketch0";
 const MAX_SNAPSHOT_CANDIDATES: usize = 128;
-const MAX_REPLICA_ID_BYTES: usize = 256;
 
 /// The key the store is probed with at start; outside the prefix, so a
 /// listing never reads it as a snapshot.
@@ -990,48 +991,9 @@ impl HistoricalResourceScheduler {
             .map_or(self.cold_start, Numbers::from)
     }
 
-    /// The cold-start rules and the default class must name classes on the
-    /// ladder, or the action they were written for gets nothing. The budget
-    /// must hold at least a few keys.
+    /// The checks startup runs on `spec`; see [`HistoricalResourceSpec::validate`].
     pub fn validate(spec: &HistoricalResourceSpec) -> Result<(), Error> {
-        if spec.replica_id.len() > MAX_REPLICA_ID_BYTES {
-            return Err(make_input_err!(
-                "historical_resource.replica_id must be at most {MAX_REPLICA_ID_BYTES} bytes"
-            ));
-        }
-        let known = |name: &str| spec.classes.iter().any(|class| class.name == name);
-        let mut rules = spec
-            .class_by_mnemonic
-            .iter()
-            .map(|(mnemonic, class)| (format!("class_by_mnemonic[{mnemonic}]"), class.as_str()))
-            .chain(spec.class_by_timeout.iter().map(|rule| {
-                (
-                    format!("class_by_timeout[{}]", rule.min_timeout_s),
-                    rule.class.as_str(),
-                )
-            }))
-            .chain(
-                spec.default_class
-                    .iter()
-                    .map(|class| ("default_class".to_string(), class.as_str())),
-            );
-        if let Some((rule, class)) = rules.find(|(_, class)| !known(class)) {
-            return Err(make_input_err!(
-                "historical_resource.{rule} names size class {class:?}, which classes does not define"
-            ));
-        }
-        if spec.memory_budget_bytes < 1 << 20 {
-            return Err(make_input_err!(
-                "historical_resource.memory_budget_bytes must be at least 1 MiB, got {}",
-                spec.memory_budget_bytes
-            ));
-        }
-        if spec.window_days == 0 {
-            return Err(make_input_err!(
-                "historical_resource.window_days must be above zero"
-            ));
-        }
-        Ok(())
+        spec.validate()
     }
 
     fn apply_defaults(&self, action_info: &mut ActionInfo, numbers: Numbers) {

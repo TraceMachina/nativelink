@@ -55,25 +55,36 @@ The check covers:
   share (port `0` excepted, since it asks for any free port);
 - two workers with the same `name`, counting the `worker_<index>` name an
   unnamed worker gets;
-- duplicate store names, which startup also rejects.
+- duplicate store names, which startup also rejects;
+- the scheduler values startup checks when it builds each scheduler, at any
+  depth: `memory_escalation.percent`, `reservation_hold`,
+  `worker_outcome_tripwire`, and for `historical_resource` the size classes
+  its rules name, `memory_budget_bytes`, `window_days`, `replica_id` and the
+  properties it reserves on its nested scheduler.
 
-A scheduler name declared more than once is a warning, not a failure: startup
-accepts it, and later definitions replace earlier ones, so `--check` prints a
-`WARN:` line on stderr and still exits `0`. An unknown key in a service
-entry, such as a misspelled optional field, is also a warning: startup ignores
-it today, but will be rejected in a future release. Both modes name the key and the entry,
-such as
-``servers[0].services.cas[main] unknown field `typo`: ignored currently, will be an error in the future``. Startup logs the same warning, and
-any warning the parser logs, such as for deprecated syntax, reaches stderr in
-both modes.
+Some problems are warnings, not failures, because startup accepts them:
+
+- a scheduler name declared more than once, since later definitions replace
+  earlier ones;
+- a `historical_resource.snapshot_store` that names no declared store while
+  `learn_from_workers` is on, since what the scheduler learns then stays in
+  memory and is lost on restart;
+- an unknown key in a service entry, such as a misspelled optional field,
+  which startup ignores today and a future release will reject.
+
+For these, `--check` prints a `WARN:` line on stderr and still exits `0`.
+Each warning names the key and the entry, such as
+``servers[0].services.cas[main] unknown field `typo`: ignored currently, will be an error in the future``.
+Startup logs the same warnings, and any warning the parser logs, such as for
+deprecated syntax, reaches stderr in both modes.
 
 All problems are reported together, each with where the bad name appears,
 such as `servers[0].services.cas[main].cas_store` or `stores[WRAPPED]`.
 
-`--check` checks names, not values. A config that passes can still fail at
-startup if a Redis endpoint does not answer, a filesystem path is not
-writable, a TLS certificate file is missing, or a value is out of range, such
-as a scheduler setting that startup validates when it builds the scheduler.
+`--check` does not connect to anything or read files the config names. A
+config that passes can still fail at startup if a Redis endpoint does not
+answer, a store named as a Redis store is another kind, a filesystem path is
+not writable, or a TLS certificate file is missing.
 
 Environment variables are expanded first, exactly as at startup, so run
 `--check` with the variables the deployment sets. An unset `${VAR}` fails

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use nativelink_config::schedulers::{
-    ExperimentalSimpleSchedulerBackend, PropertyType, SchedulerSpec, SimpleSpec,
+    ExperimentalSimpleSchedulerBackend, SchedulerSpec, SimpleSpec,
 };
 use nativelink_config::stores::EvictionPolicy;
 use nativelink_error::{Error, ResultExt, make_input_err};
@@ -116,35 +116,6 @@ async fn inner_scheduler_factory(
         }
         SchedulerSpec::HistoricalResource(spec) => {
             HistoricalResourceScheduler::validate(spec)?;
-            // A number the scheduler writes into a property the nested
-            // scheduler does not treat as a minimum is matched as an exact
-            // string, and no worker advertises that string.
-            if let SchedulerSpec::Simple(simple) = spec.scheduler.as_ref()
-                && let Some(declared) = &simple.supported_platform_properties
-            {
-                let cold = spec.cold_start.unwrap_or_default();
-                let dimensions = [
-                    (
-                        &spec.cpu_property_name,
-                        spec.classes.iter().any(|c| c.cpu_count > 0) || cold.cpu_count > 0,
-                    ),
-                    (
-                        &spec.memory_property_name,
-                        spec.classes.iter().any(|c| c.memory_kb > 0) || cold.memory_kb > 0,
-                    ),
-                    (
-                        &spec.disk_property_name,
-                        spec.classes.iter().any(|c| c.disk_kb > 0) || cold.disk_kb > 0,
-                    ),
-                ];
-                for (name, used) in dimensions {
-                    if used && declared.get(name) != Some(&PropertyType::Minimum) {
-                        return Err(make_input_err!(
-                            "historical_resource reserves {name} but the nested scheduler does not declare it as a minimum property; add it to supported_platform_properties as minimum"
-                        ));
-                    }
-                }
-            }
             // When learning is enabled, the worker
             // scheduler below feeds it, this layer reads it, and the admin
             // API lists it. A snapshot in the named store is what a restart
@@ -223,37 +194,7 @@ async fn simple_scheduler_factory(
     maybe_origin_event_tx: Option<&mpsc::Sender<OriginEvent>>,
     resource_sketch: Option<Arc<ResourceSketch>>,
 ) -> Result<SchedulerFactoryResults, Error> {
-    if let Some(policy) = &spec.memory_escalation
-        && policy.percent <= 100
-    {
-        return Err(make_input_err!(
-            "memory_escalation.percent must be above 100 to grow the reservation, got {}",
-            policy.percent
-        ));
-    }
-    if let Some(hold) = &spec.reservation_hold
-        && (hold.hold_after_s == 0 || hold.max_hold_s == 0)
-    {
-        return Err(make_input_err!(
-            "reservation_hold.hold_after_s and max_hold_s must be above zero, got {} and {}: a zero wait holds for any action on its first miss, and a zero hold expires in the pass that took it and wakes the next",
-            hold.hold_after_s,
-            hold.max_hold_s
-        ));
-    }
-    if let Some(tripwire) = &spec.worker_outcome_tripwire
-        && (tripwire.min_failures == 0
-            || tripwire.window < tripwire.min_failures
-            || tripwire.failure_percent > 100
-            || tripwire.max_drained_percent > 100)
-    {
-        return Err(make_input_err!(
-            "worker_outcome_tripwire needs min_failures above zero and at most window, and percentages at most 100, got window {}, min_failures {}, failure_percent {}, max_drained_percent {}",
-            tripwire.window,
-            tripwire.min_failures,
-            tripwire.failure_percent,
-            tripwire.max_drained_percent
-        ));
-    }
+    spec.validate()?;
     match spec
         .experimental_backend
         .as_ref()

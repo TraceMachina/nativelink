@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 
+use nativelink_error::{Error, make_input_err};
 #[cfg(feature = "dev-schema")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -994,6 +995,7 @@ pub struct HistoricalResourceSpec {
     /// scheduler process's own top-level `stores`, not in another CAS process.
     /// A missing name or failed startup probe logs a warning and disables
     /// persistence until restart; scheduling and in-memory learning continue.
+    /// `nativelink --check` warns about a missing name too.
     /// Each replica prefers its own key (`historical_resource_sketch/<replica_id>`).
     /// When that key is missing, it restores the newest compatible snapshot
     /// under the prefix if the store supports listing. Only one history is
@@ -1127,4 +1129,132 @@ pub struct HistoricalResourceSpec {
 
     /// The nested scheduler to use after applying resource hints.
     pub scheduler: Box<SchedulerSpec>,
+}
+
+/// The longest `historical_resource.replica_id` accepted, in bytes. The
+/// replica id is part of the snapshot key.
+pub const MAX_REPLICA_ID_BYTES: usize = 256;
+
+impl SimpleSpec {
+    /// Checks the values startup would refuse while building this scheduler.
+    /// Needs no stores or network, so `--check` runs it too.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(Code::InvalidArgument)` for the first value out of range.
+    pub fn validate(&self) -> Result<(), Error> {
+        if let Some(policy) = &self.memory_escalation
+            && policy.percent <= 100
+        {
+            return Err(make_input_err!(
+                "memory_escalation.percent must be above 100 to grow the reservation, got {}",
+                policy.percent
+            ));
+        }
+        if let Some(hold) = &self.reservation_hold
+            && (hold.hold_after_s == 0 || hold.max_hold_s == 0)
+        {
+            return Err(make_input_err!(
+                "reservation_hold.hold_after_s and max_hold_s must be above zero, got {} and {}: a zero wait holds for any action on its first miss, and a zero hold expires in the pass that took it and wakes the next",
+                hold.hold_after_s,
+                hold.max_hold_s
+            ));
+        }
+        if let Some(tripwire) = &self.worker_outcome_tripwire
+            && (tripwire.min_failures == 0
+                || tripwire.window < tripwire.min_failures
+                || tripwire.failure_percent > 100
+                || tripwire.max_drained_percent > 100)
+        {
+            return Err(make_input_err!(
+                "worker_outcome_tripwire needs min_failures above zero and at most window, and percentages at most 100, got window {}, min_failures {}, failure_percent {}, max_drained_percent {}",
+                tripwire.window,
+                tripwire.min_failures,
+                tripwire.failure_percent,
+                tripwire.max_drained_percent
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl HistoricalResourceSpec {
+    /// Checks the values startup would refuse while building this scheduler:
+    /// the cold-start rules and the default class must name classes on the
+    /// ladder, or the action they were written for gets nothing, and the
+    /// budget must hold at least a few keys. Needs no stores or network, so
+    /// `--check` runs it too.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(Code::InvalidArgument)` for the first value out of range.
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.replica_id.len() > MAX_REPLICA_ID_BYTES {
+            return Err(make_input_err!(
+                "historical_resource.replica_id must be at most {MAX_REPLICA_ID_BYTES} bytes"
+            ));
+        }
+        let known = |name: &str| self.classes.iter().any(|class| class.name == name);
+        let mut rules = self
+            .class_by_mnemonic
+            .iter()
+            .map(|(mnemonic, class)| (format!("class_by_mnemonic[{mnemonic}]"), class.as_str()))
+            .chain(self.class_by_timeout.iter().map(|rule| {
+                (
+                    format!("class_by_timeout[{}]", rule.min_timeout_s),
+                    rule.class.as_str(),
+                )
+            }))
+            .chain(
+                self.default_class
+                    .iter()
+                    .map(|class| ("default_class".to_string(), class.as_str())),
+            );
+        if let Some((rule, class)) = rules.find(|(_, class)| !known(class)) {
+            return Err(make_input_err!(
+                "historical_resource.{rule} names size class {class:?}, which classes does not define"
+            ));
+        }
+        if self.memory_budget_bytes < 1 << 20 {
+            return Err(make_input_err!(
+                "historical_resource.memory_budget_bytes must be at least 1 MiB, got {}",
+                self.memory_budget_bytes
+            ));
+        }
+        if self.window_days == 0 {
+            return Err(make_input_err!(
+                "historical_resource.window_days must be above zero"
+            ));
+        }
+        // A number the scheduler writes into a property the nested
+        // scheduler does not treat as a minimum is matched as an exact
+        // string, and no worker advertises that string.
+        if let SchedulerSpec::Simple(simple) = self.scheduler.as_ref()
+            && let Some(declared) = &simple.supported_platform_properties
+        {
+            let cold = self.cold_start.unwrap_or_default();
+            let dimensions = [
+                (
+                    &self.cpu_property_name,
+                    self.classes.iter().any(|c| c.cpu_count > 0) || cold.cpu_count > 0,
+                ),
+                (
+                    &self.memory_property_name,
+                    self.classes.iter().any(|c| c.memory_kb > 0) || cold.memory_kb > 0,
+                ),
+                (
+                    &self.disk_property_name,
+                    self.classes.iter().any(|c| c.disk_kb > 0) || cold.disk_kb > 0,
+                ),
+            ];
+            for (name, used) in dimensions {
+                if used && declared.get(name) != Some(&PropertyType::Minimum) {
+                    return Err(make_input_err!(
+                        "historical_resource reserves {name} but the nested scheduler does not declare it as a minimum property; add it to supported_platform_properties as minimum"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }

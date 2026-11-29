@@ -2841,6 +2841,10 @@ impl CasConfig {
             ));
         }
 
+        // Errors first, then warnings, each in walk order.
+        checker
+            .problems
+            .sort_by_key(|problem| problem.severity == Severity::Warning);
         checker.problems
     }
 }
@@ -2990,6 +2994,15 @@ struct ReferenceChecker<'a> {
 }
 
 impl<'a> ReferenceChecker<'a> {
+    /// Records the error, if any, from a spec's own value checks, the same
+    /// ones startup runs while building it.
+    fn values(&mut self, path: &str, result: Result<(), Error>) {
+        if let Err(err) = result {
+            self.problems
+                .push(ConfigProblem::error(path, err.messages.join(": ")));
+        }
+    }
+
     /// Records that `name` (found at `path`) must resolve to a declared store.
     fn store(&mut self, path: &str, name: &str) {
         if !self.store_names.contains(name) {
@@ -3017,15 +3030,18 @@ impl<'a> ReferenceChecker<'a> {
     /// revisited (same design as [`collect_ref_store_names`]).
     fn scheduler_spec(&mut self, path: &str, spec: &'a SchedulerSpec) {
         match spec {
-            SchedulerSpec::Simple(simple) => match &simple.experimental_backend {
-                Some(ExperimentalSimpleSchedulerBackend::Redis(redis)) => {
-                    self.store(
-                        &format!("{path}.simple.experimental_backend.redis.redis_store"),
-                        &redis.redis_store,
-                    );
+            SchedulerSpec::Simple(simple) => {
+                self.values(&format!("{path}.simple"), simple.validate());
+                match &simple.experimental_backend {
+                    Some(ExperimentalSimpleSchedulerBackend::Redis(redis)) => {
+                        self.store(
+                            &format!("{path}.simple.experimental_backend.redis.redis_store"),
+                            &redis.redis_store,
+                        );
+                    }
+                    Some(ExperimentalSimpleSchedulerBackend::Memory) | None => {}
                 }
-                Some(ExperimentalSimpleSchedulerBackend::Memory) | None => {}
-            },
+            }
             SchedulerSpec::CacheLookup(inner) => {
                 self.store(&format!("{path}.cache_lookup.ac_store"), &inner.ac_store);
                 self.scheduler_spec(&format!("{path}.cache_lookup.scheduler"), &inner.scheduler);
@@ -3037,10 +3053,22 @@ impl<'a> ReferenceChecker<'a> {
                 );
             }
             SchedulerSpec::HistoricalResource(inner) => {
-                // `snapshot_store` is deliberately not checked: by documented
-                // contract a missing name only logs a warning at startup and
-                // disables snapshot persistence, so flagging it here would
-                // make `--check` stricter than boot.
+                // The messages already start with `historical_resource.`.
+                self.values(path, inner.validate());
+                // Startup only warns about a missing `snapshot_store` and
+                // keeps what it learns in memory, so this is a warning.
+                if inner.learn_from_workers
+                    && let Some(name) = &inner.snapshot_store
+                    && !self.store_names.contains(name.as_str())
+                {
+                    self.problems.push(ConfigProblem::warning(
+                        format!("{path}.historical_resource.snapshot_store"),
+                        format!(
+                            "names undefined store '{name}'; what the scheduler learns \
+                             stays in memory and is lost on restart"
+                        ),
+                    ));
+                }
                 self.scheduler_spec(
                     &format!("{path}.historical_resource.scheduler"),
                     &inner.scheduler,
@@ -4126,6 +4154,73 @@ mod tests {
             "main"
         );
         assert_eq!(cfg.problems(), Vec::new());
+    }
+
+    #[test]
+    fn problems_include_scheduler_value_checks() {
+        // The same checks startup runs while building each scheduler,
+        // including one nested inside another.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [],
+                schedulers: [
+                    { name: "ESCALATE", simple: { memory_escalation: { percent: 100 } } },
+                    { name: "HISTORY", historical_resource: {
+                        window_days: 0,
+                        scheduler: { simple: { reservation_hold: { hold_after_s: 0, max_hold_s: 1 } } },
+                    } },
+                ],
+                servers: [],
+            }"#,
+        );
+        let lines: Vec<String> = cfg.problems().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            lines,
+            [
+                "schedulers[ESCALATE].simple memory_escalation.percent must be above 100 to \
+                 grow the reservation, got 100",
+                "schedulers[HISTORY] historical_resource.window_days must be above zero",
+                "schedulers[HISTORY].historical_resource.scheduler.simple \
+                 reservation_hold.hold_after_s and max_hold_s must be above zero, got 0 and 1: \
+                 a zero wait holds for any action on its first miss, and a zero hold expires \
+                 in the pass that took it and wakes the next",
+            ],
+        );
+    }
+
+    #[test]
+    fn problems_warn_on_undefined_snapshot_store_after_errors() {
+        // Startup only warns about a missing snapshot store, and only when
+        // the scheduler is learning; warnings come after every error.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [],
+                schedulers: [
+                    { name: "LEARN", historical_resource: {
+                        learn_from_workers: true,
+                        snapshot_store: "SNAPSHOTS",
+                        scheduler: { simple: {} },
+                    } },
+                    { name: "STATIC", historical_resource: {
+                        snapshot_store: "SNAPSHOTS",
+                        scheduler: { simple: {} },
+                    } },
+                    { name: "BAD", simple: { memory_escalation: { percent: 1 } } },
+                ],
+                servers: [],
+            }"#,
+        );
+        let problems = cfg.problems();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems[0].severity, Severity::Error);
+        assert_eq!(
+            problems[1],
+            ConfigProblem::warning(
+                "schedulers[LEARN].historical_resource.snapshot_store",
+                "names undefined store 'SNAPSHOTS'; what the scheduler learns stays in \
+                 memory and is lost on restart",
+            ),
+        );
     }
 
     #[test]

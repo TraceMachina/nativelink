@@ -1185,6 +1185,10 @@ mod tests {
                 }} }}"#
             )
         };
+        // A config whose only scheduler is `main`, built from `spec`.
+        let scheduler = |spec: &str| {
+            format!(r#"{{ stores: [], schedulers: [{{ name: "main", {spec} }}], servers: [] }}"#)
+        };
         // A `workers` list holding one such worker.
         let worker =
             |store: &str, extra: &str| format!("workers: [{}],", local_worker(store, extra));
@@ -1359,6 +1363,90 @@ mod tests {
                 ),
             ),
             (
+                "simple scheduler memory_escalation percent not above 100",
+                scheduler("simple: { memory_escalation: { percent: 100 } }"),
+            ),
+            (
+                "simple scheduler reservation_hold with a zero wait",
+                scheduler("simple: { reservation_hold: { hold_after_s: 0, max_hold_s: 60 } }"),
+            ),
+            (
+                "simple scheduler worker_outcome_tripwire with min_failures above window",
+                scheduler(
+                    "simple: { worker_outcome_tripwire: {
+                        window: 2, min_failures: 3, failure_percent: 50, max_drained_percent: 50,
+                    } }",
+                ),
+            ),
+            (
+                "historical_resource window_days of zero",
+                scheduler("historical_resource: { window_days: 0, scheduler: { simple: {} } }"),
+            ),
+            (
+                "historical_resource default_class not on the ladder",
+                scheduler(
+                    r#"historical_resource: { default_class: "xl", scheduler: { simple: {} } }"#,
+                ),
+            ),
+            (
+                "historical_resource reserving a property the nested scheduler does not treat as a minimum",
+                scheduler(
+                    r#"historical_resource: {
+                        classes: [{ name: "small", cpu_count: 1 }],
+                        scheduler: { simple: { supported_platform_properties: { cpu_count: "exact" } } },
+                    }"#,
+                ),
+            ),
+            (
+                "historical_resource replica_id over the length limit",
+                scheduler(&format!(
+                    r#"historical_resource: {{ replica_id: "{}", scheduler: {{ simple: {{}} }} }}"#,
+                    "r".repeat(257)
+                )),
+            ),
+            (
+                "historical_resource memory_budget_bytes under 1 MiB",
+                scheduler(
+                    "historical_resource: { memory_budget_bytes: 1024, scheduler: { simple: {} } }",
+                ),
+            ),
+            (
+                "historical_resource class_by_mnemonic naming an undefined class",
+                scheduler(
+                    r#"historical_resource: {
+                        class_by_mnemonic: { CppCompile: "xl" },
+                        scheduler: { simple: {} },
+                    }"#,
+                ),
+            ),
+            (
+                "simple scheduler nested in cache_lookup with a bad range",
+                r#"{ stores: [{ name: "AC", memory: {} }], schedulers: [{ name: "main",
+                    cache_lookup: {
+                        ac_store: "AC",
+                        scheduler: { simple: { memory_escalation: { percent: 100 } } },
+                    },
+                }], servers: [] }"#
+                    .to_string(),
+            ),
+            (
+                "simple scheduler nested in property_modifier with a bad range",
+                scheduler(
+                    "property_modifier: {
+                        modifications: [],
+                        scheduler: { simple: { memory_escalation: { percent: 100 } } },
+                    }",
+                ),
+            ),
+            (
+                "simple scheduler nested in historical_resource with a bad range",
+                scheduler(
+                    "historical_resource: {
+                        scheduler: { simple: { memory_escalation: { percent: 50 } } },
+                    }",
+                ),
+            ),
+            (
                 "server without services",
                 format!(
                     r#"{{ stores: [], servers: [{{
@@ -1389,10 +1477,17 @@ mod tests {
                 .split("\n  - ")
                 .nth(1)
                 .unwrap_or_else(|| panic!("{reason}: no problem listed in {problems}"));
-            let quoted = problem
-                .rsplit('\'')
-                .nth(1)
-                .unwrap_or_else(|| panic!("{reason}: no quoted name in {problem}"));
+            // A value check names no store or scheduler; construction runs
+            // the same check, so its message must appear instead.
+            let quoted = problem.rsplit('\'').nth(1).unwrap_or_else(|| {
+                problem
+                    .split_once(' ')
+                    .map_or(problem, |(_path, message)| message)
+            });
+            assert!(
+                !quoted.is_empty(),
+                "{reason}: nothing to match in {problem}"
+            );
 
             let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
             let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
@@ -1513,6 +1608,24 @@ mod tests {
             stderr,
             "WARN: servers[0].services.cas[main] unknown field `typo`: ignored currently, will \
              be an error in the future\n"
+        );
+    }
+
+    #[test]
+    fn check_config_warns_on_undefined_snapshot_store_and_passes() {
+        let (code, _stdout, stderr) = run_check(
+            "snapshot-store",
+            r#"{ stores: [], schedulers: [{ name: "MAIN", historical_resource: {
+                learn_from_workers: true,
+                snapshot_store: "SNAPSHOTS",
+                scheduler: { simple: {} },
+            } }], servers: [] }"#,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(
+            stderr,
+            "WARN: schedulers[MAIN].historical_resource.snapshot_store names undefined store \
+             'SNAPSHOTS'; what the scheduler learns stays in memory and is lost on restart\n"
         );
     }
 
