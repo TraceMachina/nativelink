@@ -396,8 +396,10 @@ impl World {
     /// every connection to the store.
     pub(crate) fn scheduler_down(&mut self) {
         if let Some(scheduler) = self.scheduler.take() {
+            let redis_port = scheduler.redis_port;
             self.net.unserve();
-            if let (Some(redis), Some(port)) = (&self.redis, scheduler.redis_port) {
+            drop(scheduler);
+            if let (Some(redis), Some(port)) = (&self.redis, redis_port) {
                 redis.retire_listener(port);
             }
             self.trace.record(Event::SchedulerDown);
@@ -662,7 +664,7 @@ impl World {
     }
 
     /// Stops every task this world started, so the runtime can go.
-    pub(crate) fn shutdown(&mut self) {
+    pub(crate) async fn shutdown(&mut self) {
         for client in self.clients.values() {
             client.gone.send_replace(true);
         }
@@ -670,7 +672,25 @@ impl World {
             worker.task.abort();
             self.net.cut(&worker_name(index));
         }
-        self.scheduler_down();
+        self.net.unserve();
+        // Drop the scheduler without retiring the fake Redis listener: retiring
+        // the listener right before the runtime drops causes
+        // `redis::aio::ConnectionManager` to spawn a reconnect `Shared` future
+        // that captures `Arc<Internals>` inside `Internals.connection`
+        // (`ArcSwap`), leaking the cycle under LeakSanitizer if the runtime
+        // drops before the backoff retries finish.
+        drop(self.scheduler.take());
+        SimClock::yield_all().await;
+        // Drain any reconnect future that was already in flight from an earlier
+        // `SchedulerRestart` / `SchedulerDown` / `RedisFailover` step so it
+        // finishes and breaks its `Shared` <-> `Internals` cycle before the
+        // runtime drops.
+        if self.redis.is_some() {
+            for _ in 0..10 {
+                tokio::time::advance(Duration::from_secs(10)).await;
+                SimClock::yield_all().await;
+            }
+        }
     }
 }
 
@@ -767,7 +787,8 @@ async fn run_client(
                     .await
             }
         };
-        let mut stream = match response {
+        drop(server);
+        let stream = match response {
             Ok(response) => response.into_inner(),
             Err(status) => {
                 if name.is_some() && status.code() == TonicCode::NotFound {
@@ -795,72 +816,75 @@ async fn run_client(
                 continue;
             }
         };
-        loop {
-            tokio::select! {
-                item = stream.next() => match item {
-                    Some(Ok(operation)) => {
-                        name = Some(operation.name.clone());
-                        let seen = stage_of(&operation);
-                        if last_stage != Some(seen) {
-                            trace.record(Event::ClientStage { op: op.clone(), stage: seen });
-                            last_stage = Some(seen);
+        {
+            let mut stream = Some(stream);
+            loop {
+                tokio::select! {
+                    item = async { stream.as_mut().unwrap().next().await } => match item {
+                        Some(Ok(operation)) => {
+                            name = Some(operation.name.clone());
+                            let seen = stage_of(&operation);
+                            if last_stage != Some(seen) {
+                                trace.record(Event::ClientStage { op: op.clone(), stage: seen });
+                                last_stage = Some(seen);
+                            }
+                            if operation.done {
+                                trace.record(Event::ClientDone {
+                                    op: op.clone(),
+                                    outcome: outcome_of(&operation),
+                                });
+                                state.store(CLIENT_DONE, Ordering::Release);
+                                return;
+                            }
                         }
-                        if operation.done {
-                            trace.record(Event::ClientDone {
-                                op: op.clone(),
-                                outcome: outcome_of(&operation),
-                            });
-                            state.store(CLIENT_DONE, Ordering::Release);
-                            return;
+                        Some(Err(status)) => {
+                            trace.record(Event::ClientReconnect { op: op.clone(), code: status.code() as i32 });
+                            break;
                         }
-                    }
-                    Some(Err(status)) => {
-                        trace.record(Event::ClientReconnect { op: op.clone(), code: status.code() as i32 });
-                        break;
-                    }
-                    None => {
-                        trace.record(Event::ClientReconnect { op: op.clone(), code: -1 });
-                        break;
-                    }
-                },
-                changed = gone.changed() => {
-                    if changed.is_err() || *gone.borrow() {
-                        drop(stream);
-                        trace.record(Event::ClientGone { op: op.clone() });
-                        state.store(CLIENT_GONE, Ordering::Release);
-                        return;
-                    }
-                }
-                changed = epoch.changed() => {
-                    if changed.is_err() || *epoch.borrow() != start_epoch {
-                        trace.record(Event::ClientReconnect { op: op.clone(), code: Code::Unavailable as i32 });
-                        break;
-                    }
-                }
-                changed = away.changed() => {
-                    let step = if changed.is_ok() { *away.borrow_and_update() } else { None };
-                    let Some((for_, via)) = step else {
-                        if changed.is_err() {
-                            // The world went; nobody will step this client again.
+                        None => {
+                            trace.record(Event::ClientReconnect { op: op.clone(), code: -1 });
+                            break;
+                        }
+                    },
+                    changed = gone.changed() => {
+                        if changed.is_err() || *gone.borrow() {
+                            drop(stream.take());
                             trace.record(Event::ClientGone { op: op.clone() });
                             state.store(CLIENT_GONE, Ordering::Release);
                             return;
                         }
-                        continue;
-                    };
-                    drop(stream);
-                    trace.record(Event::ClientAway { op: op.clone() });
-                    if wait_or_gone(&mut gone, for_).await {
-                        trace.record(Event::ClientGone { op: op.clone() });
-                        state.store(CLIENT_GONE, Ordering::Release);
-                        return;
                     }
-                    if via == Rejoin::Execute {
-                        name = None;
+                    changed = epoch.changed() => {
+                        if changed.is_err() || *epoch.borrow() != start_epoch {
+                            trace.record(Event::ClientReconnect { op: op.clone(), code: Code::Unavailable as i32 });
+                            break;
+                        }
                     }
-                    trace.record(Event::ClientRejoin { op: op.clone(), via });
-                    rejoined = true;
-                    break;
+                    changed = away.changed() => {
+                        let step = if changed.is_ok() { *away.borrow_and_update() } else { None };
+                        let Some((for_, via)) = step else {
+                            if changed.is_err() {
+                                // The world went; nobody will step this client again.
+                                trace.record(Event::ClientGone { op: op.clone() });
+                                state.store(CLIENT_GONE, Ordering::Release);
+                                return;
+                            }
+                            continue;
+                        };
+                        drop(stream.take());
+                        trace.record(Event::ClientAway { op: op.clone() });
+                        if wait_or_gone(&mut gone, for_).await {
+                            trace.record(Event::ClientGone { op: op.clone() });
+                            state.store(CLIENT_GONE, Ordering::Release);
+                            return;
+                        }
+                        if via == Rejoin::Execute {
+                            name = None;
+                        }
+                        trace.record(Event::ClientRejoin { op: op.clone(), via });
+                        rejoined = true;
+                        break;
+                    }
                 }
             }
         }
