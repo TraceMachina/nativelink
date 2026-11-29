@@ -1290,6 +1290,14 @@ mod tests {
                 server_config(port, "stores: [],", r#"fetch: [{ fetch_store: "MISSING" }]"#),
             ),
             (
+                "fetch downloader CAS store missing",
+                server_config(
+                    port,
+                    r#"stores: [{ name: "FETCH", memory: {} }],"#,
+                    r#"fetch: [{ fetch_store: "FETCH", downloader: { cas_store: "MISSING" } }]"#,
+                ),
+            ),
+            (
                 "push store missing",
                 server_config(port, "stores: [],", r#"push: [{ push_store: "MISSING" }]"#),
             ),
@@ -1367,6 +1375,51 @@ mod tests {
                 ),
             ),
         ]
+    }
+
+    /// Configs only the validator rejects, each with the reason and the
+    /// problem it must report. Startup runs
+    /// `validate_references` before it builds anything, so users never reach
+    /// construction with one of these; construction on its own accepts them.
+    /// If construction ever starts rejecting one, it belongs in
+    /// [`broken_configs`] instead.
+    fn validator_only_configs() -> Vec<(&'static str, &'static str, &'static str)> {
+        vec![(
+            "ref_store cycle: construction only looks the name up, and the first \
+             request through it overflows the stack",
+            "stores[A] is part of a ref_store cycle: A -> B -> A",
+            r#"{
+                stores: [
+                    { name: "A", ref_store: { name: "B" } },
+                    { name: "B", ref_store: { name: "A" } },
+                ],
+                servers: [],
+            }"#,
+        )]
+    }
+
+    #[nativelink_test]
+    async fn construction_accepts_validator_only_configs() -> Result<(), Error> {
+        for (reason, problem, json) in validator_only_configs() {
+            let config = CasConfig::try_from_json5_str(json)
+                .unwrap_or_else(|e| panic!("{reason}: fixture does not parse: {e:?}"));
+            let Err(err) = config.validate_references() else {
+                panic!("{reason}: validate_references accepted it:\n{json}");
+            };
+            let problems = err.messages.join("\n");
+            assert!(
+                problems.contains(problem),
+                "{reason}: rejected for another reason: {problems}"
+            );
+            let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+            let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+            if let Err(err) = construct_server(config, shutdown_tx, scheduler_shutdown_tx).await {
+                panic!(
+                    "{reason}: construction rejects it now, so move it to broken_configs: {err:?}\n{json}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// `validate_references` and construction must agree: every config

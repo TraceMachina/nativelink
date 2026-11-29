@@ -2541,6 +2541,7 @@ impl CasConfig {
         for store in &self.stores {
             checker.store_internal_refs(&store.name, &store.spec);
         }
+        checker.problems.extend(ref_store_cycles(&self.stores));
 
         // Startup builds every declared scheduler and keeps them in maps
         // keyed by name, so a later definition replaces an earlier one for
@@ -2652,6 +2653,170 @@ fn collect_ref_store_names<'a>(spec: &'a StoreSpec, out: &mut Vec<&'a StoreRefNa
     spec.for_each_child(&mut |child| collect_ref_store_names(child, out));
 }
 
+/// Finds the stores that reach themselves through `ref_store` references.
+///
+/// Startup usually accepts such a loop, since each `ref_store` only looks its
+/// target up by name. The first request through it, or a type check on one
+/// of its stores while starting, then calls back into the same stores until
+/// the process overflows its stack.
+///
+/// Stores that all reach each other form one group (a strongly connected
+/// component), reported once. The report names the group's first declared
+/// store and gives the shortest loop from it, such as
+/// `stores[A] is part of a ref_store cycle: A -> B -> A`, then lists any store
+/// in the group that loop skips. References to undeclared stores are skipped;
+/// the unresolved-reference check reports them.
+fn ref_store_cycles(stores: &[NamedConfig<StoreSpec>]) -> Vec<ConfigProblem> {
+    // The first declaration of a name is the one checked; a later duplicate
+    // is already reported as a duplicate store name.
+    let mut index_of: HashMap<&str, usize> = HashMap::new();
+    for (index, store) in stores.iter().enumerate() {
+        index_of.entry(store.name.as_str()).or_insert(index);
+    }
+    // Each store's targets, once each, in the order the spec names them.
+    let edges: Vec<Vec<usize>> = stores
+        .iter()
+        .map(|store| {
+            let mut refs: Vec<&StoreRefName> = Vec::new();
+            collect_ref_store_names(&store.spec, &mut refs);
+            let mut targets: Vec<usize> = Vec::new();
+            for target in refs.iter().filter_map(|name| index_of.get(name.as_str())) {
+                if !targets.contains(target) {
+                    targets.push(*target);
+                }
+            }
+            targets
+        })
+        .collect();
+
+    let mut problems = Vec::new();
+    for group in strongly_connected(&edges) {
+        let first = group[0];
+        if group.len() == 1 && !edges[first].contains(&first) {
+            continue;
+        }
+        // Every group here has a loop through `first`; fall back to the group
+        // itself rather than panic inside `--check` if that ever breaks.
+        let example = shortest_loop(first, &edges, &group).unwrap_or_else(|| group.clone());
+        let name = |index: &usize| stores[*index].name.as_str();
+        let path = format!("stores[{}]", name(&first));
+        let mut message = format!(
+            "is part of a ref_store cycle: {}",
+            example.iter().map(name).collect::<Vec<_>>().join(" -> ")
+        );
+        let skipped: Vec<&str> = group
+            .iter()
+            .filter(|index| !example.contains(index))
+            .map(name)
+            .collect();
+        if !skipped.is_empty() {
+            message = format!(
+                "{message} (the cycle also runs through {})",
+                skipped.join(", ")
+            );
+        }
+        problems.push(ConfigProblem::error(path, message));
+    }
+    problems
+}
+
+/// Groups the nodes of a directed graph into strongly connected components:
+/// sets of nodes that can each reach all the others. Each group is sorted, and the groups are ordered by
+/// their lowest node, so the result depends only on the graph.
+fn strongly_connected(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    struct Tarjan<'a> {
+        edges: &'a [Vec<usize>],
+        index: Vec<Option<usize>>,
+        low: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        next: usize,
+        groups: Vec<Vec<usize>>,
+    }
+
+    impl Tarjan<'_> {
+        fn visit(&mut self, node: usize) {
+            self.index[node] = Some(self.next);
+            self.low[node] = self.next;
+            self.next += 1;
+            self.stack.push(node);
+            self.on_stack[node] = true;
+            for &target in &self.edges[node] {
+                match self.index[target] {
+                    None => {
+                        self.visit(target);
+                        self.low[node] = self.low[node].min(self.low[target]);
+                    }
+                    Some(target_index) if self.on_stack[target] => {
+                        self.low[node] = self.low[node].min(target_index);
+                    }
+                    Some(_) => {}
+                }
+            }
+            if self.index[node] == Some(self.low[node]) {
+                let mut group = Vec::new();
+                loop {
+                    let member = self.stack.pop().expect("node is on the stack");
+                    self.on_stack[member] = false;
+                    group.push(member);
+                    if member == node {
+                        break;
+                    }
+                }
+                group.sort_unstable();
+                self.groups.push(group);
+            }
+        }
+    }
+
+    let mut tarjan = Tarjan {
+        edges,
+        index: vec![None; edges.len()],
+        low: vec![0; edges.len()],
+        on_stack: vec![false; edges.len()],
+        stack: Vec::new(),
+        next: 0,
+        groups: Vec::new(),
+    };
+    for node in 0..edges.len() {
+        if tarjan.index[node].is_none() {
+            tarjan.visit(node);
+        }
+    }
+    tarjan.groups.sort_unstable_by_key(|group| group[0]);
+    tarjan.groups
+}
+
+/// The shortest path from `start` back to itself inside `group`, as a list of
+/// nodes that begins and ends with `start`, or `None` if there is none. Ties
+/// go to the edge listed first.
+fn shortest_loop(start: usize, edges: &[Vec<usize>], group: &[usize]) -> Option<Vec<usize>> {
+    let mut came_from: HashMap<usize, usize> = HashMap::new();
+    let mut queue = std::collections::VecDeque::from([start]);
+    while let Some(node) = queue.pop_front() {
+        for &target in &edges[node] {
+            if target == start {
+                // Walk back from `node` to `start`, then turn it around.
+                let mut back = Vec::new();
+                let mut at = node;
+                while at != start {
+                    back.push(at);
+                    at = came_from[&at];
+                }
+                let mut path = vec![start];
+                path.extend(back.into_iter().rev());
+                path.push(start);
+                return Some(path);
+            }
+            if group.contains(&target) && !came_from.contains_key(&target) {
+                came_from.insert(target, node);
+                queue.push_back(target);
+            }
+        }
+    }
+    None
+}
+
 /// Accumulates [`ConfigProblem`]s while walking a [`CasConfig`].
 struct ReferenceChecker<'a> {
     store_names: HashSet<&'a str>,
@@ -2723,9 +2888,8 @@ impl<'a> ReferenceChecker<'a> {
 
     /// Resolves every `ref_store` name nested anywhere inside the declared
     /// store `name` against the declared store set. Each declared store is
-    /// walked exactly once by the caller, so no visited set is needed and a
-    /// `ref_store` cycle between declared stores is two resolved
-    /// references.
+    /// walked exactly once by the caller, so no visited set is needed; loops
+    /// between declared stores are found by `ref_store_cycles`.
     fn store_internal_refs(&mut self, name: &str, spec: &'a StoreSpec) {
         let mut refs: Vec<&'a StoreRefName> = Vec::new();
         collect_ref_store_names(spec, &mut refs);
@@ -3757,9 +3921,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_references_accepts_ref_store_cycle_between_declared_stores() {
-        // Every declared store is walked once, so a cycle is two resolved
-        // references rather than an infinite walk.
+    fn validate_references_flags_ref_store_cycle() {
         let cfg = parse_cas_config(
             r#"{
                 stores: [
@@ -3769,7 +3931,146 @@ mod tests {
                 servers: [],
             }"#,
         );
+        let err = cfg.validate_references().unwrap_err();
+        assert_eq!(
+            err.messages.join("\n"),
+            "1 configuration problem:\n  - stores[A] is part of a ref_store cycle: A -> B -> A"
+        );
+    }
+
+    #[test]
+    fn validate_references_flags_each_ref_store_cycle_once() {
+        // A self-reference named twice, and a three-store loop reached
+        // through a wrapper. `OUTSIDE` points into the loop but is not in it,
+        // and is declared first, so the loop is still named by `X`.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [
+                    { name: "OUTSIDE", ref_store: { name: "Z" } },
+                    { name: "SELF", fast_slow: {
+                        fast: { ref_store: { name: "SELF" } },
+                        slow: { ref_store: { name: "SELF" } },
+                    } },
+                    { name: "X", fast_slow: {
+                        fast: { memory: {} },
+                        slow: { ref_store: { name: "Y" } },
+                    } },
+                    { name: "Y", ref_store: { name: "Z" } },
+                    { name: "Z", ref_store: { name: "X" } },
+                ],
+                servers: [],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        assert_eq!(
+            err.messages.join("\n"),
+            "2 configuration problems:\n  \
+             - stores[SELF] is part of a ref_store cycle: SELF -> SELF\n  \
+             - stores[X] is part of a ref_store cycle: X -> Y -> Z -> X"
+        );
+    }
+
+    #[test]
+    fn validate_references_names_every_store_in_a_ref_store_cycle() {
+        // A reaches itself through B, and through C then B. The shortest
+        // loop skips C, so C is listed after it. B names A twice, which is
+        // still one loop.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [
+                    { name: "A", fast_slow: {
+                        fast: { ref_store: { name: "B" } },
+                        slow: { ref_store: { name: "C" } },
+                    } },
+                    { name: "B", fast_slow: {
+                        fast: { ref_store: { name: "A" } },
+                        slow: { ref_store: { name: "A" } },
+                    } },
+                    { name: "C", ref_store: { name: "B" } },
+                ],
+                servers: [],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        assert_eq!(
+            err.messages.join("\n"),
+            "1 configuration problem:\n  \
+             - stores[A] is part of a ref_store cycle: A -> B -> A \
+             (the cycle also runs through C)"
+        );
+    }
+
+    #[test]
+    fn validate_references_gives_the_shortest_ref_store_cycle() {
+        // The longer route through C is listed first; the report still
+        // gives the shorter loop through B.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [
+                    { name: "A", fast_slow: {
+                        fast: { ref_store: { name: "C" } },
+                        slow: { ref_store: { name: "B" } },
+                    } },
+                    { name: "B", ref_store: { name: "A" } },
+                    { name: "C", ref_store: { name: "B" } },
+                ],
+                servers: [],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        assert_eq!(
+            err.messages.join("\n"),
+            "1 configuration problem:\n  \
+             - stores[A] is part of a ref_store cycle: A -> B -> A \
+             (the cycle also runs through C)"
+        );
+    }
+
+    #[test]
+    fn validate_references_reports_undefined_ref_and_cycle_together() {
+        // A duplicate name does not start a loop: references go to the first
+        // declaration. The undefined reference is reported before the loop.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [
+                    { name: "A", ref_store: { name: "B" } },
+                    { name: "B", fast_slow: {
+                        fast: { ref_store: { name: "A" } },
+                        slow: { ref_store: { name: "MISSING" } },
+                    } },
+                    { name: "C", memory: {} },
+                    { name: "C", ref_store: { name: "C" } },
+                ],
+                servers: [],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        assert_eq!(
+            err.messages.join("\n"),
+            "3 configuration problems:\n  \
+             - duplicate store name 'C'\n  \
+             - stores[B] references undefined store 'MISSING'\n  \
+             - stores[A] is part of a ref_store cycle: A -> B -> A"
+        );
+    }
+
+    #[test]
+    fn validate_references_accepts_ref_store_chain() {
+        // Two stores reaching the same store is not a loop.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [
+                    { name: "CAS", memory: {} },
+                    { name: "A", ref_store: { name: "CAS" } },
+                    { name: "B", fast_slow: {
+                        fast: { ref_store: { name: "A" } },
+                        slow: { ref_store: { name: "CAS" } },
+                    } },
+                ],
+                servers: [],
+            }"#,
+        );
         cfg.validate_references()
-            .expect("a ref_store cycle resolves without looping");
+            .expect("a chain of ref_stores is not a cycle");
     }
 }
