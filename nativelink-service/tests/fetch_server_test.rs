@@ -58,13 +58,13 @@ async fn test_fetch_blob() -> Result<(), Status> {
     let store_manager = make_store_manager().await?;
     let instance_name = "foo_instance_name".to_string();
     let fs = FetchServer::new(
-        &[WithInstanceName {
-            instance_name: instance_name.clone(),
-            config: FetchConfig {
+        &[WithInstanceName::new(
+            instance_name.clone(),
+            FetchConfig {
                 fetch_store: String::from("test_fetch_store"),
                 downloader: None,
             },
-        }],
+        )],
         &store_manager,
     )
     .expect("FetchServer config error");
@@ -132,13 +132,13 @@ async fn test_fetch_blob_corrupt_store_entry_returns_error() -> Result<(), Statu
     let store_manager = make_store_manager().await?;
     let instance_name = "foo_instance_name".to_string();
     let fs = FetchServer::new(
-        &[WithInstanceName {
-            instance_name: instance_name.clone(),
-            config: FetchConfig {
+        &[WithInstanceName::new(
+            instance_name.clone(),
+            FetchConfig {
                 fetch_store: String::from("test_fetch_store"),
                 downloader: None,
             },
-        }],
+        )],
         &store_manager,
     )
     .expect("FetchServer config error");
@@ -225,13 +225,13 @@ async fn downloader_server(
     let cas = MemoryStore::new(&MemorySpec::default());
     stores.add_store("cas", Store::new(cas.clone())).unwrap();
     let server = FetchServer::new(
-        &[WithInstanceName {
-            instance_name: String::new(),
-            config: FetchConfig {
+        &[WithInstanceName::new(
+            String::new(),
+            FetchConfig {
                 fetch_store: "test_fetch_store".into(),
                 downloader: Some(config),
             },
-        }],
+        )],
         &stores,
     )
     .unwrap();
@@ -430,13 +430,13 @@ async fn proxy_configuration_is_isolated_between_instances() {
         .map(|(name, proxy)| {
             let mut config = downloader_config();
             config.http_proxy = Some(proxy.url.clone());
-            WithInstanceName {
-                instance_name: name.into(),
-                config: FetchConfig {
+            WithInstanceName::new(
+                name.into(),
+                FetchConfig {
                     fetch_store: "test_fetch_store".into(),
                     downloader: Some(config),
                 },
-            }
+            )
         })
         .collect();
     let server = FetchServer::new(&configs, &stores).unwrap();
@@ -460,13 +460,13 @@ async fn lookup_only_never_downloads() {
     .await;
     let stores = make_store_manager().await.unwrap();
     let server = FetchServer::new(
-        &[WithInstanceName {
-            instance_name: String::new(),
-            config: FetchConfig {
+        &[WithInstanceName::new(
+            String::new(),
+            FetchConfig {
                 fetch_store: "test_fetch_store".into(),
                 downloader: None,
             },
-        }],
+        )],
         &stores,
     )
     .unwrap();
@@ -720,13 +720,13 @@ async fn invalid_proxy_configuration_returns_error_without_credential_echo() {
         config.http_proxy = proxy.map(String::from);
         config.http_proxy_secret_file = file.map(String::from);
         let result = FetchServer::new(
-            &[WithInstanceName {
-                instance_name: String::new(),
-                config: FetchConfig {
+            &[WithInstanceName::new(
+                String::new(),
+                FetchConfig {
                     fetch_store: "test_fetch_store".into(),
                     downloader: Some(config),
                 },
-            }],
+            )],
             &stores,
         );
         let error = result.unwrap_err().to_string();
@@ -938,13 +938,13 @@ async fn strict_qualifier_validation_applies_before_a_warm_cache_hit() {
 async fn legacy_lookup_preserves_opaque_uris_qualifiers_and_timeouts() {
     let stores = make_store_manager().await.unwrap();
     let server = FetchServer::new(
-        &[WithInstanceName {
-            instance_name: String::new(),
-            config: FetchConfig {
+        &[WithInstanceName::new(
+            String::new(),
+            FetchConfig {
                 fetch_store: "test_fetch_store".into(),
                 downloader: None,
             },
-        }],
+        )],
         &stores,
     )
     .unwrap();
@@ -1406,13 +1406,13 @@ async fn fetch_logs_do_not_include_uri_or_qualifier_credentials() {
     }
     assert_eq!(origin.hits.load(Ordering::SeqCst), 1);
     let lookup_only = FetchServer::new(
-        &[WithInstanceName {
-            instance_name: String::new(),
-            config: FetchConfig {
+        &[WithInstanceName::new(
+            String::new(),
+            FetchConfig {
                 fetch_store: "test_fetch_store".into(),
                 downloader: None,
             },
-        }],
+        )],
         &stores,
     )
     .unwrap();
