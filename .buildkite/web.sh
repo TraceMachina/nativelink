@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# What CI / Web checks on pull requests: the web apps' tests and build.
 set -euo pipefail
 
 cd web

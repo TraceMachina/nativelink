@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# What CI / Docs checks. Every check runs, so one failure hides no other.
 set -euo pipefail
 
 cd web

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# What CI / Pre-commit checks, except the tests of the fork build-results
-# replay: only GitHub's fork workflow uses that script, and GitHub runs them.
+# Skips the fork build-results replay tests, which only GitHub's workflows need.
 set -euo pipefail
 
 echo "--- :python: CI script tests"

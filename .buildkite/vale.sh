@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# What CI / Docs / Vale checks: Vale's errors in the files this pull request
-# changes. The styles are committed, so nothing is synced.
+# The styles are committed, so no vale sync.
 set -euo pipefail
 
 base=${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-main}

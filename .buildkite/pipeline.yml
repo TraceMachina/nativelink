@@ -1,12 +1,5 @@
 ---
-# Steps for both Buildkite pipelines. Each pipeline's cluster sends a step
-# to its own default queue, so no step names a queue.
-# - The trusted pipeline: branches and members' pull requests, on warm
-#   agents, with remote execution on ci.nativelink.com.
-# - The untrusted pipeline, whose slug ends in -forks: other forks' pull
-#   requests, each job in a fresh pod whose only credential is a key that
-#   reads the cache. It uploads this file from main, so a fork cannot change
-#   these steps.
+# Used by nativelink-ci and nativelink-ci-forks; the forks pipeline reads it from main.
 steps:
   - label: ":bazel: Bazel test"
     key: bazel
@@ -14,7 +7,7 @@ steps:
     timeout_in_minutes: 180
     retry:
       automatic:
-        # The agent was lost, for example when its node was replaced.
+        # The agent was lost.
         - exit_status: -1
           limit: 2
 
@@ -28,9 +21,6 @@ steps:
         - exit_status: -1
           limit: 2
 
-  # Checks that need no secrets, so both lanes run them. A step with
-  # if_changed runs only when the build changes a file it lists; buildkite-agent
-  # applies that on upload, and runs the step anyway if it cannot tell.
   - label: ":pre-commit: Pre-commit"
     key: pre-commit
     command: .buildkite/pre-commit.sh
@@ -40,7 +30,7 @@ steps:
         - exit_status: -1
           limit: 2
 
-  # GitHub's Vale check reports errors without failing, so this does too.
+  # GitHub's Vale check never fails either.
   - label: ":memo: Vale"
     key: vale
     if: build.pull_request.id != null
