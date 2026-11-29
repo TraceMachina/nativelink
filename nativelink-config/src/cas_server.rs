@@ -165,7 +165,10 @@ mod with_instance_name {
     }
 
     /// The declared field nearest to `key`, if it is within two edits.
-    fn closest(key: &str, fields: impl Iterator<Item = &'static str>) -> Option<&'static str> {
+    pub(super) fn closest(
+        key: &str,
+        fields: impl Iterator<Item = &'static str>,
+    ) -> Option<&'static str> {
         fields
             .map(|field| (edit_distance(key, field), field))
             .filter(|(distance, _)| *distance <= 2)
@@ -480,12 +483,269 @@ impl<T> core::ops::Deref for WithInstanceName<T> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub struct NamedConfig<Spec> {
     pub name: String,
     #[serde(flatten)]
     pub spec: Spec,
+    /// Keys in this entry that are neither `name` nor a kind of `Spec`, such
+    /// as a misspelled store kind next to the real one. Ignored currently and
+    /// reported as warnings; in a future release they will be an error.
+    /// Always empty unless parsed from a config.
+    #[serde(skip)]
+    #[cfg_attr(feature = "dev-schema", schemars(skip))]
+    pub unknown_fields: Vec<UnknownField>,
+    /// Kinds given after the first, such as `noop` in
+    /// `{ name: "CAS", memory: {}, noop: {} }`. Only the first is used; the
+    /// rest are ignored currently and reported as warnings, and in a future
+    /// release they will be an error.
+    #[serde(skip)]
+    #[cfg_attr(feature = "dev-schema", schemars(skip))]
+    pub extra_kinds: Vec<String>,
+}
+
+impl<Spec> NamedConfig<Spec> {
+    /// An entry called `name` with no unknown fields.
+    pub const fn new(name: String, spec: Spec) -> Self {
+        Self {
+            name,
+            spec,
+            unknown_fields: Vec::new(),
+            extra_kinds: Vec::new(),
+        }
+    }
+}
+
+/// Deserialized by hand for the same reason as [`WithInstanceName`]: with
+/// `#[serde(flatten)]`, a key that was neither `name` nor a store or
+/// scheduler kind was dropped without a word, and errors lost their
+/// position. `Spec` must be an externally tagged enum: the first key that
+/// names one of its variants is the entry's kind. The kind's value is read
+/// through the same buffer as a service entry's values, so specs nested in
+/// it stay as strict as they were under flatten.
+impl<'de, Spec: Deserialize<'de>> Deserialize<'de> for NamedConfig<Spec> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(named_config::EntryVisitor(core::marker::PhantomData))
+    }
+}
+
+mod named_config {
+    use core::fmt;
+    use core::marker::PhantomData;
+
+    use serde::Deserialize;
+    use serde::de::{
+        self, DeserializeSeed, Deserializer, EnumAccess, IgnoredAny, IntoDeserializer, MapAccess,
+        VariantAccess, Visitor,
+    };
+
+    use super::with_instance_name::{buffered, closest};
+    use super::{NamedConfig, UnknownField};
+
+    pub(super) struct EntryVisitor<Spec>(pub(super) PhantomData<Spec>);
+
+    impl<'de, Spec: Deserialize<'de>> Visitor<'de> for EntryVisitor<Spec> {
+        type Value = NamedConfig<Spec>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("an entry with a name and one kind")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            let mut entry = Entry {
+                map,
+                name: None,
+                unknown: Vec::new(),
+                extra_kinds: Vec::new(),
+                variants: &[],
+                found_kind: false,
+                exhausted: false,
+            };
+            let spec = match Spec::deserialize(&mut entry) {
+                Ok(spec) => spec,
+                // No key named a kind; a key nobody knows is most likely a
+                // misspelled kind.
+                Err(err) if entry.exhausted && !entry.found_kind && !entry.unknown.is_empty() => {
+                    return Err(de::Error::custom(format!(
+                        "{err}; {}",
+                        entry
+                            .unknown
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
+            // Keys after the kind.
+            entry.scan(false)?;
+            let name = entry.name.ok_or_else(|| de::Error::missing_field("name"))?;
+            Ok(NamedConfig {
+                name,
+                spec,
+                unknown_fields: entry.unknown,
+                extra_kinds: entry.extra_kinds,
+            })
+        }
+    }
+
+    struct Entry<A> {
+        map: A,
+        name: Option<String>,
+        unknown: Vec<UnknownField>,
+        extra_kinds: Vec<String>,
+        /// The kinds `Spec` declares, once it asks for an enum.
+        variants: &'static [&'static str],
+        /// Whether a key named one of `variants`.
+        found_kind: bool,
+        /// Whether every key was read looking for the kind, so an error is
+        /// about the kind and not, say, a second `name`.
+        exhausted: bool,
+    }
+
+    impl<'de, A: MapAccess<'de>> Entry<A> {
+        /// Reads keys, taking `name` and recording unknown keys. With
+        /// `want_kind`, stops at the first key naming a kind and returns it;
+        /// without, a further kind is recorded and skipped, as flatten did.
+        fn scan(&mut self, want_kind: bool) -> Result<Option<String>, A::Error> {
+            while let Some(key) = self.map.next_key::<String>()? {
+                if key == "name" {
+                    if self.name.is_some() {
+                        return Err(de::Error::duplicate_field("name"));
+                    }
+                    self.name = Some(self.map.next_value()?);
+                } else if self.variants.contains(&key.as_str()) {
+                    if want_kind {
+                        return Ok(Some(key));
+                    }
+                    self.map.next_value::<IgnoredAny>()?;
+                    self.extra_kinds.push(key);
+                } else {
+                    self.map.next_value::<IgnoredAny>()?;
+                    let candidates = self.variants.iter().copied().chain(["name"]);
+                    self.unknown.push(UnknownField {
+                        did_you_mean: closest(&key, candidates),
+                        key,
+                    });
+                }
+            }
+            self.exhausted = want_kind;
+            Ok(None)
+        }
+    }
+
+    impl<'de, A: MapAccess<'de>> Deserializer<'de> for &mut Entry<A> {
+        type Error = A::Error;
+
+        fn deserialize_enum<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            variants: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.variants = variants;
+            // `StoreSpec` reads as "store", `SchedulerSpec` as "scheduler".
+            let label = name.strip_suffix("Spec").unwrap_or(name).to_lowercase();
+            match self.scan(true)? {
+                Some(kind) => {
+                    self.found_kind = true;
+                    visitor.visit_enum(Kind { entry: self, kind })
+                }
+                // A suggestion is clearer than the whole list.
+                None if self
+                    .unknown
+                    .iter()
+                    .any(|field| field.did_you_mean.is_some()) =>
+                {
+                    Err(de::Error::custom(format!("missing the {label} kind")))
+                }
+                None => Err(de::Error::custom(format!(
+                    "missing the {label} kind: expected one of {}",
+                    variants
+                        .iter()
+                        .map(|variant| format!("`{variant}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))),
+            }
+        }
+
+        fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+            Err(de::Error::custom("a named entry needs an enum kind"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct identifier ignored_any
+        }
+    }
+
+    /// The entry's kind key, and its value still unread in the map.
+    struct Kind<'a, A> {
+        entry: &'a mut Entry<A>,
+        kind: String,
+    }
+
+    impl<'de, A: MapAccess<'de>> EnumAccess<'de> for Kind<'_, A> {
+        type Error = A::Error;
+        type Variant = Self;
+
+        fn variant_seed<V: DeserializeSeed<'de>>(
+            self,
+            seed: V,
+        ) -> Result<(V::Value, Self), Self::Error> {
+            let variant = seed.deserialize(self.kind.as_str().into_deserializer())?;
+            Ok((variant, self))
+        }
+    }
+
+    impl<'de, A: MapAccess<'de>> VariantAccess<'de> for Kind<'_, A> {
+        type Error = A::Error;
+
+        fn unit_variant(self) -> Result<(), Self::Error> {
+            self.entry.map.next_value::<IgnoredAny>().map(|_| ())
+        }
+
+        fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+            self,
+            seed: T,
+        ) -> Result<T::Value, Self::Error> {
+            buffered(&mut self.entry.map, seed)
+        }
+
+        fn tuple_variant<V: Visitor<'de>>(
+            self,
+            len: usize,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            struct Seed<V>(usize, V);
+            impl<'de, V: Visitor<'de>> DeserializeSeed<'de> for Seed<V> {
+                type Value = V::Value;
+                fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<V::Value, D::Error> {
+                    d.deserialize_tuple(self.0, self.1)
+                }
+            }
+            buffered(&mut self.entry.map, Seed(len, visitor))
+        }
+
+        fn struct_variant<V: Visitor<'de>>(
+            self,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            struct Seed<V>(&'static [&'static str], V);
+            impl<'de, V: Visitor<'de>> DeserializeSeed<'de> for Seed<V> {
+                type Value = V::Value;
+                fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<V::Value, D::Error> {
+                    d.deserialize_struct("", self.0, self.1)
+                }
+            }
+            buffered(&mut self.entry.map, Seed(fields, visitor))
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug, Default, Clone, Copy)]
@@ -2965,6 +3225,46 @@ impl CasConfig {
             checker.store_internal_refs(&store.name, &store.spec);
         }
 
+        // The same for store and scheduler entries, where a key that is
+        // neither `name` nor a kind, or a kind after the first, is ignored.
+        let named = self
+            .stores
+            .iter()
+            .map(|store| {
+                (
+                    "stores",
+                    &store.name,
+                    &store.unknown_fields,
+                    &store.extra_kinds,
+                )
+            })
+            .chain(self.schedulers.iter().flatten().map(|scheduler| {
+                (
+                    "schedulers",
+                    &scheduler.name,
+                    &scheduler.unknown_fields,
+                    &scheduler.extra_kinds,
+                )
+            }));
+        for (list, name, unknown, extra_kinds) in named {
+            let path = format!("{list}[{name}]");
+            for field in unknown {
+                checker.problems.push(ConfigProblem::warning(
+                    path.clone(),
+                    format!("{field}: ignored currently, will be an error in the future"),
+                ));
+            }
+            for kind in extra_kinds {
+                checker.problems.push(ConfigProblem::warning(
+                    path.clone(),
+                    format!(
+                        "second kind `{kind}`, after the one in use: ignored currently, will \
+                         be an error in the future"
+                    ),
+                ));
+            }
+        }
+
         // A key no service entry declares is ignored today. Warn, so the
         // person who wrote it learns the setting is not on.
         for (server_idx, server) in self.servers.iter().enumerate() {
@@ -4337,6 +4637,120 @@ mod tests {
     fn null_service_list_is_absent() {
         let cfg = parse_cas_config(&with_services("      cas: null,"));
         assert!(cfg.servers[0].services.as_ref().unwrap().cas.is_none());
+    }
+
+    #[test]
+    fn unknown_keys_in_store_and_scheduler_entries_are_warnings() {
+        // These boot today with the extra keys dropped, so they keep booting.
+        // A second kind is ignored the same way; the first one is used.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [
+                    { name: "CAS", memory: {}, typo: 1 },
+                    { memory: {}, name: "TWO", noop: {} },
+                ],
+                schedulers: [{ name: "MAIN", simple: {}, names: "x" }],
+                servers: [],
+            }"#,
+        );
+        assert!(matches!(cfg.stores[1].spec, StoreSpec::Memory(_)));
+        let lines: Vec<String> = cfg.problems().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            lines,
+            [
+                "stores[CAS] unknown field `typo`: ignored currently, will be an error in the \
+                 future",
+                "stores[TWO] second kind `noop`, after the one in use: ignored currently, will be \
+                 an error in the future",
+                "schedulers[MAIN] unknown field `names` (did you mean `name`?): ignored \
+                 currently, will be an error in the future",
+            ]
+        );
+    }
+
+    #[test]
+    fn misspelled_store_kind_is_named_with_a_suggestion() {
+        assert_eq!(
+            parse_error(r#"{ stores: [{ name: "CAS", memory2: {} }], servers: [] }"#),
+            "line 1, column 12 - missing the store kind; unknown field `memory2` (did you mean \
+             `memory`?)"
+        );
+        assert_eq!(
+            parse_error(r#"{ stores: [], schedulers: [{ name: "S", simple2: {} }], servers: [] }"#),
+            "line 1, column 28 - missing the scheduler kind; unknown field `simple2` (did you \
+             mean `simple`?)"
+        );
+        // With nothing close, the kinds are listed.
+        assert_eq!(
+            parse_error(r#"{ stores: [], schedulers: [{ name: "S" }], servers: [] }"#),
+            "line 1, column 28 - missing the scheduler kind: expected one of `simple`, `grpc`, \
+             `cache_lookup`, `property_modifier`, `historical_resource`"
+        );
+    }
+
+    #[test]
+    fn errors_inside_a_store_kind_are_its_own() {
+        // Reported at the entry, as under flatten, and not blamed on an
+        // unknown key before the kind.
+        assert_eq!(
+            parse_error(
+                "{ stores: [{ name: \"CAS\", typo: 1,\n  memory: { evicton_policy: {} } }], \
+                 servers: [] }"
+            ),
+            "line 1, column 12 - unknown field `evicton_policy`, expected `eviction_policy`"
+        );
+        assert_eq!(
+            parse_error(
+                r#"{ stores: [{ name: "CAS", memory: { eviction_policy: 5 } }], servers: [] }"#
+            ),
+            "line 1, column 12 - invalid type: integer `5`, expected struct EvictionPolicy"
+        );
+    }
+
+    #[test]
+    fn nested_specs_are_as_strict_as_under_flatten() {
+        // Read straight from serde_json5, each of these would parse with a
+        // key dropped; under flatten they failed, and still do.
+        for nested in [
+            "fast_slow: { fast: { memory: {}, typo: 1 }, slow: { noop: {} } }",
+            "fast_slow: { fast: { memory: {}, noop: {} }, slow: { noop: {} } }",
+            r#"fast_slow: { fast: "noop", slow: { noop: {} } }"#,
+            "memory: { eviction_policy: { max_bytes: 1 }, eviction_policy: { max_bytes: 2 } }",
+        ] {
+            let json = format!(r#"{{ stores: [{{ name: "CAS", {nested} }}], servers: [] }}"#);
+            assert!(
+                CasConfig::try_from_json5_str(&json).is_err(),
+                "{nested} parsed"
+            );
+        }
+        // Infinity is valid JSON5 and loaded under flatten too.
+        let cfg = CasConfig::try_from_json5_str(
+            r#"{ stores: [{ name: "S", experimental_cloud_object_store: {
+                provider: "aws", region: "r", bucket: "b", retry: { delay: Infinity },
+            } }], servers: [] }"#,
+        )
+        .unwrap();
+        let StoreSpec::ExperimentalCloudObjectStore(spec) = &cfg.stores[0].spec else {
+            panic!("{:?}", cfg.stores[0].spec);
+        };
+        assert!(format!("{spec:?}").contains("delay: inf"), "{spec:?}");
+    }
+
+    #[test]
+    fn store_entry_name_is_required_once() {
+        assert_eq!(
+            parse_error("{ stores: [{ memory: {} }], servers: [] }"),
+            "line 1, column 12 - missing field `name`"
+        );
+        assert_eq!(
+            parse_error(r#"{ stores: [{ name: "A", name: "B", memory: {} }], servers: [] }"#),
+            "line 1, column 12 - duplicate field `name`"
+        );
+        // An unknown key before it is not part of that error.
+        assert_eq!(
+            parse_error(r#"{ stores: [{ name: "A", typo: 1, name: "B" }], servers: [] }"#),
+            "line 1, column 12 - duplicate field `name`"
+        );
     }
 
     #[test]

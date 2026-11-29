@@ -135,7 +135,10 @@ fn test_all_configs() {
         let unknown: Vec<String> = config
             .problems()
             .iter()
-            .filter(|problem| problem.message.starts_with("unknown field `"))
+            .filter(|problem| {
+                problem.message.starts_with("unknown field `")
+                    || problem.message.starts_with("second kind `")
+            })
             .map(ToString::to_string)
             .collect();
         assert!(unknown.is_empty(), "{name} has unknown fields: {unknown:?}");
