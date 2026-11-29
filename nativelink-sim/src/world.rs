@@ -396,8 +396,13 @@ impl World {
     /// every connection to the store.
     pub(crate) fn scheduler_down(&mut self) {
         if let Some(scheduler) = self.scheduler.take() {
+            let redis_port = scheduler.redis_port;
             self.net.unserve();
-            if let (Some(redis), Some(port)) = (&self.redis, scheduler.redis_port) {
+            // Drop the scheduler and its Redis store before retiring the
+            // listener, so its ConnectionManager does not start a background
+            // reconnect cycle against a closed port.
+            drop(scheduler);
+            if let (Some(redis), Some(port)) = (&self.redis, redis_port) {
                 redis.retire_listener(port);
             }
             self.trace.record(Event::SchedulerDown);
