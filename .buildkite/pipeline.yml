@@ -15,6 +15,9 @@ steps:
     key: nix
     if: pipeline.slug !~ /-forks$/
     command: .buildkite/nix-build.sh
+    env:
+      # Pinned: this step holds the Attic token.
+      ATTIC_CLIENT: github:TraceMachina/attic/53ad4f0271b7b8cace13d22df314a78d8e64be09
     timeout_in_minutes: 120
     retry:
       automatic:

@@ -21,8 +21,7 @@ fi
 # A failed push only costs a rebuild elsewhere, so it does not fail the build.
 push() {
     local attic config derivations
-    attic=$(nix build --no-link --print-out-paths \
-        github:TraceMachina/attic/53ad4f0271b7b8cace13d22df314a78d8e64be09) || return
+    attic=$(nix build --no-link --print-out-paths "${ATTIC_CLIENT:?}") || return
     # Keeps the token out of argv.
     config=$(mktemp -d) || return
     trap 'rm -rf "$config"' RETURN
