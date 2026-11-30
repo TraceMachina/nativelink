@@ -1128,7 +1128,7 @@ async fn run_real_redis_deep_queue_benchmark() -> Result<(), Error> {
         let (pass_tx, mut pass_rx) = mpsc::unbounded_channel();
         let mut schedulers = Vec::with_capacity(replicas);
         let mut lost_races = Vec::with_capacity(replicas);
-        let mut listing_sems = Vec::with_capacity(replicas);
+        let mut listing_semaphores = Vec::with_capacity(replicas);
         let mut seeded_clients = None;
         for replica in 0..replicas {
             let notify = Arc::new(Notify::new());
@@ -1189,7 +1189,7 @@ async fn run_real_redis_deep_queue_benchmark() -> Result<(), Error> {
             );
             schedulers.push(scheduler);
             lost_races.push(replica_lost);
-            listing_sems.push(listing);
+            listing_semaphores.push(listing);
         }
         let workers = 600_usize;
         let (cpus, slots) = (4_u64, 4_u64);
@@ -1216,8 +1216,8 @@ async fn run_real_redis_deep_queue_benchmark() -> Result<(), Error> {
             streams.push(ReceiverStream::new(rx).map(move |message| (replica, index, message)));
         }
         let start = Instant::now();
-        for sem in &listing_sems {
-            sem.add_permits(1_000_000);
+        for semaphore in &listing_semaphores {
+            semaphore.add_permits(1_000_000);
         }
         let clients = seeded_clients
             .unwrap()
