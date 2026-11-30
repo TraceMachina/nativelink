@@ -12,11 +12,10 @@ on:
     types: [published]
   pull_request:
     branches: [main]
-    paths-ignore:
-      - "web/**"
-      - ".github/styles/**"
     paths:
       - ".github/workflows/sanitizers.yaml"
+      - "!web/**"
+      - "!.github/styles/**"
   workflow_dispatch:
 
 # Jobs without their own permissions block only need checkout. ci-metadata
