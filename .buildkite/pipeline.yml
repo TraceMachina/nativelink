@@ -24,6 +24,15 @@ steps:
         - exit_status: -1
           limit: 2
 
+  - label: ":redis: Redis store tester"
+    key: redis-store-tester
+    command: .buildkite/redis-store-tester.sh
+    timeout_in_minutes: 30
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 2
+
   - label: ":pre-commit: Pre-commit"
     key: pre-commit
     command: .buildkite/pre-commit.sh
