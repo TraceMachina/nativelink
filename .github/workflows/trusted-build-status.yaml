@@ -33,7 +33,6 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write # create an immutable branch for an allowlisted fork revision
-      workflows: write # the branch may point at a commit that edits workflow files
       actions: write # dispatch the two existing branch workflows
       pull-requests: read
       statuses: write # report the trusted builds on the PR commit
