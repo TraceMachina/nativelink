@@ -54,7 +54,7 @@ rust_library(
             "src/fs/sys/unix.rs",
         ],
         "@platforms//os:windows": ["src/fs/sys/windows.rs"],
-        "//conditions:default": [],
+        "//conditions:default": ["src/fs/sys/unix.rs"],
     }),
     proc_macro_deps = [
         "@crates//:async-trait",

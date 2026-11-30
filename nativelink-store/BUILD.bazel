@@ -75,7 +75,7 @@ rust_library(
         "@platforms//os:linux": ["src/durability/sys/linux.rs"],
         "@platforms//os:macos": ["src/durability/sys/macos.rs"],
         "@platforms//os:windows": ["src/durability/sys/windows.rs"],
-        "//conditions:default": [],
+        "//conditions:default": ["src/durability/sys/fallback.rs"],
     }),
     proc_macro_deps = [
         "@crates//:async-trait",
