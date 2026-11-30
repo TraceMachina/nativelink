@@ -83,7 +83,9 @@ Automatic Nix dispatch uses `scope=branch`, which builds the shared package and
 runs installation/toolchain checks without starting nightly Cargo, BuildStream,
 Buck2, or Mongo jobs. Manual dispatch defaults to `scope=all`; the nightly schedule
 is unchanged. The coordinator uses `GITHUB_TOKEN` with explicit dispatch because
-token-created branches do not generate push builds. See GitHub's
+token-created branches do not generate push builds. The job also has
+`workflows: write`: without it, GitHub rejects creation of a branch whose
+commit edits a workflow file. See GitHub's
 [workflow token behavior](https://docs.github.com/en/actions/concepts/security/github_token).
 
 For an unlisted fork, review the code first, including workflows and build

@@ -303,7 +303,7 @@ class ApiTest(unittest.TestCase):
         report = jobs.split('  report:\n', 1)[1]
         permissions = report.split('    permissions:\n', 1)[1].split('    steps:\n', 1)[0]
         grants = {line.split('#', 1)[0].strip() for line in permissions.splitlines()}
-        self.assertEqual(grants, {'contents: write', 'actions: write',
+        self.assertEqual(grants, {'contents: write', 'workflows: write', 'actions: write',
                                   'pull-requests: read', 'statuses: write'})
 
     def test_dispatch_accepts_githubs_empty_204_response(self):
