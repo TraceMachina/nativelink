@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(not(target_os = "macos"))]
-mod other;
+#[cfg(target_os = "windows")]
+mod windows;
 
+#[cfg(target_os = "linux")]
+pub(super) use linux::*;
 #[cfg(target_os = "macos")]
 pub(super) use macos::*;
-#[cfg(not(target_os = "macos"))]
-pub(super) use other::*;
+#[cfg(target_os = "windows")]
+pub(super) use windows::*;
