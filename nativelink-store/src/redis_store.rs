@@ -71,8 +71,8 @@ use crate::redis_utils::index_migration::{
     is_out_of_memory, migrated_name,
 };
 use crate::redis_utils::{
-    FtAggregateCursor, FtAggregateOptions, FtCreateOptions, SearchSchema, ft_aggregate, ft_create,
-    ft_info, ft_info_indexing, ft_info_pair, ft_search_count,
+    FtAggregateCursor, FtAggregateItem, FtAggregateOptions, FtCreateOptions, SearchSchema,
+    ft_aggregate, ft_create, ft_info, ft_info_indexing, ft_info_pair, ft_search_count,
 };
 
 /// The default size of the read chunk when reading data from Redis.
@@ -2712,39 +2712,53 @@ where
 
     /// Opens one aggregate read over `K`'s index for
     /// `search_by_index_prefix`: resolves which index to read, runs
-    /// `FT.AGGREGATE` on it, and recovers a stale resolved name, a moved
-    /// master and a missing index. The returned stream pages the cursor; an
-    /// error from a later page ends it.
+    /// `FT.AGGREGATE` on it (optionally bounded by `filter` for keyset
+    /// pagination past `MAXAGGREGATERESULTS`), and recovers a stale resolved
+    /// name, a moved master and a missing index. The returned stream pages
+    /// the cursor; an error from a later page ends it.
     async fn open_index_rows<K: SchedulerIndexProvider + Send>(
         &self,
         index_value: &str,
-    ) -> Result<Pin<Box<dyn Stream<Item = Result<Value, RedisError>> + Send>>, Error> {
+        filter: Option<String>,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<FtAggregateItem, RedisError>> + Send>>, Error>
+    {
         let index_name = self.read_index_name::<K>().await;
-        let run_ft_aggregate = |connection_manager: C, index_name: String| async {
-            ft_aggregate(
-                connection_manager,
-                index_name,
-                if index_value.is_empty() {
-                    "*".to_string()
-                } else {
-                    format!("@{}:{{ {} }}", K::INDEX_NAME, index_value)
-                },
-                FtAggregateOptions {
-                    // Retain the version observed when the index was sorted,
-                    // but do not retain every action body in the sort buffer.
-                    // If a body changes before its page is read, a later CAS
-                    // using this earlier version must still reject it.
-                    load: vec![VERSION_FIELD_NAME.into()],
-                    load_after_sort: vec![DATA_FIELD_NAME.into()],
-                    cursor: FtAggregateCursor {
-                        count: self.max_count_per_cursor,
-                        max_idle: CURSOR_IDLE_MS,
+        let run_ft_aggregate = |connection_manager: C, index_name: String| {
+            let filter = filter.clone();
+            async move {
+                ft_aggregate(
+                    connection_manager,
+                    index_name,
+                    if index_value.is_empty() {
+                        "*".to_string()
+                    } else {
+                        format!("@{}:{{ {} }}", K::INDEX_NAME, index_value)
                     },
-                    sort_by: K::MAYBE_SORT_KEY.map_or_else(Vec::new, |v| vec![format!("@{v}")]),
-                    sort_desc: K::SORT_DESCENDING,
-                },
-            )
-            .await
+                    FtAggregateOptions {
+                        // Keep action bodies out of RediSearch's sort buffer by
+                        // loading `data` only as each cursor page is read.
+                        // On RediSearch 2.10.5, a record rewritten after the
+                        // sort phase (via LUA_VERSION_SET_SCRIPT's DEL+HSET or
+                        // an in-place HSET) comes back as a nil/empty row on
+                        // the later page and is dropped by the RESP parsers so
+                        // the action is skipped on this pass and seen on the
+                        // next. Keeping `version` before the sort also protects
+                        // against any RediSearch version that loads a newer
+                        // body onto an older sorted row, since a later CAS
+                        // using this earlier version will still reject it.
+                        load: vec![VERSION_FIELD_NAME.into()],
+                        load_after_sort: vec![DATA_FIELD_NAME.into()],
+                        filter,
+                        cursor: FtAggregateCursor {
+                            count: self.max_count_per_cursor,
+                            max_idle: CURSOR_IDLE_MS,
+                        },
+                        sort_by: K::MAYBE_SORT_KEY.map_or_else(Vec::new, |v| vec![format!("@{v}")]),
+                        sort_desc: K::SORT_DESCENDING,
+                    },
+                )
+                .await
+            }
         };
         let run_ft_create = |connection_manager: C, index_name: String| async {
             let (create_options, schema) = index_definition::<K>();
@@ -3046,13 +3060,51 @@ where
     where
         K: SchedulerIndexProvider + SchedulerStoreDecodeTo + Send,
     {
+        type AggregateRowStream =
+            Pin<Box<dyn Stream<Item = Result<FtAggregateItem, RedisError>> + Send>>;
+
+        struct SearchState<'a, C, M>
+        where
+            C: ConnectionLike + Clone,
+            M: RedisManager<C>,
+        {
+            rows: Option<AggregateRowStream>,
+            index_value: String,
+            may_restart: bool,
+            store: &'a RedisStore<C, M>,
+            /// Row count of the first window when it stopped short of
+            /// `RediSearch`'s `total_results` (i.e. hit `MAXAGGREGATERESULTS`).
+            window_cap: Option<usize>,
+            /// Sort-key boundary passed to the current window's `FILTER`, plus
+            /// the raw `data` payloads already yielded at that exact sort key
+            /// so equal-key ties across a window boundary are neither skipped
+            /// nor duplicated.
+            prev_boundary: Option<String>,
+            prev_boundary_seen: HashSet<Bytes>,
+            /// Latest sort key and raw `data` payloads yielded in this window.
+            last_sort_key: Option<String>,
+            current_boundary_seen: HashSet<Bytes>,
+        }
+
         let index_value = index.index_value().into_owned();
         try_sanitize(index_value.as_str())
             .then_some(())
             .err_tip(|| {
                 format!("In RedisStore::search_by_index_prefix::try_sanitize - {index_value:?}")
             })?;
-        let rows = self.open_index_rows::<K>(&index_value).await?;
+        let rows = self.open_index_rows::<K>(&index_value, None).await?;
+        let initial_state = SearchState {
+            rows: Some(rows),
+            index_value,
+            may_restart: true,
+            store: self,
+            window_cap: None,
+            prev_boundary: None,
+            prev_boundary_seen: HashSet::new(),
+            last_sort_key: None,
+            current_boundary_seen: HashSet::new(),
+        };
+
         // Retiring a migrated index closes the cursors other processes still
         // hold on it, and that failure arrives on whatever page this reader
         // asks for next — past open_index_rows' initial-aggregate recovery.
@@ -3060,132 +3112,212 @@ where
         // once: rows already seen come again, which readers of the queue
         // tolerate (every row names an action whose state is checked on
         // use), where erroring out here fails the caller's whole pass.
-        let stream = futures::stream::unfold(
-            (Some(rows), index_value, true, self),
-            move |(mut rows, index_value, mut may_restart, store)| async move {
-                loop {
-                    match rows.as_mut()?.next().await {
-                        Some(Ok(row)) => {
-                            return Some((Ok(row), (rows, index_value, may_restart, store)));
+        //
+        // When a sorted aggregate hits `RediSearch`'s `MAXAGGREGATERESULTS`
+        // cap (commonly 10,000), continue with a follow-up `FILTER` window
+        // anchored at the last emitted sort key so deep queues past the cap
+        // are still scanned completely in sort order.
+        let stream = futures::stream::unfold(initial_state, move |mut state| async move {
+            loop {
+                match state.rows.as_mut()?.next().await {
+                    Some(Ok(FtAggregateItem::Row(raw_redis_map))) => {
+                        if matches!(raw_redis_map, Value::Int(_)) {
+                            continue;
                         }
-                        Some(Err(err))
-                            if may_restart
-                                && store.migrate_temporary_indexes
-                                && is_cursor_lost(&err) =>
-                        {
-                            may_restart = false;
-                            info!(
-                                %index_value,
-                                ?err,
-                                "A page read lost its index or cursor (an index another \
-                                 process retired loses both); starting the read over"
-                            );
-                            store.forget_index_name::<K>();
-                            match store.open_index_rows::<K>(&index_value).await {
-                                Ok(reopened) => rows = Some(reopened),
-                                Err(reopen_err) => {
-                                    return Some((
-                                        Err(reopen_err.merge(err)),
-                                        (None, index_value, may_restart, store),
-                                    ));
+                        let Some(redis_map) = raw_redis_map.as_sequence() else {
+                            return Some((
+                                Err(Error::new(
+                                    Code::Internal,
+                                    format!("Non-array from ft_aggregate: {raw_redis_map:?}"),
+                                )),
+                                state,
+                            ));
+                        };
+                        let mut redis_map_iter = redis_map.iter();
+                        let mut bytes_data: Option<Bytes> = None;
+                        let mut version: Option<i64> = None;
+                        let mut row_sort_key: Option<String> = None;
+                        let mut parse_err: Option<Error> = None;
+                        while let Some(key) = redis_map_iter.next() {
+                            let value = redis_map_iter.next().unwrap();
+                            let Value::BulkString(k) = key else {
+                                parse_err = Some(Error::new(
+                                    Code::Internal,
+                                    format!("Non-BulkString key from ft_aggregate: {key:?}"),
+                                ));
+                                break;
+                            };
+                            let Ok(str_key) = str::from_utf8(k) else {
+                                parse_err = Some(Error::new(
+                                    Code::Internal,
+                                    format!("Non-utf8 key from ft_aggregate: {key:?}"),
+                                ));
+                                break;
+                            };
+                            let Value::BulkString(v) = value else {
+                                parse_err = Some(Error::new(
+                                    Code::Internal,
+                                    format!("Non-BulkString value from ft_aggregate: {key:?}"),
+                                ));
+                                break;
+                            };
+                            match str_key {
+                                DATA_FIELD_NAME => {
+                                    bytes_data = Some(v.clone().into());
+                                }
+                                VERSION_FIELD_NAME => {
+                                    let Ok(str_v) = str::from_utf8(v) else {
+                                        parse_err = Some(Error::new(
+                                            Code::Internal,
+                                            format!(
+                                                "Non-utf8 version value from ft_aggregate: {v:?}"
+                                            ),
+                                        ));
+                                        break;
+                                    };
+                                    let Ok(raw_version) = str_v.parse::<i64>() else {
+                                        parse_err = Some(Error::new(
+                                            Code::Internal,
+                                            format!(
+                                                "Non-integer version value from ft_aggregate: {str_v:?}"
+                                            ),
+                                        ));
+                                        break;
+                                    };
+                                    version = Some(raw_version);
+                                }
+                                other => {
+                                    if K::MAYBE_SORT_KEY == Some(other) {
+                                        if let Ok(sk) = str::from_utf8(v) {
+                                            row_sort_key = Some(sk.to_string());
+                                        }
+                                    } else {
+                                        parse_err = Some(Error::new(
+                                            Code::Internal,
+                                            format!("Extra keys from ft_aggregate: {other}"),
+                                        ));
+                                        break;
+                                    }
                                 }
                             }
                         }
-                        Some(Err(err)) => {
+                        if let Some(err) = parse_err {
+                            return Some((Err(err), state));
+                        }
+                        let Some(found_bytes_data) = bytes_data else {
                             return Some((
-                                Err(Error::from(err)).err_tip(
-                                    || "Error in stream of in RedisStore::search_by_index_prefix",
-                                ),
-                                (None, index_value, may_restart, store),
+                                Err(Error::new(
+                                    Code::Internal,
+                                    format!(
+                                        "Missing '{DATA_FIELD_NAME}' in ft_aggregate, got: {raw_redis_map:?}"
+                                    ),
+                                )),
+                                state,
                             ));
-                        }
-                        None => return None,
-                    }
-                }
-            },
-        );
-
-        Ok(stream.filter_map(|result| async move {
-            let raw_redis_map = match result {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-
-            if matches!(raw_redis_map, Value::Int(_)) {
-                return None;
-            }
-
-            let Some(redis_map) = raw_redis_map.as_sequence() else {
-                return Some(Err(Error::new(
-                    Code::Internal,
-                    format!("Non-array from ft_aggregate: {raw_redis_map:?}"),
-                )));
-            };
-            let mut redis_map_iter = redis_map.iter();
-            let mut bytes_data: Option<Bytes> = None;
-            let mut version: Option<i64> = None;
-            while let Some(key) = redis_map_iter.next() {
-                let value = redis_map_iter.next().unwrap();
-                let Value::BulkString(k) = key else {
-                    return Some(Err(Error::new(
-                        Code::Internal,
-                        format!("Non-BulkString key from ft_aggregate: {key:?}"),
-                    )));
-                };
-                let Ok(str_key) = str::from_utf8(k) else {
-                    return Some(Err(Error::new(
-                        Code::Internal,
-                        format!("Non-utf8 key from ft_aggregate: {key:?}"),
-                    )));
-                };
-                let Value::BulkString(v) = value else {
-                    return Some(Err(Error::new(
-                        Code::Internal,
-                        format!("Non-BulkString value from ft_aggregate: {key:?}"),
-                    )));
-                };
-                match str_key {
-                    DATA_FIELD_NAME => {
-                        bytes_data = Some(v.clone().into());
-                    }
-                    VERSION_FIELD_NAME => {
-                        let Ok(str_v) = str::from_utf8(v) else {
-                            return Some(Err(Error::new(
-                                Code::Internal,
-                                format!("Non-utf8 version value from ft_aggregate: {v:?}"),
-                            )));
                         };
-                        let Ok(raw_version) = str_v.parse::<i64>() else {
-                            return Some(Err(Error::new(
-                                Code::Internal,
-                                format!("Non-integer version value from ft_aggregate: {str_v:?}"),
-                            )));
-                        };
-                        version = Some(raw_version);
+                        if let Some(sk) = row_sort_key {
+                            if state.prev_boundary.as_deref() == Some(sk.as_str())
+                                && state.prev_boundary_seen.contains(&found_bytes_data)
+                            {
+                                continue;
+                            }
+                            if state.last_sort_key.as_deref() != Some(sk.as_str()) {
+                                state.last_sort_key = Some(sk);
+                                state.current_boundary_seen.clear();
+                            }
+                            state.current_boundary_seen.insert(found_bytes_data.clone());
+                        }
+                        return Some((
+                            K::decode(version.unwrap_or(0), found_bytes_data)
+                                .err_tip(|| "In RedisStore::search_by_index_prefix::decode"),
+                            state,
+                        ));
                     }
-                    other => {
-                        if K::MAYBE_SORT_KEY == Some(other) {
-                            // ignore sort keys
-                        } else {
-                            return Some(Err(Error::new(
-                                Code::Internal,
-                                format!("Extra keys from ft_aggregate: {other}"),
-                            )));
+                    Some(Ok(FtAggregateItem::WindowEnd { total, raw_count })) => {
+                        let capped = match state.window_cap {
+                            None => {
+                                let hit = raw_count > 0
+                                    && i64::try_from(raw_count).is_ok_and(|c| c < total);
+                                if hit {
+                                    state.window_cap = Some(raw_count);
+                                }
+                                hit
+                            }
+                            Some(cap) => raw_count >= cap,
+                        };
+                        if capped
+                            && let Some(sort_key_field) = K::MAYBE_SORT_KEY
+                            && let Some(next_boundary) = state.last_sort_key.take()
+                            && state.prev_boundary.as_deref() != Some(next_boundary.as_str())
+                            && !next_boundary.contains(['"', '\\'])
+                        {
+                            let op = if K::SORT_DESCENDING { "<=" } else { ">=" };
+                            let filter = format!("@{sort_key_field} {op} \"{next_boundary}\"");
+                            state.prev_boundary = Some(next_boundary);
+                            state.prev_boundary_seen =
+                                core::mem::take(&mut state.current_boundary_seen);
+                            match state
+                                .store
+                                .open_index_rows::<K>(&state.index_value, Some(filter))
+                                .await
+                            {
+                                Ok(next_rows) => {
+                                    state.rows = Some(next_rows);
+                                    continue;
+                                }
+                                Err(err) => {
+                                    state.rows = None;
+                                    return Some((Err(err), state));
+                                }
+                            }
+                        }
+                        return None;
+                    }
+                    Some(Err(err))
+                        if state.may_restart
+                            && state.store.migrate_temporary_indexes
+                            && is_cursor_lost(&err) =>
+                    {
+                        state.may_restart = false;
+                        state.window_cap = None;
+                        state.prev_boundary = None;
+                        state.prev_boundary_seen.clear();
+                        state.last_sort_key = None;
+                        state.current_boundary_seen.clear();
+                        info!(
+                            index_value = %state.index_value,
+                            ?err,
+                            "A page read lost its index or cursor (an index another \
+                             process retired loses both); starting the read over"
+                        );
+                        state.store.forget_index_name::<K>();
+                        match state
+                            .store
+                            .open_index_rows::<K>(&state.index_value, None)
+                            .await
+                        {
+                            Ok(reopened) => state.rows = Some(reopened),
+                            Err(reopen_err) => {
+                                state.rows = None;
+                                return Some((Err(reopen_err.merge(err)), state));
+                            }
                         }
                     }
+                    Some(Err(err)) => {
+                        state.rows = None;
+                        return Some((
+                            Err(Error::from(err)).err_tip(
+                                || "Error in stream of in RedisStore::search_by_index_prefix",
+                            ),
+                            state,
+                        ));
+                    }
+                    None => return None,
                 }
             }
-            let Some(found_bytes_data) = bytes_data else {
-                return Some(Err(Error::new(
-                    Code::Internal,
-                    format!("Missing '{DATA_FIELD_NAME}' in ft_aggregate, got: {raw_redis_map:?}"),
-                )));
-            };
-            Some(
-                K::decode(version.unwrap_or(0), found_bytes_data)
-                    .err_tip(|| "In RedisStore::search_by_index_prefix::decode"),
-            )
-        }))
+        });
+
+        Ok(stream)
     }
 
     async fn count_by_index_prefix<K>(&self, index: K) -> Result<u64, Error>

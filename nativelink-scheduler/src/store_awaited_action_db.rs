@@ -1002,19 +1002,37 @@ where
     {
         rows.ready_chunks(LISTING_KEEPALIVE_BATCH_SIZE)
             .then(move |page| async move {
-                let keys = page
-                    .iter()
-                    .filter_map(|row| row.as_ref().ok())
-                    .map(|action| ClientKeepaliveKey(action.operation_id()))
-                    .collect();
-                let keepalives = if USE_SEPARATE_CLIENT_KEEPALIVE_KEY {
+                let now = (self.now_fn)().now();
+                let mut needs_keepalive = Vec::with_capacity(page.len());
+                let mut keys = Vec::new();
+                if USE_SEPARATE_CLIENT_KEEPALIVE_KEY {
+                    for row in &page {
+                        // The separate keepalive key only extends the embedded
+                        // timestamp. A row whose embedded timestamp is still
+                        // within `client_keepalive_ttl` cannot expire on this
+                        // pass, so skip the Redis round trip for it.
+                        let stale = row.as_ref().ok().is_some_and(|action| {
+                            action
+                                .last_client_keepalive_timestamp()
+                                .checked_add(self.client_keepalive_ttl)
+                                .is_some_and(|deadline| deadline < now)
+                        });
+                        needs_keepalive.push(stale);
+                        if stale && let Ok(action) = row {
+                            keys.push(ClientKeepaliveKey(action.operation_id()));
+                        }
+                    }
+                }
+                let keepalives = if USE_SEPARATE_CLIENT_KEEPALIVE_KEY && !keys.is_empty() {
                     self.store.get_many_and_decode(keys).await
                 } else {
                     Vec::new()
                 };
                 let mut keepalives = keepalives.into_iter();
+                let mut needs_keepalive = needs_keepalive.into_iter();
                 page.into_iter()
                     .map(|row| {
+                        let stale = needs_keepalive.next().unwrap_or(false);
                         row.map(|awaited_action| {
                             let subscriber = OperationSubscriber::new(
                                 None,
@@ -1029,8 +1047,14 @@ where
                             if USE_SEPARATE_CLIENT_KEEPALIVE_KEY {
                                 // As with an individual borrow, an absent or
                                 // unreadable keepalive leaves the timestamp
-                                // from the record in force.
-                                let ts = keepalives.next().and_then(Result::ok).flatten();
+                                // from the record in force. Fresh rows skipped
+                                // the lookup and also keep their embedded
+                                // timestamp.
+                                let ts = if stale {
+                                    keepalives.next().and_then(Result::ok).flatten()
+                                } else {
+                                    None
+                                };
                                 subscriber.listed_with_keepalive(awaited_action, ts)
                             } else {
                                 subscriber.listed(awaited_action)

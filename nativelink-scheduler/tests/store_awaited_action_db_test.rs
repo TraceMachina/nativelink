@@ -869,22 +869,25 @@ impl SchedulerStore for ListingStore {
     }
 }
 
-/// A deep listing reads keepalives in bounded pages, yields its first
-/// action before reading the rest, and never rereads a listed record.
+/// A deep listing reads keepalives in bounded pages for stale rows, yields its
+/// first action before reading the rest, and never rereads a listed record.
 #[nativelink_test]
 async fn deep_listing_batches_keepalives_and_preserves_order() -> Result<(), Error> {
-    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+    let created_at = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+    // Advance clock past client_keepalive_ttl (60s) so all listed rows need a
+    // keepalive check.
+    MockClock::set_time(Duration::from_secs(10_100));
     let actions: Vec<_> = (0..5_000)
         .map(|i| {
             AwaitedAction::new(
                 OperationId::from(format!("batch-{i}")),
                 make_cacheable_action_info(),
-                now,
+                created_at,
             )
         })
         .collect();
     let mut store = ListingStore::new(&actions);
-    store.keepalive = Some(10_030);
+    store.keepalive = Some(10_090);
     let store = Arc::new(store);
     let db = StoreAwaitedActionDb::new(
         store.clone(),
@@ -915,7 +918,7 @@ async fn deep_listing_batches_keepalives_and_preserves_order() -> Result<(), Err
             assert_eq!(action.operation_id(), expected.operation_id());
             assert_eq!(
                 serde_json::to_value(&action).unwrap()["last_client_keepalive_timestamp"],
-                serde_json::to_value(now + Duration::from_secs(30)).unwrap(),
+                serde_json::to_value(created_at + Duration::from_secs(90)).unwrap(),
             );
         }
     }
@@ -931,19 +934,22 @@ async fn deep_listing_batches_keepalives_and_preserves_order() -> Result<(), Err
 }
 
 /// A listing already loads every record it returns, so borrowing a listed
-/// subscriber must not read the record again. Only the client keepalive,
-/// kept under its own key, is read, and once per subscriber.
+/// subscriber must not read the record again. When the embedded keepalive
+/// timestamp is still within `client_keepalive_ttl`, the separate `ck_` key
+/// is not read either.
 #[nativelink_test]
 async fn listed_subscriber_borrows_without_reading_the_record_again() -> Result<(), Error> {
     fn new_op_id() -> OperationId {
         OperationId::from("new-operation")
     }
+    MockClock::set_time(Duration::from_secs(10_000));
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
     let actions: Vec<AwaitedAction> = (0..3)
         .map(|i| {
             AwaitedAction::new(
                 OperationId::from(format!("op-{i}")),
                 make_cacheable_action_info(),
-                MockSystemTime::now().into(),
+                now,
             )
         })
         .collect();
@@ -989,8 +995,88 @@ async fn listed_subscriber_borrows_without_reading_the_record_again() -> Result<
     assert_eq!(reads.get("aa"), None, "the record is not read again");
     assert_eq!(
         reads.get("ck"),
-        Some(&3),
-        "the keepalive is read once per subscriber"
+        None,
+        "fresh embedded timestamps skip keepalive reads"
     );
+    assert!(
+        store.batch_sizes.lock().await.is_empty(),
+        "no keepalive batch is issued when every row on the page is fresh"
+    );
+    Ok(())
+}
+
+/// On a page containing both fresh and stale rows, only the stale rows fetch
+/// their separate `ck_` keepalive key.
+#[nativelink_test]
+async fn deep_listing_only_fetches_keepalives_for_stale_rows() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(10_100));
+    let stale_ts = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+    let fresh_ts = SystemTime::UNIX_EPOCH + Duration::from_mins(168);
+    let actions = vec![
+        AwaitedAction::new(
+            OperationId::from("fresh-0"),
+            make_cacheable_action_info(),
+            fresh_ts,
+        ),
+        AwaitedAction::new(
+            OperationId::from("stale-1"),
+            make_cacheable_action_info(),
+            stale_ts,
+        ),
+        AwaitedAction::new(
+            OperationId::from("fresh-2"),
+            make_cacheable_action_info(),
+            fresh_ts,
+        ),
+        AwaitedAction::new(
+            OperationId::from("stale-3"),
+            make_cacheable_action_info(),
+            stale_ts,
+        ),
+    ];
+    let mut store = ListingStore::new(&actions);
+    store.keepalive = Some(10_095);
+    let store = Arc::new(store);
+    let db = StoreAwaitedActionDb::new(
+        store.clone(),
+        Arc::new(Notify::new()),
+        MockInstantWrapped::default,
+        OperationId::default,
+        60,
+        60,
+        false,
+    )
+    .await?;
+
+    let subscribers: Vec<_> = db
+        .get_range_of_actions(
+            SortedAwaitedActionState::Queued,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            true,
+        )
+        .await?
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(subscribers.len(), 4);
+
+    let expected_ts = [
+        fresh_ts,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(10_095),
+        fresh_ts,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(10_095),
+    ];
+    for (subscriber, expected) in subscribers.into_iter().zip(expected_ts) {
+        let action = subscriber?.borrow().await?;
+        assert_eq!(
+            serde_json::to_value(&action).unwrap()["last_client_keepalive_timestamp"],
+            serde_json::to_value(expected).unwrap(),
+        );
+    }
+
+    assert_eq!(*store.batch_sizes.lock().await, vec![2]);
+    let reads = store.reads_by_prefix.lock().await;
+    assert_eq!(reads.get("ck"), Some(&2));
+    assert_eq!(reads.get("aa"), None);
     Ok(())
 }

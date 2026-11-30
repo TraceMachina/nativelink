@@ -433,9 +433,12 @@ where
             }),
             now,
         );
-        // A conflict means the listed properties may have changed (for
-        // example after escalation), so rematch on the next pass. Never
-        // retry this assignment using a different version's properties.
+        // Makes a single CAS attempt with no transient store-error backoff
+        // retry (unlike `update_operation`). A version conflict means the
+        // listed properties may have changed (for example after escalation),
+        // so rematch on the next pass rather than retrying with stale
+        // properties; a transient store error frees the dispatch slot so the
+        // next matching pass retries without stalling the 32-way budget.
         manager
             .action_db
             .update_awaited_action(action.clone())

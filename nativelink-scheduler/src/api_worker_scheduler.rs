@@ -250,22 +250,27 @@ struct LostResult {
     stage: ActionStage,
 }
 
-/// Results the state manager refused, oldest first, so a store that refuses
-/// everything cannot grow it without bound. The executing sweep writes each
-/// once the store takes writes again; one pushed out by the bound is
-/// requeued instead, as before results were kept.
+/// Results held for the executing sweep: completions whose store write is still
+/// in flight (so cancellation or worker disconnect does not lose them), and
+/// results the store refused, bounded at `MAX_LOST_RESULTS` oldest-first so a
+/// store that refuses everything cannot grow it without bound.
+///
+/// Keeping in-flight writes separate from refused results ensures a burst of
+/// slow completions during a store stall cannot evict results that are already
+/// held because their write failed.
 ///
 /// A result belongs to one attempt, on the worker that sent it. It is only
 /// handed back for that worker, and it is dropped when the operation is
 /// dispatched again, so it never completes a later attempt.
 #[derive(Debug, Default)]
 struct LostResults {
-    by_operation: HashMap<OperationId, LostResult>,
-    order: VecDeque<OperationId>,
+    in_flight: HashMap<OperationId, LostResult>,
+    refused: HashMap<OperationId, LostResult>,
+    refused_order: VecDeque<OperationId>,
 }
 
 impl LostResults {
-    fn insert(
+    fn insert_in_flight(
         &mut self,
         operation_id: OperationId,
         worker_id: WorkerId,
@@ -279,25 +284,39 @@ impl LostResults {
             action_info,
             stage,
         };
-        if self
-            .by_operation
-            .insert(operation_id.clone(), lost)
-            .is_none()
+        drop(self.forget_refused(&operation_id));
+        self.in_flight.insert(operation_id, lost);
+        token
+    }
+
+    /// Moves a still-current in-flight result into the bounded refused queue
+    /// after its store write failed.
+    fn mark_refused(&mut self, operation_id: &OperationId, token: &Arc<()>) {
+        if !self
+            .in_flight
+            .get(operation_id)
+            .is_some_and(|lost| Arc::ptr_eq(&lost.token, token))
         {
-            self.order.push_back(operation_id);
+            return;
         }
-        while self.order.len() > MAX_LOST_RESULTS {
-            if let Some(oldest) = self.order.pop_front() {
-                self.by_operation.remove(&oldest);
+        let Some(lost) = self.in_flight.remove(operation_id) else {
+            return;
+        };
+        if self.refused.insert(operation_id.clone(), lost).is_none() {
+            self.refused_order.push_back(operation_id.clone());
+        }
+        while self.refused_order.len() > MAX_LOST_RESULTS {
+            if let Some(oldest) = self.refused_order.pop_front() {
+                self.refused.remove(&oldest);
             }
         }
-        token
     }
 
     /// The result `worker_id` sent for `operation_id`, if one is held.
     fn stage(&self, worker_id: &WorkerId, operation_id: &OperationId) -> Option<&ActionStage> {
-        self.by_operation
+        self.in_flight
             .get(operation_id)
+            .or_else(|| self.refused.get(operation_id))
             .filter(|lost| lost.worker_id == *worker_id)
             .map(|lost| &lost.stage)
     }
@@ -313,25 +332,38 @@ impl LostResults {
             .map(|lost| (lost.action_info, lost.stage))
     }
 
+    fn forget_refused(&mut self, operation_id: &OperationId) -> Option<LostResult> {
+        let lost = self.refused.remove(operation_id)?;
+        self.refused_order.retain(|id| id != operation_id);
+        Some(lost)
+    }
+
     /// Removes whatever is held for `operation_id`, whoever sent it.
     fn forget(&mut self, operation_id: &OperationId) -> Option<LostResult> {
-        let lost = self.by_operation.remove(operation_id)?;
-        self.order.retain(|id| id != operation_id);
-        Some(lost)
+        self.in_flight
+            .remove(operation_id)
+            .or_else(|| self.forget_refused(operation_id))
     }
 
     /// A delayed writer must not remove a later attempt's held result.
     fn forget_if_current(&mut self, operation_id: &OperationId, token: &Arc<()>) -> bool {
         if self
-            .by_operation
+            .in_flight
             .get(operation_id)
             .is_some_and(|lost| Arc::ptr_eq(&lost.token, token))
         {
-            drop(self.forget(operation_id));
-            true
-        } else {
-            false
+            self.in_flight.remove(operation_id);
+            return true;
         }
+        if self
+            .refused
+            .get(operation_id)
+            .is_some_and(|lost| Arc::ptr_eq(&lost.token, token))
+        {
+            drop(self.forget_refused(operation_id));
+            return true;
+        }
+        false
     }
 }
 
@@ -1817,7 +1849,15 @@ impl ApiWorkerSchedulerImpl {
             self.full_shapes.clear();
             self.full_shapes_generation = generation;
         }
-        let cache_shape = (!full_worker_logging && avoidance.is_empty() && self.holds.is_empty())
+        // Only an action that owns a hold can match a worker other actions
+        // cannot. Unrelated actions still share the full-shape cache while
+        // holds exist (ending any hold bumps `capacity_generation`), and an
+        // action with an avoid list can still hit the cache because avoiding
+        // workers cannot create capacity where none exists. Do not populate
+        // the cache when `avoidance` blocked free avoided workers without
+        // fallback, since another action of the same shape could use them.
+        let has_own_hold = asking.is_some_and(|action| self.holds_by_action.contains_key(action));
+        let cache_shape = (!full_worker_logging && !has_own_hold)
             .then(|| PropertyShape::from(platform_properties));
         if cache_shape
             .as_ref()
@@ -1825,6 +1865,7 @@ impl ApiWorkerSchedulerImpl {
         {
             return MatchOutcome::WaitingForCapacity;
         }
+        let cache_on_miss = cache_shape.filter(|_| avoidance.is_empty() || avoidance.fallback_ok);
 
         // Do a fast check to see if any workers are available at all for work allocation
         let candidates = if self.workers.iter().any(|(_, w)| w.can_accept_work()) {
@@ -1879,7 +1920,7 @@ impl ApiWorkerSchedulerImpl {
         if full_worker_logging && candidates.is_some() {
             warn!("No workers matched!");
         }
-        if let Some(shape) = cache_shape {
+        if let Some(shape) = cache_on_miss {
             if self.full_shapes.len() >= MAX_STATIC_VERDICTS {
                 self.full_shapes.clear();
             }
@@ -2267,7 +2308,7 @@ impl ApiWorkerSchedulerImpl {
             None
         } else {
             lost_result.map(|(action_info, stage)| {
-                self.lost_results.insert(
+                self.lost_results.insert_in_flight(
                     operation_id.clone(),
                     worker_id.clone(),
                     action_info,
@@ -2311,9 +2352,14 @@ impl ApiWorkerSchedulerImpl {
                     );
                 }
             }
-            Err(err) => error!(
-                %operation_id, ?worker_id, ?err, "Failed to update_operation on update_action"
-            ),
+            Err(err) => {
+                if let Some(token) = prepared.held_result.as_ref() {
+                    self.lost_results.mark_refused(operation_id, token);
+                }
+                error!(
+                    %operation_id, ?worker_id, ?err, "Failed to update_operation on update_action"
+                );
+            }
         }
         written.merge(prepared.completion_result)
     }
@@ -4086,5 +4132,199 @@ mod peer_census_trusted_tests {
             TTL,
             at(100)
         ));
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn full_shapes_cache_stays_active_with_holds_and_avoidance() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use async_trait::async_trait;
+        use nativelink_config::schedulers::{PropertyType, WorkerAllocationStrategy};
+        use nativelink_error::Error;
+        use nativelink_metric::MetricsComponent;
+        use nativelink_util::action_messages::{
+            ActionUniqueKey, ActionUniqueQualifier, OperationId, WorkerId,
+        };
+        use nativelink_util::common::DigestInfo;
+        use nativelink_util::digest_hasher::DigestHasherFunc;
+        use nativelink_util::operation_state_manager::{UpdateOperationType, WorkerStateManager};
+        use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
+        use tokio::sync::{Notify, mpsc};
+
+        use super::{
+            ApiWorkerScheduler, Avoidance, Hold, MatchOutcome, PlatformPropertyManager,
+            PropertyShape, Worker,
+        };
+        use crate::worker_registry::WorkerRegistry;
+
+        #[derive(MetricsComponent)]
+        struct NoopWorkerStateManager {}
+
+        #[async_trait]
+        impl WorkerStateManager for NoopWorkerStateManager {
+            async fn update_operation(
+                &self,
+                _operation_id: &OperationId,
+                _worker_id: &WorkerId,
+                _update: UpdateOperationType,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+
+            async fn is_executing_on_worker(
+                &self,
+                _operation_id: &OperationId,
+                _worker_id: &WorkerId,
+            ) -> Result<bool, Error> {
+                Ok(true)
+            }
+        }
+
+        let scheduler = ApiWorkerScheduler::new(
+            Arc::new(NoopWorkerStateManager {}),
+            Arc::new(PlatformPropertyManager::new(HashMap::from([(
+                "cpu_count".into(),
+                PropertyType::Minimum,
+            )]))),
+            WorkerAllocationStrategy::default(),
+            None,
+            None,
+            None,
+            None,
+            Arc::new(Notify::new()),
+            10,
+            3,
+            0,
+            Arc::new(WorkerRegistry::new()),
+            None,
+            None,
+            false,
+            Duration::from_secs(15),
+            "scheduler".into(),
+        );
+
+        let make_props = |cpu: u64| {
+            PlatformProperties::new(HashMap::from([(
+                "cpu_count".into(),
+                PlatformPropertyValue::Minimum(cpu),
+            )]))
+        };
+        let make_qualifier = |byte: u8| {
+            ActionUniqueQualifier::Cacheable(ActionUniqueKey {
+                execution_scope: None,
+                instance_name: "default".into(),
+                digest_function: DigestHasherFunc::Sha256,
+                digest: DigestInfo::new([byte; 32], 1),
+            })
+        };
+
+        let w1 = WorkerId::from(String::from("w1"));
+        let (tx1, _rx1) = mpsc::channel(8);
+        let worker1 = Worker::new(w1.clone(), make_props(4), tx1, 0, 1);
+
+        let mut inner = scheduler.inner.lock().await;
+        inner
+            .capability_index
+            .add_worker(&w1, &worker1.platform_properties);
+        inner.workers.put(w1.clone(), worker1);
+        inner.fleet_changed();
+
+        let held_action = make_qualifier(1);
+        let other_action = make_qualifier(2);
+        let small_shape = make_props(1);
+        let now = at(100);
+
+        // Hold w1 for `held_action`.
+        inner.holds.insert(
+            w1.clone(),
+            Hold {
+                action: held_action.clone(),
+                until: at(200),
+                seen_in: 1,
+                dispatched: false,
+            },
+        );
+        inner
+            .holds_by_action
+            .insert(held_action.clone(), w1.clone());
+
+        // 1. An unrelated action cannot match w1 and populates `full_shapes`
+        //    even though a hold exists.
+        assert_eq!(
+            inner.match_worker_for_action(
+                &small_shape,
+                false,
+                now,
+                Some(&other_action),
+                Avoidance::NONE,
+            ),
+            MatchOutcome::WaitingForCapacity
+        );
+        assert!(
+            inner
+                .full_shapes
+                .contains(&PropertyShape::from(&small_shape)),
+            "unrelated actions must still populate full_shapes while another action holds a worker"
+        );
+
+        // 2. The action that owns the hold bypasses `full_shapes` and matches w1.
+        assert_eq!(
+            inner.match_worker_for_action(
+                &small_shape,
+                false,
+                now,
+                Some(&held_action),
+                Avoidance::NONE,
+            ),
+            MatchOutcome::Matched(w1.clone())
+        );
+
+        // 3. Ending the hold bumps `capacity_generation` and invalidates `full_shapes`.
+        inner.end_hold(&w1, "released");
+        assert_eq!(
+            inner.match_worker_for_action(
+                &small_shape,
+                false,
+                now,
+                Some(&other_action),
+                Avoidance::NONE,
+            ),
+            MatchOutcome::Matched(w1.clone())
+        );
+
+        // 4. Avoiding w1 without fallback must NOT populate `full_shapes`, so a
+        //    non-avoiding action of the same shape still matches w1 immediately.
+        let avoid = [w1.clone()];
+        assert_eq!(
+            inner.match_worker_for_action(
+                &small_shape,
+                false,
+                now,
+                Some(&other_action),
+                Avoidance {
+                    workers: &avoid,
+                    nodes: &[],
+                    fallback_ok: false,
+                },
+            ),
+            MatchOutcome::WaitingForCapacity
+        );
+        assert!(
+            !inner
+                .full_shapes
+                .contains(&PropertyShape::from(&small_shape)),
+            "avoidance without fallback must not pollute full_shapes"
+        );
+        assert_eq!(
+            inner.match_worker_for_action(
+                &small_shape,
+                false,
+                now,
+                Some(&other_action),
+                Avoidance::NONE,
+            ),
+            MatchOutcome::Matched(w1)
+        );
     }
 }

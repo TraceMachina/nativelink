@@ -1947,7 +1947,7 @@ fn test_search_by_index_failure() -> Result<(), Error> {
         "Client: TEST - Client: unexpected command", "Error with ft_create in RedisStore::search_by_index_prefix(test:_content_prefix_sort_key_3e762c15)", "---", "Client: TEST - Client: unexpected command", "Error with second ft_aggregate in RedisStore::search_by_index_prefix(test:_content_prefix_sort_key_3e762c15)"].iter().map(ToString::to_string).collect()));
 
     assert!(logs_contain(
-        "Error calling ft.aggregate e=TEST - Client: unexpected command index=\"test:_content_prefix_sort_key_3e762c15\" query=\"*\" options=FtAggregateOptions { load: [\"version\"], load_after_sort: [\"data\"], cursor: FtAggregateCursor { count: 1500, max_idle: 30000 }, sort_by: [\"@sort_key\"], sort_desc: false } all_args=[\"FT.AGGREGATE\", \"test:_content_prefix_sort_key_3e762c15\", \"*\", \"TIMEOUT\", \"10000\", \"LOAD\", \"1\", \"version\", \"WITHCURSOR\", \"COUNT\", \"1500\", \"MAXIDLE\", \"30000\", \"SORTBY\", \"2\", \"@sort_key\", \"ASC\", \"MAX\", \"1000000\", \"LOAD\", \"1\", \"data\"]"
+        "Error calling ft.aggregate e=TEST - Client: unexpected command index=\"test:_content_prefix_sort_key_3e762c15\" query=\"*\" options=FtAggregateOptions { load: [\"version\"], load_after_sort: [\"data\"], filter: None, cursor: FtAggregateCursor { count: 1500, max_idle: 30000 }, sort_by: [\"@sort_key\"], sort_desc: false } all_args=[\"FT.AGGREGATE\", \"test:_content_prefix_sort_key_3e762c15\", \"*\", \"TIMEOUT\", \"10000\", \"LOAD\", \"1\", \"version\", \"WITHCURSOR\", \"COUNT\", \"1500\", \"MAXIDLE\", \"30000\", \"SORTBY\", \"2\", \"@sort_key\", \"ASC\", \"MAX\", \"1000000\", \"LOAD\", \"1\", \"data\"]"
     ));
 
     Ok(())
@@ -3973,5 +3973,375 @@ return { 1, new_version }
         .query_async(&mut connection)
         .await
         .unwrap();
+    Ok(())
+}
+
+/// RESP2 reports a document deleted or rewritten between the sort phase and
+/// deferred LOAD as an empty array; it must be skipped just like RESP3 Nil.
+#[nativelink_test]
+async fn test_search_by_index_skips_empty_resp2_rows() -> Result<(), Error> {
+    let commands = vec![MockCmd::new(
+        redis::cmd("FT.AGGREGATE")
+            .arg("test:_content_prefix_sort_key_3e762c15")
+            .arg("@content_prefix:{ Searchable }")
+            .arg("TIMEOUT")
+            .arg(10000_u64)
+            .arg("LOAD")
+            .arg(1)
+            .arg("version")
+            .arg("WITHCURSOR")
+            .arg("COUNT")
+            .arg(1500)
+            .arg("MAXIDLE")
+            .arg(30000)
+            .arg("SORTBY")
+            .arg(2usize)
+            .arg("@sort_key")
+            .arg("ASC")
+            .arg("MAX")
+            .arg(1_000_000_u64)
+            .arg("LOAD")
+            .arg(1)
+            .arg("data"),
+        Ok(Value::Array(vec![
+            Value::Array(vec![
+                Value::Int(3),
+                Value::Array(vec![
+                    Value::BulkString(b"data".to_vec()),
+                    Value::BulkString(b"first".to_vec()),
+                    Value::BulkString(b"version".to_vec()),
+                    Value::BulkString(b"1".to_vec()),
+                ]),
+                Value::Array(vec![]),
+                Value::Array(vec![
+                    Value::BulkString(b"data".to_vec()),
+                    Value::BulkString(b"third".to_vec()),
+                    Value::BulkString(b"version".to_vec()),
+                    Value::BulkString(b"1".to_vec()),
+                ]),
+            ]),
+            Value::Int(0),
+        ])),
+    )];
+    let store = make_mock_store(commands).await;
+    let results: Vec<TestSchedulerDataUnversioned> = store
+        .search_by_index_prefix(SearchByContentPrefix {
+            prefix: "Searchable".to_string(),
+        })
+        .await?
+        .try_collect()
+        .await?;
+    let contents: Vec<_> = results.into_iter().map(|r| r.content).collect();
+    assert_eq!(contents, vec!["first", "third"]);
+    Ok(())
+}
+
+/// When `RediSearch`'s `MAXAGGREGATERESULTS` cap stops a sorted cursor before
+/// `total_results`, `search_by_index_prefix` continues with a `FILTER` window
+/// anchored at the last sort key and deduplicates equal-key ties at the seam.
+#[nativelink_test]
+async fn test_search_by_index_pages_past_max_aggregate_results() -> Result<(), Error> {
+    fn row(sort_key: &str, data: &str) -> Value {
+        Value::Array(vec![
+            Value::BulkString(b"sort_key".to_vec()),
+            Value::BulkString(sort_key.as_bytes().to_vec()),
+            Value::BulkString(b"data".to_vec()),
+            Value::BulkString(data.as_bytes().to_vec()),
+            Value::BulkString(b"version".to_vec()),
+            Value::BulkString(b"1".to_vec()),
+        ])
+    }
+
+    let commands = vec![
+        // Window 1: total=5, capped at 3 rows; last sort_key is "0003" (tied).
+        MockCmd::new(
+            redis::cmd("FT.AGGREGATE")
+                .arg("test:_content_prefix_desc_sort_key_3e762c15")
+                .arg("@content_prefix_desc:{ Searchable }")
+                .arg("TIMEOUT")
+                .arg(10000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("version")
+                .arg("WITHCURSOR")
+                .arg("COUNT")
+                .arg(1500)
+                .arg("MAXIDLE")
+                .arg(30000)
+                .arg("SORTBY")
+                .arg(2usize)
+                .arg("@sort_key")
+                .arg("DESC")
+                .arg("MAX")
+                .arg(1_000_000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("data"),
+            Ok(Value::Array(vec![
+                Value::Array(vec![
+                    Value::Int(5),
+                    row("0005", "a"),
+                    row("0004", "b"),
+                    row("0003", "c1"),
+                ]),
+                Value::Int(0),
+            ])),
+        ),
+        // Window 2: FILTER '@sort_key <= "0003"' returns the already-seen tie
+        // "c1" plus the remaining unseen tie "c2" and "d" (3 rows == cap, so
+        // one final check window runs with boundary "0002").
+        MockCmd::new(
+            redis::cmd("FT.AGGREGATE")
+                .arg("test:_content_prefix_desc_sort_key_3e762c15")
+                .arg("@content_prefix_desc:{ Searchable }")
+                .arg("TIMEOUT")
+                .arg(10000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("version")
+                .arg("WITHCURSOR")
+                .arg("COUNT")
+                .arg(1500)
+                .arg("MAXIDLE")
+                .arg(30000)
+                .arg("FILTER")
+                .arg("@sort_key <= \"0003\"")
+                .arg("SORTBY")
+                .arg(2usize)
+                .arg("@sort_key")
+                .arg("DESC")
+                .arg("MAX")
+                .arg(1_000_000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("data"),
+            Ok(Value::Array(vec![
+                Value::Array(vec![
+                    Value::Int(5),
+                    row("0003", "c1"),
+                    row("0003", "c2"),
+                    row("0002", "d"),
+                ]),
+                Value::Int(0),
+            ])),
+        ),
+        // Window 3: FILTER '@sort_key <= "0002"' yields 2 < 3 (cap), terminating.
+        MockCmd::new(
+            redis::cmd("FT.AGGREGATE")
+                .arg("test:_content_prefix_desc_sort_key_3e762c15")
+                .arg("@content_prefix_desc:{ Searchable }")
+                .arg("TIMEOUT")
+                .arg(10000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("version")
+                .arg("WITHCURSOR")
+                .arg("COUNT")
+                .arg(1500)
+                .arg("MAXIDLE")
+                .arg(30000)
+                .arg("FILTER")
+                .arg("@sort_key <= \"0002\"")
+                .arg("SORTBY")
+                .arg(2usize)
+                .arg("@sort_key")
+                .arg("DESC")
+                .arg("MAX")
+                .arg(1_000_000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("data"),
+            Ok(Value::Array(vec![
+                Value::Array(vec![Value::Int(5), row("0002", "d"), row("0001", "e")]),
+                Value::Int(0),
+            ])),
+        ),
+    ];
+    let store = make_mock_store(commands).await;
+    let results: Vec<TestSchedulerDataUnversioned> = store
+        .search_by_index_prefix(SearchByContentPrefixDesc {
+            prefix: "Searchable".to_string(),
+        })
+        .await?
+        .try_collect()
+        .await?;
+    let contents: Vec<_> = results.into_iter().map(|r| r.content).collect();
+    assert_eq!(contents, vec!["a", "b", "c1", "c2", "d", "e"]);
+    Ok(())
+}
+
+/// Real-Redis verification of `LUA_VERSION_SET_SCRIPT` (`DEL` + `HSET`) racing
+/// a `load_after_sort` cursor on both RESP3 and RESP2: `RediSearch` 2.10.5 emits
+/// a nil/empty row for the rewritten document, which our parsers drop cleanly
+/// so the pass skips it and the next pass reads version 2.
+#[nativelink_test]
+async fn real_redis_cursor_drops_row_rewritten_by_version_script() -> Result<(), Error> {
+    let Ok(base_url) = std::env::var("NATIVELINK_REDIS_TEST_URL") else {
+        return Ok(());
+    };
+    let clean_base = base_url.split('?').next().unwrap_or(&base_url);
+    for proto in ["resp3", "resp2"] {
+        let url = format!("{clean_base}?protocol={proto}");
+        let mut raw = redis::Client::open(url.as_str())
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        let store = RedisStore::new_standard(RedisSpec {
+            addresses: vec![url],
+            max_count_per_cursor: 1,
+            ..RedisSpec::default()
+        })
+        .await?;
+        let prefix = format!("script{proto}{}", uuid::Uuid::new_v4().simple());
+        let initial: Vec<_> = store
+            .search_by_index_prefix(SearchByContentPrefix {
+                prefix: prefix.clone(),
+            })
+            .await?
+            .try_collect()
+            .await?;
+        assert!(initial.is_empty());
+        let keys: Vec<_> = (0..8).map(|i| format!("test:{prefix}-{i:02}")).collect();
+        for (i, key) in keys.iter().enumerate() {
+            let _: () = redis::cmd("HSET")
+                .arg(key)
+                .arg("data")
+                .arg(format!("body-{i:02}"))
+                .arg("version")
+                .arg(1)
+                .arg("content_prefix")
+                .arg(&prefix)
+                .arg("sort_key")
+                .arg(format!("{i:02}"))
+                .query_async(&mut raw)
+                .await
+                .unwrap();
+        }
+        let mut listing = store
+            .search_by_index_prefix(SearchByContentPrefix {
+                prefix: prefix.clone(),
+            })
+            .await?
+            .boxed();
+        assert_eq!(listing.next().await.unwrap()?.content, "body-00");
+        // Rewrite the last document using the production Lua CAS script (DEL + HSET).
+        let updated: (i64, i64) = redis::Script::new(LUA_VERSION_SET_SCRIPT)
+            .key(&keys[7])
+            .arg(1)
+            .arg(0)
+            .arg("rewritten-by-script")
+            .arg("")
+            .arg("content_prefix")
+            .arg(&prefix)
+            .arg("sort_key")
+            .arg("07")
+            .invoke_async(&mut raw)
+            .await
+            .unwrap();
+        assert_eq!(updated, (1, 2));
+        let rest: Vec<_> = listing.try_collect().await?;
+        assert_eq!(
+            rest.len(),
+            6,
+            "protocol={proto}: DEL+HSET mid-cursor must drop the rewritten row cleanly"
+        );
+        assert!(rest.iter().all(|row| row.version == 1));
+        let fresh: Vec<_> = store
+            .search_by_index_prefix(SearchByContentPrefix { prefix })
+            .await?
+            .try_collect()
+            .await?;
+        assert_eq!(fresh.len(), 8);
+        assert_eq!(fresh.last().unwrap().version, 2);
+        assert_eq!(fresh.last().unwrap().content, "rewritten-by-script");
+        let _: () = redis::cmd("DEL")
+            .arg(keys)
+            .query_async(&mut raw)
+            .await
+            .unwrap();
+    }
+    Ok(())
+}
+
+/// Real-Redis verification that `search_by_index_prefix` pages past
+/// `RediSearch`'s `MAXAGGREGATERESULTS` (10,000) cap without duplicates or loss,
+/// including ties at the 10,000-row seam.
+#[nativelink_test]
+async fn real_redis_search_pages_past_max_aggregate_results() -> Result<(), Error> {
+    const TOTAL: usize = 10_500;
+    let Ok(url) = std::env::var("NATIVELINK_REDIS_TEST_URL") else {
+        return Ok(());
+    };
+    let mut raw = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![url],
+        max_count_per_cursor: 1500,
+        ..RedisSpec::default()
+    })
+    .await?;
+    let prefix = format!("deepcap{}", uuid::Uuid::new_v4().simple());
+    // Ensure index exists.
+    let initial: Vec<_> = store
+        .search_by_index_prefix(SearchByContentPrefixDesc {
+            prefix: prefix.clone(),
+        })
+        .await?
+        .try_collect()
+        .await?;
+    assert!(initial.is_empty());
+
+    let mut keys = Vec::with_capacity(TOTAL);
+    for chunk_start in (0..TOTAL).step_by(500) {
+        let mut p = redis::pipe();
+        for i in chunk_start..(chunk_start + 500).min(TOTAL) {
+            let key = format!("test:{prefix}-{i:05}");
+            // Place a 4-way sort_key tie right across the 10,000-row seam.
+            let sk_val = if (498..=501).contains(&i) { 500 } else { i };
+            p.cmd("HSET")
+                .arg(&key)
+                .arg("data")
+                .arg(format!("doc-{i:05}"))
+                .arg("version")
+                .arg(1)
+                .arg("content_prefix_desc")
+                .arg(&prefix)
+                .arg("sort_key")
+                .arg(format!("{sk_val:032x}"))
+                .ignore();
+            keys.push(key);
+        }
+        let _: () = p.query_async(&mut raw).await.unwrap();
+    }
+
+    let rows: Vec<_> = store
+        .search_by_index_prefix(SearchByContentPrefixDesc { prefix })
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(
+        rows.len(),
+        TOTAL,
+        "must page past MAXAGGREGATERESULTS=10000"
+    );
+    let unique: std::collections::HashSet<_> = rows.iter().map(|r| r.content.as_str()).collect();
+    assert_eq!(unique.len(), TOTAL, "no duplicate rows across window seam");
+    assert_eq!(
+        rows.first().unwrap().content,
+        format!("doc-{:05}", TOTAL - 1)
+    );
+    assert_eq!(rows.last().unwrap().content, "doc-00000");
+
+    for chunk in keys.chunks(500) {
+        let _: () = redis::cmd("DEL")
+            .arg(chunk)
+            .query_async(&mut raw)
+            .await
+            .unwrap();
+    }
     Ok(())
 }

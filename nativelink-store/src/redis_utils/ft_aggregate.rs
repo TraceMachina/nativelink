@@ -34,10 +34,26 @@ pub(crate) struct FtAggregateOptions {
     pub load: Vec<String>,
     /// Large fields loaded only as each sorted cursor page is consumed.
     pub load_after_sort: Vec<String>,
+    /// Optional `FILTER` expression applied before `SORTBY`, used to page
+    /// past `RediSearch`'s `MAXAGGREGATERESULTS` cap on sorted listings.
+    pub filter: Option<String>,
     pub cursor: FtAggregateCursor,
     pub sort_by: Vec<String>,
     /// Sort direction for every key in `sort_by`.
     pub sort_desc: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum FtAggregateItem {
+    Row(Value),
+    /// Emitted once after the final cursor page of a window is drained.
+    /// `total` is `RediSearch`'s pre-filter match count from the first page;
+    /// `raw_count` is the total number of raw rows returned across all pages
+    /// of the window (including nil/empty rows dropped during parsing).
+    WindowEnd {
+        total: i64,
+        raw_count: usize,
+    },
 }
 
 /// Per-query `FT.AGGREGATE` timeout in milliseconds.
@@ -64,7 +80,7 @@ pub(crate) async fn ft_aggregate<C>(
     index: String,
     query: String,
     options: FtAggregateOptions,
-) -> Result<impl Stream<Item = Result<Value, RedisError>> + Send, RedisError>
+) -> Result<impl Stream<Item = Result<FtAggregateItem, RedisError>> + Send, RedisError>
 where
     C: ConnectionLike + Send,
 {
@@ -72,6 +88,8 @@ where
         connection_manager: C,
         index: String,
         data: RedisCursorData,
+        total: i64,
+        raw_count: usize,
     }
 
     let mut cmd = redis::cmd("FT.AGGREGATE");
@@ -87,7 +105,11 @@ where
         .arg("COUNT")
         .arg(options.cursor.count)
         .arg("MAXIDLE")
-        .arg(options.cursor.max_idle)
+        .arg(options.cursor.max_idle);
+    if let Some(filter) = &options.filter {
+        ft_aggregate_cmd = ft_aggregate_cmd.arg("FILTER").arg(filter);
+    }
+    ft_aggregate_cmd = ft_aggregate_cmd
         .arg("SORTBY")
         .arg(options.sort_by.len() * 2);
     let direction = if options.sort_desc { "DESC" } else { "ASC" };
@@ -138,10 +160,15 @@ where
         }
     };
 
+    let first_page: RedisCursorData = data.try_into()?;
+    let total = first_page.total;
+    let raw_count = first_page.raw_count;
     let state = State {
         connection_manager,
         index,
-        data: data.try_into()?,
+        data: first_page,
+        total,
+        raw_count,
     };
 
     Ok(futures::stream::unfold(
@@ -150,10 +177,16 @@ where
             let mut state = maybe_state?;
             loop {
                 if let Some(map) = state.data.data.pop_front() {
-                    return Some((Ok(map), Some(state)));
+                    return Some((Ok(FtAggregateItem::Row(map)), Some(state)));
                 }
                 if state.data.cursor == 0 {
-                    return None;
+                    return Some((
+                        Ok(FtAggregateItem::WindowEnd {
+                            total: state.total,
+                            raw_count: state.raw_count,
+                        }),
+                        None,
+                    ));
                 }
                 let data_res = ft_cursor_read(
                     &mut state.connection_manager,
@@ -162,7 +195,10 @@ where
                 )
                 .await;
                 state.data = match data_res {
-                    Ok(data) => data,
+                    Ok(data) => {
+                        state.raw_count = state.raw_count.saturating_add(data.raw_count);
+                        data
+                    }
                     Err(err) => return Some((Err(err), None)),
                 };
             }
@@ -197,7 +233,13 @@ pub(crate) fn resp2_data_parse(
     }
 
     for item in results_iter {
+        output.raw_count = output.raw_count.saturating_add(1);
         match item {
+            // A document deleted, expired, or rewritten between the sort
+            // phase and the deferred LOAD phase comes back as an empty array
+            // in RESP2 (the counterpart to `extra_attributes: Nil` in RESP3).
+            // Drop it instead of failing the whole aggregate.
+            Value::Array(items) if items.is_empty() => continue,
             Value::Array(items) if items.len() % 2 == 0 => {}
             other => {
                 error!(
@@ -271,6 +313,7 @@ pub(crate) fn resp3_data_parse(
                     )));
                 };
                 for raw_value in values {
+                    output.raw_count = output.raw_count.saturating_add(1);
                     let Value::Map(value) = raw_value else {
                         return Err(RedisError::from((
                             ErrorKind::Parse,

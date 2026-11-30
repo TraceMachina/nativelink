@@ -375,3 +375,150 @@ async fn held_result_is_dropped_when_the_operation_is_dispatched_again() -> Resu
     );
     Ok(())
 }
+
+/// During a store stall, a burst of >4,096 in-flight completion writes must
+/// not evict a result that is already held because its store write failed.
+#[nativelink_test]
+async fn in_flight_completions_do_not_evict_refused_results() -> Result<(), Error> {
+    const IN_FLIGHT: usize = 4_100;
+
+    #[derive(MetricsComponent)]
+    struct RefuseFirstThenGate {
+        refusing: AtomicBool,
+        started: Semaphore,
+        release: Semaphore,
+    }
+
+    #[async_trait]
+    impl WorkerStateManager for RefuseFirstThenGate {
+        async fn update_operation(
+            &self,
+            _operation_id: &OperationId,
+            _worker_id: &WorkerId,
+            _update: UpdateOperationType,
+        ) -> Result<(), Error> {
+            if self.refusing.load(Ordering::Acquire) {
+                return Err(make_err!(Code::Unavailable, "The store refused the write"));
+            }
+            self.started.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            Ok(())
+        }
+
+        async fn is_executing_on_worker(
+            &self,
+            _operation_id: &OperationId,
+            _worker_id: &WorkerId,
+        ) -> Result<bool, Error> {
+            Ok(true)
+        }
+    }
+
+    let manager = Arc::new(RefuseFirstThenGate {
+        refusing: AtomicBool::new(true),
+        started: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    let scheduler = ApiWorkerScheduler::new(
+        manager.clone(),
+        Arc::new(PlatformPropertyManager::new(HashMap::new())),
+        WorkerAllocationStrategy::default(),
+        None,
+        None,
+        None,
+        None,
+        Arc::new(Notify::new()),
+        10,
+        60,
+        0,
+        Arc::new(WorkerRegistry::new()),
+        None,
+        None,
+        false,
+        Duration::from_secs(15),
+        "scheduler".to_string(),
+    );
+    let worker_id = WorkerId::from(String::from("worker-0"));
+    let (tx, _rx) = mpsc::channel(4200);
+    scheduler
+        .add_worker(Worker::new(
+            worker_id.clone(),
+            PlatformProperties::default(),
+            tx,
+            NOW,
+            0,
+        ))
+        .await?;
+
+    let make_info = || ActionInfoWithProps {
+        inner: make_base_action_info(SystemTime::UNIX_EPOCH, DigestInfo::new([1u8; 32], 1)),
+        platform_properties: PlatformProperties::default(),
+        origin_metadata: OriginMetadata::default(),
+        scheduler_start_execute_event_id: None,
+    };
+
+    // 1. Dispatch and refuse the first operation's result.
+    let refused_op = OperationId::from("refused-op");
+    scheduler
+        .worker_notify_run_action(worker_id.clone(), refused_op.clone(), make_info(), NOW)
+        .await?;
+    assert!(
+        scheduler
+            .update_action(&worker_id, &refused_op, completed())
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        scheduler.running_on_worker(&worker_id, &refused_op).await,
+        Some(OnWorker::ResultHeld(_))
+    ));
+
+    // 2. Now stall the store with 4,100 concurrent in-flight completions
+    //    (exceeding MAX_LOST_RESULTS = 4,096).
+    manager.refusing.store(false, Ordering::Release);
+    let mut in_flight_ops = Vec::with_capacity(IN_FLIGHT);
+    for i in 0..IN_FLIGHT {
+        let op = OperationId::from(format!("in-flight-{i}"));
+        scheduler
+            .worker_notify_run_action(worker_id.clone(), op.clone(), make_info(), NOW)
+            .await?;
+        in_flight_ops.push(op);
+    }
+    let mut tasks = Vec::with_capacity(IN_FLIGHT);
+    for op in &in_flight_ops {
+        let scheduler = scheduler.clone();
+        let worker_id = worker_id.clone();
+        let op = op.clone();
+        tasks.push(tokio::spawn(async move {
+            scheduler.update_action(&worker_id, &op, completed()).await
+        }));
+    }
+    manager
+        .started
+        .acquire_many(u32::try_from(IN_FLIGHT).unwrap())
+        .await
+        .unwrap()
+        .forget();
+
+    // The earlier refused result must still be held despite >4,096 in-flight writes.
+    assert!(
+        matches!(
+            scheduler.running_on_worker(&worker_id, &refused_op).await,
+            Some(OnWorker::ResultHeld(_))
+        ),
+        "in-flight writes must never evict a genuinely refused result"
+    );
+
+    manager.release.add_permits(IN_FLIGHT);
+    for task in tasks {
+        task.await.unwrap()?;
+    }
+    assert!(
+        matches!(
+            scheduler.running_on_worker(&worker_id, &refused_op).await,
+            Some(OnWorker::ResultHeld(_))
+        ),
+        "refused result remains held after in-flight writes succeed"
+    );
+    Ok(())
+}
