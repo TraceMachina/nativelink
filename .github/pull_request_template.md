@@ -10,7 +10,7 @@ that, and it is better at it than either of us.
 Add the labels that fit this change before requesting review. Reviewers
 filter the queue by label. Use any that apply: type:bug,
 type:enhancement, type:question, type:documentation, dependencies,
-security, area:macos, area:windows, rust, go, no-effect-in-production.
+security, area:macos, area:windows, no-effect-in-production.
 Leave a label off when unsure. CI sets the size: label. -->
 
 ## What and why
