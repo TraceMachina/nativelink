@@ -37,7 +37,7 @@ BuildStream runs each build inside a sandbox built on `bubblewrap` and FUSE, whi
 The `project.conf` below declares `min-version: 2.4`. If your distribution ships a `buildstream` package at 2.4 or newer, use it. Otherwise install from PyPI, which needs Python 3.11 or newer and the host tools `bubblewrap`, `fuse3`, `git`, `lzip` and `patch` from your package manager:
 
 ```bash
-pip3 install --user 'BuildStream == 2.*'
+pip3 install --user 'BuildStream >= 2.4'
 ```
 
 BuildStream also needs three BuildBox programs on your `PATH`: `buildbox-casd`, `buildbox-fuse` and `buildbox-run-bubblewrap`, the last one linked as `buildbox-run`. The [BuildStream install guide](https://docs.buildstream.build/master/main_install.html) links a prebuilt x86-64 tarball of all three and lists the packages for each distribution. Confirm the install with `bst --version`.
