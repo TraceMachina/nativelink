@@ -24,6 +24,7 @@ rust_library(
         "src/evicting_map.rs",
         "src/fastcdc.rs",
         "src/fs.rs",
+        "src/fs/sys/mod.rs",
         "src/fs_util.rs",
         "src/health_utils.rs",
         "src/instant_wrapper.rs",
@@ -44,7 +45,18 @@ rust_library(
         "src/telemetry.rs",
         "src/tls_utils.rs",
         "src/wire_compression.rs",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            "src/fs/sys/linux.rs",
+            "src/fs/sys/unix.rs",
+        ],
+        "@platforms//os:macos": [
+            "src/fs/sys/macos.rs",
+            "src/fs/sys/unix.rs",
+        ],
+        "@platforms//os:windows": ["src/fs/sys/windows.rs"],
+        "//conditions:default": [],
+    }),
     proc_macro_deps = [
         "@crates//:async-trait",
     ],
