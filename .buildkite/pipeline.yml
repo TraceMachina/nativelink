@@ -16,7 +16,7 @@ steps:
     if: pipeline.slug !~ /-forks$/
     command: .buildkite/nix-build.sh
     env:
-      # Pinned: this step holds the Attic token.
+      # A fixed commit, so a new commit on the fork gets the Attic token only after review here.
       ATTIC_CLIENT: github:TraceMachina/attic/53ad4f0271b7b8cace13d22df314a78d8e64be09
     timeout_in_minutes: 120
     retry:
