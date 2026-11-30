@@ -2511,6 +2511,49 @@ async fn test_update_data_unversioned_with_expiry_failure() {
         "Wasn't able to set expiry for Redis key redis_key=test:scheduler_key_1 seconds=60"
     ));
 }
+
+/// If the connection drops right after `HMSET` succeeds, `update_data` must
+/// reconnect and retry `EXPIRE` instead of failing the call and leaving the
+/// key (such as a `cid_*` mapping) in Redis without a TTL.
+#[nativelink_test]
+async fn test_update_data_unversioned_retries_expiry_after_connection_drop() -> Result<(), Error> {
+    let commands = vec![
+        MockCmd::new(
+            redis::cmd("HMSET")
+                .arg("test:scheduler_key_1")
+                .arg("data")
+                .arg("Test scheduler data #1")
+                .arg("test_index")
+                .arg("test_value")
+                .arg("content_prefix")
+                .arg("Test sched"),
+            Ok(Value::Okay),
+        ),
+        MockCmd::new(
+            redis::cmd("EXPIRE").arg("test:scheduler_key_1").arg(60),
+            Err::<Value, _>(RedisError::from(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            ))),
+        ),
+        MockCmd::new(
+            redis::cmd("EXPIRE").arg("test:scheduler_key_1").arg(60),
+            Ok(Value::Int(1)),
+        ),
+    ];
+    let store = make_mock_store(commands).await;
+    let data = TestSchedulerDataUnversioned {
+        key: "test:scheduler_key_1".to_string(),
+        content: "Test scheduler data #1".to_string(),
+        version: 0,
+    };
+    let version = store
+        .update_data(data, Some(Duration::from_mins(1)))
+        .await?;
+    assert_eq!(version, Some(0));
+    assert!(!logs_contain("Wasn't able to set expiry for Redis key"));
+    Ok(())
+}
 #[nativelink_test]
 async fn test_update_data_versioned_with_expiry() {
     let redis_span = info_span!("redis");

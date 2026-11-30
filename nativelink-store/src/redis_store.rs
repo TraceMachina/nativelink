@@ -2973,44 +2973,18 @@ where
                 .hset_multiple::<_, _, _, ()>(redis_key.as_ref(), &fields)
                 .await
             {
-                Ok(_v) => {
-                    if let Some(expiry_v) = expiry {
-                        let seconds =
-                            TryInto::<i64>::try_into(expiry_v.as_secs()).err_tip(|| {
-                                format!("Expiry seconds doesn't map to i64: {expiry_v:#?}")
-                            })?;
-                        let expiry_result: u8 = client
-                            .connection_manager
-                            .expire(redis_key.as_ref(), seconds)
-                            .await
-                            .err_tip(|| {
-                                format!(
-                                    "In RedisStore::update_data::noversion (expiry) for {redis_key}"
-                                )
-                            })?;
-                        if expiry_result != 1 {
-                            warn!(%redis_key, seconds, "Wasn't able to set expiry for Redis key");
-                        }
-                    }
-                }
+                Ok(_v) => {}
                 Err(err) if is_retryable_redis_error(&err) => {
                     client.reconnect(&self.connection_manager).await?;
                     client
                         .connection_manager
                         .hset_multiple::<_, _, _, ()>(redis_key.as_ref(), &fields)
                         .await
-                        .err_tip(|| format!("(after reconnect) In RedisStore::update_data::noversion (hset) for {redis_key}"))?;
-                    if let Some(expiry_v) = expiry {
-                        let seconds =
-                            TryInto::<i64>::try_into(expiry_v.as_secs()).err_tip(|| {
-                                format!("Expiry seconds doesn't map to i64: {expiry_v:#?}")
-                            })?;
-                        let expiry_result: u8 = client.connection_manager.expire(redis_key.as_ref(), seconds).await
-                        .err_tip(|| format!("(after reconnect) In RedisStore::update_data::noversion (expiry) for {redis_key}"))?;
-                        if expiry_result != 1 {
-                            warn!(%redis_key, seconds, "Wasn't able to set expiry for Redis key");
-                        }
-                    }
+                        .err_tip(|| {
+                            format!(
+                                "(after reconnect) In RedisStore::update_data::noversion (hset) for {redis_key}"
+                            )
+                        })?;
                 }
                 Err(err) => {
                     let mut error: Error = err.into();
@@ -3018,6 +2992,42 @@ where
                         "In RedisStore::update_data::noversion for {redis_key}"
                     ));
                     return Err(error);
+                }
+            }
+            if let Some(expiry_v) = expiry {
+                let seconds = TryInto::<i64>::try_into(expiry_v.as_secs())
+                    .err_tip(|| format!("Expiry seconds doesn't map to i64: {expiry_v:#?}"))?;
+                // Reconnect and retry EXPIRE if the connection dropped right
+                // after HSET succeeded; otherwise a transient drop fails the
+                // write and leaves the key (e.g. `cid_*`) without a TTL.
+                let expiry_result: u8 = match client
+                    .connection_manager
+                    .expire(redis_key.as_ref(), seconds)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) if is_retryable_redis_error(&err) => {
+                        client.reconnect(&self.connection_manager).await?;
+                        client
+                            .connection_manager
+                            .expire(redis_key.as_ref(), seconds)
+                            .await
+                            .err_tip(|| {
+                                format!(
+                                    "(after reconnect) In RedisStore::update_data::noversion (expiry) for {redis_key}"
+                                )
+                            })?
+                    }
+                    Err(err) => {
+                        return Err(Error::from(err)).err_tip(|| {
+                            format!(
+                                "In RedisStore::update_data::noversion (expiry) for {redis_key}"
+                            )
+                        });
+                    }
+                };
+                if expiry_result != 1 {
+                    warn!(%redis_key, seconds, "Wasn't able to set expiry for Redis key");
                 }
             }
             // If we have a publish channel configured, send a notice that the key has been set.
