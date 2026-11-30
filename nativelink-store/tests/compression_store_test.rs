@@ -1120,7 +1120,7 @@ async fn compressed_slow_tier_refills_when_digest_size_is_the_action_size() -> R
 }
 
 #[nativelink_test]
-async fn has_errors_when_the_frame_footer_cannot_be_read() -> Result<(), Error> {
+async fn has_reports_missing_when_the_frame_footer_cannot_be_read() -> Result<(), Error> {
     let backend = Store::new(MemoryStore::new(&MemorySpec::default()));
     let store = CompressionStore::new(
         &CompressionSpec {
@@ -1134,14 +1134,66 @@ async fn has_errors_when_the_frame_footer_cannot_be_read() -> Result<(), Error> 
     let digest = DigestInfo::try_new(VALID_HASH, 167)?;
     for payload in [vec![0xff; 5], vec![0xff; 20]] {
         backend.update_oneshot(digest, payload.into()).await?;
-        let err = Pin::new(store.as_ref()).has(digest).await.expect_err(
-            "a present object with no readable footer must not report digest.size_bytes()",
-        );
-        assert_eq!(err.code, Code::Internal);
-        assert!(
-            err.to_string().contains("footer"),
-            "Unexpected error: {err}"
+        assert_eq!(
+            Pin::new(store.as_ref()).has(digest).await?,
+            None,
+            "a present object with no readable footer must not report digest.size_bytes()"
         );
     }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn has_with_one_bad_footer_keeps_the_rest_of_the_batch() -> Result<(), Error> {
+    const ACTION_SIZE: usize = 167;
+    const ACTION_RESULT_SIZE: usize = 334;
+    const CAS_SIZE: usize = 4096;
+
+    let backend = Store::new(MemoryStore::new(&MemorySpec::default()));
+    let store = CompressionStore::new(
+        &CompressionSpec {
+            backend: StoreSpec::Memory(MemorySpec::default()),
+            compression_algorithm: nativelink_config::stores::CompressionAlgorithm::Lz4(
+                nativelink_config::stores::Lz4Config::default(),
+            ),
+        },
+        backend.clone(),
+    )?;
+    let store = Pin::new(store.as_ref());
+
+    let cas_digest = DigestInfo::try_new(VALID_HASH, CAS_SIZE)?;
+    let ac_digest = DigestInfo::try_new(VALID_HASH, ACTION_SIZE)?;
+    let corrupt_digest = DigestInfo::try_new(VALID_HASH, 512)?;
+    let missing_digest = DigestInfo::try_new(VALID_HASH, 78)?;
+    store
+        .update_oneshot(cas_digest, vec![b'a'; CAS_SIZE].into())
+        .await?;
+    store
+        .update_oneshot(ac_digest, vec![b'r'; ACTION_RESULT_SIZE].into())
+        .await?;
+    // Written straight to the backend, so it has no frame footer.
+    backend
+        .update_oneshot(corrupt_digest, vec![0xff; 20].into())
+        .await?;
+
+    let keys = [
+        StoreKey::from(cas_digest),
+        StoreKey::from(corrupt_digest),
+        StoreKey::from(missing_digest),
+        StoreKey::from(ac_digest),
+        StoreKey::from(ZERO_BYTE_DIGESTS[0]),
+    ];
+    let mut results = [None; 5];
+    store.has_with_results(&keys, &mut results).await?;
+    assert_eq!(
+        results,
+        [
+            Some(CAS_SIZE as u64),
+            None,
+            None,
+            Some(ACTION_RESULT_SIZE as u64),
+            Some(0),
+        ]
+    );
     Ok(())
 }

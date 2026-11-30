@@ -20,6 +20,7 @@ use async_trait::async_trait;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, BytesMut};
 use futures::future::FutureExt;
+use futures::stream::{self, StreamExt};
 use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 use nativelink_config::stores::CompressionSpec;
 use nativelink_error::{Code, Error, ResultExt, error_if, make_err};
@@ -33,6 +34,7 @@ use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 use wincode::{SchemaRead, SchemaWrite};
 
 use crate::cas_utils::is_zero_digest;
@@ -117,6 +119,9 @@ pub const FOOTER_FRAME_TYPE: u8 = 1;
 /// `uncompressed_data_sz`. That field sits at a fixed offset from EOF:
 /// version (u8), `block_size` (u32), then `uncompressed_data_sz` (u64).
 const FOOTER_UNCOMPRESSED_SIZE_TAIL_LEN: u64 = 1 + 4 + 8;
+
+/// Upper bound on footer reads `has_with_results` keeps in flight at once.
+const MAX_CONCURRENT_FOOTER_READS: usize = 64;
 
 /// This is a partial mirror of `nativelink_config::stores::Lz4Config`.
 /// We cannot use that natively here because it could cause our
@@ -350,6 +355,7 @@ impl CompressionStore {
     /// to the last byte of the framed object. A truncated or unreadable
     /// footer is an error, matching `get_part`; we do not fall back to
     /// `digest.size_bytes()`, which is the Action size for an AC entry.
+    /// `has_with_results` turns that error into `None` for the one key.
     async fn uncompressed_payload_size(
         &self,
         key: StoreKey<'_>,
@@ -424,17 +430,41 @@ impl StoreDriver for CompressionStore {
         // Action size and the footer is the ActionResult length. A string
         // key declares no uncompressed length and keeps the stored size.
         // Missing keys stay `None`. Zero-digest keys stay size 0.
-        for (key, result) in digests.iter().zip(results.iter_mut()) {
-            let Some(framed_size) = *result else {
-                continue;
-            };
-            if !matches!(key.borrow(), StoreKey::Digest(_)) || is_zero_digest(key.borrow()) {
-                continue;
-            }
-            *result = Some(
-                self.uncompressed_payload_size(key.borrow(), framed_size)
-                    .await?,
-            );
+        //
+        // The footer reads run concurrently. A key whose footer cannot be
+        // read or is invalid reports `None` for that key only: a read of it
+        // would fail too, so it is treated as absent and gets rewritten,
+        // and the rest of the batch keeps its answers.
+        let lookups: Vec<(usize, u64)> = digests
+            .iter()
+            .zip(results.iter())
+            .enumerate()
+            .filter_map(|(index, (key, result))| {
+                let framed_size = (*result)?;
+                (matches!(key.borrow(), StoreKey::Digest(_)) && !is_zero_digest(key.borrow()))
+                    .then_some((index, framed_size))
+            })
+            .collect();
+        let sizes: Vec<(usize, Option<u64>)> = stream::iter(lookups)
+            .map(|(index, framed_size)| async move {
+                let key = digests[index].borrow();
+                match self.uncompressed_payload_size(key.borrow(), framed_size).await {
+                    Ok(size) => (index, Some(size)),
+                    Err(err) => {
+                        warn!(
+                            key = %key.as_str(),
+                            ?err,
+                            "CompressionStore::has_with_results: unreadable frame footer, reporting key as missing"
+                        );
+                        (index, None)
+                    }
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_FOOTER_READS)
+            .collect()
+            .await;
+        for (index, size) in sizes {
+            results[index] = size;
         }
         Ok(())
     }
