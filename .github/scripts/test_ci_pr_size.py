@@ -16,24 +16,24 @@ REPO = "TraceMachina/nativelink"
 class LabelForTest(unittest.TestCase):
     def test_boundaries(self):
         cases = (
-            (0, 0, "size/XS"),
-            (9, 0, "size/XS"),
-            (5, 4, "size/XS"),
-            (6, 4, "size/S"),
-            (10, 0, "size/S"),
-            (29, 0, "size/S"),
-            (20, 10, "size/M"),
-            (30, 0, "size/M"),
-            (99, 0, "size/M"),
-            (50, 50, "size/L"),
-            (100, 0, "size/L"),
-            (499, 0, "size/L"),
-            (250, 250, "size/XL"),
-            (500, 0, "size/XL"),
-            (999, 0, "size/XL"),
-            (400, 600, "size/XXL"),
-            (1000, 0, "size/XXL"),
-            (5000, 5000, "size/XXL"),
+            (0, 0, "size:XS"),
+            (9, 0, "size:XS"),
+            (5, 4, "size:XS"),
+            (6, 4, "size:S"),
+            (10, 0, "size:S"),
+            (29, 0, "size:S"),
+            (20, 10, "size:M"),
+            (30, 0, "size:M"),
+            (99, 0, "size:M"),
+            (50, 50, "size:L"),
+            (100, 0, "size:L"),
+            (499, 0, "size:L"),
+            (250, 250, "size:XL"),
+            (500, 0, "size:XL"),
+            (999, 0, "size:XL"),
+            (400, 600, "size:XXL"),
+            (1000, 0, "size:XXL"),
+            (5000, 5000, "size:XXL"),
         )
         for additions, deletions, name in cases:
             with self.subTest(additions=additions, deletions=deletions):
@@ -52,19 +52,19 @@ class PlanTest(unittest.TestCase):
 
     def test_already_labeled_is_a_no_op(self):
         commands = ci_pr_size.plan(
-            ["size/M", "docs"], self.repo_labels, 40, 5, 12, REPO
+            ["size:M", "docs"], self.repo_labels, 40, 5, 12, REPO
         )
         self.assertEqual(commands, [])
 
     def test_replaces_other_size_and_keeps_unrelated_labels(self):
         commands = ci_pr_size.plan(
-            ["size/S", "size/XL", "docs"], self.repo_labels, 40, 5, 12, REPO
+            ["size:S", "size:XL", "docs"], self.repo_labels, 40, 5, 12, REPO
         )
         self.assertEqual(
             commands,
             [[
-                "pr", "edit", "12", "--repo", REPO, "--add-label", "size/M",
-                "--remove-label", "size/S", "--remove-label", "size/XL",
+                "pr", "edit", "12", "--repo", REPO, "--add-label", "size:M",
+                "--remove-label", "size:S", "--remove-label", "size:XL",
             ]],
         )
         flat = [arg for command in commands for arg in command]
@@ -78,18 +78,18 @@ class PlanTest(unittest.TestCase):
             [size.name for size in ci_pr_size.SIZES],
         )
         self.assertEqual(commands[-1], [
-            "pr", "edit", "3", "--repo", REPO, "--add-label", "size/XS",
+            "pr", "edit", "3", "--repo", REPO, "--add-label", "size:XS",
         ])
         # The color is part of the contract: green for the smallest diff.
         self.assertIn("009900", creates[0])
         self.assertIn("ee0000", creates[-1])
 
     def test_creates_a_missing_label_without_editing_a_correct_pull_request(self):
-        known = [name for name in self.repo_labels if name != "size/XXL"]
-        commands = ci_pr_size.plan(["size/M"], known, 30, 0, 9, REPO)
+        known = [name for name in self.repo_labels if name != "size:XXL"]
+        commands = ci_pr_size.plan(["size:M"], known, 30, 0, 9, REPO)
         self.assertEqual(len(commands), 1)
         self.assertEqual(commands[0][0], "label")
-        self.assertIn("size/XXL", commands[0])
+        self.assertIn("size:XXL", commands[0])
 
 
 class MainTest(unittest.TestCase):
@@ -104,7 +104,7 @@ class MainTest(unittest.TestCase):
         event = {"pull_request": {"number": 12, "additions": 40, "deletions": 5}}
         calls = []
         replies = iter((
-            json.dumps({"labels": [{"name": "size/S"}, {"name": "docs"}]}),
+            json.dumps({"labels": [{"name": "size:S"}, {"name": "docs"}]}),
             json.dumps([{"name": size.name} for size in ci_pr_size.SIZES]),
             "",
         ))
@@ -122,8 +122,8 @@ class MainTest(unittest.TestCase):
 
         self.assertEqual(calls[0][:3], ["pr", "view", "12"])
         self.assertEqual(calls[1][0], "label")
-        self.assertIn("size/M", calls[2])
-        self.assertIn("size/S", calls[2])
+        self.assertIn("size:M", calls[2])
+        self.assertIn("size:S", calls[2])
         self.assertNotIn("docs", calls[2])
 
     def test_event_without_a_pull_request(self):

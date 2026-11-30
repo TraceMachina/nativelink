@@ -4,12 +4,12 @@
 The sizes are the scale Kubernetes and Bazel use. The count is additions
 plus deletions, the total GitHub already shows on the pull request.
 
-    size/XS    0-9 lines
-    size/S     10-29 lines
-    size/M     30-99 lines
-    size/L     100-499 lines
-    size/XL    500-999 lines
-    size/XXL   1000 lines or more
+    size:XS    0-9 lines
+    size:S     10-29 lines
+    size:M     30-99 lines
+    size:L     100-499 lines
+    size:XL    500-999 lines
+    size:XXL   1000 lines or more
 
 Colors run from green to red, matching the Kubernetes size labels, so the
 size is readable in the sidebar without opening the diff.
@@ -36,12 +36,12 @@ class Size:
 
 
 SIZES = (
-    Size("size/XS", 10, "009900", "0-9 lines changed"),
-    Size("size/S", 30, "77bb00", "10-29 lines changed"),
-    Size("size/M", 100, "eebb00", "30-99 lines changed"),
-    Size("size/L", 500, "ee9900", "100-499 lines changed"),
-    Size("size/XL", 1000, "ee5500", "500-999 lines changed"),
-    Size("size/XXL", None, "ee0000", "1000 or more lines changed"),
+    Size("size:XS", 10, "009900", "0-9 lines changed"),
+    Size("size:S", 30, "77bb00", "10-29 lines changed"),
+    Size("size:M", 100, "eebb00", "30-99 lines changed"),
+    Size("size:L", 500, "ee9900", "100-499 lines changed"),
+    Size("size:XL", 1000, "ee5500", "500-999 lines changed"),
+    Size("size:XXL", None, "ee0000", "1000 or more lines changed"),
 )
 
 
@@ -57,7 +57,7 @@ def label_for(additions: int, deletions: int) -> str:
     for size in SIZES:
         if size.below is None or changed < size.below:
             return size.name
-    raise AssertionError("size/XXL has no upper bound")
+    raise AssertionError("size:XXL has no upper bound")
 
 
 def plan(

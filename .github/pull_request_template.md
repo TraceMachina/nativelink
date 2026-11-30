@@ -8,10 +8,10 @@ You do not need to confirm that tests, formatting or lints pass. CI checks
 that, and it is better at it than either of us.
 
 Add the labels that fit this change before requesting review. Reviewers
-filter the queue by label. Use any that apply: bug, enhancement,
-documentation, question, dependencies, security, macOS, Windows, rust, go,
-no-effect-in-production. Leave a label off when unsure. CI sets the size
-label. -->
+filter the queue by label. Use any that apply: type:bug,
+type:enhancement, type:question, documentation, dependencies, security,
+macOS, Windows, rust, go, no-effect-in-production. Leave a label off when
+unsure. CI sets the size: label. -->
 
 ## What and why
 

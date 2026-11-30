@@ -10,12 +10,12 @@ name: CI / PR size
 # the pull request head is checked out or executed.
 #
 # The buckets match the Kubernetes and Bazel scale:
-#   size/XS   0-9 lines
-#   size/S    10-29
-#   size/M    30-99
-#   size/L    100-499
-#   size/XL   500-999
-#   size/XXL  1000 or more
+#   size:XS   0-9 lines
+#   size:S    10-29
+#   size:M    30-99
+#   size:L    100-499
+#   size:XL   500-999
+#   size:XXL  1000 or more
 on:
   pull_request_target:
     types:
