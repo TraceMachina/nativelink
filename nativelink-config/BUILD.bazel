@@ -91,7 +91,8 @@ rust_test_suite(
         ["examples/*.json5"],
     ) + [
         "tests/duplicate_servers.json5",
-        "//:deployment_configs",
+        "//:checked_configs",
+        "//deployment-examples:json5_configs",
     ],
     deps = [
         "//nativelink-config",
