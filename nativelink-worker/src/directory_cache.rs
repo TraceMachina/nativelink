@@ -33,17 +33,15 @@ use nativelink_proto::build::bazel::remote::execution::v2::{
 use nativelink_store::ac_utils::get_and_decode_digest;
 use nativelink_store::cas_utils::is_zero_digest;
 use nativelink_store::fast_slow_store::FastSlowStore;
-#[cfg(target_os = "macos")]
-use nativelink_store::filesystem_store::make_temp_key;
-use nativelink_store::filesystem_store::{FileEntry, FilesystemStore};
+use nativelink_store::filesystem_store::{FileEntry, FilesystemStore, make_temp_key};
 use nativelink_store::grpc_store::GrpcStore;
-use nativelink_util::background_spawn;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, default_digest_hasher_func};
-#[cfg(target_os = "macos")]
-use nativelink_util::fs_util::clone_file_pristine;
-use nativelink_util::fs_util::{CloneMethod, hardlink_directory_tree, set_dir_writable_recursive};
+use nativelink_util::fs_util::{
+    CloneMethod, clone_file_pristine, hardlink_directory_tree, set_dir_writable_recursive,
+};
 use nativelink_util::store_trait::{StoreKey, StoreLike};
+use nativelink_util::{background_spawn, fs as nl_fs};
 use prost::Message;
 use tokio::fs;
 
@@ -73,7 +71,6 @@ const TOMBSTONE_PREFIX: &str = ".del-";
 /// Name of the file the `experimental_clone_executables` startup probe
 /// clones into `cache_root`. Removed by the probe itself; a leftover from a
 /// crash is swept with the rest of `cache_root` at the next startup.
-#[cfg(target_os = "macos")]
 const CLONE_PROBE_NAME: &str = ".clone-probe";
 
 /// Minimum interval between summary log lines, in nanoseconds (one minute).
@@ -263,10 +260,10 @@ pub struct DirectoryCache {
     /// Count of materializations that used per-file `fs::hard_link`.
     hardlink_hits: AtomicU64,
     /// Whether executable files are cloned from the CAS blob instead of
-    /// copied: `experimental_clone_executables` is set, the fast tier is a
-    /// `FilesystemStore`, and the startup probe could clone from it into
-    /// `cache_root`. Fixed for the life of the cache.
-    #[cfg(target_os = "macos")]
+    /// copied: `experimental_clone_executables` is set, the platform supports
+    /// copy-on-write cloning, the fast tier is a `FilesystemStore`, and the
+    /// startup probe could clone from it into `cache_root`. Fixed for the life
+    /// of the cache.
     clone_executables: bool,
     /// Count of executable files given their private inode by cloning the
     /// CAS blob with APFS `clonefile(2)`. Only ever non-zero on macOS with
@@ -350,24 +347,23 @@ impl DirectoryCache {
             );
         }
 
-        #[cfg(target_os = "macos")]
-        let clone_executables = config.experimental_clone_executables
-            && if let Some(filesystem_store) = &filesystem_store {
-                Self::probe_clone_executables(filesystem_store, &config.cache_root).await
-            } else {
-                warn!(
-                    "experimental_clone_executables needs a FilesystemStore fast store; \
-                     executable files will be copied"
-                );
-                false
-            };
-        #[cfg(not(target_os = "macos"))]
-        if config.experimental_clone_executables {
+        let clone_executables = if !config.experimental_clone_executables {
+            false
+        } else if !nl_fs::SUPPORTS_CLONEFILE {
             warn!(
                 "experimental_clone_executables only has an effect on macOS; \
                  executable files will be copied"
             );
-        }
+            false
+        } else if let Some(filesystem_store) = &filesystem_store {
+            Self::probe_clone_executables(filesystem_store, &config.cache_root).await
+        } else {
+            warn!(
+                "experimental_clone_executables needs a FilesystemStore fast store; \
+                 executable files will be copied"
+            );
+            false
+        };
 
         let cache = Self {
             config,
@@ -375,7 +371,6 @@ impl DirectoryCache {
             construction_locks: Arc::new(Mutex::new(HashMap::new())),
             cas_store,
             filesystem_store,
-            #[cfg(target_os = "macos")]
             clone_executables,
             fetch_permits: Semaphore::new(max_concurrent_fetches),
             clonefile_hits: AtomicU64::new(0),
@@ -403,7 +398,6 @@ impl DirectoryCache {
     /// already creates and prunes scratch files. A failure is logged once
     /// and turns cloning off for the life of the cache, so a layout that
     /// can never clone does not pay a failed `clonefile(2)` per file.
-    #[cfg(target_os = "macos")]
     async fn probe_clone_executables(
         filesystem_store: &FilesystemStore,
         cache_root: &Path,
@@ -1174,13 +1168,7 @@ impl DirectoryCache {
         fs::create_dir_all(dir)
             .await
             .err_tip(|| format!("Failed to create directory: {}", dir.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
-                .await
-                .err_tip(|| format!("Failed to set directory mode: {}", dir.display()))?;
-        }
+        nl_fs::ensure_dir_writable_mode(dir).await?;
         Ok(())
     }
 
@@ -1225,39 +1213,17 @@ impl DirectoryCache {
             fs::write(&file_path, b"")
                 .await
                 .err_tip(|| format!("Failed to write empty file: {}", file_path.display()))?;
-            // macOS: read-only like every other materialized input, and +x
-            // when asked for, so an empty wrapper script still execs.
-            #[cfg(target_os = "macos")]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = if file_node.is_executable {
-                    0o555
-                } else {
-                    0o444
-                };
-                fs::set_permissions(&file_path, std::fs::Permissions::from_mode(mode))
-                    .await
-                    .err_tip(|| format!("Failed to set permissions: {}", file_path.display()))?;
-            }
-            // Other Unix hosts keep the default mode from `fs::write`, as
-            // before, so the many empty marker files cost no extra chmod.
-            // Only an executable one is changed: REv2 `FileNode.is_executable`
-            // means it must exec, and an empty wrapper script cannot without
-            // +x. 0o755 keeps it owner-writable, like the other empty files.
-            #[cfg(all(unix, not(target_os = "macos")))]
-            if file_node.is_executable {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o755))
-                    .await
-                    .err_tip(|| format!("Failed to set permissions: {}", file_path.display()))?;
-            }
+            // macOS locks every empty input read-only (and keeps +x when
+            // asked). Other Unix hosts leave non-executable empty files at
+            // the mode from `fs::write` and set only executable ones to
+            // 0o755 so an empty wrapper script can exec.
+            nl_fs::set_empty_input_file_mode(&file_path, file_node.is_executable).await?;
             return Ok(());
         }
 
         // Executable files need their own inode to carry the +x bit without
         // mutating the shared CAS blob — clone or copy, never hardlink.
         if file_node.is_executable {
-            #[cfg(target_os = "macos")]
             if self.clone_executables
                 && let Some(filesystem_store) = &self.filesystem_store
             {
@@ -1417,7 +1383,6 @@ impl DirectoryCache {
     /// `file_path`, and callers fall back to `copy_file_to`; a rejected
     /// clone that could not be removed is the exception, which `create_file`
     /// checks for.
-    #[cfg(target_os = "macos")]
     async fn clone_cas_blob_executable(
         &self,
         filesystem_store: &FilesystemStore,
@@ -1460,22 +1425,10 @@ impl DirectoryCache {
             .await
             .err_tip(|| format!("Failed to write file: {}", file_path.display()))?;
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Read-only, matching the hermeticity contract for materialized
-            // inputs: 0o555 (r-xr-xr-x) for executables so the +x bit survives,
-            // 0o444 (r--r--r--) for data files. This file has its own private
-            // inode (just written above), so chmoding it cannot affect any CAS
-            // blob or another action's hardlink — unlike the hardlink path,
-            // where the shared read-only blob must never be chmod'd.
-            let mode = if executable { 0o555 } else { 0o444 };
-            fs::set_permissions(file_path, std::fs::Permissions::from_mode(mode))
-                .await
-                .err_tip(|| format!("Failed to set permissions: {}", file_path.display()))?;
-        }
-        #[cfg(not(unix))]
-        let _ = executable;
+        // Read-only on Unix (0o555 for executables, 0o444 for data files),
+        // no-op on Windows. This file has its own private inode, so chmoding
+        // it cannot affect any CAS blob or another action's hardlink.
+        nl_fs::set_file_mode_readonly(file_path, executable).await?;
 
         self.file_copy_hits.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -1547,19 +1500,9 @@ impl DirectoryCache {
 
         trace!(?link_path, ?target, "Creating symlink");
 
-        #[cfg(unix)]
-        fs::symlink(&target, &link_path)
+        nl_fs::symlink(target, &link_path)
             .await
             .err_tip(|| format!("Failed to create symlink: {}", link_path.display()))?;
-
-        #[cfg(windows)]
-        {
-            // On Windows, we need to know if target is a directory
-            // For now, assume files (can be improved later)
-            fs::symlink_file(&target, &link_path)
-                .await
-                .err_tip(|| format!("Failed to create symlink: {}", link_path.display()))?;
-        }
 
         Ok(())
     }
