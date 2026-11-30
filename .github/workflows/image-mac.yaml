@@ -6,8 +6,8 @@ on:
       - main
   pull_request:
     paths-ignore:
-      - '.github/styles/**'
-      - 'web/**'
+      - ".github/styles/**"
+      - "web/**"
 
 permissions: read-all
 
@@ -72,7 +72,7 @@ jobs:
         uses: >- # v4.36.2
           github/codeql-action/upload-sarif@8aad20d150bbac5944a9f9d289da16a4b0d87c1e
         with:
-          sarif_file: 'trivy-results.sarif'
+          sarif_file: "trivy-results.sarif"
         if: ${{ contains(fromJson('["refs/heads/main", "refs/pull/2457/merge"]'), github.ref) }}
 
       - name: Teardown Worker
