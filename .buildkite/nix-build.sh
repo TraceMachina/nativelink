@@ -10,9 +10,43 @@ packages=(
 
 nix build -L --no-write-lock-file --no-link "${packages[@]}"
 
+echo "--- :nix: Checking the binary starts"
+nix run --no-write-lock-file .#nativelink-is-executable-test
+
 if [[ $BUILDKITE_PIPELINE_SLUG == *-forks ]]; then
     exit 0
 fi
+
+# The rbe steps import this closure, in the format .github/scripts/nix_ci.py
+# reads, instead of rebuilding NativeLink on their own agents.
+echo "--- :nix: Exporting the package closure for the rbe steps"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/nix-ci"
+outputs=$(nix eval --json --no-write-lock-file .#packages.x86_64-linux --apply 'p: {
+    nativelink = p.nativelink.outPath;
+    installation = p.nativelink-is-executable-test.outPath;
+    toolchain = p.rbe-toolchain-with-nativelink-test.outPath;
+    commands = p.rbe-toolchain-list.outPath;
+}')
+commands=$("$(jq -r .commands <<< "$outputs")/bin/rbe-toolchain-list")
+mapfile -t closure < <(jq -r '.[]' <<< "$outputs" | xargs nix-store --query --requisites)
+nix-store --export "${closure[@]}" | gzip -1 > "$work/nix-ci/closure.nar.gz"
+jq -n --arg revision "$BUILDKITE_COMMIT" --argjson outputs "$outputs" --argjson commands "$commands" \
+    --arg sha256 "$(sha256sum "$work/nix-ci/closure.nar.gz" | cut -d' ' -f1)" \
+    --argjson bytes "$(stat -c %s "$work/nix-ci/closure.nar.gz")" \
+    '{kind: "nix", revision: $revision, system: "x86_64-linux", exit_code: 0, outputs: $outputs,
+      matrix: {command: $commands}, sha256: $sha256, bytes: $bytes, build_seconds: 0}' \
+    > "$work/nix-ci/nix.json"
+(cd "$work" && buildkite-agent artifact upload "nix-ci/*")
+
+jq '{steps: [.[] | select(test("^[a-z0-9][a-z0-9-]{0,40}$")) | {
+    label: (":bazel: RBE " + .),
+    key: ("rbe-" + .),
+    command: (".buildkite/rbe-toolchain.sh " + .),
+    timeout_in_minutes: 45,
+    retry: {automatic: [{exit_status: -1, limit: 2}]}
+}]}' <<< "$commands" | buildkite-agent pipeline upload --no-interpolation
 if ! ATTIC_TOKEN=$(buildkite-agent secret get ATTIC_TOKEN 2> /dev/null); then
     echo "No Attic token; skipping the push."
     exit 0
