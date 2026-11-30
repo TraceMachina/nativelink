@@ -1,0 +1,342 @@
+// Copyright 2026 Trace Machina, Inc. All rights reserved.
+//
+// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    See LICENSE file for details
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::fs::Metadata;
+use std::os::macos::fs::MetadataExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use nativelink_error::{Error, ResultExt};
+use tokio::fs;
+use tracing::debug;
+
+/// Attempts to materialize `src_dir` to `dst_dir` in O(1) using APFS
+/// `clonefile(2)`.
+///
+/// Returns `Ok(true)` if `clonefile(2)` succeeded (with `dst_dir` root
+/// guaranteed writable at `0o755`), or `Ok(false)` if `clonefile(2)` failed
+/// and the caller should fall back to a per-file hardlink walk.
+pub async fn try_clone_dir_tree(src_dir: &Path, dst_dir: &Path) -> Result<bool, Error> {
+    // clonefile(2) requires dst's parent to exist but dst itself must NOT
+    // exist. Make sure the parent is present without creating dst.
+    if let Some(parent) = dst_dir.parent() {
+        fs::create_dir_all(parent).await.err_tip(|| {
+            format!(
+                "Failed to create parent of destination: {}",
+                parent.display()
+            )
+        })?;
+    }
+
+    match try_clonefile(src_dir, dst_dir).await {
+        Ok(()) => {
+            // `clonefile(2)` copies the source's modes verbatim. A directory
+            // cache entry locked down by `set_readonly_recursive` already has
+            // writable directories (0o755) and read-only files (0o555), so the
+            // clone is immediately usable. The root is still chmod'd here as a
+            // defensive guarantee for callers that pass a source whose root was
+            // not pre-marked writable.
+            super::unix::ensure_dir_writable_mode(dst_dir)
+                .await
+                .err_tip(|| "Failed to chmod cloned tree root")?;
+            Ok(true)
+        }
+        Err(e) => {
+            debug!(
+                src = %src_dir.display(),
+                dst = %dst_dir.display(),
+                error = %e,
+                "clonefile failed, falling back to per-file hardlinks"
+            );
+            // clonefile(2) is atomic — on failure dst should not exist —
+            // but be defensive in case a partial tree was left behind.
+            let _cleanup = fs::remove_dir_all(dst_dir).await;
+            Ok(false)
+        }
+    }
+}
+
+/// Recursively clones a directory tree using APFS `clonefile(2)`. On success
+/// the destination shares data blocks with the source via copy-on-write; the
+/// operation is O(1) in tree size regardless of file count.
+async fn try_clonefile(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_c = path_to_cstring(src)?;
+    let dst_c = path_to_cstring(dst)?;
+    crate::spawn_blocking!("clonefile", move || clonefile_nofollow(&src_c, &dst_c))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+fn path_to_cstring(path: &Path) -> std::io::Result<std::ffi::CString> {
+    std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("path contains interior NUL byte: {}", path.display()),
+        )
+    })
+}
+
+/// Blocking `clonefile(src, dst, CLONE_NOFOLLOW)`. `dst` must not exist; the
+/// call is atomic, so a failure leaves no `dst` behind.
+fn clonefile_nofollow(src: &core::ffi::CStr, dst: &core::ffi::CStr) -> std::io::Result<()> {
+    // From <sys/clonefile.h>: don't follow symlinks at the top level. Symlinks
+    // *within* the cloned tree are cloned as symlinks regardless. The `libc`
+    // crate exposes `clonefile` but not this flag constant.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+
+    // SAFETY: clonefile(2) takes two NUL-terminated C strings and a flag
+    // word, and both outlive the call.
+    let res = unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), CLONE_NOFOLLOW) };
+    if res == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Gives `dst` a private inode holding the bytes of the regular file `src`
+/// without reading or writing them: an APFS `clonefile(2)` clone of `src`,
+/// `chmod`'d to `mode`. Unlike a hardlink the clone has its own inode, so
+/// neither the `chmod` nor any later write to `dst` can reach `src`; its data
+/// blocks are shared copy-on-write.
+///
+/// A clone also inherits what a byte copy would not: the source's extended
+/// attributes and BSD file flags (`chflags(2)`). The clone is therefore
+/// inspected before it is kept, and it is kept only if it is a regular file
+/// with no file flags and no extended attributes (other than the
+/// kernel-assigned `com.apple.provenance`, which a file the same process
+/// writes carries as well). ACLs need no check: without `CLONE_ACL` the
+/// clone does not take the source's ACL but inherits the target
+/// directory's, exactly as the byte copy would. The check runs on the
+/// clone, not on `src`: the clone is a private snapshot, so what is checked
+/// is exactly what is kept and nothing can change between the check and the
+/// use. A source that already carries file flags is refused before it is
+/// cloned, since a clone carrying a system flag such as `SF_IMMUTABLE` is
+/// one a non-root process could not remove again.
+pub async fn clone_file_pristine(src: &Path, dst: &Path, mode: u32) -> std::io::Result<()> {
+    let src_c = path_to_cstring(src)?;
+    let dst_c = path_to_cstring(dst)?;
+    let dst = dst.to_path_buf();
+    let src = src.to_path_buf();
+    crate::spawn_blocking!("clone_file_pristine", move || {
+        check_no_file_flags(&std::fs::symlink_metadata(&src)?, "source")?;
+        clonefile_nofollow(&src_c, &dst_c)?;
+        let Err(rejected) = check_clone_is_pristine(&dst, &dst_c)
+            .and_then(|()| std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(mode)))
+        else {
+            return Ok(());
+        };
+        // A flag set on the source after the check above would stop the
+        // unlink. Only a regular file is touched: `chflags` follows symlinks.
+        if std::fs::symlink_metadata(&dst).is_ok_and(|m| m.is_file()) {
+            // SAFETY: `dst_c` is a NUL-terminated C string that outlives
+            // the call.
+            unsafe { libc::chflags(dst_c.as_ptr(), 0) };
+        }
+        match std::fs::remove_file(&dst) {
+            Err(remove_err) if remove_err.kind() != std::io::ErrorKind::NotFound => {
+                Err(std::io::Error::new(
+                    remove_err.kind(),
+                    format!(
+                        "{rejected}; the rejected clone could not be removed and is left at {}: {remove_err}",
+                        dst.display()
+                    ),
+                ))
+            }
+            _ => Err(rejected),
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// Refuses a file carrying BSD file flags; `what` names it in the error.
+fn check_no_file_flags(metadata: &Metadata, what: &str) -> std::io::Result<()> {
+    match metadata.st_flags() {
+        0 => Ok(()),
+        flags => Err(std::io::Error::other(format!(
+            "{what} carries file flags {flags:#x}"
+        ))),
+    }
+}
+
+/// The check behind [`clone_file_pristine`]: `path` is a regular file with
+/// no BSD file flags and no extended attributes beyond
+/// `com.apple.provenance`.
+fn check_clone_is_pristine(path: &Path, path_c: &core::ffi::CStr) -> std::io::Result<()> {
+    /// Stamped by the kernel on files a provenance-tracked process creates,
+    /// so the byte copy this clone stands in for would carry it too.
+    const KERNEL_ASSIGNED_XATTR: &[u8] = b"com.apple.provenance";
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("clone is not a regular file"));
+    }
+    check_no_file_flags(&metadata, "clone")?;
+
+    // The names come back as consecutive NUL-terminated strings. Almost
+    // always there are none, which the first call answers on its own.
+    // SAFETY: a null buffer of size 0 asks only for the size needed.
+    let size = unsafe {
+        libc::listxattr(
+            path_c.as_ptr(),
+            core::ptr::null_mut(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    if size < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if size == 0 {
+        return Ok(());
+    }
+    let mut names = vec![0u8; size.unsigned_abs()];
+    // SAFETY: `names` is a writable buffer of exactly the length passed.
+    let size = unsafe {
+        libc::listxattr(
+            path_c.as_ptr(),
+            names.as_mut_ptr().cast(),
+            names.len(),
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    if size < 0 {
+        // Includes ERANGE if an attribute appeared in between: not pristine.
+        return Err(std::io::Error::last_os_error());
+    }
+    names.truncate(size.unsigned_abs());
+    match names
+        .split(|byte| *byte == 0)
+        .find(|name| !name.is_empty() && *name != KERNEL_ASSIGNED_XATTR)
+    {
+        None => Ok(()),
+        Some(name) => Err(std::io::Error::other(format!(
+            "clone inherited extended attribute {}",
+            String::from_utf8_lossy(name)
+        ))),
+    }
+}
+
+/// Helpers for tests that need a file carrying the metadata a clone would
+/// inherit. Shared so this crate's tests and the worker's directory cache
+/// tests set and read it the same way.
+#[doc(hidden)]
+pub mod file_metadata_for_tests {
+    use std::ffi::CString;
+    use std::path::Path;
+
+    pub fn path_cstring(path: &Path) -> CString {
+        super::path_to_cstring(path).unwrap()
+    }
+
+    pub fn set_xattr(path: &Path, name: &str, value: &[u8]) {
+        let path_c = path_cstring(path);
+        let name_c = CString::new(name).unwrap();
+        // SAFETY: both C strings and the value buffer outlive the call.
+        let rc = unsafe {
+            libc::setxattr(
+                path_c.as_ptr(),
+                name_c.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "setxattr: {}", std::io::Error::last_os_error());
+    }
+
+    /// Names of the extended attributes on `path`.
+    pub fn xattr_names(path: &Path) -> Vec<String> {
+        let path_c = path_cstring(path);
+        // SAFETY: a null buffer of size 0 asks only for the size needed.
+        let size = unsafe {
+            libc::listxattr(
+                path_c.as_ptr(),
+                core::ptr::null_mut(),
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        assert!(size >= 0, "listxattr: {}", std::io::Error::last_os_error());
+        let mut names = vec![0u8; size.unsigned_abs()];
+        // SAFETY: `names` is a writable buffer of exactly the length passed.
+        let size = unsafe {
+            libc::listxattr(
+                path_c.as_ptr(),
+                names.as_mut_ptr().cast(),
+                names.len(),
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        assert!(size >= 0, "listxattr: {}", std::io::Error::last_os_error());
+        names.truncate(size.unsigned_abs());
+        names
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect()
+    }
+
+    pub fn set_file_flags(path: &Path, flags: u32) {
+        let path_c = path_cstring(path);
+        // SAFETY: `path_c` is a NUL-terminated C string that outlives the call.
+        let rc = unsafe { libc::chflags(path_c.as_ptr(), flags) };
+        assert_eq!(rc, 0, "chflags: {}", std::io::Error::last_os_error());
+    }
+
+    /// Whether `path` has an ACL with extended entries.
+    pub fn has_extended_acl(path: &Path) -> bool {
+        use core::ffi::{c_char, c_int, c_void};
+
+        /// From `<sys/acl.h>`; the libc crate exposes none of the ACL API.
+        const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+        unsafe extern "C" {
+            fn acl_get_link_np(path_p: *const c_char, acl_type: c_int) -> *mut c_void;
+            fn acl_free(obj_p: *mut c_void) -> c_int;
+        }
+
+        let path_c = path_cstring(path);
+        // SAFETY: `path_c` is a NUL-terminated C string that outlives the
+        // call.
+        let acl = unsafe { acl_get_link_np(path_c.as_ptr(), ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            // ENOENT is how a file with no extended ACL answers.
+            let err = std::io::Error::last_os_error();
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::ENOENT),
+                "acl_get_link_np: {err}"
+            );
+            return false;
+        }
+        // SAFETY: `acl` came from `acl_get_link_np` and is freed exactly once.
+        unsafe { acl_free(acl) };
+        true
+    }
+
+    /// Adds an ACL entry to `path`, written as `chmod +a` takes it, such as
+    /// `"everyone deny execute"`.
+    pub fn add_acl_entry(path: &Path, entry: &str) {
+        let status = std::process::Command::new("/bin/chmod")
+            .arg("+a")
+            .arg(entry)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "chmod +a {entry}: {status}");
+    }
+}
