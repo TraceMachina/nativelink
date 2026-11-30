@@ -16,13 +16,14 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use std::fs::{Metadata, Permissions};
-use std::io::{self, IoSlice, Seek};
-#[cfg(target_os = "linux")]
-use std::os::unix::io::AsRawFd;
+use std::io::{IoSlice, Seek};
 use std::path::{Path, PathBuf};
+
+pub mod sys;
 
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use rlimit::increase_nofile_limit;
+pub use sys::{LOCK_EMPTY_INPUT_FILES, SUPPORTS_CLONEFILE, set_freebind};
 /// We wrap all `tokio::fs` items in our own wrapper so we can limit the number of outstanding
 /// open files at any given time. This will greatly reduce the chance we'll hit open file limit
 /// issues.
@@ -45,53 +46,11 @@ pub struct FileSlot {
 
 impl FileSlot {
     /// Advise the kernel to drop page cache for this file's contents.
-    /// Only available on Linux;
-    #[cfg(target_os = "linux")]
+    /// Only available on Linux; no-op on other platforms.
+    #[allow(clippy::missing_const_for_fn)]
     pub fn advise_dontneed(&self) {
-        let fd = self.inner.as_raw_fd();
-        let ret = unsafe { libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED) };
-        if ret != 0 {
-            tracing::debug!(
-                fd,
-                ret,
-                "posix_fadvise(DONTNEED) returned non-zero (best-effort, ignoring)",
-            );
-        }
+        sys::advise_dontneed(&self.inner);
     }
-
-    #[cfg(not(target_os = "linux"))]
-    pub const fn advise_dontneed(&self) {
-        // No-op: posix_fadvise is not available on Mac or Windows.
-    }
-}
-
-/// Enable [`IP_FREEBIND`](`libc::IP_FREEBIND`) before binding a socket.
-#[cfg(target_os = "linux")]
-pub fn set_freebind<F: AsRawFd>(socket: &F) -> Result<(), io::Error> {
-    let enable = 1;
-    let optlen = libc::socklen_t::try_from(size_of::<libc::c_int>())
-        .expect("size of c_int always fits in socklen_t");
-
-    // SAFETY: we pass in a valid fd, initialized optval, and matching optlen.
-    let ret = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::IPPROTO_IP,
-            libc::IP_FREEBIND,
-            core::ptr::addr_of!(enable).cast(),
-            optlen,
-        )
-    };
-    if ret == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub const fn set_freebind<F>(_socket: &F) -> Result<(), io::Error> {
-    Ok(())
 }
 
 impl AsRef<tokio::fs::File> for FileSlot {
@@ -404,11 +363,43 @@ pub async fn create_dir_all(path: impl AsRef<Path>) -> Result<(), Error> {
     call_with_permit(move |_| std::fs::create_dir_all(path).map_err(Into::<Error>::into)).await
 }
 
-#[cfg(target_family = "unix")]
 pub async fn symlink(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<(), Error> {
     // TODO: add a test for #2051: deadlock with large number of files
     let _permit = get_permit().await?;
-    tokio::fs::symlink(src, dst).await.map_err(Into::into)
+    sys::create_symlink(src.as_ref(), dst.as_ref()).await
+}
+
+/// Ensures `dir` has a stable writable mode (`0o755` on Unix, no-op on Windows).
+pub async fn ensure_dir_writable_mode(dir: impl AsRef<Path>) -> Result<(), Error> {
+    sys::ensure_dir_writable_mode(dir.as_ref()).await
+}
+
+/// Applies the platform mode for a newly written zero-byte input file.
+///
+/// macOS locks it read-only (`0o555` if `executable`, else `0o444`). Other
+/// Unix hosts leave a non-executable file at the mode from `fs::write` and
+/// set an executable one to `0o755` so an empty wrapper script can exec
+/// while staying owner-writable. Windows is a no-op.
+pub async fn set_empty_input_file_mode(
+    path: impl AsRef<Path>,
+    executable: bool,
+) -> Result<(), Error> {
+    sys::set_empty_input_file_mode(path.as_ref(), executable).await
+}
+
+/// Sets a private file read-only (`0o555` if `executable`, else `0o444` on Unix;
+/// no-op on Windows).
+pub async fn set_file_mode_readonly(path: impl AsRef<Path>, executable: bool) -> Result<(), Error> {
+    sys::set_file_mode_readonly(path.as_ref(), executable).await
+}
+
+/// Blocking counterpart to [`set_file_mode_readonly`] for `spawn_blocking` call sites.
+#[allow(clippy::missing_const_for_fn)]
+pub fn set_file_mode_readonly_sync(
+    path: impl AsRef<Path>,
+    executable: bool,
+) -> std::io::Result<()> {
+    sys::set_file_mode_readonly_sync(path.as_ref(), executable)
 }
 
 pub async fn read_link(path: impl AsRef<Path>) -> Result<PathBuf, Error> {
@@ -510,67 +501,7 @@ pub async fn symlink_metadata(path: impl AsRef<Path>) -> Result<Metadata, Error>
     call_with_permit(move |_| std::fs::symlink_metadata(path).map_err(Into::<Error>::into)).await
 }
 
-// We can't just use the stock remove_dir_all as it falls over if someone's set readonly
-// permissions. This version walks the directories and fixes the permissions where needed
-// before deleting everything.
-//
-// Only directories are touched. Unlinking a file needs write and search
-// permission on its directory, never on the file itself, and the files of
-// a worker's tree are hardlinks to CAS blobs and executable variants that
-// other actions share: a chmod on one of those changes the inode for every
-// tree it is linked into, and an executable variant would lose its execute
-// bit under the actions still running it.
-#[cfg(not(target_family = "windows"))]
-fn internal_remove_dir_all(path: impl AsRef<Path>) -> Result<(), Error> {
-    // Because otherwise Windows builds complain about these things not being used
-    use std::io::ErrorKind;
-    use std::os::unix::fs::PermissionsExt;
-
-    use tracing::debug;
-    use walkdir::WalkDir;
-
-    for entry in WalkDir::new(&path) {
-        let Ok(entry) = &entry else {
-            debug!(?entry, "Can't get entry, assuming already deleted");
-            continue;
-        };
-        let metadata = entry.metadata()?;
-        if metadata.is_dir() {
-            match std::fs::remove_dir_all(entry.path()) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-                    std::fs::set_permissions(entry.path(), Permissions::from_mode(0o700)).err_tip(
-                        || format!("Setting permissions for {}", entry.path().display()),
-                    )?;
-                }
-                e @ Err(_) => e.err_tip(|| format!("Removing {}", entry.path().display()))?,
-            }
-        }
-    }
-
-    // should now be safe to delete after we fixed all the permissions in the walk loop
-    match std::fs::remove_dir_all(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        e @ Err(_) => e.err_tip(|| {
-            format!(
-                "Removing {} after permissions fixes",
-                path.as_ref().display()
-            )
-        })?,
-    }
-    Ok(())
-}
-
-// We can't set the permissions easily in Windows, so just fallback to
-// the stock Rust remove_dir_all
-#[cfg(target_family = "windows")]
-fn internal_remove_dir_all(path: impl AsRef<Path>) -> Result<(), Error> {
-    std::fs::remove_dir_all(&path)?;
-    Ok(())
-}
-
 pub async fn remove_dir_all(path: impl AsRef<Path>) -> Result<(), Error> {
     let path = path.as_ref().to_owned();
-    call_with_permit(move |_| internal_remove_dir_all(path)).await
+    call_with_permit(move |_| sys::remove_dir_all(&path)).await
 }
