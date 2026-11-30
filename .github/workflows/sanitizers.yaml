@@ -39,6 +39,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # GH's naming scheme for x64 and arm64 macOS runner immages:
+        # https://github.com/actions/runner-images#available-images
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, macos-latest-large]
         sanitizer: [asan]
     name: ${{ matrix.sanitizer }} / ${{ matrix.os }}
