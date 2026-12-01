@@ -2488,8 +2488,29 @@ async fn upload_symlink(
     })
 }
 
-/// Grants the owner `rwx` on every directory from `work_directory` down to
-/// `path` that the owner cannot both list and search.
+/// Grants the owner `rwx` on `dir_path` if it is a real directory lacking
+/// owner read or search (`u+rx`).
+///
+/// Returns `None` if `dir_path` is missing or not a real directory (e.g. a
+/// file or symlink), `Some(true)` if it is now traversable, and `Some(false)`
+/// if `chmod` failed.
+#[cfg(target_family = "unix")]
+fn open_directory(dir_path: &Path) -> Option<bool> {
+    let metadata = std::fs::symlink_metadata(dir_path).ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    let mode = metadata.permissions().mode();
+    if mode & 0o500 != 0o500
+        && std::fs::set_permissions(dir_path, Permissions::from_mode(mode | 0o700)).is_err()
+    {
+        return Some(false);
+    }
+    Some(true)
+}
+
+/// Grants the owner `rwx` on `work_directory` and every directory from
+/// `work_directory` down to `path` that the owner cannot both list and search.
 ///
 /// Each directory is reached through real directories only: the walk ends at
 /// the first component that is missing or is not a directory, so it never
@@ -2502,6 +2523,9 @@ fn open_directories(path: &Path, work_directory: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(work_directory) else {
         return false;
     };
+    if open_directory(work_directory) != Some(true) {
+        return false;
+    }
     let mut current = work_directory.to_path_buf();
     let mut components = relative
         .components()
@@ -2512,18 +2536,55 @@ fn open_directories(path: &Path, work_directory: &Path) -> bool {
             return false;
         };
         current.push(name);
-        let metadata = match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.is_dir() => metadata,
-            _ => return components.peek().is_none(),
-        };
-        let mode = metadata.permissions().mode();
-        if mode & 0o500 != 0o500
-            && std::fs::set_permissions(&current, Permissions::from_mode(mode | 0o700)).is_err()
-        {
-            return false;
+        match open_directory(&current) {
+            Some(true) => {}
+            Some(false) => return false,
+            None => return components.peek().is_none(),
         }
     }
     true
+}
+
+/// Resolves a relative symlink `target` from `link_path` lexically inside
+/// `work_directory`, returning `None` if it escapes `work_directory`.
+#[cfg(target_family = "unix")]
+fn resolve_relative_within_work_dir(
+    link_path: &Path,
+    target: &Path,
+    work_directory: &Path,
+) -> Option<PathBuf> {
+    let parent = link_path.parent()?;
+    let relative_parent = parent.strip_prefix(work_directory).ok()?;
+    let mut parts = Vec::new();
+    for component in relative_parent.components().chain(target.components()) {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => parts.push(name),
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    let mut resolved = work_directory.to_path_buf();
+    for part in parts {
+        resolved.push(part);
+    }
+    Some(resolved)
+}
+
+/// Runs [`open_directories`] on the blocking pool without acquiring an
+/// `OPEN_FILE_SEMAPHORE` permit. `open_directories` only calls `lstat` and
+/// `chmod` (never opening an FD), and callers such as `upload_directory`
+/// may already hold a semaphore permit for an open `ReadDir`.
+#[cfg(target_family = "unix")]
+async fn try_open_directories(path: &Path, work_directory: &Path) -> bool {
+    let (path, work_directory) = (path.to_path_buf(), work_directory.to_path_buf());
+    spawn_blocking!("open_directories", move || {
+        open_directories(&path, &work_directory)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Runs `access` on `path`, and once more when it was denied and the
@@ -2546,9 +2607,7 @@ where
     if !matches!(&result, Err(err) if err.code == Code::PermissionDenied) {
         return result;
     }
-    let (path, work_directory) = (path.to_path_buf(), work_directory.to_path_buf());
-    let opened = fs::call_with_permit(move |_| Ok(open_directories(&path, &work_directory)));
-    if opened.await.unwrap_or(false) {
+    if try_open_directories(path, work_directory).await {
         return access().await;
     }
     result
@@ -4764,7 +4823,27 @@ impl RunningActionImpl {
                                     symlink_info
                                 })
                                 .err_tip(|| format!("Uploading symlink {}", full_path.display()))?;
-                            match fs::metadata(&full_path).await {
+                            let target_metadata = match fs::metadata(&full_path).await {
+                                #[cfg(target_family = "unix")]
+                                Err(e) if e.code == Code::PermissionDenied => {
+                                    if let Some(target_path) = resolve_relative_within_work_dir(
+                                        Path::new(&full_path),
+                                        &target,
+                                        Path::new(work_directory),
+                                    ) && try_open_directories(
+                                        &target_path,
+                                        Path::new(work_directory),
+                                    )
+                                    .await
+                                    {
+                                        fs::metadata(&full_path).await
+                                    } else {
+                                        Err(e)
+                                    }
+                                }
+                                other => other,
+                            };
+                            match target_metadata {
                                 Ok(metadata) => {
                                     if metadata.is_dir() {
                                         Ok(OutputType::DirectorySymlink(output_symlink))

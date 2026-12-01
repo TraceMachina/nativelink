@@ -2623,13 +2623,15 @@ mod tests {
         // Mirrors npm tarballs extracted with `bsdtar --no-same-permissions`
         // whose directories are archived as 0666 (leaving 0644, readable but
         // not searchable), as well as 0000 directories, three-level nested
-        // 0644 directories, symlinks inside 0644 directories, and declared
-        // output files and symlinks nested beneath non-searchable ancestors.
+        // 0644 directories, symlinks inside 0644 directories, relative output
+        // symlinks targeting files/dirs inside a 0644 directory, declared
+        // outputs nested beneath non-searchable ancestors, and `work_directory`
+        // itself left at 0644.
         let command = Command {
             arguments: vec![
                 "sh".to_string(),
                 "-c".to_string(),
-                "mkdir -p pkg/dist/nested/leaf pkg/locked locked_parent && \
+                "mkdir -p pkg/dist/nested/leaf pkg/locked locked_parent locked_target/subdir && \
                  printf 'root' > pkg/file.txt && \
                  printf 'types' > pkg/dist/types.d.ts && \
                  printf '#!/bin/sh\\n' > pkg/dist/run.sh && \
@@ -2639,12 +2641,17 @@ mod tests {
                  printf 'secret' > pkg/locked/secret.txt && \
                  printf 'out' > locked_parent/out.txt && \
                  ln -s out.txt locked_parent/out_link && \
+                 printf 'target' > locked_target/file.txt && \
+                 ln -s locked_target/file.txt rel_file_to_locked && \
+                 ln -s locked_target/subdir rel_dir_to_locked && \
                  chmod 0644 pkg/dist/nested/leaf && \
                  chmod 0644 pkg/dist/nested && \
                  chmod 0644 pkg/dist && \
                  chmod 0000 pkg/locked && \
                  chmod 0644 pkg && \
-                 chmod 0644 locked_parent"
+                 chmod 0644 locked_parent && \
+                 chmod 0644 locked_target && \
+                 chmod 0644 ."
                     .to_string(),
             ],
             output_paths: vec![
@@ -2652,6 +2659,8 @@ mod tests {
                 "locked_parent/out.txt".to_string(),
                 "locked_parent/out_link".to_string(),
                 "locked_parent/missing.txt".to_string(),
+                "rel_file_to_locked".to_string(),
+                "rel_dir_to_locked".to_string(),
             ],
             working_directory: ".".to_string(),
             environment_variables: vec![EnvironmentVariable {
@@ -2708,12 +2717,29 @@ mod tests {
             action_result.output_files[0].name_or_path,
             NameOrPath::Path("locked_parent/out.txt".to_string())
         );
-        assert_eq!(action_result.output_file_symlinks.len(), 1);
+        assert_eq!(action_result.output_file_symlinks.len(), 2);
         assert_eq!(
             action_result.output_file_symlinks[0].name_or_path,
             NameOrPath::Path("locked_parent/out_link".to_string())
         );
         assert_eq!(action_result.output_file_symlinks[0].target, "out.txt");
+        assert_eq!(
+            action_result.output_file_symlinks[1].name_or_path,
+            NameOrPath::Path("rel_file_to_locked".to_string())
+        );
+        assert_eq!(
+            action_result.output_file_symlinks[1].target,
+            "locked_target/file.txt"
+        );
+        assert_eq!(action_result.output_directory_symlinks.len(), 1);
+        assert_eq!(
+            action_result.output_directory_symlinks[0].name_or_path,
+            NameOrPath::Path("rel_dir_to_locked".to_string())
+        );
+        assert_eq!(
+            action_result.output_directory_symlinks[0].target,
+            "locked_target/subdir"
+        );
         assert_eq!(action_result.output_folders.len(), 1);
         assert_eq!(action_result.output_folders[0].path, "pkg");
 
