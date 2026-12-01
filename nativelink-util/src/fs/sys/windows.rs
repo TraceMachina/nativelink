@@ -55,6 +55,7 @@ pub async fn ensure_dir_writable_mode(_dir: &Path) -> Result<(), Error> {
 }
 
 /// Clears `FILE_ATTRIBUTE_READONLY` on `path`.
+#[allow(clippy::permissions_set_readonly_false)]
 pub async fn set_dir_writable(path: &Path, metadata: &Metadata) -> Result<(), Error> {
     let mut perms = metadata.permissions();
     perms.set_readonly(false);
