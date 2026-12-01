@@ -36,6 +36,31 @@ steps:
         - exit_status: -1
           limit: 2
 
+  # CI / Cargo's Linux job. GitHub runs it on pull requests only when the nextest config changes.
+  - label: ":rust: Cargo"
+    key: cargo
+    command: .buildkite/cargo.sh
+    timeout_in_minutes: 60
+    if_changed:
+      - .config/nextest.toml
+      - .buildkite/cargo.sh
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 2
+
+  # Expensive, so release pull requests only, as on GitHub. CI_FULL=1 runs it on any build.
+  - label: ":bazel: asan"
+    key: asan
+    if: >-
+      (build.pull_request.id != null && build.branch =~ /^release\//) || build.env("CI_FULL") == "1"
+    command: .buildkite/test-bazel.sh test --config=asan //...
+    timeout_in_minutes: 60
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 2
+
   - label: ":pre-commit: Pre-commit"
     key: pre-commit
     command: .buildkite/pre-commit.sh
