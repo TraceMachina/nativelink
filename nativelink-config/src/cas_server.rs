@@ -3649,7 +3649,7 @@ mod tests {
                 servers: [],
             }"#,
         );
-        assert!(cfg.problems().is_empty());
+        assert_eq!(cfg.problems(), vec![]);
     }
 
     #[test]
