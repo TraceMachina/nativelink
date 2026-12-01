@@ -81,3 +81,36 @@ jobs:
 
       - name: Run Bazel tests
         run: bazel test --config=${{ matrix.sanitizer }} --config=nl-quiet --lockfile_mode=error --verbose_failures //...
+
+  # Nightly and release-publish runs are not attached to a pull request, and
+  # GitHub emails a scheduled failure to one person. Keep one open issue so
+  # repository watchers see it, and close that issue when a later run passes.
+  report-failure:
+    name: Report failure issue
+    needs: sanitized-tests
+    if: >-
+      always() &&
+      contains(fromJSON('["schedule", "release", "workflow_dispatch"]'), github.event_name) &&
+      contains(fromJSON('["success", "failure"]'), needs.sanitized-tests.result)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: >- # v6.0.2
+          actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Open, update, or close the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_ALERT_LABEL: ci-asan
+          CI_ALERT_NAME: CI / Sanitizers
+          CI_ALERT_RESULT: ${{ needs.sanitized-tests.result }}
+          CI_ALERT_EVENT: ${{ github.event_name }}
+          CI_ALERT_SHA: ${{ github.sha }}
+          CI_ALERT_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/ci_alert_issue.py
