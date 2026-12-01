@@ -12,13 +12,17 @@ rm -rf nix-ci
 
 # The local NativeLink keeps its stores here, which outlive the job on warm agents.
 rm -rf /tmp/nativelink
-trap 'rm -rf /tmp/nativelink' EXIT
 
 # Unprivileged, as on GitHub's runners: some tests expect permission errors
-# that root never gets. Its HOME on the volume keeps Bazel's caches warm.
-home=/cache/rbe-home
-mkdir -p "$home"
-chown ubuntu:ubuntu "$home"
+# that root never gets. A fresh HOME each run: a Bazel output base kept from an
+# earlier run abandons uploads to the new local NativeLink, which logs them as
+# errors. Only the repository cache, which holds downloads by hash, is kept.
+home=$(mktemp -d /cache/rbe-home.XXXXXX)
+repository_cache=/cache/rbe-repository-cache
+mkdir -p "$repository_cache"
+chown ubuntu:ubuntu "$home" "$repository_cache"
+echo "common --repository_cache=$repository_cache" > "$home/.bazelrc"
+trap 'pkill -u ubuntu -f "$home" || true; rm -rf /tmp/nativelink; chmod -R u+w "$home" 2> /dev/null; rm -rf "$home"' EXIT
 chown -R ubuntu:ubuntu toolchain-examples
 # Fixed paths the toolchains write to; a run as root leaves them unwritable.
 for shared in /tmp/zig-cache /tmp/absl_testing /tmp/rules_python_pycache; do
