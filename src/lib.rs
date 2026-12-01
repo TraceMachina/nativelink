@@ -1511,8 +1511,8 @@ mod tests {
         assert_eq!(code, 0, "{stderr}");
         assert_eq!(
             stderr,
-            "WARN: servers[0].services.cas[main] unknown field `typo`: ignored today, an error \
-             from v1.11\n"
+            "WARN: servers[0].services.cas[main] unknown field `typo`: ignored currently, will \
+             be an error in the future\n"
         );
     }
 

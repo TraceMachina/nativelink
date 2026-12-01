@@ -48,8 +48,8 @@ pub struct WithInstanceName<T> {
     #[serde(flatten)]
     pub config: T,
     /// Keys in this entry that neither `instance_name` nor `T` knows. They
-    /// are ignored today and reported as warnings; from v1.11 they will be
-    /// an error. Always empty unless parsed from a config. It takes part in
+    /// are ignored currently and reported as warnings; in a future release
+    /// they will be an error. Always empty unless parsed from a config. It takes part in
     /// `PartialEq`, so an entry with a stray key differs from one without.
     #[serde(skip)]
     #[cfg_attr(feature = "dev-schema", schemars(skip))]
@@ -2777,8 +2777,7 @@ impl CasConfig {
         }
 
         // A key no service entry declares is ignored today. Warn, so the
-        // person who wrote it learns the setting is not on; from v1.11 it is
-        // an error.
+        // person who wrote it learns the setting is not on.
         for (server_idx, server) in self.servers.iter().enumerate() {
             let Some(services) = &server.services else {
                 continue;
@@ -2812,7 +2811,7 @@ impl CasConfig {
                     for field in unknown {
                         checker.problems.push(ConfigProblem::warning(
                             format!("{prefix}.{service}[{}]", instance_label(instance_name)),
-                            format!("{field}: ignored today, an error from v1.11"),
+                            format!("{field}: ignored currently, will be an error in the future"),
                         ));
                     }
                 }
@@ -3974,11 +3973,12 @@ mod tests {
             lines,
             [
                 "servers[0].services.cas[main] unknown field `experimental_chunkin` (did you mean \
-                 `experimental_chunking`?): ignored today, an error from v1.11",
-                "servers[0].services.cas[main] unknown field `typo`: ignored today, an error \
-                 from v1.11",
+                 `experimental_chunking`?): ignored currently, will be an error in the future",
+                "servers[0].services.cas[main] unknown field `typo`: ignored currently, will be \
+                 an error in the future",
                 "servers[0].services.bytestream[\"\"] unknown field `max_bytes_per_streams` (did \
-                 you mean `max_bytes_per_stream`?): ignored today, an error from v1.11",
+                 you mean `max_bytes_per_stream`?): ignored currently, will be an error in the \
+                 future",
             ]
         );
         assert!(
@@ -4069,7 +4069,7 @@ mod tests {
             lines,
             [
                 "servers[0].services.cas[\"\"] unknown field `instance_names` (did you mean \
-                 `instance_name`?): ignored today, an error from v1.11"
+                 `instance_name`?): ignored currently, will be an error in the future"
             ]
         );
     }
