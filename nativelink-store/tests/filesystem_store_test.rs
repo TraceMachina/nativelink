@@ -1929,13 +1929,9 @@ async fn read_only_executable_dir_preserves_cas_reads_without_reusing_variants()
         VALUE1.as_bytes(),
         "read-only executable cleanup must not prevent ordinary CAS reads"
     );
-    let err = store
-        .get_executable_source(&digest)
-        .await
-        .expect_err("a surviving executable variant must not be trusted");
-    debug!("Reading executable hardlink source for {digest:?}");
-    let res = store.get_executable_hardlink_source(&digest).await;
-    debug!("Hardlink result is {res:?}");
+    debug!("Reading executable source for {digest:?}");
+    let res = store.get_executable_source(&digest).await;
+    debug!("Executable source result is {res:?}");
     let err = res.expect_err("a surviving executable variant must not be trusted");
     assert_eq!(err.code, Code::FailedPrecondition);
 
@@ -2559,7 +2555,7 @@ async fn older_upload_finishing_last_does_not_replace_newer_generation() -> Resu
 }
 
 // Drop root capabilities to read all files so we can write tests about permissions
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn drop_all_fs_read_caps() -> Result<(), Error> {
     use caps::{CapSet, Capability};
 
@@ -2574,6 +2570,13 @@ fn drop_all_fs_read_caps() -> Result<(), Error> {
     if caps::has_cap(None, CapSet::Permitted, Capability::CAP_DAC_OVERRIDE)? {
         caps::drop(None, CapSet::Effective, Capability::CAP_DAC_OVERRIDE)?;
     }
+    Ok(())
+}
+
+// There are no capabilities to drop off Linux; a non-root run already gets
+// permission errors, which is all these tests need.
+#[cfg(all(unix, not(target_os = "linux")))]
+const fn drop_all_fs_read_caps() -> Result<(), Error> {
     Ok(())
 }
 

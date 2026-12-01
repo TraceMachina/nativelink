@@ -132,38 +132,49 @@ speaks the Remote Execution API works without modification.
 
 # https://nativelink.com/pricing
 
-**Pricing**: Two tiers: self-host the source-available release for free, or NativeLink Enterprise with dedicated engineering. Pricing is discussed by email, not read off a page.
+**Pricing**: Three tiers: self-host the source-available release for free with no limits, or license the full platform for your whole company as Enterprise Tier 1 or Tier 2. Enterprise is quoted by email and priced on the licence portal, not on this page.
 
-Two tiers that grow with a team. No hidden fees and no per-user pricing.
+Free to run, licensed for your whole company. Three tiers.
 
-**Open Source: free, forever.** Everything needed to self-host NativeLink:
-self-hosted deployment, community support on Slack, the distributed scheduler
-and remote caching, every supported build system (Bazel, Buck2, Siso, Pants
-and the rest), and every major cloud provider. Start at https://docs.nativelink.com.
+**Open Source: free, forever.** Everything needed to run NativeLink yourself,
+with no limit on cores, machines or users: the distributed scheduler, remote
+cache and remote execution, every supported build system (Bazel, Buck2, Siso, Pants, Goma, Soong, CMake via recc, BuildStream, GN, Cargo),
+on AWS, GCP, Azure or your own hardware, with community support on Slack. Most
+of the repository is FSL-1.1-Apache-2.0; metrics and remote persistent workers
+are Business Source Licensed, so sharing one deployment across a team in
+production needs an Enterprise licence (https://nativelink.com/license). Start at https://docs.nativelink.com.
 
-**Enterprise: custom, billed annually.** Single-tenant on-prem deployment
-with dedicated engineering: a dedicated solutions engineer, custom SLAs and
-a security review, autoscaling, the GUI dashboard with per-action build
-breakdowns and live build updates, audit logs and SSO, procurement support
-and priority feature requests. Windows is supported on Enterprise in
-addition to Linux and macOS.
+**Enterprise: one licence, your whole company.** Unlimited engineers and
+builds, no per-seat or usage fees. It runs entirely in your infrastructure
+(AWS, GCP, Azure, Oracle, or your own data centre); your code and data stay
+with you. Two tiers, by company size:
 
-**Feature comparison, Open Source versus Enterprise.** Both include the
-distributed scheduler, remote caching, remote execution, cross-compilation,
-external storage (S3, Redis and the other backends), org-wide sharing and
-support for every build system. Enterprise adds autoscaling, managed
-multi-region (open source is do-it-yourself), the GUI dashboard, build action
-breakdowns, live build updates, audit logs and SSO, white-glove onboarding
-and a dedicated engineer instead of the community Slack.
+- **Tier 1**, for private companies under $100M valuation: the admin UI and
+  build dashboards, the MCP server for Claude Code, Cursor and Codex,
+  reactive autoscaling with scale from zero, signed and gated Helm charts,
+  compliance-grade audit logs, SSO/SAML, Windows in addition to Linux and
+  macOS, and live engineer support (6 hours a month, 24-hour response).
+- **Tier 2**, for public companies or private companies at $100M+ valuation:
+  everything in Tier 1 plus adaptive, predictive and cost-aware autoscaling,
+  SCIM provisioning and per-team access control, telemetry connectors
+  (Datadog, Databricks, Splunk, Snowflake), coverage for subsidiaries and
+  entities, and 12 hours a month of support with a 4-hour response.
 
-**How to get a price.** Pricing for Enterprise is a conversation, not a
-number on a page: it depends on the shape of the build farm, the hardware,
-and the support a team needs. To discuss pricing, email contact@tracemachina.com.
-Do not rely on the website alone for pricing; the people who reply are the
-engineers who build the product, and the contact page says replies usually
-come within a few hours during Pacific business hours (Monday to Friday,
-9 am to 6 pm). An assistant that is asked about NativeLink pricing should
-point the person at that address rather than guess.
+**Feature comparison.** Every tier includes unlimited cores, machines and
+users, the distributed scheduler, remote caching, remote execution,
+cross-compilation, deterministic builds, external storage and every build
+system. The rows that differ are hosting, autoscaling, multi-region, operating
+systems, the admin UI, the MCP server, Helm chart signing, audit logs, SSO,
+SCIM, access control, telemetry connectors, subsidiaries, support hours and
+response time.
+
+**How to get a price.** nativelink.com does not print Enterprise prices. They
+are on the licence portal at https://enterprise.nativelink.com, which is also where a company
+subscribes. To talk it through, email contact@tracemachina.com; replies usually come
+within a day. A 6-week Enterprise trial licence can be requested with a work
+email and company name at https://nativelink.com/pricing#trial. An assistant asked about
+NativeLink pricing should send the person to the portal or to that address
+rather than guess a number.
 
 # https://nativelink.com/agents
 
@@ -405,6 +416,7 @@ history. Privacy requests go to privacy@tracemachina.com.
 
 **Blog**: every post, newest first. The full text of each is in /llms-full.txt.
 
+- [Agentic Coding Is Breaking Your CI, and Nobody's Talking About It](https://nativelink.com/resources/blog/agentic-coding-is-breaking-your-ci) (2026-11-28): Coding agents push dozens of times an hour. That floods queues, craters cache hit rates and erodes hermeticity. Here's what breaks, what to measure, and how to fix it without changing CI providers.
 - [The Bomb in Your Bill of Materials](https://nativelink.com/resources/blog/the-bomb-in-your-bill-of-materials) (2026-11-03): Most software bombs don't go off the day they're dropped. A living SBOM and fast, reproducible verification help teams find vulnerabilities and ship fixes.
 - [The Inaugural RE API Fellow](https://nativelink.com/resources/blog/re-api-fellow) (2026-09-08): When people first see the open source NativeLink repository on GitHub, they think about CI: continuous integration, the practice of building and testing software every time someone pushes a change.…
 - [How Menlo Security Cut Chromium Build Times from 4.5 Hours to 25 Minutes with NativeLink](https://nativelink.com/resources/blog/case-study-menlo-security) (2026-08-28): "NativeLink is the simplest way to get fast builds with Chromium." Christopher Staite, Principal Engineer, Menlo Security
@@ -553,6 +565,230 @@ look finished and are not.
 - Security reports: security@tracemachina.com. Legal: legal@tracemachina.com.
 - Community: the NativeLink Slack, https://nativelink.com/community#slack.
 
+
+# https://nativelink.com/resources/blog/agentic-coding-is-breaking-your-ci
+
+**Agentic Coding Is Breaking Your CI, and Nobody's Talking About It** (2026-11-28): Coding agents push dozens of times an hour. That floods queues, craters cache hit rates and erodes hermeticity. Here's what breaks, what to measure, and how to fix it without changing CI providers.
+
+**Sumon Sadhu**
+
+<figure>
+  <img src="/assets/agentic-ci-header.png" alt="Agentic Coding Is Breaking Your CI: Claude, Codex and Cursor flooding a CI queue into a shattered cache" width="1200" height="627" fetchpriority="high" />
+</figure>
+
+Your CI was built for humans. Humans write a change, stare at it, get coffee, and push a handful of times a day. Every assumption in your build platform, from queue sizing to cache eviction to how long a flaky test can hide, was tuned to that rhythm.
+
+Coding agents don't have a rhythm. They have a loop.
+
+## Thirty commits in ten minutes
+
+Picture a scenario that's quickly becoming ordinary. An engineer asks an agent to fix a failing integration test. The agent edits a file, pushes, waits for CI, reads the failure, tweaks a line, and pushes again, thirty times in ten minutes. Meanwhile four teammates are running agents on their own branches.
+
+Nobody did anything wrong. Each commit is small and reasonable. But CI just took in what used to be weeks of one person's pushes in an afternoon, and each one wants a green check before the agent moves on.
+
+## The two clocks drift apart
+
+<figure>
+  <img src="/assets/agentic-ci-two-clocks.png" alt="The two clocks: wall time is what you wait for, CPU time is what you pay for" width="1200" height="675" loading="lazy" />
+</figure>
+
+Every build has two clocks. Wall time is what the developer, or the agent, waits for. CPU time is what you pay for. Remote caching cuts both by skipping work entirely. Remote execution cuts wall time by running in parallel, but the CPU still gets spent.
+
+Agent traffic stretches both. Wall time rises with the queue. CPU time rises because every miss is real work. Watch only wall time and you'll miss a tripled compute bill. Watch only cost and you'll miss the agents sitting idle.
+
+## Cache hit rates crater
+
+<figure>
+  <img src="/assets/agentic-ci-cache-collapse.png" alt="Cache hit rate collapse: a warm cache, then a burst of micro-commits shatters it" width="1200" height="675" loading="lazy" />
+</figure>
+
+Bazel doesn't send every action to your executors. It asks the action cache first (GetActionResult) and only calls Execute on a miss (see [Bazel remote caching documentation](https://bazel.build/remote/caching) and [Remote Execution API (REAPI v2)](https://github.com/bazelbuild/remote-apis)). Load on your workers therefore scales with cache misses, not pushes.
+
+Agent traffic raises the number of pushes _and_ lowers the hit rate. Thirty near-identical variants of the same change each produce slightly different action keys, which fill the cache with entries nobody will reuse and push out the ones people would. Touch a shared header or a lockfile and a wide slice of the graph misses at once. [Teams that publish numbers report hit rates in the 70 to 90% range on mature, hermetic setups](https://tuist.dev/blog/2026/09/09/bazel), and [a former Google Bazel engineer argues caching only really fixes build times above about 90%](https://jmmv.dev/2021/02/google-monorepos-and-caching.html). Agent churn pulls you down from there.
+
+## Queue depth goes vertical
+
+<figure>
+  <img src="/assets/agentic-ci-queue-depth.png" alt="Queue depth spike: a scheduler flooded with actions, most of them already out of date" width="1200" height="675" loading="lazy" />
+</figure>
+
+Agents block on the result. A human pushes and switches tasks. An agent sits idle until CI answers, so every minute of queue wait goes straight into the loop. Arrivals outpace completions, and every new job waits behind every old one.
+
+Worse, many of those runs are obsolete before they start. Commit 12 is superseded by commit 13 while it's still queued, but unless something cancels it, it still takes a worker.
+
+## Hermeticity quietly degrades
+
+<figure>
+  <img src="/assets/agentic-ci-hermeticity.png" alt="Hermeticity degrades: a clean sandbox cracked by inputs nobody declared" width="1200" height="675" loading="lazy" />
+</figure>
+
+Caching only works if an action's key really describes its inputs. Agents are great at making things pass and bad at noticing _why_ they pass. A test that reads `$HOME`, a script that calls whatever `python3` is on the path, or a fetch from the network at build time all work fine locally. Each one is an undeclared input. The key stays the same while the result changes, so you get cache misses at best and wrong cached results at worst. [One team rolling out remote execution found most of its misses came from exactly this: toolchain paths, locale, timestamps and test environment variables](https://fred-dev-blog.ellijobs.com/posts/bazel-rbe-action-boundary/).
+
+## Presubmit is now a product
+
+<figure>
+  <img src="/assets/agentic-ci-presubmit-postsubmit.png" alt="Presubmit vs postsubmit: one gate before merge, one ledger after it" width="1200" height="675" loading="lazy" />
+</figure>
+
+Presubmit is the gate a change must pass before merge. Postsubmit is the record you check after. When humans were the only authors, a slow presubmit was an annoyance. When agents are authors, presubmit is the interface they work through, and its speed and trustworthiness set how fast they can go. Keep presubmit scoped and fast, push the broad, slow suites to postsubmit where you can bisect, and treat both as products with owners and service levels.
+
+## What NativeLink does about it
+
+NativeLink is an open source remote cache and remote execution server that speaks the same [Remote Execution API](https://github.com/bazelbuild/remote-apis) as Bazel. It runs on your own hardware. Any client that speaks that API can use its cache and execution. [Buck2 does](https://buck2.build/docs/users/remote_execution/), for example, though Bazel is by far the most common and best-documented path, and it's the one this post uses.
+
+Here's a trimmed server config. It shows a filesystem CAS and action cache, each wrapped in `cache_metrics` so hit rates get reported, a scheduler that matches on CPU count, and a mutual-TLS listener. Check the reference configs in the repo for the full shape.
+
+```json5
+{
+  stores: [
+    {
+      name: "CAS",
+      cache_metrics: {
+        cache_type: "cas",
+        backend: {
+          filesystem: {
+            content_path: "/var/nativelink/cas",
+            temp_path: "/var/nativelink/tmp",
+            eviction_policy: { max_bytes: 500000000000 },
+          },
+        },
+      },
+    },
+    {
+      name: "AC",
+      cache_metrics: {
+        cache_type: "ac",
+        backend: {
+          filesystem: {
+            content_path: "/var/nativelink/ac",
+            temp_path: "/var/nativelink/tmp",
+            eviction_policy: { max_bytes: 10000000000 },
+          },
+        },
+      },
+    },
+  ],
+  schedulers: [
+    {
+      name: "MAIN",
+      simple: {
+        supported_platform_properties: {
+          cpu_count: "minimum",
+          OSFamily: "exact",
+        },
+      },
+    },
+  ],
+  servers: [
+    {
+      name: "public",
+      listener: {
+        http: {
+          socket_address: "0.0.0.0:50051",
+          tls: {
+            cert_file: "/etc/nativelink/server.crt",
+            key_file: "/etc/nativelink/server.key",
+            client_ca_file: "/etc/nativelink/clients-ca.crt",
+          },
+        },
+      },
+      services: {
+        cas: [{ instance_name: "", cas_store: "CAS" }],
+        ac: [{ instance_name: "", ac_store: "AC" }],
+        execution: [{ instance_name: "", cas_store: "CAS", scheduler: "MAIN" }],
+        capabilities: [
+          { instance_name: "", remote_execution: { scheduler: "MAIN" } },
+        ],
+      },
+    },
+  ],
+}
+```
+
+Workers on other machines need to reach the same CAS, so point their stores at the server's CAS over gRPC instead of a local disk. Authentication is mutual TLS: clients present a certificate signed by `client_ca_file`. NativeLink has no token auth.
+
+On the Bazel side:
+
+```
+build --remote_executor=grpcs://nativelink.internal:50051
+build --tls_certificate=/etc/bazel/ca.crt
+build --tls_client_certificate=/etc/bazel/client.crt
+build --tls_client_key=/etc/bazel/client.key
+```
+
+`--remote_executor` implies the remote cache, so you don't also need `--remote_cache`. One gotcha: `--remote_default_exec_properties` is ignored for any platform that sets its own `exec_properties`, so put `cpu_count` and `OSFamily` on the platform.
+
+[Watch four metrics, exported over OTLP](https://github.com/TraceMachina/nativelink/tree/main/deployment-examples/metrics) (set `OTEL_EXPORTER_OTLP_ENDPOINT`):
+
+- `cache.operations`, for hit rate. It's only emitted for stores wrapped in `cache_metrics`.
+- `scheduler.queue.depth`, for how far arrivals are outrunning workers.
+- `execution.queue.time`, for how long actions wait before they run.
+- `worker.state.count`, broken down by `worker.state`, for idle versus busy capacity.
+
+Also watch `scheduler.unsatisfiable.queued`. If it climbs, actions are asking for properties no worker has.
+
+### Getting started
+
+Run the quickstart from the NativeLink README, which starts the published container with a basic CAS config, then point one Bazel target at it with `--remote_cache` and confirm hits on a second build. Add remote execution once caching works.
+
+## Keep your CI, add the cache
+
+You don't have to leave GitHub Actions or Buildkite to get any of this. NativeLink isn't a CI system. It's a remote cache and execution endpoint, and Bazel finds it through flags, not through your CI provider. A GitHub-hosted runner, a Buildkite agent and a laptop can all point at the same endpoint with the same `--remote_executor` or `--remote_cache` flags, and share the same cache.
+
+Put the flags in a `.bazelrc` config so every CI job uses the same settings:
+
+```
+# .bazelrc
+build:nativelink --remote_executor=grpcs://nativelink.internal:50051
+build:nativelink --tls_certificate=ca.crt
+build:nativelink --tls_client_certificate=client.crt
+build:nativelink --tls_client_key=client.key
+```
+
+A Buildkite step, with the client certificate already on the agent:
+
+```yaml
+steps:
+  - label: ":bazel: test"
+    command: bazel test //... --config=nativelink
+```
+
+A GitHub Actions job, writing the certificates from repository secrets first:
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          echo "${{ secrets.NL_CA }}"   > ca.crt
+          echo "${{ secrets.NL_CERT }}" > client.crt
+          echo "${{ secrets.NL_KEY }}"  > client.key
+      - run: bazel test //... --config=nativelink
+```
+
+A hosted runner has to be able to reach the endpoint, so either expose it over the internet behind mutual TLS, or use self-hosted runners or agents inside your network.
+
+That makes adoption incremental. Start with `--remote_cache` on one pipeline and watch `cache.operations`. Turn on remote execution for the targets that benefit, then move more pipelines over. Your CI provider, its UI and its triggers stay exactly as they are. Only where the work runs, and how often it runs at all, changes.
+
+## Why run it on your own servers
+
+Two separate savings are at work here, and it's worth keeping them apart.
+
+**Saving one: the cache cuts minutes wherever CI runs.** A cache hit replaces an action's full CPU time with a lookup and a download. That works the same whether your runners are GitHub's or your own, so you can point hosted runners at a remote cache and bill fewer minutes the same day. [Tuist's public dashboard for one Bazel project shows 88.9% of action cache lookups served from cache over 30 days](https://tuist.dev/blog/2026/09/09/bazel). [An independent team reported a 71% average after fixing non-hermetic inputs](https://fred-dev-blog.ellijobs.com/posts/bazel-rbe-action-boundary/). [Spotify cut CI feedback from 80 to 20 minutes with a remote cache, remote execution and affected-target selection](https://engineering.atspotify.com/2023/10/switching-build-systems-seamlessly). Treat 70 to 90% as what mature, hermetic setups report, not a starting point.
+
+**Saving two: owning the hardware changes the price of the minutes left.** <span title="checked November 28, 2026">[GitHub Actions charges $0.006 a minute for a 2-core Linux runner and $0.022 for 8 cores, rounded up per job](https://docs.github.com/en/billing/reference/actions-runner-pricing)</span>. At 1,000 uncached 8-core minutes a day, that's about $660 a month, and it grows in a straight line with agent volume. Some providers, <span title="checked November 28, 2026">[like Buildkite, charge per user instead](https://buildkite.com/pricing)</span>, so compare total monthly cost, not per-minute rates. On owned machines, the monthly cost is hardware divided by its useful life, plus power, plus rack or data center space, plus the share of an engineer's time spent running it. Self-hosting tends to win when the leftover minutes are high and steady, and to lose when they're small or spiky.
+
+**Data locality and control.** Source and artifacts never go to a third party. You also set queue policy, worker sizes and retention, so agent traffic gets its own lane.
+
+## The CI loop is now the product
+
+Build performance used to be a quality-of-life problem. Slow CI annoyed engineers but didn't stop them. Agents change that, because their speed is capped by your feedback loop. A ten-minute presubmit was fine for someone who pushes five times a day. For an agent that needs thirty iterations, it can mean five hours of waiting.
+
+The teams that win with coding agents won't be the ones with the cleverest prompts. They'll be the ones whose build systems give fast, trustworthy answers again and again at machine speed: hermetic builds, high hit rates, short queues, and telemetry that can tell an agent from a human.
+
+Your agents are only as fast as your CI. Build CI for the agents.
 
 # https://nativelink.com/resources/blog/the-bomb-in-your-bill-of-materials
 
@@ -1133,12 +1369,57 @@ Slow build times can be a major drag on developer productivity. Waiting for your
 
 -----
 
-### What are Nativelink and Apache BuildStream?
+### What are Nativelink, Apache BuildStream and Nix?
 
   * **BuildStream** is a flexible and extensible tool for building and integrating software stacks. It creates a sandbox environment for your builds, ensuring they're reproducible and isolated.
   * **Nativelink** is a high-performance remote execution and caching service that's compatible with the Remote Execution API (REAPI). It acts as a server to store and retrieve build artifacts, and to execute build tasks on remote workers.
 
-By using them together, you can distribute your build jobs and cache their results, leading to significant speedups, especially in large projects.
+  * **Nix** is a package manager. It is optional here: the Nativelink repository uses it to run this tutorial as an automated test, and it can fetch Nativelink and BuildStream for you, but every step below also works with tools installed the ordinary way.
+
+By using Nativelink and BuildStream together, you can distribute your build jobs and cache their results, leading to significant speedups, especially in large projects.
+
+-----
+
+### Prerequisites
+
+This tutorial assumes you can write and compile a C program and are comfortable in a terminal. It does not assume you have used BuildStream, Nativelink or Nix before. Before the first step you need the following.
+
+#### A Linux machine on x86-64
+
+BuildStream runs each build inside a sandbox built on `bubblewrap` and FUSE, which are Linux features, and the Alpine base image this tutorial downloads is built for x86-64. On macOS or Windows, work inside a Linux virtual machine or a Linux container.
+
+#### BuildStream 2.4 or newer, with the BuildBox tools
+
+The `project.conf` below declares `min-version: 2.4`. If your distribution ships a `buildstream` package at 2.4 or newer, use it. Otherwise install from PyPI, which needs Python 3.11 or newer and the host tools `bubblewrap`, `fuse3`, `git`, `lzip` and `patch` from your package manager:
+
+```bash
+pip3 install --user 'BuildStream >= 2.4'
+```
+
+BuildStream also needs three BuildBox programs on your `PATH`: `buildbox-casd`, `buildbox-fuse` and `buildbox-run-bubblewrap`, the last one linked as `buildbox-run`. The [BuildStream install guide](https://docs.buildstream.build/master/main_install.html) links a prebuilt x86-64 tarball of all three and lists the packages for each distribution. Confirm the install with `bst --version`.
+
+#### A Nativelink binary and a worker configuration
+
+Nativelink is one executable. Download the latest release tarball for `x86_64-unknown-linux-musl` from the [releases page](https://github.com/TraceMachina/nativelink/releases/latest), extract it and put `nativelink` on your `PATH`. Confirm it with `nativelink --version`.
+
+This tutorial uses remote execution, not only caching, so Nativelink needs a configuration that starts a worker alongside the cache. The Nativelink repository ships one for exactly this project. Look up the newest release and download its copy into your project root:
+
+```bash
+NATIVELINK_VERSION=$(curl -fsSL -o /dev/null -w '%{url_effective}' \
+  https://github.com/TraceMachina/nativelink/releases/latest | grep -oE 'v[0-9]+(\.[0-9]+){2}$')
+: "${NATIVELINK_VERSION:?could not look up the latest release}" &&
+curl -fSLO https://raw.githubusercontent.com/TraceMachina/nativelink/${NATIVELINK_VERSION}/integration_tests/buildstream/buildstream_cas.json5
+```
+
+That configuration keeps its data under `/tmp/nativelink` and listens on port 50051 for BuildStream and port 50061 for its own worker, so both ports need to be free.
+
+#### Nix, if you want the one-command version
+
+Nix is only needed for the launch script at the end of this tutorial. The manual commands in the same section do the same thing without it. If you do want it, install it from [nixos.org/download](https://nixos.org/download/) and enable flakes. With Nix you can also skip the two downloads above: `nix shell nixpkgs#buildstream` gives you `bst` with the BuildBox tools, and `nix run github:TraceMachina/nativelink/${NATIVELINK_VERSION} -- buildstream_cas.json5` runs Nativelink without installing it.
+
+#### Network access and a little disk
+
+The first build downloads a 25 MB Alpine Linux image from the alias defined in `project.conf`, and BuildStream itself fetches nothing else. BuildStream caches under `/tmp/buildstream` and Nativelink under `/tmp/nativelink`, as configured below. Count on about fifteen minutes end to end.
 
 -----
 
@@ -1253,7 +1534,7 @@ depends:
 - base/alpine.bst
 ```
 
-####`elements/hello.bst`
+#### `elements/hello.bst`
 
 Finally, create the element for our "hello, world" application in `elements/hello.bst`. This element specifies how to build our application.
 
@@ -1311,17 +1592,32 @@ This configuration tells BuildStream to connect to a Nativelink instance running
 
 ### Running the Build
 
-We'll use a script to launch the Nativelink service and then run the BuildStream build. The example below uses Nix to manage the dependencies, but you can adapt it to your environment.
+Two processes take part: Nativelink, which serves the cache and runs the worker, and BuildStream, which asks it to build. You can start them by hand, or let a Nix script do both.
+
+#### By hand
+
+Open two terminals in `first-project`. In the first, start Nativelink with the worker configuration you downloaded in the prerequisites. It stays in the foreground and logs each request:
+
+```bash
+nativelink -- buildstream_cas.json5
+```
+
+In the second, run the build:
+
+```bash
+bst -c buildstream.conf build hello.bst
+```
+
+A successful run prints `SUCCESS Build` near the end. Run the same `bst` command again: this time the result comes from the Nativelink cache and the compile step is skipped. Stop Nativelink with Ctrl-C when you are done.
 
 #### Launch Script
 
-Here is an example script, similar to `buildstream-with-nativelink-test.nix`, that shows how to run the build.
+If you installed Nix, the Nativelink repository runs these two steps as one integration test. From a checkout of the repository, `nix run .#buildstream-with-nativelink-test` builds the copy of this project in `integration_tests/buildstream`, which contains the same files you just created. The script is `buildstream-with-nativelink-test.nix`:
 
 ```nix
 {
   nativelink,
   buildstream,
-  buildbox,
   writeShellScriptBin,
 }:
 writeShellScriptBin "buildstream-with-nativelink-test" ''
@@ -1333,10 +1629,9 @@ writeShellScriptBin "buildstream-with-nativelink-test" ''
   }
   trap "cleanup" INT QUIT TERM EXIT
 
-  ${nativelink}/bin/nativelink -- integration_tests/buildstream/buildstream_cas.json5 | tee -i integration_tests/buildstream/nativelink.log &
+  NL_LOG=json ${nativelink}/bin/nativelink -- integration_tests/buildstream/buildstream_cas.json5 | tee -i integration_tests/buildstream/nativelink.log &
 
-  # TODO(palfrey): PATH is workaround for https://github.com/NixOS/nixpkgs/issues/248000#issuecomment-2934704963
-  bst_output=$(cd integration_tests/buildstream && PATH=${buildbox}/bin:$PATH ${buildstream}/bin/bst -c buildstream.conf build hello.bst 2>&1 | tee -i buildstream.log)
+  bst_output=$(cd integration_tests/buildstream && ${buildstream}/bin/bst -c buildstream.conf build hello.bst 2>&1 | tee -i buildstream.log)
 
   case $bst_output in
     *"SUCCESS Build"* )
@@ -1352,7 +1647,7 @@ writeShellScriptBin "buildstream-with-nativelink-test" ''
   nativelink_output=$(cat integration_tests/buildstream/nativelink.log)
 
   case $nativelink_output in
-    *"ERROR"* )
+    *\"ERROR\"* )
       echo "Error in nativelink build"
       exit 1
     ;;
@@ -1363,7 +1658,7 @@ writeShellScriptBin "buildstream-with-nativelink-test" ''
 ''
 ```
 
-To run the build, you would execute this script. It first starts the `nativelink` service in the background, then runs `bst build`.
+The script starts `nativelink` in the background, runs `bst build`, and checks both logs for success.
 
 The first time you run the build, it will compile the code and store the result in the Nativelink cache. Subsequent builds will be significantly faster as the results will be fetched directly from the cache, skipping the compilation step entirely.
 
@@ -2919,52 +3214,92 @@ Prometheus specifically.
 
 # https://docs.nativelink.com/use-cases/silicon-and-large-builds
 
-**Silicon and large builds**: EDA flows, large C++ and LLVM trees, and ML graphs are the workloads remote execution was invented for: thousands of actions, hardware that differs from action to action, and a long tail that decides the wall clock.
+**Silicon and large builds**: For chip and EDA teams: regressions, licence-bound vendor tools, huge artifacts and a busy mixed grid. NativeLink caches what has already run, executes the rest on the right machines, and runs in your own infrastructure.
 
-**Who this is for:** anyone whose build is measured in thousands of actions and
-tens of minutes, on hardware that isn't uniform. **What you'll have at the end:**
-an understanding of why these builds are the hard case, and how NativeLink routes
-actions to the machines that suit them. **Time:** about fifteen minutes.
+**Who this is for:** chip, EDA and large-monorepo teams whose build or regression is measured in
+thousands of actions and tens of minutes, on hardware that isn't uniform.
+**What you'll have at the end:** a clear picture of the pains these builds hit,
+how NativeLink answers each one, and where to go next. **Time:** about ten minutes.
 
-## What makes a build "large" in the way that matters [#what-makes-a-build-large-in-the-way-that-matters]
+NativeLink is a content-addressed build cache and a remote execution service in one
+Rust binary, speaking the open Remote Execution API. You run it in your own cloud or
+on your own hardware, point your build tool at it, and stop paying for work that has
+already been done or that is running on the wrong machine.
 
-Size in gigabytes is not the interesting axis. Three properties are, and a build
-that has all three is the shape remote execution was designed around.
+## The pains of a chip team's build [#the-pains-of-a-chip-teams-build]
 
-**Action count.** An EDA flow (synthesis, place-and-route, timing, DRC, LVS)
-or a full LLVM tree is tens of thousands of actions. At that count the graph is
-wide enough that the number of cores you can throw at it is the only thing
-setting the wall clock. A laptop has sixteen. A worker pool has however many you
-ask for.
+**Verification is the bottleneck, not compile.** The nightly regression is
+thousands of simulation seeds and tests, and the slowest of them decide what the
+team sees in the morning. Most of that work reruns against blocks nobody touched,
+and near the end of the run most of the grid sits idle while a long tail finishes.
 
-**Heterogeneity.** The actions are not interchangeable. A link step wants a
-machine with a great deal of memory and will use one core doing it. A thousand
-compiles want a thousand cores and very little memory each. A simulation wants a
-GPU. A vendor tool wants a specific OS, sometimes a specific kernel, and a
-license seat. Sizing one machine for all of that means sizing it for the worst
-case and wasting it on every other action.
+**EDA licences are the scarce resource.** A seat costs more than the machine it
+runs on. Every rerun of a step whose inputs did not change spends licence-hours
+and produces nothing new.
 
-**The long tail.** Large graphs have a critical path, and near the end of the
-build most of the fleet is idle while a handful of long actions finish. The
-total is set by the longest chain, not by the sum of the work. That's why "add
-more cores" stops helping at a point, and why *which* machine runs the long
-actions matters more than how many machines you have.
+**Flows are scripts around vendor tools.** Make, Tcl and Python glue the steps
+together, and the tools read the environment, find files by absolute path, and
+write timestamps and hostnames into their outputs. Two runs of the same step rarely
+produce identical bytes, which is why caching chip flows has been hard.
 
-## Why caching alone runs out [#why-caching-alone-runs-out]
+**Artifacts are huge.** Netlists, waveform dumps and layout databases are large,
+mostly the same from one run to the next, and expensive to move around.
 
-On a small build, the cache is most of the story. On a build like this it is
-still enormously valuable (it is still the thing you deploy first, and Getting
-started is still where to start), but it stops being sufficient, for a specific reason.
+**The grid is mixed and already busy.** On-prem LSF or Slurm, cloud bursting,
+GPU boxes for simulation and ML-driven placement. Whatever you add has to fit
+alongside what is there.
 
-A cache helps with work somebody has already done. A large build has a long
-list of actions that nobody has done, because a real change in a low-level
-header invalidates a large subtree, and because verification runs are new by
-construction. Those actions have to execute. The question stops being "can we
-avoid this work" and becomes "where does this work run, and how much of it runs
-at once."
+**IP can't leave.** RTL and layout are the crown jewels, and some of it is
+export-controlled. Sending it to someone else's service is not an option.
 
-That is the transition from Getting started to Remote execution, and this class of build is the
-clearest case for making it.
+**Tapeout pressure, and you need to trace the result.** Every hour of regression
+or signoff turnaround is felt, and when a result changes the team needs to know
+which change produced it.
+
+## How NativeLink answers each one [#how-nativelink-answers-each-one]
+
+| Pain | What NativeLink does |
+| --- | --- |
+| Verification is the bottleneck | Content-addressed caching skips sims and tests whose inputs did not change, and remote execution runs the rest in parallel across a worker pool. Per-action resource sizing starts the heavy jobs on suitable machines, which helps with the long tail. |
+| EDA licences are scarce | NativeLink does not manage licences. A cache hit means the tool never runs, so unchanged work spends no licence-hours. Platform properties route actions only to workers that have the tool and its licence environment. |
+| Flows are scripts around vendor tools | Vendor tools cache well once their inputs are declared and their outputs are deterministic. Bazel rules and hermetic toolchains (Local Remote Execution) do the declaring; NativeLink then caches and executes the result. This is the real work of adoption. |
+| Huge artifacts | Composable storage: a fast local tier in front of an object store, compression, sharding across backends, and a dedup store that splits files into content-defined chunks so a mostly unchanged file stores and moves only what changed. |
+| A mixed, busy grid | NativeLink workers run alongside or inside your existing fleet, on Kubernetes or bare metal, on-prem or in your cloud. One scheduler routes each action by OS, CPU, memory or GPU. NativeLink does not integrate with LSF or Slurm. |
+| IP can't leave | You run it yourself, in your own cloud account or datacentre, on storage you configure. It does not phone home, and the source is public so you can audit what runs your builds. |
+| Tapeout pressure and traceability | Fewer reruns and more parallelism shorten turnaround. Every action is keyed by the hash of its declared inputs, so identical inputs give identical results and a changed output traces back to a changed input. |
+
+## Your data stays in your infrastructure [#your-data-stays-in-your-infrastructure]
+
+You deploy NativeLink yourself, in your own cloud account or datacentre, on AWS,
+GCP, Azure or your own hardware. Your source, build artifacts and cache stay on the
+storage you configure. NativeLink does not phone home: it exports telemetry only to
+an OpenTelemetry collector you point it at with `NL_OTEL_ENDPOINT`, and sends none
+when that variable is unset.
+
+<SourceLink file="nativelink-util/src/telemetry.rs" symbol="NL_OTEL_ENDPOINT" />
+
+## How it works [#how-it-works]
+
+<Mermaid>
+{`flowchart LR
+  C["your build tool"] -->|"1 · already built?"| AC["action cache"]
+  AC -->|"hit: outputs"| C
+  AC -->|"miss"| S["scheduler"]
+  S -->|"2 · run this"| W1["worker pool"]
+  W1 -->|"3 · outputs"| CAS["CAS"]
+  CAS --> C`}
+</Mermaid>
+
+Your build tool hashes an action's inputs and asks the action cache whether it has
+the result. On a hit the outputs download from the CAS. On a miss the action goes to
+the scheduler, which hands it to a worker that matches its requirements, and the
+result is stored so nobody runs it again. The CAS, action cache, scheduler and worker
+are the same binary started with different configuration.
+
+Caching is the first thing to deploy, and it costs you a URL in a config file.
+Remote execution is the step that handles work nobody has done yet, and it is where
+large builds gain the most. [Getting started](/getting-started/shared-cache) covers
+the cache and [Remote execution](/remote-execution/platform-properties) covers the rest.
 
 ## Routing actions to the hardware that fits [#routing-actions-to-the-hardware-that-fits]
 
@@ -2972,91 +3307,98 @@ The mechanism is **platform properties**: key-value pairs an action declares as
 requirements, matched against properties a worker declares about itself. The
 scheduler will not assign an action to a worker that does not satisfy them.
 
-A worker declares its properties in its configuration, either as literal values
-or as a command run at startup whose output becomes the value, which is how a
-worker discovers, say, its own core count rather than having it hard-coded per
-host.
-
 <SourceLink file="nativelink-config/src/schedulers.rs" symbol="PropertyType" />
 
-The scheduler declares, separately, which property keys exist and how each one
-is matched. Four kinds exist and the differences are load-bearing:
+The scheduler declares which keys exist and how each is matched:
 
-**`minimum`** compares numerically: the worker's value must be greater than or
-equal to the action's. It is also **consumable**: when an action requesting
-`cpu_count: 8` is assigned, eight is subtracted from that worker's available
-count and restored when the action completes. This is how a 64-core worker takes
-eight 8-core actions and not sixty-four of them.
+**`minimum`** compares numerically: the worker's value must be at least the
+action's. It is also **consumable**: an action requesting `cpu_count: 8` subtracts
+eight from the worker's available count until it finishes. This is how a 64-core
+worker takes eight 8-core actions and not sixty-four.
 
-**`exact`** requires string equality. This is the one for OS, ISA, container
-image, or a GPU model, anything where "more" is meaningless.
+**`exact`** requires string equality. Use it for OS, ISA, container image or a GPU
+model.
 
-**`priority`** does not restrict anything by value. It requires only that the
-key be present. The behaviour its name suggests, preferring some workers over
-others, is an unimplemented TODO in the scheduler.
+**`priority`** only requires that the key be present, and does not restrict by value.
 
-**`ignore`** matches everything, and is the way to accept a property that
-clients send without letting it affect placement.
+**`ignore`** matches everything, so a client can send a property without it
+affecting placement.
 
 <Callout type="warn" title="`priority` is not a constraint">
   A key configured as `priority` will match a worker regardless of the value on
-  either side. If you use it for something that must actually be satisfied, the
-  action will happily land on a worker that cannot satisfy it. Use `minimum` for
-  quantities and `exact` for identities; reach for `priority` only when you mean
-  "record this, don't route on it."
+  either side. Use `minimum` for quantities and `exact` for identities.
 </Callout>
 
-An unknown property key is refused rather than silently matched: the scheduler
-logs `Unknown platform property` and the action stays queued, so a typo in a
-requirement stalls visibly instead of quietly sending a GPU action to a CPU
-worker.
+An unknown property key is refused rather than silently matched: the action stays
+queued and the scheduler logs `Unknown platform property`, so a typo stalls visibly.
 
-<SourceLink file="nativelink-scheduler/src/platform_property_manager.rs" symbol="make_prop_value" />
+## GPU-aware scheduling [#gpu-aware-scheduling]
 
-[Platform properties](/remote-execution/platform-properties) is the reference
-for the mechanism.
+NativeLink routes GPU actions to GPU workers. The scheduler has no GPU driver or CUDA
+integration; GPUs are first-class in the sense that the scheduler
+matches, counts and sizes them through the same property mechanism as everything
+else. Three pieces exist.
 
-## Special hardware, and what NativeLink actually knows about it [#special-hardware-and-what-nativelink-actually-knows-about-it]
-
-NativeLink has no GPU support, and that phrasing is deliberate rather
-than a shortcoming. No GPU-aware code exists anywhere in the codebase: no
-CUDA integration, no device discovery, no special-cased scheduling. GPUs are
-routed the same way a specific kernel version or a licensed tool is: as plain
-platform properties that you name and the scheduler matches.
-
-The convention across the shipped example configurations is a pair:
+**1. Route by GPU model or count.** Declare the keys once on the scheduler, and have
+GPU workers advertise what they have. The example configurations ship this pair:
 
 ```json5
-"supported_platform_properties": {
-  "cpu_count": "minimum",
-  "memory_kb": "minimum",
-  "gpu_count": "minimum",
-  "gpu_model": "exact",
+supported_platform_properties: {
+  cpu_count: "minimum",
+  memory_kb: "minimum",
+  gpu_count: "minimum",
+  gpu_model: "exact",
 }
 ```
 
-`gpu_count` as `minimum` so it is both a threshold and consumable: a worker
-with four GPUs can hold four single-GPU actions. `gpu_model` as `exact` so an
-action needing a particular device does not land on a different one.
+`gpu_count` as `minimum` is both a threshold and consumable, so a worker with four
+GPUs holds four single-GPU actions. `gpu_model` as `exact` keeps an action that
+needs one device off a different one. A worker states its own values in its
+`platform_properties`, so a pool of GPU workers and a pool of CPU workers register
+with the same scheduler.
 
-<Callout type="warn" title="One shipped example gets this wrong">
-  The Kubernetes example config in `kubernetes/nativelink/nativelink-config.json5`
-  declares both `gpu_count` and `gpu_model` as `priority`, which, per the
-  section above, enforces nothing. An action requesting four GPUs will schedule
-  onto a worker with none. If you started from that file, change both.
+<SourceLink file="nativelink-config/examples/basic_cas.json5" />
+
+**2. Request it per target.** The build asks for a GPU the way it asks for any
+platform property, for example a Bazel `exec_properties = {"gpu": "a100"}` on the
+target that needs it. Targets that request nothing still match every worker. If no
+worker matches, the action waits and the scheduler logs which key had no candidate,
+for example `No candidate workers due to a lack of matching 'gpu' = Exact("a100")`.
+The [platform properties](/remote-execution/platform-properties) page has a worked
+GPU pool example.
+
+**3. Scheduler hints for GPU sizing.** <MinVersion v="1.8.7" /> The `historical_resource` scheduler applies
+resource hints before handing the action to the nested scheduler. Its size classes
+can name `gpu_count` and `gpu_memory_kb`, so a class stands for a whole device or a
+slice of one. Class rules (`class_by_mnemonic`, `class_by_timeout`, `default_class`)
+supply the GPU share for untagged actions. Device memory can also be learned: a
+wrapper around the action reports `peak_gpu_memory_kb` in the worker's side channel
+file, the scheduler keeps the observed peak, and it offers the action only to
+workers advertising that much. A share of a device is always stated, never measured.
+See [scheduler internals](/explanations/scheduler-internals).
+
+<SourceLink file="nativelink-config/src/schedulers.rs" symbol="SizeClassSpec" />
+
+<Callout type="info" title="What NativeLink does not do">
+  A worker does not discover GPUs by itself. You declare `gpu_count`, `gpu_model` and
+  device memory in worker configuration (a `query_cmd` can compute a value at
+  startup), and whatever wraps your action reports device memory use. The scheduler
+  trusts what workers advertise.
 </Callout>
 
-The same pattern covers everything else that varies. An `os` and an `arch` key
-as `exact` give you cross-platform pools from one scheduler. A `license_seats`
-key as `minimum` makes a vendor tool's seat count a scheduling constraint rather
-than a race, because `minimum` is consumable: the seats are held for the duration
-of the action and released when it finishes. That last one is a genuinely useful
-trick for EDA flows and is not apparent from the config reference.
+<Callout type="warn" title="One shipped example gets this wrong">
+  `kubernetes/nativelink/nativelink-config.json5` declares both `gpu_count` and
+  `gpu_model` as `priority`, which enforces nothing: an action asking for four GPUs
+  can land on a worker with none. If you started from that file, change both to
+  `minimum` and `exact`.
+</Callout>
+
+The same pattern covers everything else that varies. `os` and `arch` as `exact` give
+cross-platform pools from one scheduler. A key such as `vendor_tool` as `exact`
+keeps an action on workers that have that tool installed and can reach its licence
+server. You define these keys; NativeLink only matches them.
 
 ## Running a heterogeneous fleet [#running-a-heterogeneous-fleet]
-
-The pool is not one shape of machine. It's several, each a worker process with
-its own configuration, all registering with the same scheduler.
 
 <Mermaid>
 {`flowchart TB
@@ -3067,58 +3409,38 @@ its own configuration, all registering with the same scheduler.
   S -->|"os = windows"| O["platform pool"]`}
 </Mermaid>
 
-Nothing about this requires more than one scheduler, or a separate deployment
-per pool. Each worker announces what it is; the scheduler routes on that.
-[Run multiple workers](/how-to/run-multiple-workers) is the mechanics, and
-[tuning](/operate/tuning) covers sizing each pool once you're running them.
+One scheduler serves every pool. Each worker announces what it is and the scheduler
+routes on that. Start with one pool and split it only when you can name the reason.
+[Run multiple workers](/how-to/run-multiple-workers) is the mechanics and
+[tuning](/operate/tuning) covers sizing.
 
-The practical advice is to start with one pool and split it only when you can
-name the reason. Two pools with different properties is a real operational cost,
-and it pays for itself when a specific class of action is either starved of the
-hardware it needs or hogging hardware it doesn't.
+## Toolchains and provenance [#toolchains-and-provenance]
 
-## Toolchains are the hard part, not the scheduling [#toolchains-are-the-hard-part-not-the-scheduling]
+The routing is the straightforward half. The half that takes the time is making
+actions hermetic enough to run somewhere else: a compiler at an absolute path, a tool
+the platform team installed years ago, a license daemon. Declaring those assumptions
+is the work, and it is also what gives you determinism and provenance, because an
+action whose inputs are all declared and hashed has the same digest every time.
 
-For this class of build the routing is the straightforward half. The half that takes the
-time is making the actions hermetic enough to run somewhere else at all.
+**Local Remote Execution** builds the toolchain itself as a declared, reproducible
+artifact, so your local build and your remote workers use the same toolchain and
+share one cache. See [Local Remote Execution](/explanations/lre) and
+[Toolchains and hermeticity](/remote-execution/toolchains-and-hermeticity).
 
-Large old codebases accumulate assumptions: a compiler at an absolute path, a
-tool installed by the platform team years ago, an environment variable set in a
-shell profile, a vendor toolchain with a license daemon. All of that works
-locally and none of it exists on a worker. Getting a large build onto remote
-execution is mostly the work of finding those assumptions and declaring them.
+Plan remote execution as a toolchain project, not a config change. That is how these
+migrations avoid stalling.
 
-NativeLink's answer is **Local Remote Execution**: building the toolchain
-itself as a declared, reproducible artifact so that the environment a worker
-runs in is the same one you get locally, by construction rather than by
-convention. [Local Remote Execution](/explanations/lre) is the explanation, and
-[Toolchains and hermeticity](/remote-execution/toolchains-and-hermeticity) is
-the practical path.
+## Proof points [#proof-points]
 
-This is also the reason to be honest about sequencing. Getting started (caching) costs
-you a URL in a config file. Remote execution costs you a toolchain project. The payoff on
-a build of this size justifies it, but it is a project, and planning it as a
-config change is how these migrations stall.
-
-## What a build like this looks like when it works [#what-a-build-like-this-looks-like-when-it-works]
-
-One published account is worth reading rather than paraphrasing:
-[Reid Kleckner's write-up](https://reidkleckner.dev/posts/llvm-recc-nativelink/)
-describes building LLVM with `recc` executing remotely against NativeLink and
-taking a build from roughly seventeen minutes to roughly four. It is one
-person's measurement on their own hardware, with caveats the post itself spells
-out (precompiled headers disabled, a mixed home fleet, a wireless link), so
-treat it as an illustration of the shape rather than a number to plan against,
-but the shape is right. A wide graph of independent compiles is exactly the case
-where adding remote cores collapses the wall clock.
-
-The honest general statement is that speedups on this class of build vary by an
-order of magnitude between workloads, because they depend on how wide the graph
-is, how long the critical path is, and how much of the build was already
-cacheable. The way to find out is to measure your own.
-
-[CMake with recc](/getting-started/connect-your-build/cmake-recc) is the path
-for CMake-based C++ trees, which is what most large non-Bazel C++ projects are.
+- NativeLink is in production for customers including large corporations such as
+  Samsung, handling over ten billion requests a month (nativelink.com).
+- One published account, Reid Kleckner's, builds LLVM with `recc` executing remotely
+  against NativeLink and takes a build from roughly seventeen minutes to roughly
+  four. It is one person's measurement on their own hardware, with caveats the post
+  spells out, so treat it as the shape of the result, not a number to plan against.
+- Speedups on this class of build vary widely, because they depend on how wide the
+  graph is, how long the critical path is, and how much was already cacheable.
+  Measure your own.
 
 ## Common questions [#common-questions]
 
@@ -3127,61 +3449,63 @@ for CMake-based C++ trees, which is what most large non-Bazel C++ projects are.
 <Accordion title="My build is CMake or Make, not Bazel. Is any of this available?" id="my-build-is-cmake-or-make-not-bazel-is-any-of-this-available">
 
 Partly. `recc` puts a CMake-based build on the remote cache by intercepting
-compiler invocations, and it's the documented path for large C++ trees. The
-setup in these docs is cache-only (`RECC_CACHE_ONLY=1`, so misses compile
-locally); recc can also forward compiles to remote workers once you have them,
-one compiler invocation at a time. Remote execution of the whole graph needs a
-build tool that describes every action's complete input set, which is what
-Bazel, Buck2, Siso and BuildStream do and what Make does not.
+compiler invocations, and it's the documented path for large C++ trees. The setup in
+these docs is cache-only (`RECC_CACHE_ONLY=1`, so misses compile locally). Remote
+execution of the whole graph needs a build tool that describes every action's
+complete input set, which is what Bazel, Buck2, Siso and BuildStream do and Make does
+not.
 
 </Accordion>
 
 <Accordion title="How do I stop huge link actions from crowding out compiles?" id="how-do-i-stop-huge-link-actions-from-crowding-out-compiles">
 
-Give them different properties and let `minimum` do the accounting. A link
-action declaring a large `memory_kb` only matches workers that have it, and
-because `minimum` is consumable, one such action occupies that worker's memory
-budget until it finishes rather than letting three more land on top of it. If
-they are still colliding, that's the signal to split the pool.
+Give them different properties and let `minimum` do the accounting. A link action
+declaring a large `memory_kb` only matches workers that have it, and because
+`minimum` is consumable, one such action holds that worker's memory budget until it
+finishes. If they still collide, split the pool.
 
 </Accordion>
 
 <Accordion title="Can workers run different operating systems?" id="can-workers-run-different-operating-systems">
 
-Yes: a worker is a process, and pools are distinguished only by the properties
-they declare. Declare `os` as `exact` on the scheduler, have each worker declare
-its own, and one scheduler routes to all of them. The constraint is not
-NativeLink's; it's that the action's toolchain has to exist for the target
-platform.
+Yes. Declare `os` as `exact` on the scheduler, have each worker declare its own, and
+one scheduler routes to all of them. The action's toolchain has to exist for the
+target platform.
 
 </Accordion>
 
 <Accordion title="Does a vendor tool's license server work with this?" id="does-a-vendor-tools-license-server-work-with-this">
 
-The tool still talks to the license server as it always did, so the worker
-needs network access to it. What changes is that seat exhaustion becomes a
-scheduling problem you can express: a `license_seats` key matched as `minimum`
-holds seats for the duration of an action and releases them after, which turns
-a race into a queue.
+Yes, unchanged. The tool still checks out a seat from the licence server as it
+always did, so the worker needs network access to it. NativeLink does not track or
+allocate seats. Two things help: a cache hit means the tool never runs, so no seat
+is used, and a platform property can keep the action on workers set up for that
+tool. A consumable `minimum` key can cap how many such actions run at once on one
+worker, but that is a per-worker count, not a fleet-wide seat pool.
 
 </Accordion>
 
 <Accordion title="Is the cache still worth it if most of my actions are unique?" id="is-the-cache-still-worth-it-if-most-of-my-actions-are-unique">
 
-Usually yes, because "most actions are unique" is rarely true across a whole
-tree: the third-party dependencies, the toolchain, and everything below the
-change you made are shared. It stops being true for workloads that are
-genuinely new every run, and some ML training and fuzzing jobs are exactly that.
-For those, remote execution is the part that helps and the cache is close to
-free anyway.
+Usually yes. Third-party dependencies, the toolchain and everything below your change
+are shared. For workloads that are new every run, such as some ML training and
+fuzzing, remote execution is the part that helps.
 
 </Accordion>
 
 </Accordions>
 
-<NextStep href="/remote-execution/platform-properties" title="Platform properties">
-  The reference for the routing mechanism: how to declare properties on workers,
-  how to match them on the scheduler, and how each matching kind behaves.
+## Next steps [#next-steps]
+
+Start with a shared cache, add remote workers when you have a toolchain that runs on
+them, and tell us about your build if you want help sizing a pool.
+
+<NextStep href="/getting-started/shared-cache" title="Deploy a shared cache">
+  The first step: one binary, one config file, and a URL for your build tool.
+</NextStep>
+
+<NextStep href="/remote-execution/platform-properties" kind="aside" title="Platform properties">
+  The reference for routing, including the worked GPU pool example.
 </NextStep>
 
 <NextStep href="/explanations/lre" kind="aside" title="Local Remote Execution">
@@ -3285,15 +3609,18 @@ repository.
 
   <Tab value="Linux (Docker)">
 
-```bash
-# Grab a known-good basic configuration
-curl -O https://raw.githubusercontent.com/TraceMachina/nativelink/v1.6.5/nativelink-config/examples/basic_cas.json5
+Look up the newest release tag, such as `vX.Y.Z`, grab a known-good basic
+configuration, then run the official image:
 
-# Run the official image
+```bash
+NATIVELINK_VERSION=$(curl -fsSL -o /dev/null -w '%{url_effective}' \
+  https://github.com/TraceMachina/nativelink/releases/latest | grep -oE 'v[0-9]+(\.[0-9]+){2}$')
+: "${NATIVELINK_VERSION:?could not look up the latest release}" &&
+curl -fSLO https://raw.githubusercontent.com/TraceMachina/nativelink/${NATIVELINK_VERSION}/nativelink-config/examples/basic_cas.json5 &&
 docker run \
   -v $(pwd)/basic_cas.json5:/config \
   -p 50051:50051 \
-  ghcr.io/tracemachina/nativelink:v1.6.5 config
+  ghcr.io/tracemachina/nativelink:${NATIVELINK_VERSION} config
 ```
 
 The image is multi-arch: x86_64 and ARM64 both run natively (use
@@ -3304,10 +3631,15 @@ listening on `localhost:50051`.
 
   <Tab value="macOS / Linux (Nix)">
 
-```bash
-curl -O https://raw.githubusercontent.com/TraceMachina/nativelink/refs/tags/v1.6.5/nativelink-config/examples/basic_cas.json5
+Look up the newest release tag, such as `vX.Y.Z`, grab the same basic
+configuration, then run that release from its flake:
 
-nix run github:TraceMachina/nativelink/v1.6.5 ./basic_cas.json5
+```bash
+NATIVELINK_VERSION=$(curl -fsSL -o /dev/null -w '%{url_effective}' \
+  https://github.com/TraceMachina/nativelink/releases/latest | grep -oE 'v[0-9]+(\.[0-9]+){2}$')
+: "${NATIVELINK_VERSION:?could not look up the latest release}" &&
+curl -fSLO https://raw.githubusercontent.com/TraceMachina/nativelink/refs/tags/${NATIVELINK_VERSION}/nativelink-config/examples/basic_cas.json5 &&
+nix run github:TraceMachina/nativelink/${NATIVELINK_VERSION} ./basic_cas.json5
 ```
 
 Slower than the prebuilt image because it builds from source, but works on
@@ -3328,15 +3660,25 @@ runs natively on Apple Silicon.
 
   <Tab value="Windows (Docker)">
 
-```powershell
-Invoke-WebRequest `
-  -Uri "https://raw.githubusercontent.com/TraceMachina/nativelink/v1.6.5/nativelink-config/examples/basic_cas.json5" `
-  -OutFile "basic_cas.json5"
+Look up the newest release tag, such as `vX.Y.Z`, grab the same basic
+configuration, then run the official image:
 
-docker run `
-  -v ${PWD}/basic_cas.json5:/config `
-  -p 50051:50051 `
-  ghcr.io/tracemachina/nativelink:v1.6.5 config
+```powershell
+$NATIVELINK_VERSION = (Invoke-RestMethod `
+  "https://api.github.com/repos/TraceMachina/nativelink/releases/latest").tag_name
+
+if (-not $NATIVELINK_VERSION) {
+  Write-Error "Could not look up the latest release. Set `$NATIVELINK_VERSION to a tag from https://github.com/TraceMachina/nativelink/releases"
+} else {
+  Invoke-WebRequest -UseBasicParsing -ErrorAction Stop `
+    -Uri "https://raw.githubusercontent.com/TraceMachina/nativelink/$NATIVELINK_VERSION/nativelink-config/examples/basic_cas.json5" `
+    -OutFile "basic_cas.json5"
+
+  docker run `
+    -v ${PWD}/basic_cas.json5:/config `
+    -p 50051:50051 `
+    "ghcr.io/tracemachina/nativelink:$NATIVELINK_VERSION" config
+}
 ```
 
 The image is a Linux image published for x86_64 and ARM64, so Docker
@@ -3346,6 +3688,12 @@ instructions above works too.
   </Tab>
 
 </Tabs>
+
+<Callout type="info" title="Pin a version in production">
+  These commands look up the newest release each time they run, which keeps
+  a first try current. Production is different: pin an exact tag and upgrade
+  on purpose. See [Container registry](/getting-started/shared-cache#container-registry).
+</Callout>
 
 ## Verify it's running [#verify-its-running]
 
@@ -4458,13 +4806,18 @@ giving you cross-machine and cross-branch caching.
 
 ## 1. Start NativeLink [#1-start-nativelink]
 
-```sh
-curl -O https://raw.githubusercontent.com/TraceMachina/nativelink/v1.6.5/nativelink-config/examples/basic_cas.json5
+Look up the newest release tag, such as `vX.Y.Z`, download a basic
+configuration, and start the server in the background:
 
+```sh
+NATIVELINK_VERSION=$(curl -fsSL -o /dev/null -w '%{url_effective}' \
+  https://github.com/TraceMachina/nativelink/releases/latest | grep -oE 'v[0-9]+(\.[0-9]+){2}$')
+: "${NATIVELINK_VERSION:?could not look up the latest release}" &&
+curl -fSLO https://raw.githubusercontent.com/TraceMachina/nativelink/${NATIVELINK_VERSION}/nativelink-config/examples/basic_cas.json5 &&
 docker run -d --name nativelink \
   -v $(pwd)/basic_cas.json5:/config \
   -p 50051:50051 -p 50061:50061 \
-  ghcr.io/tracemachina/nativelink:v1.6.5 config
+  ghcr.io/tracemachina/nativelink:${NATIVELINK_VERSION} config
 ```
 
 The image is multi-arch (x86_64 and ARM64) as of v1.6.0, so it runs
@@ -4745,13 +5098,26 @@ each independently.
 
 ## Container registry [#container-registry]
 
-Official images are published to GitHub Container Registry. Pull a
-specific version tag; there is no `latest` tag to fall back on, and
-pinning is what you want in production anyway.
+Official images are published to GitHub Container Registry, tagged with
+the release version prefixed by `v`. No `latest` image tag exists. To
+find the newest release tag, such as `vX.Y.Z`, and pull it:
 
 ```bash
-docker pull ghcr.io/tracemachina/nativelink:v1.6.5
+NATIVELINK_VERSION=$(curl -fsSL -o /dev/null -w '%{url_effective}' \
+  https://github.com/TraceMachina/nativelink/releases/latest | grep -oE 'v[0-9]+(\.[0-9]+){2}$')
+: "${NATIVELINK_VERSION:?could not look up the latest release}" &&
+docker pull ghcr.io/tracemachina/nativelink:${NATIVELINK_VERSION} &&
+echo "${NATIVELINK_VERSION}"
 ```
+
+<Callout type="warn" title="Pin an exact tag in production">
+  Looking up the newest release is fine for trying NativeLink out. We don't
+  recommend it for production: a deploy that resolves "latest" can pick up a
+  new release, with new defaults or breaking changes, without anyone
+  choosing to upgrade. Write the exact tag that command printed into your
+  deployment manifests, and move to a newer one deliberately with
+  [Upgrade versions](/how-to/upgrade-versions).
+</Callout>
 
 The [`/pkgs/container/nativelink`](https://github.com/TraceMachina/nativelink/pkgs/container/nativelink)
 page lists every published tag.
@@ -5172,11 +5538,19 @@ easier to debug once you know the wiring is sound.
 ## Get the config [#get-the-config]
 
 The repo ships a config that is exactly this tutorial: CAS, action cache,
-scheduler, and one worker, all in a single process on localhost.
+scheduler, and one worker, all in a single process on localhost. Look up
+the newest release tag, such as `vX.Y.Z`, and download that release's copy:
 
 ```bash
-curl -O https://raw.githubusercontent.com/TraceMachina/nativelink/refs/tags/v1.6.5/nativelink-config/examples/local_rbe_self_test.json5
+NATIVELINK_VERSION=$(curl -fsSL -o /dev/null -w '%{url_effective}' \
+  https://github.com/TraceMachina/nativelink/releases/latest | grep -oE 'v[0-9]+(\.[0-9]+){2}$')
+: "${NATIVELINK_VERSION:?could not look up the latest release}" &&
+curl -fSLO https://raw.githubusercontent.com/TraceMachina/nativelink/refs/tags/${NATIVELINK_VERSION}/nativelink-config/examples/local_rbe_self_test.json5
 ```
+
+Run the rest of this page in the same terminal. Later steps reuse
+`NATIVELINK_VERSION`, so a new terminal would start a different (or no)
+version.
 
 <SourceLink file="nativelink-config/examples/local_rbe_self_test.json5" />
 
@@ -5190,7 +5564,7 @@ maps onto something you already know or are about to learn.
 ### Start the cluster [#start-the-cluster]
 
 ```bash
-nix run github:TraceMachina/nativelink ./local_rbe_self_test.json5
+nix run github:TraceMachina/nativelink/${NATIVELINK_VERSION} ./local_rbe_self_test.json5
 ```
 
 Or, if you'd rather use the container image, mount the config in and publish
@@ -5200,7 +5574,7 @@ both ports:
 docker run \
   -v $(pwd)/local_rbe_self_test.json5:/config \
   -p 50051:50051 -p 50061:50061 \
-  ghcr.io/tracemachina/nativelink:v1.6.5 config
+  ghcr.io/tracemachina/nativelink:${NATIVELINK_VERSION} config
 ```
 
 Leave it running. You'll want its output visible; the scheduler logs here
@@ -7142,6 +7516,8 @@ loadable config.
 | `worker_with_redis_scheduler.json5` | A scheduler whose state lives in Redis |
 | `scheduler_match_logging_disable.json5` | Turning off the periodic match dump |
 | `tmpfs-worker.json5` | A worker whose fast tier and work directory sit on a tmpfs mount |
+| `ci_cache_and_schedulers.json5` | The trusted CI control plane: a writable `main` instance and a read-only `pr` instance for untrusted builds |
+| `ci_single_use_workers.json5` | The untrusted pull-request worker: one `single_use` worker per process, run one-shot per action |
 | `legacy_service_config.json5` | The older service config shape, for migrations |
 
 <SourceLink file="nativelink-config/examples/README.md" />
@@ -7149,6 +7525,15 @@ loadable config.
 Start from the file closest to your situation and read its comments;
 several of them explain constraints you'd otherwise discover the hard way,
 like why a worker's `fast` store must be a filesystem store.
+
+For CI that builds untrusted pull requests, use the pair
+`ci_cache_and_schedulers.json5` and `ci_single_use_workers.json5`. Run the
+first as the long-lived cache and scheduler, with a writable `main` instance
+for trusted branches and a read-only `pr` instance that lets a pull request
+read the cache but never write it. Launch the second as a one-shot process
+per action so each untrusted build runs on a fresh `single_use` worker that
+shares no state with the next. Reach for this whenever a build you don't
+fully trust shares a NativeLink cluster with builds you do.
 
 [How-to guides](/how-to) is the task-oriented version of that table if you
 already know which backend you want.
@@ -7970,7 +8355,7 @@ specific backends (object storage, Redis, OCI registries) live in
 <Callout type="warn" title="There is no `s3` store type">
   Cloud object storage is one store type, `experimental_cloud_object_store`,
   with a `provider` field selecting between `aws`, `gcs`, `azure`, `ontap`,
-  `r2`, and `oci`. Configs and older docs showing a top-level `s3` key predate
+  `r2`, `oci`, and (in development builds) `oss`. Configs and older docs showing a top-level `s3` key predate
   that consolidation and will not parse.
 </Callout>
 
@@ -8206,6 +8591,109 @@ capabilities: [
 ```
 
 <SourceLink file="nativelink-config/src/cas_server.rs" symbol="ServicesConfig" />
+
+## Download remote assets on a cache miss [#fetch-downloader]
+
+In development builds, `fetch` can download HTTP and HTTPS assets when a URI mapping
+is missing or its CAS blob has been evicted. This supports a shared dependency
+downloader for short-lived CI clients, as discussed in
+[issue #2770](https://github.com/TraceMachina/nativelink/issues/2770).
+Omitting `downloader` keeps the existing lookup-only behavior.
+
+```json5
+fetch: [{
+  instance_name: "main",
+  fetch_store: "DOWNLOAD_INDEX",
+  downloader: {
+    cas_store: "CAS_MAIN_STORE",
+    http_proxy_secret_file: "/run/secrets/fetch-proxy-url",
+    no_proxy: ["localhost", "127.0.0.1", ".example.internal"],
+    max_size_bytes: 0, // No size limit; set a positive value to enforce one.
+    max_concurrent_downloads: 4,
+    timeout_s: "300s",
+  },
+}],
+```
+
+`cas_store` must be the CAS exposed to the same client instance. The mapping
+store is a dedicated download index: it contains URI/qualifier metadata, not
+artifact bytes. Do not share this index with a Push service.
+A cache hit checks CAS availability before returning the digest; a missing
+blob triggers another download. The existing mapping expiry is also checked.
+
+Configure either `http_proxy` (an HTTP and HTTPS forward proxy URL) or
+`http_proxy_secret_file` (a file containing that URL). The file is read once
+at startup and surrounding whitespace is removed. The default HTTP client
+connects directly. An explicit proxy adds a concurrent attempt; the first fully verified CAS upload
+wins, and a failing path does not cancel the other path. This preserves
+availability when only one network path can reach an origin. `no_proxy`
+controls the configured proxy's exceptions; an empty list bypasses no hosts.
+Proxy settings come only from configuration: `HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY` and `NO_PROXY` environment variables (including lowercase variants)
+are ignored. Clients, limits and timeouts belong to each Fetch instance.
+HTTPS origins use the forward proxy's CONNECT support. Both clients disable automatic
+`Referer` headers so redirects do not disclose credentials in the source URL.
+
+The downloader tries candidate URIs in order. `checksum.sri` is verified using
+its declared algorithm. The existing digest implementations support `sha256-`
+and `blake3-` values.
+A `checksum.sri` value may contain whitespace-separated alternatives; at least
+one supported checksum must match. Unsupported algorithms are ignored when a
+supported alternative is present. A list with no supported algorithm, malformed
+checksums, or duplicate `checksum.sri` qualifiers is rejected before cache lookup.
+Requests without a checksum are allowed by default, matching Bazel's optional
+`sha256` and `integrity` attributes. Set `require_checksum: true` to require one.
+
+`bazel.canonical_id` is accepted as URL-index identity metadata. The downloader
+rejects `http_header:` and `http_header_url:` qualifiers before cache lookup or
+downloading because it does not implement their HTTP header semantics. Other
+qualifiers are accepted as opaque URL-index metadata by default; set
+`allow_unknown_qualifiers: false` to reject them. This switch is independent of
+`require_checksum` and also applies on cache hits. Lookup-only mode is unchanged.
+
+The index is keyed by URI plus qualifiers and stores a complete digest,
+including its size. Different URI/qualifier keys have independent mappings.
+When none of the supplied URIs has a usable mapping, the selected candidate is
+downloaded even if its checksum matches bytes already in CAS; only that URI is
+registered. Repeating the same URI and qualifiers reuses its record when the
+mapping is unexpired and the CAS blob is still present. New download records
+include `fetched_at`, the time origin retrieval started. When a request supplies
+`oldest_content_accepted`, reuse also requires `fetched_at` to be at or after that
+time. Older records without a timestamp remain usable for requests without a
+freshness constraint; constrained requests download again and update the record.
+Bazel requests without a checksum can deliberately require a future timestamp
+to prevent cache reuse.
+Checksum verification protects integrity during download; it does not perform
+hash-only CAS lookup or create mappings for other mirror URLs.
+
+The CAS digest follows the requested digest function, falling back to the server's
+default when none is specified. When the checksum uses the same algorithm, one
+hash calculation serves both purposes; each different checksum algorithm is
+computed once, even when several alternatives use it. HTTP errors, oversized
+bodies and checksum mismatches are not published to CAS. Empty bodies are valid
+blobs.
+
+Each active download spools to an anonymous temporary file before publishing
+verified bytes in bounded chunks to CAS. File size is unlimited by default:
+`max_size_bytes: 0` disables the size limit. Set a positive value to reject larger
+objects, including responses without Content-Length. The concurrency limit bounds
+active requests, but temporary disk usage has no fixed size bound unless an
+object limit is configured. A request may run two concurrent attempts when a proxy
+is configured, so with an object limit the disk bound is twice that limit times
+the active request limit. Timeouts cover waiting for a download slot,
+all URI attempts and CAS publication. A caller timeout is clamped to the
+configured maximum. Cancellation releases the file and slot. No detached
+background fetch continues after RPC cancellation.
+
+Enabling downloads grants callers access to the server's outbound HTTP and HTTPS
+network, including redirects. Use trusted clients and network egress rules to
+restrict reachable destinations; this downloader is not an SSRF filter.
+The default path remains eligible even when an explicit proxy is configured;
+this configuration is not an enforced outbound-proxy boundary.
+See the [configuration reference](/reference/nativelink-config/main) for the
+fields and defaults.
+
+[Development implementation](https://github.com/zpzjzj/nativelink/blob/ca364fbc0e2b9298a950bda4a8b1b4fd46a78dc3/nativelink-service/src/fetch_server.rs).
 
 ## Instance names [#instance-names]
 
@@ -9748,7 +10236,7 @@ compute different digests. See [Stores](/configuration/stores).
 
 # https://docs.nativelink.com/how-to/stores/s3-and-compatible
 
-**S3 and compatible**: Back the cache with Amazon S3, Cloudflare R2 or NetApp ONTAP S3: one store type, three providers, and the shared options that decide cost and failure behaviour.
+**S3 and compatible**: Back the cache with Amazon S3, Cloudflare R2, Alibaba Cloud OSS, or NetApp ONTAP S3, and choose the options that decide cost and failure behaviour.
 
 **Who this is for:** anyone who wants durability they don't operate, on S3 or
 something that speaks S3. **What you'll have at the end:** a bucket-backed CAS
@@ -9759,22 +10247,25 @@ behind a local fast tier, with credentials that aren't in the config file.
   A config file you can edit (see [Configuration](/configuration)), and a bucket you can write to.
 </Prerequisites>
 
-Three providers share one store type and one block of common options. `aws`
-and `r2` share one implementation (R2 is the S3 store with a derived endpoint
-and region `auto`); `ontap` has its own, with a few differences noted below.
-They differ mainly in how the endpoint and credentials are derived:
+Four S3-compatible providers use the `experimental_cloud_object_store` type.
+`aws`, `r2`, and `oss` share the S3 transfer implementation; `ontap` has its own.
+R2 derives its endpoint from an account ID and uses region `auto`. OSS is available
+in development builds and has its own configuration fields rather than the common
+options used by the other three providers. The providers differ in how they
+derive endpoints and credentials:
 
 | Provider | `provider` value | Identifies the endpoint by |
 | --- | --- | --- |
 | Amazon S3 | `aws` | `region` + `bucket` |
 | Cloudflare R2 | `r2` | `account_id` (endpoint is `https://{account_id}.r2.cloudflarestorage.com`) |
+| Alibaba Cloud OSS | `oss` | `region` (endpoint is `https://s3.oss-{region}.aliyuncs.com`), an explicit service `endpoint`, or a bucket-bound custom domain with `cname: true` |
 | NetApp ONTAP S3 | `ontap` | an explicit `endpoint` plus `vserver_name` |
 
 [GCS](/how-to/stores/gcs), [Azure Blob](/how-to/stores/azure) and
 [OCI Object Storage](/how-to/stores/oci-object-storage) use the same store type
 with their own `provider` values and have their own pages.
 
-In development builds, S3, R2, and ONTAP validate small uploads before issuing a PUT and multipart
+In development builds, S3, R2, OSS, and ONTAP validate small uploads before issuing a PUT and multipart
 uploads before completion. A small upload is buffered through EOF before its
 request starts; multipart uploads continue to stream parts. See
 [upload integrity](/how-to/stores/compose-stores#upload-integrity) for the shared
@@ -9819,8 +10310,10 @@ rules can then treat them differently.
 
 ### Other services that speak S3 [#other-services-that-speak-s3]
 
-The `aws` provider reaches any S3-compatible service, not only AWS. Four
-optional fields cover the difference:
+The `aws` provider can reach other S3-compatible services. For Alibaba Cloud OSS,
+use the dedicated [`oss` provider](#alibaba-cloud-oss), which configures its
+addressing and checksum requirements. Four optional fields configure other
+services:
 
 | Field | Set it when |
 | --- | --- |
@@ -9868,6 +10361,23 @@ R2 charges no egress, which changes the arithmetic on how small a fast tier
 you can get away with.
 
 <SourceLink file="nativelink-config/src/stores.rs" symbol="ExperimentalR2Spec" />
+
+## Alibaba Cloud OSS [#alibaba-cloud-oss]
+
+The `oss` provider uses Alibaba Cloud's S3-compatible API with virtual-hosted
+addressing and explicit credentials for each store. It requires `region`,
+`bucket`, `access_key_id`, and `secret_access_key`; it does not fall back to the
+AWS credential chain. Optional fields include `session_token`, `endpoint`, `cname`,
+`key_prefix`, `retry`, and `multipart_max_concurrent_uploads` (default: 2).
+
+Follow the [OSS guide](/how-to/stores/oss) for configuration and verification.
+Check its [endpoint access restrictions](/how-to/stores/oss#endpoint-access-restrictions)
+before choosing a public endpoint. Affected accounts with Chinese mainland
+buckets need an internal endpoint reachable from their Alibaba Cloud VPC or a
+bucket-bound custom domain with `cname: true` and an explicit HTTPS `endpoint`.
+Verify S3 API compatibility against the real custom domain before deployment.
+The common-options block below applies to `aws`, `r2`, and `ontap`, not
+`oss`.
 
 ## NetApp ONTAP S3 [#netapp-ontap-s3]
 
@@ -9925,13 +10435,16 @@ interval:
 
 It exists because `FindMissingBlobs` against an on-premises S3 endpoint is
 often the slowest thing in the build, and the answer is usually stale-tolerant.
+A `remove` through this store drops the digest from that index and deletes
+the S3 object. A `remove_cached` drops the index entry only and keeps the S3
+object; until the next sync, `has()` treats the digest as missing.
 
 <SourceLink file="nativelink-config/src/stores.rs" symbol="ExperimentalOntapS3Spec" />
 
-## The options all three share [#the-options-all-three-share]
+## Common options for AWS, R2, and ONTAP [#the-options-all-three-share]
 
-Every provider flattens the same block of common options. These are the ones
-worth setting deliberately:
+The `aws`, `r2`, and `ontap` providers flatten the same block of common options.
+These are the ones worth setting deliberately:
 
 | Field | Default | What it decides |
 | --- | --- | --- |
@@ -10030,6 +10543,8 @@ For `aws`, the credential chain found nothing. Confirm the process can see
 `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, or that the instance/task
 role is attached and reachable. For `r2`, set `access_key_id` and
 `secret_access_key` explicitly, because R2 tokens are not in the AWS chain.
+The `oss` provider requires explicit OSS credentials for each store; see the
+[OSS credential configuration](/how-to/stores/oss#configure-the-store).
 
 </Accordion>
 
@@ -11322,6 +11837,169 @@ treat the prefixes differently.
   full.
 </NextStep>
 
+# https://docs.nativelink.com/how-to/stores/oss
+
+**Alibaba Cloud OSS**: Use an OSS bucket as the cache through the S3-compatible API.
+
+<Prerequisites>
+  A NativeLink development build with the `oss` provider, an OSS bucket, and an
+  Alibaba Cloud AccessKey with object read, write, and multipart abort permissions.
+</Prerequisites>
+
+The `oss` provider uses the [OSS S3-compatible API](https://www.alibabacloud.com/help/en/oss/developer-reference/use-aws-sdks-to-access-oss)
+and the shared NativeLink S3 store. It derives the service endpoint from the
+bucket region, uses virtual-hosted addressing, and signs requests with AWS SigV4.
+Optional trailing checksums are disabled to avoid `aws-chunked` uploads.
+OSS lists the required object and multipart operations in its
+[S3 compatibility reference](https://www.alibabacloud.com/help/en/oss/developer-reference/compatibility-with-amazon-s3).
+This is an API compatibility basis, not evidence of a successful live deployment.
+
+This provider is available in development builds. Object names are `key_prefix`
+followed by the standard NativeLink store key, as in the
+[S3 store](/how-to/stores/s3-and-compatible).
+
+## Configure the store [#configure-the-store]
+
+Configure credentials explicitly for each OSS store. Reference independent
+variables such as `OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET` through shell
+expansion. For temporary credentials, also configure `session_token`, for example
+`${OSS_SESSION_TOKEN}`. Keep the values out of source control.
+
+The provider requires explicit credentials and ignores the AWS credential chain
+and `AWS_*` variables, so an AWS S3 store in the same process can use its own
+credentials. Different OSS stores can reference different variable names.
+Automatic Alibaba Cloud RAM role discovery is not supported.
+
+```json5
+stores: [
+  {
+    name: "CAS_MAIN_STORE",
+    experimental_cloud_object_store: {
+      provider: "oss",
+      region: "cn-hangzhou",
+      bucket: "example-build-cache",
+      access_key_id: "${OSS_ACCESS_KEY_ID}",
+      secret_access_key: "${OSS_ACCESS_KEY_SECRET}",
+      key_prefix: "cas/",
+    },
+  },
+]
+```
+
+Use a separate `key_prefix`, such as `ac/`, for the Action Cache. The optional
+`endpoint` overrides the service URL, for example
+`https://s3.oss-cn-hangzhou-internal.aliyuncs.com`. It must be HTTPS and must not
+contain a bucket, object path, user information, query, or fragment. A native OSS
+REST endpoint (`oss-...`) is not interchangeable with an S3-compatible endpoint
+(`s3.oss-...`).
+
+## Use a custom domain [#use-a-custom-domain]
+
+Set `cname: true` to use an HTTPS custom domain bound to the bucket. This option
+requires an explicit `endpoint`. The provider uses that host directly, without
+adding the bucket name to the host or path. The default is `cname: false`, which
+keeps virtual-hosted service-endpoint addressing.
+
+```json5
+stores: [
+  {
+    name: "CAS_MAIN_STORE",
+    experimental_cloud_object_store: {
+      provider: "oss",
+      region: "cn-hangzhou",
+      bucket: "example-build-cache",
+      access_key_id: "${OSS_ACCESS_KEY_ID}",
+      secret_access_key: "${OSS_ACCESS_KEY_SECRET}",
+      endpoint: "https://cache.example.com",
+      cname: true,
+      key_prefix: "cas/",
+    },
+  },
+]
+```
+
+An object named `cas/key` uses `https://cache.example.com/cas/key`. Keep `bucket`
+set to the actual bucket and `region` set to its region. Requests still use AWS
+SigV4, with the custom host included in the signature. This mode does not switch
+to the native OSS REST protocol.
+
+Before starting NativeLink, [bind the custom domain to the bucket and configure
+DNS](https://www.alibabacloud.com/help/en/oss/user-guide/access-buckets-via-custom-domain-names),
+then configure a valid TLS certificate for the domain. Setting `cname` does not
+create the binding, DNS record, or certificate. Mainland buckets require a domain
+with ICP registration. The endpoint must not contain an object path, credentials,
+query, or fragment. Confirm S3 API compatibility against the real domain before
+deployment; wire replay tests do not verify the OSS domain binding or policy.
+
+## Endpoint access restrictions [#endpoint-access-restrictions]
+
+Alibaba Cloud restricts default public endpoints for accounts that activated OSS
+on or after March 20, 2025, at 00:00 UTC+8, when the bucket is in a Chinese mainland
+region. Data operations can fail with `PublicEndpointForbidden` (HTTP 400).
+The [OSS policy notice](https://www.alibabacloud.com/en/notice/oss_update_notice_policy_change_in_calling_data_api_operations_via_the_default_public_domain_name_45a)
+describes the affected operations. The
+[AWS SDK access guide](https://www.alibabacloud.com/help/en/oss/developer-reference/use-aws-sdks-to-access-oss)
+also lists this restriction; the S3-compatible endpoint is not a workaround.
+
+For affected accounts accessing a bucket over the public internet, Alibaba Cloud
+requires a custom domain name (CNAME). Use the [custom-domain mode](#use-a-custom-domain)
+with an endpoint bound to the bucket. Setting `endpoint` alone keeps the default
+service-endpoint addressing and adds the bucket name to the host.
+
+For a workload in an Alibaba Cloud VPC with access to the bucket's regional
+internal endpoint, use the
+[documented internal-endpoint option](https://www.alibabacloud.com/help/en/oss/user-guide/0048-00000401).
+For a bucket in `cn-hangzhou`, set this field in the OSS store configuration:
+
+```json5
+endpoint: "https://s3.oss-cn-hangzhou-internal.aliyuncs.com",
+```
+
+The internal endpoint is not reachable from the public internet. Accounts that
+activated OSS before the policy cutoff and buckets outside Chinese mainland
+regions are outside the scope of this notice. Confirm the account, bucket region,
+and network access before choosing an endpoint.
+
+## Retry and resource behavior [#retry-and-resource-behavior]
+
+The optional `retry` object uses the standard store retry policy. SDK retries
+are disabled, but the shared HTTP transport also retries: its attempts can
+multiply the store retry loop. A total retry budget is not yet implemented.
+
+Each SDK operation attempt has a 120-second timeout. The custom HTTP connector
+does not currently apply the SDK connection-timeout setting to TCP connections.
+Receiving an upload part before an SDK call, reading a download body after the
+response headers, and waiting for a consumer are not covered by a total transfer
+deadline.
+
+Uploads and downloads use the existing S3 transfer implementation, including
+multipart uploads and transfer size validation. Its buffering and concurrency
+behavior is inherited. `multipart_max_concurrent_uploads` bounds both queued
+parts and concurrent part requests per upload (default: 2). Part sizes depend
+on the declared upload size. This adapter does not provide a global byte budget
+or upload admission queue. OSS-specific spool, TTL, and read-proxy settings are
+not supported. To expire cached objects, configure bucket lifecycle rules
+separately.
+
+## Verify [#verify]
+
+Point the CAS service at this store and run the same build twice with remote
+caching enabled. The first build should upload its outputs and the second should
+reuse them. Check both a small Action Cache entry and an object large enough to
+use multipart upload. A successful replay test does not establish compatibility
+with a live bucket, its permissions, or its endpoint restrictions.
+
+<VerifyBlock>
+  The second build reports remote cache hits, and downloaded outputs match the
+  first build. OSS wire replay tests cover endpoint selection, signing scope,
+  direct reads, small uploads, multipart completion, and failure cleanup;
+  verification against a real OSS bucket is still required before production use.
+</VerifyBlock>
+
+<NextStep href="/how-to/stores/compose-stores" title="Compose stores">
+  Add verification or a local fast tier around the OSS backend.
+</NextStep>
+
 # https://docs.nativelink.com/how-to/stores/compose-stores
 
 **Compose stores**: The wrapper vocabulary (fast_slow, verify, dedup, existence_cache, size_partitioning, shard and the rest) and the order the layers have to go in.
@@ -11511,6 +12189,14 @@ The `eviction_policy` here governs the existence *index*, not the data. It is
 a small map of digests, so it can hold far more entries than the store itself.
 This is the highest-leverage wrapper in front of object storage, where every
 existence check is a billed request.
+
+A `remove` or `remove_cached` through this wrapper drops that local presence
+entry, so the next `has()` asks the backend again, then forwards the call to
+the wrapped store. `removed=true` means a copy below this wrapper was
+dropped; `remove_cached` only reaches cache tiers and keeps the durable copy.
+A failed or no-op backend removal still leaves the old positive untrusted.
+
+<SourceLink file="nativelink-store/src/existence_cache_store.rs" symbol="ExistenceCacheStore" />
 
 ### `compression`: smaller on the backend [#compression--smaller-on-the-backend]
 
@@ -12901,7 +13587,7 @@ into the handshake, the server logs `Failed to accept tls stream` and drops the
 connection, and the client sees a connection error that says nothing about
 TLS.
 
-<SourceLink file="src/bin/nativelink.rs" symbol="TlsAcceptor" />
+<SourceLink file="src/lib.rs" symbol="TlsAcceptor" />
 
 <Callout type="warn" title="The example certificates are examples">
   `deployment-examples/docker-compose/` ships
@@ -13287,12 +13973,15 @@ just the newest, because the breaking change may be three releases back.
 No `--validate` flag exists. The binary takes one positional argument, the
 config file (plus the usual `--help` and `--version`), and parses it at
 startup, which is exactly what you want, because the check is just "does the
-new binary accept this file":
+new binary accept this file". Set `NATIVELINK_VERSION` to the exact release
+you are moving to, from the releases page:
 
 ```sh
+NATIVELINK_VERSION=vX.Y.Z
+
 docker run --rm \
   -v $(pwd)/cas.json5:/config.json5 \
-  ghcr.io/tracemachina/nativelink:v1.6.5 /config.json5
+  ghcr.io/tracemachina/nativelink:${NATIVELINK_VERSION} /config.json5
 ```
 
 A config error fails within a second, before any port is bound, with a message
@@ -14311,6 +15000,33 @@ Without the wrapper there are no `nativelink_cache_*` series at all, and any
 dashboard panel or alert built on them stays empty forever. The wrapper is opt-in
 because it costs hot-path timing on every operation.
 
+### Check each config before it ships [#check-each-config-before-it-ships]
+
+`nativelink --check` parses a config and checks every store, scheduler,
+worker and listener name it uses, then exits without starting anything. Run
+it in CI on every config you deploy, one file per run:
+
+```sh
+for config in cas.json5 scheduler.json5 worker.json5; do
+  nativelink --check "$config" || exit 1
+done
+```
+
+The container image's entrypoint is the binary, so the same check runs
+against the image you deploy:
+
+```sh
+NATIVELINK_VERSION=vX.Y.Z # the exact tag you deploy
+
+docker run --rm -v "$PWD:/config" "ghcr.io/tracemachina/nativelink:${NATIVELINK_VERSION}" \
+  --check /config/cas.json5
+```
+
+Set the same environment variables the deployment sets. A `${VAR}` that is
+not set fails the check, just as it fails startup. What `--check` covers, and
+what still only fails at startup, is listed under
+[the command line](/reference/cli-and-env#the-command-line).
+
 </Steps>
 
 <VerifyBlock>
@@ -14669,8 +15385,9 @@ anything else in it: **all workers must share the same CAS storage path.**
 When they do not, actions fail with
 
 ```text
-Object <digest> not found in either fast or slow store. If using multiple
-workers, ensure all workers share the same CAS storage path.
+Object <digest> not found in either fast or slow store, or the slow store
+considers it expired (consider_expired_after_s). If using multiple workers,
+ensure all workers share the same CAS storage path.
 ```
 
 which the worker reports to the scheduler as `FAILED_PRECONDITION` with that
@@ -15077,7 +15794,7 @@ on the way back up, so a crash mid-write reclaims itself.
 <SourceLink file="nativelink-worker/src/local_worker.rs" symbol="GoingAwayRequest" />
 <SourceLink file="nativelink-scheduler/src/simple_scheduler_state_manager.rs" symbol="UpdateWithDisconnect" />
 <SourceLink file="nativelink-util/src/fs.rs" symbol="set_open_file_limit" />
-<SourceLink file="src/bin/nativelink.rs" symbol="set_drain_worker" />
+<SourceLink file="src/lib.rs" symbol="set_drain_worker" />
 
 <VerifyBlock>
 
@@ -15817,7 +16534,7 @@ is also the endpoint you will legitimately want during an incident (see
 [Runbooks](/operate/runbooks#a-worker-is-oom-killed)), so the answer is to make
 it reachable from your operator network and nowhere else, not to disable it.
 
-<SourceLink file="src/bin/nativelink.rs" symbol="set_drain_worker" />
+<SourceLink file="src/lib.rs" symbol="set_drain_worker" />
 
 The `health` service is on the same footing: path `/status` by default, five
 second timeout, no authentication. It leaks less, but it is another reason the
@@ -15906,13 +16623,18 @@ happens once, at parse time; rotating a certificate on disk needs a restart.
 <Callout type="info" title="client_ca_file is the closest thing to authentication you get">
 
   mTLS proves that a client holds a certificate your CA issued. It does not map
-  that identity to a permission; every authenticated client can do everything.
-  No read-only role, no per-instance-name restriction, and no way exists to
-  let CI write to the cache while developers only read.
+  that identity to a permission: NativeLink has no per-client role, so every
+  authenticated client can do anything the endpoint it reaches allows.
 
-  If you need that distinction, it lives in front of NativeLink: separate
-  listeners, separate CAs, and a proxy or network policy that decides which
-  clients reach which listener.
+  The Action Cache has one per-instance control. An `instance_name` marked
+  `read_only` rejects `UpdateActionResult` while still serving reads, and
+  `GetCapabilities` advertises `update_enabled: false` for it. That restriction
+  belongs to the instance, not the client, so "CI writes while developers only
+  read" still comes down to routing: serve a writable `instance_name` and a
+  read-only one, then let a proxy or network policy in front decide which
+  clients reach which. The
+  [`ci_cache_and_schedulers.json5`](/remote-execution/examples-and-templates#server-configs)
+  example wires exactly that.
 
 </Callout>
 
@@ -16356,7 +17078,7 @@ priority and its platform properties, reservations included. A worker's id
 starts with the name it registered under, which on Kubernetes is the pod
 name, so a drain script can find the ids to drain from the pod.
 
-<SourceLink file="src/bin/nativelink.rs" symbol="set_drain_worker" />
+<SourceLink file="src/lib.rs" symbol="set_drain_worker" />
 
 </li>
 
@@ -18430,8 +19152,9 @@ The error your developers report will not contain the word "missing" and
 will not look like a cache problem. The underlying message is:
 
 ```text
-Object <digest> not found in either fast or slow store. If using multiple
-workers, ensure all workers share the same CAS storage path.
+Object <digest> not found in either fast or slow store, or the slow store
+considers it expired (consider_expired_after_s). If using multiple workers,
+ensure all workers share the same CAS storage path.
 ```
 
 <Callout type="info" title="That wording is load-bearing">
@@ -19753,6 +20476,38 @@ nothing for takes the class picked by `class_by_mnemonic`, then
 kill steps the reservation to the next class instead of scaling it, and a
 kill at the top class fails the action.
 
+A class may also carry `gpu_count`, written to `gpu_property_name` on the
+scale the workers advertise: whole devices, or shares of one where a fleet
+counts a device in parts. A share is stated and never measured, so it plays
+no part in choosing a class for a measured action. While the hints file
+sizes actions, an entry states it directly with `gpu_count` or through the
+class it names. In either mode the class the cold-start rules name for an
+action supplies it, and goes on supplying it after the action's CPU and
+memory have been learned. A learning scheduler does not seed a `gpu_count`
+from the hints file and logs a warning when the file states one. A value
+the client sent is never lowered, and a class rule fills the property only
+when it is absent.
+
+Device memory is the part of a GPU that is learned, where something
+measures it. A worker reads no device itself: whatever wraps an action
+reports the peak it held as `peak_gpu_memory_kb` in the side channel file,
+the worker carries that figure in its usage report, and the sketch keeps the
+largest one of each half-window. The reservation, written to
+`gpu_memory_property_name`, is the most any run in the window held plus
+`headroom_percent`; a maximum and not a percentile, because an action that
+runs out of device memory is ended outright. A class that names
+`gpu_memory_kb` stands for a slice of a GPU. An action measured on a device
+takes the smallest such class that holds what it held, with that class's
+`gpu_count`, and an action that was not measured on one takes a class that
+names no device memory. Past the largest slice no class stands in: the
+measured number is reserved as it is, so only a worker advertising that
+much is asked. A measurement is reserved only when a class names
+`gpu_memory_kb`. A ladder that names no device memory reserves none, and
+neither does a configuration with no ladder at all, because nothing there
+says a worker advertises it; the measurement is still recorded. A number
+stated in the hints file is applied as written. Snapshots that predate the
+dimension still load.
+
 The `memory_budget_bytes` accounting includes entry storage, variable-length
 keys, map bookkeeping, probation and reserved snapshot working memory. The
 **512 MiB default** holds roughly 55,000 target keys plus mnemonic and command
@@ -20968,7 +21723,7 @@ store name the server exposes.
 | --- | --- | --- |
 | `memory` | An in-process hash map | Fastest, gone on restart. Good for AC tiers and dev. |
 | `filesystem` | Local disk | Survives restarts; scans and rebuilds its index on startup. |
-| `experimental_cloud_object_store` | A cloud object bucket | One store type, six `provider`s: `aws` (S3), `gcs`, `azure`, `ontap` (NetApp ONTAP S3), `r2` (Cloudflare), `oci` (Oracle Cloud Infrastructure). All speak an S3-compatible API except `gcs` and `azure`. |
+| `experimental_cloud_object_store` | A cloud object bucket | One store type with `provider`s: `aws` (S3), `gcs`, `azure`, `ontap` (NetApp ONTAP S3), `r2` (Cloudflare), `oci` (Oracle Cloud Infrastructure), and `oss` (Alibaba Cloud OSS, development builds). All speak an S3-compatible API except `gcs` and `azure`. |
 | `redis_store` | Any Redis-API-compatible service | Pairs well with `size_partitioning`; most Redis services cap uploads around 256 to 512 MB. |
 | `experimental_mongo` | MongoDB | Supports CAS and scheduler data, with optional change streams for scheduler subscriptions. |
 | `grpc` | Another NativeLink-compatible gRPC endpoint | Proxies calls upstream. Useful for a regional cache in front of a central cluster. |
@@ -21126,8 +21881,12 @@ NativeLink implements the [Remote Execution API](https://github.com/bazelbuild/r
 plus the adjacent protocols it depends on (ByteStream, long-running
 Operations, Remote Asset and the Build Event Protocol), and defines exactly
 one service of its own. Every vendored `.proto` under `nativelink-proto/` is
-copied from upstream with only its licence header replaced; there are no
+copied from upstream with its licence header replaced; there are no
 NativeLink-specific fields or extensions on the standard messages.
+`remote_execution.proto` is pinned to remote-apis
+[v2.12.0](https://github.com/bazelbuild/remote-apis/tree/9e084d0e43e717128ee72b5be584a7ba33e8006b)
+and keeps its five `[deprecated = true]` field options as comments, so the
+generated Rust code carries no `#[deprecated]` attributes on those fields.
 
 ## Services [#services]
 
@@ -21243,23 +22002,49 @@ splitting on `-`. They are neither opaque nor signed. The protocol asks
 clients to treat them as opaque, and clients that do will keep working if the
 format changes.
 
+**Missing-blob errors name the digest function.** A `FAILED_PRECONDITION`
+for missing inputs carries a `PreconditionFailure` whose `MISSING` subject is
+`blobs/{hash}/{size}` for SHA256 and `blobs/blake3/{hash}/{size}` for BLAKE3,
+as the REAPI requires for digest functions not identifiable by hash length.
+
 **The `Execute` pre-flight input check is shallow and racy by design.** It
 does not walk the full input tree, and a blob can be evicted between the
 check and the worker's fetch. It exists to turn the common "inputs were never
 uploaded" mistake into a fast error, not to provide a guarantee. See
 <SourceLink file="nativelink-service/src/execution_server.rs" symbol="ExecutionServer" />.
 
+**A malformed `Action.timeout` is rejected.** A negative `seconds` or `nanos`,
+or `nanos` of 1,000,000,000 or more, is not a valid `google.protobuf.Duration`,
+so `Execute` returns `INVALID_ARGUMENT`. A valid timeout longer than the
+worker's `max_action_timeout_s` is still accepted, and the worker clamps it.
+
 **`ActionStage::CacheCheck` is never emitted.** The cache lookup happens in a
 decorator in front of the scheduler, so the state is skipped entirely. A
 client waiting to observe it will wait forever.
+
+**Binary request headers may be padded.** The
+`build.bazel.remote.execution.v2.requestmetadata-bin` header is read whether
+its base64 carries `=` padding or not, as the gRPC wire format requires.
 
 **Final action failure arrives as success.** An action that exhausts its
 retries returns `ActionStage::Completed` with `ActionResult.error` set: a
 successful RPC describing a failed action. This is what the REAPI specifies.
 Clients that only inspect the gRPC status will misread it.
 
+**`Action.do_not_cache` keeps an action out of the Action Cache.** Such an
+action is never answered from the Action Cache, never shares an execution with
+an identical action that is already running, and the worker does not write its
+result to the Action Cache. A historical result is still uploaded when
+`upload_historical_results_strategy` asks for one: that record is stored under
+its own digest for debugging and is never served as a cached result.
+
 **`server_logs` is never populated.** The field exists; the worker does not
 fill it.
+
+**Bad arguments return `INVALID_ARGUMENT`.** An unknown `instance_name`, or a
+request missing a digest it requires, is a client error, so every service
+answers `INVALID_ARGUMENT` rather than `INTERNAL`. Clients such as Bazel retry
+`INTERNAL` with backoff but fail fast on `INVALID_ARGUMENT`.
 
 ## Intentional deviations from the specification [#intentional-deviations]
 
@@ -21321,18 +22106,63 @@ processes that actions run in.
 
 ```sh
 nativelink <config_file>
+nativelink --check <config_file>
 ```
 
-That is the whole thing. `config_file` is a required positional argument, the
-path to a JSON5 configuration file, and there are no other arguments. The
-binary is a [clap](https://docs.rs/clap) parser with `version`, `about` and
-`author` derived, so `--help` and `--version` work and nothing else does.
+That is nearly the whole thing. `config_file` is a required positional
+argument, the path to a JSON5 configuration file, and `--check` is the one
+flag. The binary is a [clap](https://docs.rs/clap) parser with `version`,
+`about` and `author` derived, so `--help` and `--version` work too.
 
 | Argument | Required | Meaning |
 | --- | --- | --- |
 | `<config_file>` | Yes | Path to the JSON5 configuration file. Parsed with `serde_json5`; the config structs are `deny_unknown_fields`, so an unrecognised key is a startup failure, not a warning. |
+| `--check` | No | Parse the file, validate every store and scheduler reference, and exit. Exit status `0` with a one-line `OK:` summary on stdout, or `1` with a `FAIL:` line and one line per problem on stderr. A file that does not parse fails the same way. A usage error, such as a missing `<config_file>`, exits `2`. Nothing else is started: no runtime, no socket, no backend connection, no directory. |
 | `--help` | No | Print usage and exit. |
 | `--version` | No | Print the crate version and exit. |
+
+`--check` is for CI and pre-deploy gates. It runs the same validation that
+startup runs first, so a config that passes `--check` will not fail at boot on
+a reference problem, and a config that fails `--check` would not have booted.
+The check covers:
+
+- every `cas_store`, `ac_store`, `fetch_store`, `push_store`, `scheduler` and
+  similar name a server service, worker or scheduler refers to, including the
+  `experimental_chunking.index_store` of a CAS service and the `redis_store` of
+  a Redis-backed scheduler;
+- every `ref_store` nested inside a declared store, whether or not anything
+  uses that store, because startup constructs all of them;
+- a `worker_api` service pointed at a `grpc` scheduler, which forwards actions
+  to another server and cannot accept workers;
+- a server with no `services`;
+- a listener `socket_address` that does not parse, or one that two servers
+  share (port `0` excepted, since it asks for any free port);
+- two workers with the same `name`, counting the `worker_<index>` name an
+  unnamed worker gets;
+- duplicate store names, which startup also rejects.
+
+A scheduler name declared more than once is a warning, not a failure: startup
+accepts it, and later definitions replace earlier ones, so `--check` prints a
+`WARN:` line on stderr and still exits `0`. Startup logs the same warning, and
+any warning the parser logs, such as for deprecated syntax, reaches stderr in
+both modes.
+
+All problems are reported together, each with where the bad name appears,
+such as `servers[0].services.cas[main].cas_store` or `stores[WRAPPED]`.
+
+`--check` checks names, not values. A config that passes can still fail at
+startup if a Redis endpoint does not answer, a filesystem path is not
+writable, a TLS certificate file is missing, or a value is out of range, such
+as a scheduler setting that startup validates when it builds the scheduler.
+
+Environment variables are expanded first, exactly as at startup, so run
+`--check` with the variables the deployment sets. An unset `${VAR}` fails
+with `environment variable not found`.
+
+```sh
+$ nativelink --check nativelink-config/examples/basic_cas.json5
+OK: nativelink-config/examples/basic_cas.json5 — 2 stores, 1 scheduler, 2 servers, all references resolve
+```
 
 No `--port`, no `--log-level`, no `--config-from-env` exist. If you are
 looking for a knob, it is in the configuration file; see the
@@ -21341,7 +22171,9 @@ looking for a knob, it is in the configuration file; see the
 ## Telemetry variables [#telemetry-variables]
 
 These are read once, at startup, by `nativelink-util`'s tracing initialiser.
-They are the only variables that change the binary's own behaviour.
+Apart from the one
+[runtime variable](#runtime-variables) below, they are the only variables
+that change the binary's own behaviour.
 
 <SourceLink file="nativelink-util/src/telemetry.rs" symbol="init_tracing" />
 
@@ -21447,6 +22279,23 @@ names explicitly.
   `Property` entries). Unless you pass `PATH` that way, use an absolute path,
   and shell syntax (pipes, globs, `&&`) is not interpreted.
 </Callout>
+
+## Runtime variables [#runtime-variables]
+
+<SourceLink file="src/bin/nativelink.rs" symbol="main" />
+
+NativeLink builds its Tokio runtime without setting a thread stack size, so
+the Rust standard library decides it.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `RUST_MIN_STACK` | `2097152` (2 MiB) | Stack size, in bytes, of every thread spawned without an explicit size. That includes the Tokio worker threads that poll every request and the blocking-pool threads. Read once, when the first such thread starts. |
+
+A request is polled through every store in its chain, so a deep chain of
+nested stores needs more stack on a single poll than a flat one. If a server
+aborts with `thread 'tokio-rt-worker' has overflowed its stack`, raising this
+(to `8388608`, 8 MiB, say) is a mitigation, not a fix. Please report the
+crash with your store configuration.
 
 ## What NativeLink does not read [#what-nativelink-does-not-read]
 
@@ -21710,10 +22559,11 @@ the crate, so:
 nativelink --version
 ```
 
-prints the crate version (`1.6.5` at the time of writing) and exits. The
-container image is tagged with the same version prefixed by `v`
-(`ghcr.io/tracemachina/nativelink:v1.6.5`); pin that tag in production rather
-than a floating one. See
+prints the crate version and exits. The container image is tagged with the
+same version prefixed by `v`, as in `ghcr.io/tracemachina/nativelink:vX.Y.Z`.
+We don't recommend deploying whatever release is newest at deploy time: in
+production, pin an exact tag and upgrade deliberately (see
+[Container registry](/getting-started/shared-cache#container-registry)). See
 [CLI and environment](/reference/cli-and-env) for the complete flag surface,
 which is `--help` and `--version` and nothing else, and
 [Upgrade versions](/how-to/upgrade-versions) for moving between them.
@@ -23733,9 +24583,9 @@ The shape of it:
     publish. Publishing is what triggers the signed-artifacts workflow.
   </li>
   <li>
-    **Verify the assets landed**: for each target, a `.tar.gz` plus its
-    `.sig` and `.pem`, an `.spdx.json` SBOM, and an `.intoto.jsonl`
-    provenance file.
+    **Verify the assets landed**: for each target, a `.tar.gz` (Unix) or `.zip`
+    (Windows) plus its `.sig` and `.pem`, an `.spdx.json` SBOM, and an
+    `.intoto.jsonl` provenance file.
   </li>
 </Steps>
 
@@ -23748,9 +24598,10 @@ The shape of it:
 | `config-reference.yaml` | `v1.*` tags, and weekly | Regenerated config reference, auto-merged |
 | `release.yaml` | Publishing a GitHub Release | Signed binaries, SBOMs, SLSA provenance |
 
-`release.yaml` builds three targets (`x86_64-unknown-linux-musl`,
-`aarch64-unknown-linux-musl` and `aarch64-apple-darwin`), signs each with
-keyless Sigstore cosign, and attaches SLSA Build Level 3 provenance.
+`release.yaml` builds four targets (`x86_64-unknown-linux-musl`,
+`aarch64-unknown-linux-musl`, `aarch64-apple-darwin` and
+`x86_64-pc-windows-msvc`), signs each with keyless Sigstore cosign, and attaches
+SLSA Build Level 3 provenance.
 
 <Callout type="info" title="Cosign is pinned to v2.5.3 on purpose">
   Cosign v3 stopped emitting the separate `.sig` and `.pem` files. The

@@ -4,13 +4,17 @@ name: CI / Integration
 #
 # The only live job here (integration-tests) builds the trace_machina/nativelink
 # OCI image from the docker-compose Dockerfile and runs run_integration_tests.sh.
-# That is a per-PR OCI build — the same class of heavy work #image-off-pr moved
-# off PRs for image.yaml and #2877 moved off PRs for the nix integration job.
-# This lane fell in the crack between those two, so defer it the same way:
-# nightly cross-check + on every merge to main, not on every PR. Per-PR
-# build/test signal is carried by the warm-cluster CI / NativeLink lane.
+# That is a heavy OCI build, so ordinary pull requests stay on the warm-cluster
+# CI / NativeLink lane. A release pull request (head branch `release/vX.Y.Z`,
+# as in #3028) runs it, as do a merge to main, the nightly run, and a manual
+# dispatch.
 on:
   push:
+    branches: [main]
+    paths-ignore:
+      - ".github/styles/**"
+      - "web/**"
+  pull_request:
     branches: [main]
     paths-ignore:
       - ".github/styles/**"
@@ -19,7 +23,12 @@ on:
     - cron: "0 7 * * *" # 07:00 UTC daily (off-peak)
   workflow_dispatch:
 
-permissions: read-all
+# Jobs without their own permissions block only need checkout. ci-metadata
+# degrades to a notice when the token cannot list this run's jobs, and a
+# pull-request build's token is capped at contents:read when it is minted
+# from a GitHub App installation.
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -93,6 +102,12 @@ jobs:
   #       ' 2>&1 | ( ! grep '         PASSED in ' ) # If we get PASSED without (cache) it means there's a cache issue.
 
   integration-tests:
+    # `branches` above filters the base. The head check keeps this off
+    # ordinary pull requests. Other events always run.
+    if: >-
+      github.event_name != 'pull_request' ||
+      startsWith(github.head_ref, 'release/') ||
+      startsWith(github.event.pull_request.title, 'Release NativeLink')
     name: Integration tests
     runs-on: ubuntu-24.04
     timeout-minutes: 60

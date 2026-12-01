@@ -4,6 +4,7 @@ Anthropic
 AMI
 Astro
 Bazel
+Buildkite
 Bazelisk
 [Bb]oolean
 [Bb]iocomputing
@@ -209,6 +210,8 @@ rules_scala
 dev_dependency
 Fumadocs
 Turborepo
+Spotify
+Tuist
 Vercel
 Biome
 Tailwind
@@ -499,3 +502,15 @@ simulatable
 URIs
 [Aa]bliterated
 [Uu]npatched
+Alibaba
+OSS
+AccessKey
+SigV4
+[Nn]etlists?
+[Ss]ignoff
+Slurm
+[Tt]apeout
+Tcl
+[Pp]ostsubmit
+[Pp]resubmit
+[Uu]ncached
