@@ -31,7 +31,7 @@ bazel_dep(name = "rules_go", version = "0.62.0")
 
 # Rust
 #
-bazel_dep(name = "rules_rs", version = "0.0.108")
+bazel_dep(name = "rules_rs", version = "0.2.5")
 bazel_dep(name = "llvm", version = "0.8.18")
 
 rust_toolchains = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains")
