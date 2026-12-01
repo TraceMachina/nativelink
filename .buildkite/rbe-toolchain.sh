@@ -6,7 +6,7 @@ command=${1:?toolchain command required}
 
 echo "--- :nix: Importing the package closure from the Nix step"
 buildkite-agent artifact download "nix-ci/*" . --step nix
-GITHUB_SHA=$BUILDKITE_COMMIT python3 .github/scripts/nix_ci.py import --directory nix-ci
+GITHUB_SHA=$(git rev-parse HEAD) python3 .github/scripts/nix_ci.py import --directory nix-ci
 toolchain=$(jq -r .outputs.toolchain nix-ci/nix.json)
 rm -rf nix-ci
 

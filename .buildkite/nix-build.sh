@@ -30,9 +30,12 @@ outputs=$(nix eval --json --no-write-lock-file .#packages.x86_64-linux --apply '
     commands = p.rbe-toolchain-list.outPath;
 }')
 commands=$("$(jq -r .commands <<< "$outputs")/bin/rbe-toolchain-list")
-mapfile -t closure < <(jq -r '.[]' <<< "$outputs" | xargs nix-store --query --requisites)
+# Not in mapfile's process substitution, whose failure set -e never sees.
+paths=$(jq -r '.[]' <<< "$outputs" | xargs nix-store --query --requisites)
+mapfile -t closure <<< "$paths"
 nix-store --export "${closure[@]}" | gzip -1 > "$work/nix-ci/closure.nar.gz"
-jq -n --arg revision "$BUILDKITE_COMMIT" --argjson outputs "$outputs" --argjson commands "$commands" \
+# BUILDKITE_COMMIT is HEAD in builds started without a commit.
+jq -n --arg revision "$(git rev-parse HEAD)" --argjson outputs "$outputs" --argjson commands "$commands" \
     --arg sha256 "$(sha256sum "$work/nix-ci/closure.nar.gz" | cut -d' ' -f1)" \
     --argjson bytes "$(stat -c %s "$work/nix-ci/closure.nar.gz")" \
     '{kind: "nix", revision: $revision, system: "x86_64-linux", exit_code: 0, outputs: $outputs,
@@ -40,13 +43,23 @@ jq -n --arg revision "$BUILDKITE_COMMIT" --argjson outputs "$outputs" --argjson 
     > "$work/nix-ci/nix.json"
 (cd "$work" && buildkite-agent artifact upload "nix-ci/*")
 
-jq '{steps: [.[] | select(test("^[a-z0-9][a-z0-9-]{0,40}$")) | {
-    label: (":bazel: RBE " + .),
-    key: ("rbe-" + .),
-    command: (".buildkite/rbe-toolchain.sh " + .),
-    timeout_in_minutes: 45,
-    retry: {automatic: [{exit_status: -1, limit: 2}]}
-}]}' <<< "$commands" | buildkite-agent pipeline upload --no-interpolation
+if ! jq -e 'all(.[]; test("^[a-z0-9][a-z0-9-]{0,40}$"))' <<< "$commands" > /dev/null; then
+    echo "^^^ +++ A toolchain command name isn't a valid step key: $commands" >&2
+    exit 1
+fi
+# A retry after an agent loss would upload the same step keys again, which Buildkite rejects.
+if buildkite-agent meta-data exists rbe-steps-uploaded; then
+    echo "The rbe steps were uploaded by an earlier attempt."
+else
+    jq '{steps: [.[] | {
+        label: (":bazel: RBE " + .),
+        key: ("rbe-" + .),
+        command: (".buildkite/rbe-toolchain.sh " + .),
+        timeout_in_minutes: 45,
+        retry: {automatic: [{exit_status: -1, limit: 2}]}
+    }]}' <<< "$commands" | buildkite-agent pipeline upload --no-interpolation
+    buildkite-agent meta-data set rbe-steps-uploaded true
+fi
 if ! ATTIC_TOKEN=$(buildkite-agent secret get ATTIC_TOKEN 2> /dev/null); then
     echo "No Attic token; skipping the push."
     exit 0

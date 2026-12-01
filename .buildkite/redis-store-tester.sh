@@ -17,10 +17,28 @@ if [[ ! -x $redis/usr/local/bin/redis-server ]]; then
     mv "$redis.partial" "$redis"
 fi
 modules=()
+shopt -s nullglob
 for module in "$redis"/usr/local/lib/redis/modules/*.so; do modules+=(--loadmodule "$module"); done
+shopt -u nullglob
+if [[ ${#modules[@]} -eq 0 ]]; then
+    echo "No Redis modules in $redis; the tester needs search's FT.* commands." >&2
+    exit 1
+fi
 redis=$redis/usr/local
 
 echo "--- :redis: Starting Redis"
+ports=(6379 6380 26379 7000 7001 7002 7003 7004 7005)
+# Servers from a job killed before its cleanup still hold the ports, and an
+# old cluster node fails --cluster create.
+for port in "${ports[@]}"; do
+    "$redis/bin/redis-cli" -p "$port" shutdown nosave > /dev/null 2>&1 || true
+done
+for port in "${ports[@]}"; do
+    for _ in $(seq 50); do
+        "$redis/bin/redis-cli" -p "$port" ping > /dev/null 2>&1 || break
+        sleep 0.2
+    done
+done
 work=$(mktemp -d)
 cleanup() {
     local pids=()
