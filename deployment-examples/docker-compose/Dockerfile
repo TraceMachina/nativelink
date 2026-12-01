@@ -63,12 +63,14 @@ WORKDIR /root/nativelink
 COPY . .
 ARG OPT_LEVEL
 ARG ADDITIONAL_BAZEL_FLAGS
-# Add startup options to prevent Bazel server issues on ARM64
+# --batch skips the long-lived Bazel server, which fails on ARM64.
+# A separate --output_base makes rustc load one rlib through
+# `/tmp/bazel_output/execroot/...` and another through `bazel-out/...`.
+# It then rejects them as two versions of the same crate.
 RUN --mount=type=secret,id=nativelink-bazelrc,target=/root/nativelink/user.bazelrc \
     --mount=type=secret,id=ci-metadata,target=/root/nativelink/ci-metadata.bazelrc \
     bazel-retry \
     --batch \
-    --output_base=/tmp/bazel_output \
     build -c ${OPT_LEVEL} ${ADDITIONAL_BAZEL_FLAGS} nativelink && \
     cp ./bazel-bin/nativelink /root/nativelink-bin
 
