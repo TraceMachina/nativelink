@@ -49,10 +49,12 @@ pub(crate) enum FtAggregateItem {
     /// Emitted once after the final cursor page of a window is drained.
     /// `total` is `RediSearch`'s pre-filter match count from the first page;
     /// `raw_count` is the total number of raw rows returned across all pages
-    /// of the window (including nil/empty rows dropped during parsing).
+    /// of the window (including nil/empty rows dropped during parsing);
+    /// `dropped_rows` is how many rows were dropped as nil/empty.
     WindowEnd {
         total: i64,
         raw_count: usize,
+        dropped_rows: usize,
     },
 }
 
@@ -90,6 +92,7 @@ where
         data: RedisCursorData,
         total: i64,
         raw_count: usize,
+        dropped_rows: usize,
     }
 
     let mut cmd = redis::cmd("FT.AGGREGATE");
@@ -163,12 +166,14 @@ where
     let first_page: RedisCursorData = data.try_into()?;
     let total = first_page.total;
     let raw_count = first_page.raw_count;
+    let dropped_rows = first_page.dropped_rows;
     let state = State {
         connection_manager,
         index,
         data: first_page,
         total,
         raw_count,
+        dropped_rows,
     };
 
     Ok(futures::stream::unfold(
@@ -184,6 +189,7 @@ where
                         Ok(FtAggregateItem::WindowEnd {
                             total: state.total,
                             raw_count: state.raw_count,
+                            dropped_rows: state.dropped_rows,
                         }),
                         None,
                     ));
@@ -197,6 +203,7 @@ where
                 state.data = match data_res {
                     Ok(data) => {
                         state.raw_count = state.raw_count.saturating_add(data.raw_count);
+                        state.dropped_rows = state.dropped_rows.saturating_add(data.dropped_rows);
                         data
                     }
                     Err(err) => return Some((Err(err), None)),
@@ -239,7 +246,10 @@ pub(crate) fn resp2_data_parse(
             // phase and the deferred LOAD phase comes back as an empty array
             // in RESP2 (the counterpart to `extra_attributes: Nil` in RESP3).
             // Drop it instead of failing the whole aggregate.
-            Value::Array(items) if items.is_empty() => continue,
+            Value::Array(items) if items.is_empty() => {
+                output.dropped_rows = output.dropped_rows.saturating_add(1);
+                continue;
+            }
             Value::Array(items) if items.len() % 2 == 0 => {}
             other => {
                 error!(
@@ -342,7 +352,10 @@ pub(crate) fn resp3_data_parse(
                                     // clients as `INVALID_ARGUMENT`, which Bazel treats
                                     // as permanent, so a single expiry race killed the
                                     // build.
-                                    Value::Nil => continue,
+                                    Value::Nil => {
+                                        output.dropped_rows = output.dropped_rows.saturating_add(1);
+                                        continue;
+                                    }
                                     other => {
                                         return Err(RedisError::from((
                                             ErrorKind::Parse,

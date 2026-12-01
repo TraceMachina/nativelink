@@ -4218,6 +4218,7 @@ async fn real_redis_cursor_drops_row_rewritten_by_version_script() -> Result<(),
                 .await
                 .unwrap();
         }
+        let incomplete_before = store.incomplete_listings_count();
         let mut listing = store
             .search_by_index_prefix(SearchByContentPrefix {
                 prefix: prefix.clone(),
@@ -4246,13 +4247,19 @@ async fn real_redis_cursor_drops_row_rewritten_by_version_script() -> Result<(),
             6,
             "protocol={proto}: DEL+HSET mid-cursor must drop the rewritten row cleanly"
         );
+        assert!(
+            store.incomplete_listings_count() > incomplete_before,
+            "protocol={proto}: dropped deferred-LOAD row must bump incomplete_listings_count"
+        );
         assert!(rest.iter().all(|row| row.version == 1));
+        let incomplete_before_fresh = store.incomplete_listings_count();
         let fresh: Vec<_> = store
             .search_by_index_prefix(SearchByContentPrefix { prefix })
             .await?
             .try_collect()
             .await?;
         assert_eq!(fresh.len(), 8);
+        assert_eq!(store.incomplete_listings_count(), incomplete_before_fresh);
         assert_eq!(fresh.last().unwrap().version, 2);
         assert_eq!(fresh.last().unwrap().content, "rewritten-by-script");
         let _: () = redis::cmd("DEL")
@@ -4343,5 +4350,130 @@ async fn real_redis_search_pages_past_max_aggregate_results() -> Result<(), Erro
             .await
             .unwrap();
     }
+    Ok(())
+}
+
+/// Both RESP2 empty-array rows and RESP3 `extra_attributes: Nil` rows dropped
+/// during deferred `LOAD` must bump `incomplete_listings_count`, while a clean
+/// listing leaves the counter unchanged.
+#[nativelink_test]
+async fn search_by_index_tracks_incomplete_listings_on_dropped_rows() -> Result<(), Error> {
+    let make_cmd = || {
+        let mut cmd = redis::cmd("FT.AGGREGATE");
+        cmd.arg("test:_content_prefix_sort_key_3e762c15")
+            .arg("@content_prefix:{ Searchable }")
+            .arg("TIMEOUT")
+            .arg(10000_u64)
+            .arg("LOAD")
+            .arg(1)
+            .arg("version")
+            .arg("WITHCURSOR")
+            .arg("COUNT")
+            .arg(1500)
+            .arg("MAXIDLE")
+            .arg(30000)
+            .arg("SORTBY")
+            .arg(2usize)
+            .arg("@sort_key")
+            .arg("ASC")
+            .arg("MAX")
+            .arg(1_000_000_u64)
+            .arg("LOAD")
+            .arg(1)
+            .arg("data");
+        cmd
+    };
+    let clean_resp2 = Value::Array(vec![
+        Value::Array(vec![
+            Value::Int(1),
+            Value::Array(vec![
+                Value::BulkString(b"data".to_vec()),
+                Value::BulkString(b"clean".to_vec()),
+                Value::BulkString(b"version".to_vec()),
+                Value::BulkString(b"1".to_vec()),
+            ]),
+        ]),
+        Value::Int(0),
+    ]);
+    let dropped_resp2 = Value::Array(vec![
+        Value::Array(vec![
+            Value::Int(2),
+            Value::Array(vec![
+                Value::BulkString(b"data".to_vec()),
+                Value::BulkString(b"kept-resp2".to_vec()),
+                Value::BulkString(b"version".to_vec()),
+                Value::BulkString(b"1".to_vec()),
+            ]),
+            Value::Array(vec![]),
+        ]),
+        Value::Int(0),
+    ]);
+    let dropped_resp3 = Value::Array(vec![
+        Value::Map(vec![
+            (Value::SimpleString("total_results".into()), Value::Int(2)),
+            (
+                Value::SimpleString("results".into()),
+                Value::Array(vec![
+                    Value::Map(vec![(
+                        Value::SimpleString("extra_attributes".into()),
+                        Value::Map(vec![
+                            (
+                                Value::BulkString(b"data".to_vec()),
+                                Value::BulkString(b"kept-resp3".to_vec()),
+                            ),
+                            (
+                                Value::BulkString(b"version".to_vec()),
+                                Value::BulkString(b"1".to_vec()),
+                            ),
+                        ]),
+                    )]),
+                    Value::Map(vec![(
+                        Value::SimpleString("extra_attributes".into()),
+                        Value::Nil,
+                    )]),
+                ]),
+            ),
+        ]),
+        Value::Int(0),
+    ]);
+
+    let store = make_mock_store(vec![
+        MockCmd::new(make_cmd(), Ok(clean_resp2)),
+        MockCmd::new(make_cmd(), Ok(dropped_resp2)),
+        MockCmd::new(make_cmd(), Ok(dropped_resp3)),
+    ])
+    .await;
+
+    let provider = || SearchByContentPrefix {
+        prefix: "Searchable".to_string(),
+    };
+
+    assert_eq!(store.incomplete_listings_count(), 0);
+    let clean: Vec<_> = store
+        .search_by_index_prefix(provider())
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(clean.len(), 1);
+    assert_eq!(clean[0].content, "clean");
+    assert_eq!(store.incomplete_listings_count(), 0);
+
+    let resp2: Vec<_> = store
+        .search_by_index_prefix(provider())
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(resp2.len(), 1);
+    assert_eq!(resp2[0].content, "kept-resp2");
+    assert_eq!(store.incomplete_listings_count(), 1);
+
+    let resp3: Vec<_> = store
+        .search_by_index_prefix(provider())
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(resp3.len(), 1);
+    assert_eq!(resp3[0].content, "kept-resp3");
+    assert_eq!(store.incomplete_listings_count(), 2);
     Ok(())
 }

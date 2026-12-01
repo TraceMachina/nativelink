@@ -17,6 +17,7 @@ use core::fmt::Debug;
 use core::marker::PhantomData;
 use core::ops::{Bound, RangeBounds};
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -495,6 +496,11 @@ where
     has_remove_callback_subscribe: OnceCell<()>,
 
     remove_callbacks: Arc<async_lock::Mutex<Vec<RemoveCallback>>>,
+
+    /// Monotonic counter bumped whenever `search_by_index_prefix` drops a
+    /// nil/empty row during deferred `LOAD` or stops early with an error, so
+    /// callers do not treat an incomplete scan as having seen the whole queue.
+    incomplete_listings: AtomicU64,
 }
 
 impl<C, M> Debug for RedisStore<C, M>
@@ -636,6 +642,7 @@ where
             key_ttl,
             has_remove_callback_subscribe: OnceCell::const_new(),
             remove_callbacks,
+            incomplete_listings: AtomicU64::new(0),
         })
     }
 
@@ -3233,7 +3240,17 @@ where
                             state,
                         ));
                     }
-                    Some(Ok(FtAggregateItem::WindowEnd { total, raw_count })) => {
+                    Some(Ok(FtAggregateItem::WindowEnd {
+                        total,
+                        raw_count,
+                        dropped_rows,
+                    })) => {
+                        if dropped_rows > 0 {
+                            state
+                                .store
+                                .incomplete_listings
+                                .fetch_add(1, Ordering::Release);
+                        }
                         let capped = match state.window_cap {
                             None => {
                                 let hit = raw_count > 0
@@ -3266,10 +3283,23 @@ where
                                     continue;
                                 }
                                 Err(err) => {
+                                    state
+                                        .store
+                                        .incomplete_listings
+                                        .fetch_add(1, Ordering::Release);
                                     state.rows = None;
                                     return Some((Err(err), state));
                                 }
                             }
+                        }
+                        if capped {
+                            // Hit the aggregate cap without being able to advance a
+                            // keyset window (e.g. an unsorted index or identical sort
+                            // keys across the whole window), so the scan stopped short.
+                            state
+                                .store
+                                .incomplete_listings
+                                .fetch_add(1, Ordering::Release);
                         }
                         return None;
                     }
@@ -3298,12 +3328,20 @@ where
                         {
                             Ok(reopened) => state.rows = Some(reopened),
                             Err(reopen_err) => {
+                                state
+                                    .store
+                                    .incomplete_listings
+                                    .fetch_add(1, Ordering::Release);
                                 state.rows = None;
                                 return Some((Err(reopen_err.merge(err)), state));
                             }
                         }
                     }
                     Some(Err(err)) => {
+                        state
+                            .store
+                            .incomplete_listings
+                            .fetch_add(1, Ordering::Release);
                         state.rows = None;
                         return Some((
                             Err(Error::from(err)).err_tip(
@@ -3361,6 +3399,10 @@ where
                 )
             }),
         }
+    }
+
+    fn incomplete_listings_count(&self) -> u64 {
+        self.incomplete_listings.load(Ordering::Acquire)
     }
 
     async fn get_many_and_decode<K>(

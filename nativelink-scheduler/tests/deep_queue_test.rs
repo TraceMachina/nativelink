@@ -136,6 +136,10 @@ impl<A: AwaitedActionDb> AwaitedActionDb for QueueProbe<A> {
         self.inner.shares_state()
     }
 
+    fn incomplete_listings_count(&self) -> u64 {
+        self.inner.incomplete_listings_count()
+    }
+
     async fn exchange_fleet_capabilities(
         &self,
         scheduler_id: &str,

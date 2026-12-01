@@ -15,7 +15,7 @@
 use core::cmp::Reverse;
 use core::hash::{Hash, Hasher};
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -55,7 +55,7 @@ use nativelink_util::operation_state_manager::{
 use nativelink_util::origin_event::get_node_id;
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use nativelink_util::shutdown_guard::ShutdownGuard;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tonic::async_trait;
 use tracing::{debug, error, info, trace, warn};
 
@@ -240,20 +240,52 @@ fn publish_attempt_ended(
 /// its requeue is not reported.
 const MAX_LOST_RESULTS: usize = 4096;
 
-/// A result the state manager refused: the worker that sent it, its
-/// attempt's start, and the result.
+/// Bound concurrent worker completion writes to the state manager, matching
+/// how `do_try_match` bounds concurrent dispatch writes. Keeps the worker-pool
+/// mutex unlocked during store I/O while preventing a synchronized wave of
+/// worker completions from saturating the store's connection pool alongside
+/// attached clients.
+const MAX_CONCURRENT_ACTION_UPDATES: usize = 8;
+
+/// A result kept for the executing sweep: the worker that sent it, its
+/// attempt's start, the result, and whether its original writer was cancelled.
 #[derive(Debug)]
 struct LostResult {
-    token: Arc<()>,
+    cancelled: Arc<AtomicBool>,
     worker_id: WorkerId,
     action_info: ActionInfoWithProps,
     stage: ActionStage,
 }
 
+/// Marks an in-flight completion write as cancelled if the `update_action`
+/// future is dropped before `finish_action_update` runs, exposing its held
+/// result to the executing sweep only after cancellation or write failure.
+#[derive(Debug)]
+struct InFlightGuard {
+    cancelled: Arc<AtomicBool>,
+    disarmed: bool,
+}
+
+impl InFlightGuard {
+    fn disarm(mut self) -> Arc<AtomicBool> {
+        self.disarmed = true;
+        self.cancelled.clone()
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Results held for the executing sweep: completions whose store write is still
-/// in flight (so cancellation or worker disconnect does not lose them), and
-/// results the store refused, bounded at `MAX_LOST_RESULTS` oldest-first so a
-/// store that refuses everything cannot grow it without bound.
+/// in flight (hidden from the sweep as `Running` until cancelled so the sweep
+/// cannot double-write them), and results the store refused, bounded at
+/// `MAX_LOST_RESULTS` oldest-first so a store that refuses everything cannot
+/// grow it without bound.
 ///
 /// Keeping in-flight writes separate from refused results ensures a burst of
 /// slow completions during a store stall cannot evict results that are already
@@ -276,34 +308,46 @@ impl LostResults {
         worker_id: WorkerId,
         action_info: ActionInfoWithProps,
         stage: ActionStage,
-    ) -> Arc<()> {
-        let token = Arc::new(());
+    ) -> InFlightGuard {
+        let cancelled = Arc::new(AtomicBool::new(false));
         let lost = LostResult {
-            token: token.clone(),
+            cancelled: cancelled.clone(),
             worker_id,
             action_info,
             stage,
         };
         drop(self.forget_refused(&operation_id));
         self.in_flight.insert(operation_id, lost);
-        token
+        if self.in_flight.len() > MAX_LOST_RESULTS {
+            self.prune_cancelled_in_flight();
+        }
+        InFlightGuard {
+            cancelled,
+            disarmed: false,
+        }
     }
 
-    /// Moves a still-current in-flight result into the bounded refused queue
-    /// after its store write failed.
-    fn mark_refused(&mut self, operation_id: &OperationId, token: &Arc<()>) {
-        if !self
+    /// Moves cancelled in-flight entries (dropped writers whose sweep never
+    /// claimed them) into the bounded `refused` queue so `in_flight` cannot
+    /// grow without bound, without ever letting active writes evict refused
+    /// results.
+    fn prune_cancelled_in_flight(&mut self) {
+        let cancelled_ids: Vec<OperationId> = self
             .in_flight
-            .get(operation_id)
-            .is_some_and(|lost| Arc::ptr_eq(&lost.token, token))
-        {
-            return;
+            .iter()
+            .filter(|(_, lost)| lost.cancelled.load(Ordering::Acquire))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in cancelled_ids {
+            if let Some(lost) = self.in_flight.remove(&id) {
+                self.push_refused(id, lost);
+            }
         }
-        let Some(lost) = self.in_flight.remove(operation_id) else {
-            return;
-        };
+    }
+
+    fn push_refused(&mut self, operation_id: OperationId, lost: LostResult) {
         if self.refused.insert(operation_id.clone(), lost).is_none() {
-            self.refused_order.push_back(operation_id.clone());
+            self.refused_order.push_back(operation_id);
         }
         while self.refused_order.len() > MAX_LOST_RESULTS {
             if let Some(oldest) = self.refused_order.pop_front() {
@@ -312,16 +356,46 @@ impl LostResults {
         }
     }
 
-    /// The result `worker_id` sent for `operation_id`, if one is held.
+    /// Moves a still-current in-flight result into the bounded refused queue
+    /// after its store write failed.
+    fn mark_refused(&mut self, operation_id: &OperationId, guard: InFlightGuard) {
+        let token = guard.disarm();
+        if !self
+            .in_flight
+            .get(operation_id)
+            .is_some_and(|lost| Arc::ptr_eq(&lost.cancelled, &token))
+        {
+            return;
+        }
+        let Some(lost) = self.in_flight.remove(operation_id) else {
+            return;
+        };
+        self.push_refused(operation_id.clone(), lost);
+    }
+
+    /// True while `worker_id`'s completion write for `operation_id` is still
+    /// actively running (neither finished nor cancelled). The executing sweep
+    /// treats this as still running so it neither requeues the operation nor
+    /// writes the result concurrently with its own writer.
+    fn has_active_in_flight(&self, worker_id: &WorkerId, operation_id: &OperationId) -> bool {
+        self.in_flight.get(operation_id).is_some_and(|lost| {
+            lost.worker_id == *worker_id && !lost.cancelled.load(Ordering::Acquire)
+        })
+    }
+
+    /// The result `worker_id` sent for `operation_id`, if held for the sweep
+    /// (its write failed or was cancelled).
     fn stage(&self, worker_id: &WorkerId, operation_id: &OperationId) -> Option<&ActionStage> {
         self.in_flight
             .get(operation_id)
+            .filter(|lost| lost.cancelled.load(Ordering::Acquire))
             .or_else(|| self.refused.get(operation_id))
             .filter(|lost| lost.worker_id == *worker_id)
             .map(|lost| &lost.stage)
     }
 
-    /// Removes and returns the result `worker_id` sent for `operation_id`.
+    /// Removes and returns the sweep-visible result `worker_id` sent for
+    /// `operation_id`.
     fn take(
         &mut self,
         worker_id: &WorkerId,
@@ -346,11 +420,12 @@ impl LostResults {
     }
 
     /// A delayed writer must not remove a later attempt's held result.
-    fn forget_if_current(&mut self, operation_id: &OperationId, token: &Arc<()>) -> bool {
+    fn forget_if_current(&mut self, operation_id: &OperationId, guard: InFlightGuard) -> bool {
+        let token = guard.disarm();
         if self
             .in_flight
             .get(operation_id)
-            .is_some_and(|lost| Arc::ptr_eq(&lost.token, token))
+            .is_some_and(|lost| Arc::ptr_eq(&lost.cancelled, &token))
         {
             self.in_flight.remove(operation_id);
             return true;
@@ -358,7 +433,7 @@ impl LostResults {
         if self
             .refused
             .get(operation_id)
-            .is_some_and(|lost| Arc::ptr_eq(&lost.token, token))
+            .is_some_and(|lost| Arc::ptr_eq(&lost.cancelled, &token))
         {
             drop(self.forget_refused(operation_id));
             return true;
@@ -374,11 +449,15 @@ struct PreparedActionUpdate {
     update: Option<UpdateOperationType>,
     worker_node: Option<String>,
     attempt_ended: Option<((AttemptEndReason, String), ActionInfoWithProps)>,
-    held_result: Option<Arc<()>>,
+    held_result: Option<InFlightGuard>,
     completion_result: Result<(), Error>,
 }
 
 impl PreparedActionUpdate {
+    const fn has_write(&self) -> bool {
+        self.update.is_some()
+    }
+
     async fn write(
         &mut self,
         manager: &dyn WorkerStateManager,
@@ -1462,14 +1541,14 @@ impl ApiWorkerSchedulerImpl {
     /// in flight at once (a test entry point beside the matcher's own loop)
     /// cannot clear each other's marks. A cooldown no pass has met since is
     /// dropped the same way.
-    fn end_pass_holds(&mut self, pass: u64, now: SystemTime) {
+    fn end_pass_holds(&mut self, pass: u64, now: SystemTime, listing_complete: bool) {
         let ended: Vec<(WorkerId, &'static str)> = self
             .holds
             .iter()
             .filter_map(|(worker_id, hold)| {
                 if hold.until <= now {
                     Some((worker_id.clone(), "expired"))
-                } else if hold.seen_in < pass && !hold.dispatched {
+                } else if listing_complete && hold.seen_in < pass && !hold.dispatched {
                     Some((worker_id.clone(), "released"))
                 } else {
                     None
@@ -1503,8 +1582,10 @@ impl ApiWorkerSchedulerImpl {
             }
             self.end_hold(&worker_id, outcome);
         }
-        self.hold_cooldowns
-            .retain(|_, cooldown| cooldown.seen_in >= pass);
+        if listing_complete {
+            self.hold_cooldowns
+                .retain(|_, cooldown| cooldown.seen_in >= pass);
+        }
     }
 
     /// Marks the hold and the cooldown for `action`, if any, as met by the
@@ -2334,14 +2415,15 @@ impl ApiWorkerSchedulerImpl {
     ) -> Result<(), Error> {
         match &written {
             Ok(()) => {
-                // A sweep may have settled the result, or a later dispatch
-                // replaced it while this writer waited. Never remove that
-                // later attempt's result or report the old one twice.
-                let report = prepared
-                    .held_result
-                    .as_ref()
-                    .is_none_or(|token| self.lost_results.forget_if_current(operation_id, token));
-                if report && let Some(((reason, detail), action_info)) = prepared.attempt_ended {
+                // Active in-flight entries are hidden from the executing sweep
+                // until cancelled or refused, so the sweep could not have
+                // settled this attempt while this writer was alive. Drop only
+                // our own entry (a later dispatch may already have replaced
+                // it) and always report this attempt's end.
+                if let Some(guard) = prepared.held_result {
+                    let _ = self.lost_results.forget_if_current(operation_id, guard);
+                }
+                if let Some(((reason, detail), action_info)) = prepared.attempt_ended {
                     publish_attempt_ended(
                         self.attempt_events.as_ref(),
                         &action_info,
@@ -2353,8 +2435,8 @@ impl ApiWorkerSchedulerImpl {
                 }
             }
             Err(err) => {
-                if let Some(token) = prepared.held_result.as_ref() {
-                    self.lost_results.mark_refused(operation_id, token);
+                if let Some(guard) = prepared.held_result {
+                    self.lost_results.mark_refused(operation_id, guard);
                 }
                 error!(
                     %operation_id, ?worker_id, ?err, "Failed to update_operation on update_action"
@@ -2381,14 +2463,16 @@ impl ApiWorkerSchedulerImpl {
     }
 
     /// Notifies the specified worker to run the given action and handles errors by evicting
-    /// the worker if the notification fails.
+    /// the worker if the notification fails. Returns `Ok(true)` when the run request was
+    /// actually sent to the worker, and `Ok(false)` when it was requeued without sending
+    /// (for example because the worker's channel was full or the worker was no longer present).
     async fn worker_notify_run_action(
         &mut self,
         worker_id: WorkerId,
         operation_id: OperationId,
         action_info: ActionInfoWithProps,
         dispatched_at: WorkerTimestamp,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         // A dispatch starts a new attempt. A result still held for this
         // operation is an earlier attempt's, and must not complete this one.
         self.lost_results.forget(&operation_id);
@@ -2428,7 +2512,8 @@ impl ApiWorkerSchedulerImpl {
                             }),
                         )
                         .await
-                        .err_tip(|| "requeuing a dispatch the worker's channel refused");
+                        .err_tip(|| "requeuing a dispatch the worker's channel refused")
+                        .map(|()| false);
                 }
                 warn!(
                     ?worker_id,
@@ -2471,13 +2556,16 @@ impl ApiWorkerSchedulerImpl {
                         }),
                     )
                     .await;
-                return Result::<(), _>::Err(err).merge(evicted).merge(requeued);
+                return Result::<(), _>::Err(err)
+                    .merge(evicted)
+                    .merge(requeued)
+                    .map(|()| false);
             }
             // A worker held for the action keeps its hold until the worker
             // the action went to takes it; a decline sends the action back
             // to the queue, and the hold waits for it there again.
             self.note_hold_dispatched(&action_info.inner.unique_qualifier, true);
-            Ok(())
+            Ok(true)
         } else {
             warn!(
                 ?worker_id,
@@ -2497,6 +2585,7 @@ impl ApiWorkerSchedulerImpl {
                     UpdateOperationType::UpdateWithDisconnect(None),
                 )
                 .await
+                .map(|()| false)
         }
     }
 
@@ -2865,6 +2954,10 @@ pub struct ApiWorkerScheduler {
 
     /// Woken when a worker joins or leaves this scheduler.
     local_fleet_change_notify: Arc<Notify>,
+
+    /// Bounds concurrent worker completion store writes without holding the
+    /// worker-pool mutex across store I/O.
+    action_update_permits: Arc<Semaphore>,
 }
 
 impl ApiWorkerScheduler {
@@ -2876,10 +2969,19 @@ impl ApiWorkerScheduler {
         operation_id: &OperationId,
     ) -> Option<OnWorker> {
         let inner = self.inner.lock().await;
-        // Held whether or not the worker is still connected: its result is
-        // the attempt's outcome either way. Only for the worker that sent
-        // it, though: once the record is another worker's, that is a new
-        // attempt and the result is not its outcome.
+        // A completion write that is actively running owns the store write:
+        // report it as still running so the executing sweep neither requeues
+        // the operation nor writes the same result concurrently.
+        if inner
+            .lost_results
+            .has_active_in_flight(worker_id, operation_id)
+        {
+            return Some(OnWorker::Running);
+        }
+        // Held (failed or cancelled write) whether or not the worker is still
+        // connected: its result is the attempt's outcome either way. Only for
+        // the worker that sent it, though: once the record is another worker's,
+        // that is a new attempt and the result is not its outcome.
         if let Some(stage) = inner.lost_results.stage(worker_id, operation_id) {
             return Some(OnWorker::ResultHeld(Box::new(stage.clone())));
         }
@@ -3033,6 +3135,7 @@ impl ApiWorkerScheduler {
             resource_sketch,
             memory_property,
             local_fleet_change_notify,
+            action_update_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_ACTION_UPDATES)),
             capacity_generation,
             scheduler_id,
         })
@@ -3073,18 +3176,24 @@ impl ApiWorkerScheduler {
         action_info: ActionInfoWithProps,
         dispatched_at: WorkerTimestamp,
     ) -> Result<(), Error> {
-        self.metrics
-            .actions_dispatched
-            .fetch_add(1, Ordering::Relaxed);
         let mut inner = self.inner.lock().await;
-        inner
+        let sent = inner
             .worker_notify_run_action(worker_id, operation_id, action_info, dispatched_at)
-            .await
+            .await?;
+        if sent {
+            self.metrics
+                .actions_dispatched
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Commits the local capacity reservation only after sending to the
     /// same worker connection that was matched. A reconnect must be matched
-    /// again against its own advertised capacity.
+    /// again against its own advertised capacity. Returns `Ok(true)` when the
+    /// worker was actually told to run the action, and `Ok(false)` when it was
+    /// cleanly requeued without sending (worker left/reconnected or channel
+    /// full).
     pub(crate) async fn worker_notify_reserved_action(
         &self,
         worker_id: WorkerId,
@@ -3092,13 +3201,18 @@ impl ApiWorkerScheduler {
         action_info: ActionInfoWithProps,
         dispatched_at: WorkerTimestamp,
         reservation: DispatchReservation,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let mut inner = self.inner.lock().await;
         if !inner
             .workers
             .peek(&worker_id)
             .is_some_and(|worker| reservation.belongs_to(worker))
         {
+            let reason = if inner.workers.peek(&worker_id).is_some() {
+                "worker_reconnected"
+            } else {
+                "worker_disconnected"
+            };
             let manager = inner.worker_state_manager.clone();
             drop(inner);
             return manager
@@ -3106,27 +3220,22 @@ impl ApiWorkerScheduler {
                     &operation_id,
                     &worker_id,
                     UpdateOperationType::UpdateWithDecline(Decline {
-                        reason: "worker_reconnected".to_string(),
+                        reason: reason.to_string(),
                     }),
                 )
                 .await
-                .and_then(|()| {
-                    Err(make_err!(
-                        Code::Aborted,
-                        "Matched worker connection went away"
-                    ))
-                });
+                .map(|()| false);
         }
-        let result = inner
+        let sent = inner
             .worker_notify_run_action(worker_id, operation_id, action_info, dispatched_at)
-            .await;
-        if result.is_ok() {
+            .await?;
+        if sent {
             reservation.commit();
             self.metrics
                 .actions_dispatched
                 .fetch_add(1, Ordering::Relaxed);
         }
-        result
+        Ok(sent)
     }
 
     /// A keepalive, or another message standing in for one. Only a
@@ -3255,10 +3364,13 @@ impl ApiWorkerScheduler {
         self.inner.lock().await.begin_pass_holds()
     }
 
-    /// The pass read the whole queue: release the holds no pass since it
-    /// began has met, and the ones past their time.
-    pub async fn end_pass_holds(&self, pass: u64, now: SystemTime) {
-        self.inner.lock().await.end_pass_holds(pass, now);
+    /// Releases holds past their expiry, and when `listing_complete` is true
+    /// also releases holds and cooldowns that no pass since `pass` began met.
+    pub async fn end_pass_holds(&self, pass: u64, now: SystemTime, listing_complete: bool) {
+        self.inner
+            .lock()
+            .await
+            .end_pass_holds(pass, now, listing_complete);
     }
 
     /// `find_worker_for_action`, also returning the capacity generation read
@@ -3606,9 +3718,16 @@ impl WorkerScheduler for ApiWorkerScheduler {
             };
             (prepared, inner.worker_state_manager.clone())
         };
-        let written = prepared
-            .write(manager.as_ref(), worker_id, operation_id)
-            .await;
+        let written = if prepared.has_write() {
+            let _permit = self.action_update_permits.acquire().await.map_err(|err| {
+                make_err!(Code::Internal, "action update semaphore closed: {err}")
+            })?;
+            prepared
+                .write(manager.as_ref(), worker_id, operation_id)
+                .await
+        } else {
+            Ok(())
+        };
         self.inner
             .lock()
             .await

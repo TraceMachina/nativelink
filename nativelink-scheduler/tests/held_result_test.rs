@@ -24,21 +24,30 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
+use futures::FutureExt;
+use mock_instant::thread_local::MockClock;
 use nativelink_config::schedulers::WorkerAllocationStrategy;
 use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
-use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::UpdateForWorker;
+use nativelink_proto::com::github::trace_machina::nativelink::events::{event, response_event};
+use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
+    AttemptEndReason, UpdateForWorker,
+};
 use nativelink_scheduler::api_worker_scheduler::ApiWorkerScheduler;
+use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
 use nativelink_scheduler::match_outcome::MatchOutcome;
 use nativelink_scheduler::platform_property_manager::PlatformPropertyManager;
-use nativelink_scheduler::simple_scheduler_state_manager::OnWorker;
+use nativelink_scheduler::simple_scheduler_state_manager::{OnWorker, SimpleSchedulerStateManager};
 use nativelink_scheduler::worker::{ActionInfoWithProps, Worker};
 use nativelink_scheduler::worker_registry::WorkerRegistry;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
-use nativelink_util::operation_state_manager::{UpdateOperationType, WorkerStateManager};
+use nativelink_util::instant_wrapper::MockInstantWrapped;
+use nativelink_util::operation_state_manager::{
+    ClientStateManager, MatchingEngineStateManager, UpdateOperationType, WorkerStateManager,
+};
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::PlatformProperties;
 use tokio::sync::{Notify, Semaphore, mpsc};
@@ -106,9 +115,12 @@ async fn completion_writes_overlap_and_leave_the_worker_pool_unlocked() -> Resul
     let inspect = async {
         // Both writes must reach the store before either can finish.
         manager.started.acquire_many(2).await.unwrap().forget();
+        // While a completion write is actively running, the sweep sees it as
+        // Running so it neither requeues the action nor writes the result a
+        // second time concurrently with the writer.
         assert!(matches!(
             f.on_worker(&f.second).await,
-            Some(OnWorker::ResultHeld(_))
+            Some(OnWorker::Running)
         ));
         assert!(matches!(
             f.scheduler
@@ -150,6 +162,11 @@ async fn cancelling_a_completion_write_keeps_its_result_for_the_sweep() -> Resul
     ));
     assert!(futures::poll!(&mut completion).is_pending());
     manager.started.try_acquire().unwrap().forget();
+    // While the write is still alive, the sweep must not see it as ResultHeld.
+    assert!(matches!(
+        f.on_worker(&f.first).await,
+        Some(OnWorker::Running)
+    ));
     drop(completion);
     assert!(matches!(
         f.on_worker(&f.first).await,
@@ -484,6 +501,7 @@ async fn in_flight_completions_do_not_evict_refused_results() -> Result<(), Erro
             .await?;
         in_flight_ops.push(op);
     }
+    let gen_before = scheduler.capacity_generation();
     let mut tasks = Vec::with_capacity(IN_FLIGHT);
     for op in &in_flight_ops {
         let scheduler = scheduler.clone();
@@ -493,12 +511,12 @@ async fn in_flight_completions_do_not_evict_refused_results() -> Result<(), Erro
             scheduler.update_action(&worker_id, &op, completed()).await
         }));
     }
-    manager
-        .started
-        .acquire_many(u32::try_from(IN_FLIGHT).unwrap())
-        .await
-        .unwrap()
-        .forget();
+    // Wait until every task has moved its result into `in_flight` (some are
+    // writing to the store, the rest are queued behind the write semaphore).
+    manager.started.acquire_many(8).await.unwrap().forget();
+    while scheduler.capacity_generation() < gen_before + IN_FLIGHT as u64 {
+        tokio::task::yield_now().await;
+    }
 
     // The earlier refused result must still be held despite >4,096 in-flight writes.
     assert!(
@@ -520,5 +538,266 @@ async fn in_flight_completions_do_not_evict_refused_results() -> Result<(), Erro
         ),
         "refused result remains held after in-flight writes succeed"
     );
+    Ok(())
+}
+
+/// If an operation is dispatched again while an earlier attempt's completion
+/// write is still in flight (for example, a timeout result that requeued the
+/// action before the writer re-acquired the worker lock), finishing that
+/// earlier write must still emit its attempt-ended event without touching the
+/// later attempt's state.
+#[nativelink_test]
+async fn attempt_ended_is_published_even_if_dispatched_again_mid_write() -> Result<(), Error> {
+    let manager = gated_state_manager();
+    let (event_tx, mut event_rx) = mpsc::channel(8);
+    let scheduler = ApiWorkerScheduler::new(
+        manager.clone(),
+        Arc::new(PlatformPropertyManager::new(HashMap::new())),
+        WorkerAllocationStrategy::default(),
+        None,
+        None,
+        None,
+        None,
+        Arc::new(Notify::new()),
+        10,
+        60,
+        0,
+        Arc::new(WorkerRegistry::new()),
+        Some(event_tx),
+        None,
+        false,
+        Duration::from_secs(15),
+        "scheduler".to_string(),
+    );
+    let first = WorkerId::from(String::from("first"));
+    let second = WorkerId::from(String::from("second"));
+    let mut streams = Vec::new();
+    for worker_id in [&first, &second] {
+        let (tx, rx) = mpsc::channel(8);
+        scheduler
+            .add_worker(Worker::new(
+                worker_id.clone(),
+                PlatformProperties::default(),
+                tx,
+                NOW,
+                0,
+            ))
+            .await?;
+        streams.push(rx);
+    }
+    let op = OperationId::from("re-dispatched-op");
+    let info = ActionInfoWithProps {
+        inner: make_base_action_info(SystemTime::UNIX_EPOCH, DigestInfo::new([2u8; 32], 1)),
+        platform_properties: PlatformProperties::default(),
+        origin_metadata: OriginMetadata::default(),
+        scheduler_start_execute_event_id: None,
+    };
+    scheduler
+        .worker_notify_run_action(first.clone(), op.clone(), info.clone(), NOW)
+        .await?;
+
+    let timed_out =
+        UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(ActionResult {
+            error: Some(make_err!(Code::DeadlineExceeded, "command timed out")),
+            ..ActionResult::default()
+        }));
+    let completion = scheduler.update_action(&first, &op, timed_out);
+    let re_dispatch_and_release = async {
+        manager.started.acquire().await.unwrap().forget();
+        // Dispatch a second attempt for the same operation while the first
+        // completion write is still in flight.
+        scheduler
+            .worker_notify_run_action(second.clone(), op.clone(), info.clone(), NOW)
+            .await?;
+        manager.release.add_permits(1);
+        Ok::<(), Error>(())
+    };
+    futures::try_join!(completion, re_dispatch_and_release)?;
+    let origin_event = event_rx
+        .try_recv()
+        .expect("attempt-ended event must still be published when re-dispatched mid-write");
+    let Some(event::Event::Response(response)) = origin_event.event.and_then(|e| e.event) else {
+        panic!("expected a response origin event");
+    };
+    let Some(response_event::Event::ActionAttemptEnded(ended)) = response.event else {
+        panic!("expected an ActionAttemptEnded event");
+    };
+    assert_eq!(ended.operation_id, op.to_string());
+    assert_eq!(ended.worker_id, first.to_string());
+    assert_eq!(ended.reason, i32::from(AttemptEndReason::Timeout));
+    assert!(
+        matches!(
+            scheduler.running_on_worker(&second, &op).await,
+            Some(OnWorker::Running)
+        ),
+        "finishing the first attempt's write must leave the second attempt running"
+    );
+    drop(streams);
+    Ok(())
+}
+
+/// A slow completion write must not be written concurrently by the executing
+/// sweep: for a command timeout with one retry allowed, a concurrent second
+/// write would turn "retry on another worker" into a final `DeadlineExceeded`.
+#[nativelink_test]
+async fn executing_sweep_does_not_double_write_active_timeout_completion() -> Result<(), Error> {
+    #[derive(MetricsComponent)]
+    struct GatedForwarder {
+        inner: Arc<dyn WorkerStateManager>,
+        started: Semaphore,
+        release: Semaphore,
+    }
+
+    #[async_trait]
+    impl WorkerStateManager for GatedForwarder {
+        async fn update_operation(
+            &self,
+            operation_id: &OperationId,
+            worker_id: &WorkerId,
+            update: UpdateOperationType,
+        ) -> Result<(), Error> {
+            self.started.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            self.inner
+                .update_operation(operation_id, worker_id, update)
+                .await
+        }
+
+        async fn update_operation_on_node(
+            &self,
+            operation_id: &OperationId,
+            worker_id: &WorkerId,
+            worker_node: Option<&str>,
+            update: UpdateOperationType,
+        ) -> Result<(), Error> {
+            self.started.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            self.inner
+                .update_operation_on_node(operation_id, worker_id, worker_node, update)
+                .await
+        }
+
+        async fn is_executing_on_worker(
+            &self,
+            operation_id: &OperationId,
+            worker_id: &WorkerId,
+        ) -> Result<bool, Error> {
+            self.inner
+                .is_executing_on_worker(operation_id, worker_id)
+                .await
+        }
+    }
+
+    MockClock::set_time(Duration::from_secs(NOW));
+    let task_notify = Arc::new(Notify::new());
+    let db = memory_awaited_action_db_factory(0, &task_notify, MockInstantWrapped::default);
+    let registry = Arc::new(WorkerRegistry::new());
+    let state_manager = SimpleSchedulerStateManager::new(
+        2,
+        Duration::from_secs(600),
+        Duration::from_secs(600),
+        Duration::ZERO,
+        db,
+        MockInstantWrapped::default,
+        Some(registry.clone()),
+    );
+    let gated = Arc::new(GatedForwarder {
+        inner: state_manager.clone(),
+        started: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    let worker_scheduler = ApiWorkerScheduler::new(
+        gated.clone(),
+        Arc::new(PlatformPropertyManager::new(HashMap::new())),
+        WorkerAllocationStrategy::default(),
+        None,
+        None,
+        None,
+        None,
+        Arc::new(Notify::new()),
+        600,
+        600,
+        0,
+        registry,
+        None,
+        None,
+        false,
+        Duration::from_secs(15),
+        "scheduler".to_string(),
+    );
+    let worker_id = WorkerId::from(String::from("worker-1"));
+    let (tx, _rx) = mpsc::channel(8);
+    worker_scheduler
+        .add_worker(Worker::new(
+            worker_id.clone(),
+            PlatformProperties::default(),
+            tx,
+            NOW,
+            1,
+        ))
+        .await?;
+
+    let action_info = make_base_action_info(
+        SystemTime::UNIX_EPOCH + Duration::from_secs(NOW),
+        DigestInfo::new([3u8; 32], 1),
+    );
+    let listener = state_manager
+        .add_action(OperationId::default(), action_info.clone())
+        .await?;
+    let (state, _) = listener.as_state().await?;
+    let op_id = state.client_operation_id.clone();
+    state_manager
+        .assign_operation(&op_id, Ok(&worker_id))
+        .await?;
+    worker_scheduler
+        .worker_notify_run_action(
+            worker_id.clone(),
+            op_id.clone(),
+            ActionInfoWithProps {
+                inner: action_info,
+                platform_properties: PlatformProperties::default(),
+                origin_metadata: OriginMetadata::default(),
+                scheduler_start_execute_event_id: None,
+            },
+            NOW,
+        )
+        .await?;
+
+    // Advance past lost_grace so the executing sweep inspects the operation.
+    MockClock::advance(Duration::from_secs(30));
+    let timeout_update =
+        UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(ActionResult {
+            error: Some(make_err!(Code::DeadlineExceeded, "command timed out")),
+            ..ActionResult::default()
+        }));
+    let completion = worker_scheduler.update_action(&worker_id, &op_id, timeout_update);
+    let sweep_mid_write = async {
+        gated.started.acquire().await.unwrap().forget();
+        let mut lost_since = HashMap::new();
+        let ws = worker_scheduler.clone();
+        let report = state_manager
+            .sweep_executing_actions(
+                &move |wid, oid| {
+                    let ws = ws.clone();
+                    async move { ws.running_on_worker(&wid, &oid).await }.boxed()
+                },
+                &mut lost_since,
+                Duration::from_secs(10),
+            )
+            .await?;
+        assert!(
+            report.results_written.is_empty(),
+            "sweep must not concurrently write an active in-flight result"
+        );
+        assert_eq!(report.requeued, 0);
+        gated.release.add_permits(1);
+        Ok::<(), Error>(())
+    };
+    futures::try_join!(completion, sweep_mid_write)?;
+
+    // With max_timeout_retries = 1, a single write requeues the action for
+    // retry; a double write would have turned it into a final DeadlineExceeded.
+    let (after_state, _) = listener.as_state().await?;
+    assert_eq!(after_state.stage, ActionStage::Queued);
     Ok(())
 }

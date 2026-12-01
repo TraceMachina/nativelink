@@ -107,10 +107,12 @@ cursor page is read. This reduces temporary Redis memory for deep queues
 without changing the stored records, index definitions, or retention. Size
 Redis for queued and retained completed records, indexes, and query buffers.
 
-When validating large queues, record the number of rows returned as well as
-the queue size. Redis Search's aggregate-result limit can cut a listing short
-even after all cursor pages have been read. On Redis Stack 7.x, inspect
-`FT.CONFIG GET MAXAGGREGATERESULTS`; see the
+Sorted scheduler listings page past Redis Search's aggregate-result limit with
+filtered follow-up windows anchored on the last sort key, so queues deeper than
+10,000 rows still finish scanning. On Redis Stack 7.x, raising
+`MAXAGGREGATERESULTS` (inspect with `FT.CONFIG GET MAXAGGREGATERESULTS`) reduces
+the number of follow-up windows needed when queues routinely exceed the default
+cap; see the
 [Redis Search configuration reference](https://redis.io/docs/latest/develop/interact/search-and-query/administration/configuration/).
 
 <SourceLink file="nativelink-store/src/redis_store.rs" symbol="RedisStore" />

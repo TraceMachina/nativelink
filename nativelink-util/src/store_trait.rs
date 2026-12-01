@@ -1003,6 +1003,15 @@ pub trait SchedulerStore: Send + Sync + 'static {
     where
         K: SchedulerIndexProvider + Send;
 
+    /// Monotonic counter bumped whenever an index listing drops rows or ends
+    /// early (for example, a record rewritten between `FT.AGGREGATE`'s sort
+    /// phase and deferred `LOAD`, or a cursor error). Callers that rely on a
+    /// pass having observed the whole queue can compare values before and
+    /// after consuming the stream.
+    fn incomplete_listings_count(&self) -> u64 {
+        0
+    }
+
     /// Returns data for the provided key with the given version if
     /// `StoreKeyProvider::Versioned` is `TrueValue`.
     fn get_and_decode<K>(

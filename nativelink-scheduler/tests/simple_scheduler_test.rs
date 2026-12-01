@@ -5828,3 +5828,366 @@ async fn a_record_that_cannot_be_read_ends_the_client_stream_with_an_error() -> 
     }
     Ok(())
 }
+
+/// A worker leaving or reconnecting between matching (CAS assignment) and
+/// notifying the worker must requeue the action cleanly without failing the
+/// matching pass or counting the action as dispatched.
+#[nativelink_test]
+async fn worker_leaving_between_match_and_send_requeues_without_failing_pass() -> Result<(), Error>
+{
+    #[derive(MetricsComponent)]
+    struct AssignPauseDb<A: AwaitedActionDb> {
+        inner: A,
+        allowed_task_id: Option<tokio::task::Id>,
+        pause_once: AtomicBool,
+        assigned_tx: mpsc::UnboundedSender<()>,
+        resume: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl<A: AwaitedActionDb> AwaitedActionDb for AssignPauseDb<A> {
+        type Subscriber = A::Subscriber;
+
+        async fn get_awaited_action_by_id(
+            &self,
+            client_operation_id: &OperationId,
+        ) -> Result<Option<Self::Subscriber>, Error> {
+            self.inner
+                .get_awaited_action_by_id(client_operation_id)
+                .await
+        }
+
+        async fn get_all_awaited_actions(
+            &self,
+        ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+            self.inner.get_all_awaited_actions().await
+        }
+
+        async fn get_by_operation_id(
+            &self,
+            operation_id: &OperationId,
+        ) -> Result<Option<Self::Subscriber>, Error> {
+            self.inner.get_by_operation_id(operation_id).await
+        }
+
+        async fn get_range_of_actions(
+            &self,
+            state: SortedAwaitedActionState,
+            start: Bound<SortedAwaitedAction>,
+            end: Bound<SortedAwaitedAction>,
+            desc: bool,
+        ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+            if tokio::task::try_id() != self.allowed_task_id {
+                core::future::pending::<()>().await;
+            }
+            self.inner
+                .get_range_of_actions(state, start, end, desc)
+                .await
+        }
+
+        async fn update_awaited_action(
+            &self,
+            new_awaited_action: AwaitedAction,
+        ) -> Result<(), Error> {
+            let is_assign = new_awaited_action.state().stage == ActionStage::Executing;
+            let res = self.inner.update_awaited_action(new_awaited_action).await;
+            if res.is_ok()
+                && is_assign
+                && self
+                    .pause_once
+                    .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let _ = self.assigned_tx.send(());
+                self.resume.acquire().await.unwrap().forget();
+            }
+            res
+        }
+
+        async fn add_action(
+            &self,
+            client_operation_id: OperationId,
+            action_info: Arc<ActionInfo>,
+            no_event_action_timeout: Duration,
+        ) -> Result<Self::Subscriber, Error> {
+            self.inner
+                .add_action(client_operation_id, action_info, no_event_action_timeout)
+                .await
+        }
+    }
+
+    for reconnect in [false, true] {
+        MockClock::set_time(Duration::from_secs(NOW_TIME));
+        let task_change_notify = Arc::new(Notify::new());
+        let (assigned_tx, mut assigned_rx) = mpsc::unbounded_channel();
+        let resume = Arc::new(tokio::sync::Semaphore::new(0));
+        let db = AssignPauseDb {
+            inner: memory_awaited_action_db_factory(
+                0,
+                &task_change_notify,
+                MockInstantWrapped::default,
+            ),
+            allowed_task_id: tokio::task::try_id(),
+            pause_once: AtomicBool::new(true),
+            assigned_tx,
+            resume: resume.clone(),
+        };
+        let (scheduler, worker_scheduler) = SimpleScheduler::new_with_callback(
+            &SimpleSpec {
+                fallback_match_interval_s: -1,
+                executing_sweep_interval_s: -1,
+                ..SimpleSpec::default()
+            },
+            db,
+            || async move {},
+            task_change_notify,
+            MockInstantWrapped::default,
+            None,
+        );
+
+        let worker_id = WorkerId("leaving-worker".to_string());
+        let mut rx_initial =
+            setup_new_worker(&scheduler, worker_id.clone(), PlatformProperties::default()).await?;
+        let listener = setup_action(
+            &scheduler,
+            DigestInfo::new([41u8; 32], 512),
+            HashMap::new(),
+            make_system_time(1),
+        )
+        .await?;
+
+        let match_pass = scheduler.do_try_match_for_test();
+        let remove_mid_dispatch = async {
+            assigned_rx.recv().await.expect("assignment reached store");
+            worker_scheduler.remove_worker(&worker_id).await?;
+            let replacement_rx = if reconnect {
+                Some(
+                    setup_new_worker(&scheduler, worker_id.clone(), PlatformProperties::default())
+                        .await?,
+                )
+            } else {
+                None
+            };
+            resume.add_permits(1);
+            Ok::<_, Error>(replacement_rx)
+        };
+        let ((), _replacement_rx) = futures::try_join!(match_pass, remove_mid_dispatch)?;
+
+        assert_eq!(
+            listener.as_state().await?.0.stage,
+            ActionStage::Queued,
+            "reconnect={reconnect}: action must be requeued cleanly when worker connection leaves"
+        );
+        assert_eq!(
+            scheduler.actions_dispatched_for_test(),
+            0,
+            "reconnect={reconnect}: unsent dispatch must not be counted"
+        );
+        while let Ok(msg) = rx_initial.try_recv() {
+            assert!(
+                !matches!(msg.update, Some(update_for_worker::Update::StartAction(_))),
+                "reconnect={reconnect}: departed worker must not receive StartAction, got {msg:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// On the memory scheduler, a client dropping its listener mid-pass removes
+/// the operation from the map before `try_assign_to` writes. The pass must
+/// skip that vanished action rather than failing with `Code::Internal`, and
+/// still dispatch other queued actions in the same pass.
+#[nativelink_test]
+async fn memory_scheduler_client_disconnect_mid_pass_skips_action_without_error()
+-> Result<(), Error> {
+    #[derive(MetricsComponent)]
+    struct PreAssignPauseDb<A: AwaitedActionDb> {
+        inner: Arc<A>,
+        allowed_task_id: Option<tokio::task::Id>,
+        pause_once: AtomicBool,
+        before_assign_tx: mpsc::UnboundedSender<()>,
+        resume: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl<A: AwaitedActionDb> AwaitedActionDb for PreAssignPauseDb<A> {
+        type Subscriber = A::Subscriber;
+
+        async fn get_awaited_action_by_id(
+            &self,
+            client_operation_id: &OperationId,
+        ) -> Result<Option<Self::Subscriber>, Error> {
+            self.inner
+                .get_awaited_action_by_id(client_operation_id)
+                .await
+        }
+
+        async fn get_all_awaited_actions(
+            &self,
+        ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+            self.inner.get_all_awaited_actions().await
+        }
+
+        async fn get_by_operation_id(
+            &self,
+            operation_id: &OperationId,
+        ) -> Result<Option<Self::Subscriber>, Error> {
+            self.inner.get_by_operation_id(operation_id).await
+        }
+
+        async fn get_range_of_actions(
+            &self,
+            state: SortedAwaitedActionState,
+            start: Bound<SortedAwaitedAction>,
+            end: Bound<SortedAwaitedAction>,
+            desc: bool,
+        ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+            if tokio::task::try_id() != self.allowed_task_id {
+                core::future::pending::<()>().await;
+            }
+            self.inner
+                .get_range_of_actions(state, start, end, desc)
+                .await
+        }
+
+        async fn update_awaited_action(
+            &self,
+            new_awaited_action: AwaitedAction,
+        ) -> Result<(), Error> {
+            if new_awaited_action.state().stage == ActionStage::Executing
+                && self
+                    .pause_once
+                    .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let _ = self.before_assign_tx.send(());
+                self.resume.acquire().await.unwrap().forget();
+            }
+            self.inner.update_awaited_action(new_awaited_action).await
+        }
+
+        async fn add_action(
+            &self,
+            client_operation_id: OperationId,
+            action_info: Arc<ActionInfo>,
+            no_event_action_timeout: Duration,
+        ) -> Result<Self::Subscriber, Error> {
+            self.inner
+                .add_action(client_operation_id, action_info, no_event_action_timeout)
+                .await
+        }
+    }
+
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let task_change_notify = Arc::new(Notify::new());
+    let (before_assign_tx, mut before_assign_rx) = mpsc::unbounded_channel();
+    let resume = Arc::new(tokio::sync::Semaphore::new(0));
+    let db_inner = Arc::new(memory_awaited_action_db_factory(
+        0,
+        &task_change_notify,
+        MockInstantWrapped::default,
+    ));
+    let db = PreAssignPauseDb {
+        inner: db_inner.clone(),
+        allowed_task_id: tokio::task::try_id(),
+        pause_once: AtomicBool::new(true),
+        before_assign_tx,
+        resume: resume.clone(),
+    };
+    let (scheduler, _worker_scheduler) = SimpleScheduler::new_with_callback(
+        &SimpleSpec {
+            fallback_match_interval_s: -1,
+            executing_sweep_interval_s: -1,
+            client_action_timeout_s: 3600,
+            ..SimpleSpec::default()
+        },
+        db,
+        || async move {},
+        task_change_notify,
+        MockInstantWrapped::default,
+        None,
+    );
+
+    let mut worker_rx = setup_new_worker(
+        &scheduler,
+        WorkerId("worker-1".to_string()),
+        PlatformProperties::default(),
+    )
+    .await?;
+    let first_digest = DigestInfo::new([51u8; 32], 512);
+    let second_digest = DigestInfo::new([52u8; 32], 512);
+    let first_listener = setup_action(
+        &scheduler,
+        first_digest,
+        HashMap::new(),
+        make_system_time(1),
+    )
+    .await?;
+    let first_client_op_id = first_listener
+        .as_state()
+        .await?
+        .0
+        .client_operation_id
+        .clone();
+    let first_op_id = db_inner
+        .get_awaited_action_by_id(&first_client_op_id)
+        .await?
+        .expect("first action must exist by client id")
+        .borrow()
+        .await?
+        .operation_id()
+        .clone();
+    let _second_listener = setup_action(
+        &scheduler,
+        second_digest,
+        HashMap::new(),
+        make_system_time(2),
+    )
+    .await?;
+
+    let match_pass = scheduler.do_try_match_for_test();
+    let drop_client_mid_pass = async {
+        before_assign_rx
+            .recv()
+            .await
+            .expect("pass reached first assignment");
+        // Dropping the client and advancing past the default 60s retention
+        // window removes the queued operation from MemoryAwaitedActionDb before
+        // `try_assign_to` runs `update_awaited_action`.
+        drop(first_listener);
+        MockClock::advance(Duration::from_secs(65));
+        // Trigger EvictingMap eviction and wait for the drop event to clear the map.
+        let _evict_trigger = setup_action(
+            &scheduler,
+            DigestInfo::new([53u8; 32], 512),
+            HashMap::new(),
+            make_system_time(3),
+        )
+        .await?;
+        for _ in 0..50 {
+            if db_inner.get_by_operation_id(&first_op_id).await?.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            db_inner.get_by_operation_id(&first_op_id).await?.is_none(),
+            "first operation must be removed from MemoryAwaitedActionDb before resuming assignment"
+        );
+        resume.add_permits(1);
+        Ok::<(), Error>(())
+    };
+    futures::try_join!(match_pass, drop_client_mid_pass)?;
+
+    let mut dispatched = Vec::new();
+    while let Ok(msg) = worker_rx.try_recv() {
+        dispatched.push(start_execute_digest(msg).1);
+    }
+    assert!(
+        dispatched.contains(&second_digest),
+        "second action must still be dispatched in the same pass, got {dispatched:?}"
+    );
+    assert!(
+        !dispatched.contains(&first_digest),
+        "vanished first action must not be dispatched"
+    );
+    Ok(())
+}

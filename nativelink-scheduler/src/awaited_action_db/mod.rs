@@ -141,6 +141,14 @@ pub trait AwaitedActionSubscriber: Send + Sync + Sized + 'static {
 
     /// Get the current awaited action.
     fn borrow(&self) -> impl Future<Output = Result<AwaitedAction, Error>> + Send;
+
+    /// Re-read the awaited action directly from the backing store, bypassing
+    /// any cached listing snapshot (and refreshing any separate client
+    /// keepalive key). Implementations without a listing cache default to
+    /// `borrow`.
+    fn refresh(&self) -> impl Future<Output = Result<AwaitedAction, Error>> + Send {
+        self.borrow()
+    }
 }
 
 /// A trait that defines the interface for an `AwaitedActionDb`.
@@ -216,6 +224,13 @@ pub trait AwaitedActionDb: Send + Sync + MetricsComponent + Unpin + 'static {
     /// of their own that `exchange_fleet_capabilities` reports.
     fn shares_state(&self) -> bool {
         false
+    }
+
+    /// Monotonic counter bumped whenever a store listing drops rows or ends
+    /// early. Matching passes compare this before and after consuming the
+    /// queue stream so worker holds are not released after an incomplete scan.
+    fn incomplete_listings_count(&self) -> u64 {
+        0
     }
 }
 

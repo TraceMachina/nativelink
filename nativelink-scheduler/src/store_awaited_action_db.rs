@@ -63,6 +63,12 @@ const USE_SEPARATE_CLIENT_KEEPALIVE_KEY: bool = true;
 /// for a later page and the whole queue is never buffered.
 const LISTING_KEEPALIVE_BATCH_SIZE: usize = 128;
 
+/// Fetch separate `ck_` keepalives in the listing batch whenever a row's
+/// embedded timestamp is already within this window of expiring, so rows
+/// approaching `client_keepalive_ttl` do not fall through to per-row timeout
+/// re-reads during a pass.
+const LISTING_KEEPALIVE_MARGIN: Duration = CLIENT_KEEPALIVE_DURATION;
+
 /// How often the actions in each stage are recounted for
 /// `execution.active.count`.
 const ACTIVE_COUNT_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
@@ -217,26 +223,32 @@ where
             &mut awaited_action,
             last_known_keepalive_ts,
         )
-        .await;
+        .await?;
         Ok(awaited_action)
     }
 
     /// Folds the client keepalive kept under its own key into the action's
-    /// timestamp and remembers it.
+    /// timestamp and remembers it. A missing key leaves the embedded timestamp
+    /// in force; a store read error is surfaced so callers never treat an
+    /// unreadable keepalive as an abandoned client.
     async fn merge_client_keepalive(
         store: &S,
         operation_id: &OperationId,
         awaited_action: &mut AwaitedAction,
         last_known_keepalive_ts: &AtomicU64,
-    ) {
+    ) -> Result<(), Error> {
         // Helper to convert SystemTime to unix timestamp
         let to_unix_ts =
             |t: SystemTime| -> u64 { t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) };
 
         // Check the separate keepalive key for the most recent timestamp.
         let keepalive_ts = if USE_SEPARATE_CLIENT_KEEPALIVE_KEY {
-            match store.get_and_decode(ClientKeepaliveKey(operation_id)).await {
-                Ok(Some(ts)) => {
+            match store
+                .get_and_decode(ClientKeepaliveKey(operation_id))
+                .await
+                .err_tip(|| "Reading client keepalive key in OperationSubscriber::merge_client_keepalive")?
+            {
+                Some(ts) => {
                     let awaited_ts = to_unix_ts(awaited_action.last_client_keepalive_timestamp());
                     if ts > awaited_ts {
                         let timestamp = UNIX_EPOCH + Duration::from_secs(ts);
@@ -246,13 +258,14 @@ where
                         awaited_ts
                     }
                 }
-                Ok(None) | Err(_) => to_unix_ts(awaited_action.last_client_keepalive_timestamp()),
+                None => to_unix_ts(awaited_action.last_client_keepalive_timestamp()),
             }
         } else {
             to_unix_ts(awaited_action.last_client_keepalive_timestamp())
         };
 
         last_known_keepalive_ts.store(keepalive_ts, Ordering::Release);
+        Ok(())
     }
 
     #[expect(clippy::future_not_send)] // TODO(jhpratt) remove this
@@ -264,7 +277,7 @@ where
         if let Some(listed) = &self.listed {
             let merged = self
                 .listed_with_keepalive
-                .get_or_init(|| async {
+                .get_or_try_init(|| async {
                     let mut awaited_action = listed.clone();
                     Self::merge_client_keepalive(
                         store.as_ref(),
@@ -272,10 +285,10 @@ where
                         &mut awaited_action,
                         &self.last_known_keepalive_ts,
                     )
-                    .await;
-                    awaited_action
+                    .await?;
+                    Ok::<AwaitedAction, Error>(awaited_action)
                 })
-                .await;
+                .await?;
             return Ok(merged.clone());
         }
         Self::inner_get_awaited_action(
@@ -496,6 +509,21 @@ where
         self.get_awaited_action()
             .await
             .err_tip(|| "In OperationSubscriber::borrow")
+    }
+
+    async fn refresh(&self) -> Result<AwaitedAction, Error> {
+        let store = self
+            .weak_store
+            .upgrade()
+            .err_tip(|| "Store gone in OperationSubscriber::refresh")?;
+        Self::inner_get_awaited_action(
+            store.as_ref(),
+            self.subscription_key.borrow(),
+            self.maybe_client_operation_id.clone(),
+            &self.last_known_keepalive_ts,
+        )
+        .await
+        .err_tip(|| "In OperationSubscriber::refresh")
     }
 }
 
@@ -1003,19 +1031,21 @@ where
         rows.ready_chunks(LISTING_KEEPALIVE_BATCH_SIZE)
             .then(move |page| async move {
                 let now = (self.now_fn)().now();
+                let keepalive_cutoff = now.checked_add(LISTING_KEEPALIVE_MARGIN).unwrap_or(now);
                 let mut needs_keepalive = Vec::with_capacity(page.len());
                 let mut keys = Vec::new();
                 if USE_SEPARATE_CLIENT_KEEPALIVE_KEY {
                     for row in &page {
                         // The separate keepalive key only extends the embedded
-                        // timestamp. A row whose embedded timestamp is still
-                        // within `client_keepalive_ttl` cannot expire on this
-                        // pass, so skip the Redis round trip for it.
-                        let stale = row.as_ref().ok().is_some_and(|action| {
+                        // timestamp. A row whose embedded timestamp is well
+                        // within `client_keepalive_ttl` (past the safety
+                        // margin) cannot expire on this pass, so skip the
+                        // Redis round trip for it.
+                        let stale = row.as_ref().is_ok_and(|action| {
                             action
                                 .last_client_keepalive_timestamp()
                                 .checked_add(self.client_keepalive_ttl)
-                                .is_some_and(|deadline| deadline < now)
+                                .is_some_and(|deadline| deadline <= keepalive_cutoff)
                         });
                         needs_keepalive.push(stale);
                         if stale && let Ok(action) = row {
@@ -1033,33 +1063,45 @@ where
                 page.into_iter()
                     .map(|row| {
                         let stale = needs_keepalive.next().unwrap_or(false);
-                        row.map(|awaited_action| {
-                            let subscriber = OperationSubscriber::new(
-                                None,
-                                OperationIdToAwaitedAction(Cow::Owned(
-                                    awaited_action.operation_id().clone(),
-                                )),
-                                Arc::downgrade(&self.store),
-                                self.now_fn.clone(),
-                                self.retain_completed_for,
-                                self.client_keepalive_ttl,
-                            );
-                            if USE_SEPARATE_CLIENT_KEEPALIVE_KEY {
-                                // As with an individual borrow, an absent or
-                                // unreadable keepalive leaves the timestamp
-                                // from the record in force. Fresh rows skipped
-                                // the lookup and also keep their embedded
-                                // timestamp.
-                                let ts = if stale {
-                                    keepalives.next().and_then(Result::ok).flatten()
-                                } else {
-                                    None
-                                };
-                                subscriber.listed_with_keepalive(awaited_action, ts)
+                        let awaited_action = row?;
+                        let subscriber = OperationSubscriber::new(
+                            None,
+                            OperationIdToAwaitedAction(Cow::Owned(
+                                awaited_action.operation_id().clone(),
+                            )),
+                            Arc::downgrade(&self.store),
+                            self.now_fn.clone(),
+                            self.retain_completed_for,
+                            self.client_keepalive_ttl,
+                        );
+                        if USE_SEPARATE_CLIENT_KEEPALIVE_KEY {
+                            // Surface keepalive read errors instead of falling
+                            // back to the stale embedded timestamp: only rows
+                            // near or past `client_keepalive_ttl` are in this
+                            // batch, so discarding a transient read error would
+                            // make up to 128 live actions look abandoned.
+                            let ts = if stale {
+                                match keepalives.next() {
+                                    Some(Ok(ts)) => ts,
+                                    Some(Err(err)) => {
+                                        return Err(err.append(
+                                            "In StoreAwaitedActionDb::listing_subscribers keepalive batch read",
+                                        ));
+                                    }
+                                    None => {
+                                        return Err(make_err!(
+                                            Code::Internal,
+                                            "Keepalive batch read returned fewer results than requested keys in StoreAwaitedActionDb::listing_subscribers",
+                                        ));
+                                    }
+                                }
                             } else {
-                                subscriber.listed(awaited_action)
-                            }
-                        })
+                                None
+                            };
+                            Ok(subscriber.listed_with_keepalive(awaited_action, ts))
+                        } else {
+                            Ok(subscriber.listed(awaited_action))
+                        }
                     })
                     .collect::<Vec<_>>()
             })
@@ -1550,5 +1592,9 @@ where
             .await
             .err_tip(|| "In RedisAwaitedActionDb::get_range_of_actions")?;
         Ok(self.listing_subscribers(rows))
+    }
+
+    fn incomplete_listings_count(&self) -> u64 {
+        self.store.incomplete_listings_count()
     }
 }

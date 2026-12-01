@@ -459,6 +459,14 @@ impl SimpleScheduler {
         self.worker_scheduler.held_workers_for_test().await
     }
 
+    /// Number of actions successfully sent to workers.
+    pub fn actions_dispatched_for_test(&self) -> u64 {
+        self.worker_scheduler
+            .get_metrics()
+            .actions_dispatched
+            .load(Ordering::Relaxed)
+    }
+
     /// Stands in for a failed fleet exchange with peer schedulers.
     pub async fn set_peers_unknown_for_test(&self) {
         self.worker_scheduler
@@ -701,6 +709,9 @@ impl SimpleScheduler {
             Sent,
             /// Another scheduler assigned the action first; nothing was sent.
             LostRace,
+            /// The matched worker left, reconnected, or had a full channel and
+            /// the action was cleanly requeued; nothing was sent.
+            NotSent,
         }
 
         /// Hands a matched action to its worker. `Ok(Dispatch::Sent)` means
@@ -767,12 +778,15 @@ impl SimpleScheduler {
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                workers
+                let sent = workers
                     .worker_notify_reserved_action(worker_id, operation_id, action_info, dispatched_at, reservation)
                     .await
                     .err_tip(|| {
                         "Failed to run worker_notify_run_action in SimpleScheduler::do_try_match"
                     })?;
+                if !sent {
+                    return Ok(Dispatch::NotSent);
+                }
 
                 if let Some((event_id, event)) = scheduler_start_execute_event {
                     SimpleScheduler::publish_scheduler_start_execute(
@@ -889,6 +903,7 @@ impl SimpleScheduler {
                         }
                         Ok(())
                     }
+                    Ok(Dispatch::NotSent) => Ok(()),
                     Err(err) => {
                         if parked {
                             self.placement.failed += 1;
@@ -1029,6 +1044,9 @@ impl SimpleScheduler {
         };
         let no_workers_reason = UnsatisfiableReason::no_workers();
 
+        let incomplete_listings_before = self
+            .matching_engine_state_manager
+            .incomplete_listings_count();
         let mut stream = self
             .get_queued_operations()
             .await
@@ -1051,6 +1069,7 @@ impl SimpleScheduler {
         let hold_pass = workers.begin_pass_holds().await;
         let mut capacity_seen = workers.capacity_generation();
         let mut queued_seen: u64 = 0;
+        let mut stream_had_error = false;
         let mut first_attempt = Some(start);
         // How long each action read has waited since its client submitted
         // it, requeues included: the pass already reads every queued action,
@@ -1081,6 +1100,7 @@ impl SimpleScheduler {
                 Ok(Some(loaded)) => loaded,
                 Ok(None) => continue,
                 Err(err) => {
+                    stream_had_error = true;
                     result = result.merge(Err(err));
                     continue;
                 }
@@ -1227,10 +1247,15 @@ impl SimpleScheduler {
             .filter(|(_, loaded)| !loaded.avoid.is_empty() || !loaded.avoid_nodes.is_empty())
             .filter_map(|(_, loaded)| loaded.queued_since.checked_add(AVOID_FALLBACK_AFTER))
             .min();
-        // The whole queue was read: a held action the pass did not meet
-        // is gone, and a hold past its time is given up.
+        // If the listing read the whole queue without dropping rows or
+        // erroring, any held action the pass did not meet is gone and its hold
+        // can be released. Otherwise only expire holds past their deadline so
+        // a row dropped mid-listing does not lose its worker hold.
+        let listing_complete = !stream_had_error
+            && matching_engine_state_manager.incomplete_listings_count()
+                == incomplete_listings_before;
         workers
-            .end_pass_holds(hold_pass, unsatisfiable_pass.now)
+            .end_pass_holds(hold_pass, unsatisfiable_pass.now, listing_complete)
             .await;
         record_parked_dispatched(placement.dispatched);
         record_matching_dispatches(dispatches.dispatched);

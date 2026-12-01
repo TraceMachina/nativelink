@@ -15,7 +15,7 @@
 #![allow(clippy::todo)]
 
 use core::ops::Bound;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,12 +24,13 @@ use std::time::SystemTime;
 use bytes::Bytes;
 use futures::{Stream, StreamExt, stream};
 use mock_instant::thread_local::{MockClock, SystemTime as MockSystemTime};
-use nativelink_error::Error;
+use nativelink_error::{Code, Error};
 use nativelink_macro::nativelink_test;
 use nativelink_scheduler::awaited_action_db::{
     AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, PersistedSortKey, SortedAwaitedAction,
     SortedAwaitedActionState,
 };
+use nativelink_scheduler::simple_scheduler_state_manager::SimpleSchedulerStateManager;
 use nativelink_scheduler::store_awaited_action_db::{
     StoreAwaitedActionDb, inner_update_awaited_action,
 };
@@ -40,6 +41,9 @@ use nativelink_util::action_messages::{
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
+use nativelink_util::operation_state_manager::{
+    MatchingEngineStateManager, OperationFilter, OperationStageFlags, OrderDirection,
+};
 use nativelink_util::store_trait::{
     SchedulerCurrentVersionProvider, SchedulerIndexProvider, SchedulerStore,
     SchedulerStoreDataProvider, SchedulerStoreDecodeTo, SchedulerStoreKeyProvider,
@@ -761,21 +765,33 @@ async fn index_keys_from_both_versions_serve_older_entries_first() -> Result<(),
 /// listed subscriber reads when borrowed.
 struct ListingStore {
     encoded_actions: Vec<Bytes>,
+    by_op_id: HashMap<String, Bytes>,
     reads_by_prefix: Mutex<HashMap<String, usize>>,
     batch_sizes: Mutex<Vec<usize>>,
+    updates_written: AtomicUsize,
     keepalive: Option<u64>,
+    fail_keepalive: AtomicBool,
 }
 
 impl ListingStore {
     fn new(actions: &[AwaitedAction]) -> Self {
+        let mut by_op_id = HashMap::with_capacity(actions.len());
+        let encoded_actions = actions
+            .iter()
+            .map(|action| {
+                let bytes = Bytes::from(serde_json::to_vec(action).expect("serialize"));
+                by_op_id.insert(format!("aa_{}", action.operation_id()), bytes.clone());
+                bytes
+            })
+            .collect();
         Self {
-            encoded_actions: actions
-                .iter()
-                .map(|action| Bytes::from(serde_json::to_vec(action).expect("serialize")))
-                .collect(),
+            encoded_actions,
+            by_op_id,
             reads_by_prefix: Mutex::new(HashMap::new()),
             batch_sizes: Mutex::new(Vec::new()),
+            updates_written: AtomicUsize::new(0),
             keepalive: None,
+            fail_keepalive: AtomicBool::new(false),
         }
     }
 }
@@ -800,6 +816,7 @@ impl SchedulerStore for ListingStore {
             + SchedulerCurrentVersionProvider
             + Send,
     {
+        self.updates_written.fetch_add(1, Ordering::Relaxed);
         std::future::ready(Ok(Some(1)))
     }
 
@@ -846,6 +863,18 @@ impl SchedulerStore for ListingStore {
             .await
             .entry(prefix.clone())
             .or_default() += 1;
+        if prefix == "ck" && self.fail_keepalive.load(Ordering::Acquire) {
+            return Err(nativelink_error::make_err!(
+                Code::Unavailable,
+                "injected keepalive read failure"
+            ));
+        }
+        if prefix == "aa" {
+            return match self.by_op_id.get(&key) {
+                Some(bytes) => K::decode(1, bytes.clone()).map(Some),
+                None => Ok(None),
+            };
+        }
         match self.keepalive.filter(|_| prefix == "ck") {
             Some(ts) => K::decode(0, Bytes::from(ts.to_string())).map(Some),
             None => Ok(None),
@@ -1078,5 +1107,314 @@ async fn deep_listing_only_fetches_keepalives_for_stale_rows() -> Result<(), Err
     let reads = store.reads_by_prefix.lock().await;
     assert_eq!(reads.get("ck"), Some(&2));
     assert_eq!(reads.get("aa"), None);
+    Ok(())
+}
+
+/// A keepalive batch read error must surface as a listing error instead of
+/// falling back to the stale embedded timestamp (which would make up to 128
+/// live actions look abandoned).
+#[nativelink_test]
+async fn listing_surfaces_keepalive_batch_read_errors() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(10_100));
+    let stale_ts = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+    let actions = vec![AwaitedAction::new(
+        OperationId::from("stale-err"),
+        make_cacheable_action_info(),
+        stale_ts,
+    )];
+    let store = ListingStore::new(&actions);
+    store.fail_keepalive.store(true, Ordering::Release);
+    let store = Arc::new(store);
+    let db = StoreAwaitedActionDb::new(
+        store,
+        Arc::new(Notify::new()),
+        MockInstantWrapped::default,
+        OperationId::default,
+        60,
+        60,
+        false,
+    )
+    .await?;
+
+    let items: Vec<_> = db
+        .get_range_of_actions(
+            SortedAwaitedActionState::Queued,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            true,
+        )
+        .await?
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(items.len(), 1);
+    let err = items[0]
+        .as_ref()
+        .err()
+        .expect("keepalive batch failure must surface as an error");
+    assert_eq!(err.code, Code::Unavailable);
+    Ok(())
+}
+
+/// Rows approaching `client_keepalive_ttl` within the safety margin fetch `ck_`
+/// in the listing batch, and `refresh()` always bypasses the cached listing
+/// snapshot to pick up a live client's separate `ck_` keepalive.
+#[nativelink_test]
+async fn listing_fetches_near_expiry_keepalive_and_refresh_bypasses_cache() -> Result<(), Error> {
+    // At t = 10_055 with ttl = 60, embedded_ts = 10_000 has deadline 10_060
+    // (only 5s left, inside the 10s safety margin), while embedded_ts = 10_021
+    // has deadline 10_081 (26s left, outside the margin).
+    MockClock::set_time(Duration::from_secs(10_055));
+    let near_expiry_ts = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+    let fresh_ts = SystemTime::UNIX_EPOCH + Duration::from_secs(10_021);
+    let actions = vec![
+        AwaitedAction::new(
+            OperationId::from("near-expiry"),
+            make_cacheable_action_info(),
+            near_expiry_ts,
+        ),
+        AwaitedAction::new(
+            OperationId::from("fresh"),
+            make_cacheable_action_info(),
+            fresh_ts,
+        ),
+    ];
+    let mut store = ListingStore::new(&actions);
+    store.keepalive = Some(10_054);
+    let store = Arc::new(store);
+    let db = StoreAwaitedActionDb::new(
+        store.clone(),
+        Arc::new(Notify::new()),
+        MockInstantWrapped::default,
+        OperationId::default,
+        60,
+        60,
+        false,
+    )
+    .await?;
+
+    let subscribers: Vec<_> = db
+        .get_range_of_actions(
+            SortedAwaitedActionState::Queued,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            true,
+        )
+        .await?
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(subscribers.len(), 2);
+    let near_sub = subscribers[0].as_ref().map_err(Clone::clone)?;
+    let fresh_sub = subscribers[1].as_ref().map_err(Clone::clone)?;
+
+    // `near-expiry` got its separate keepalive in the listing batch.
+    assert_eq!(
+        serde_json::to_value(near_sub.borrow().await?).unwrap()["last_client_keepalive_timestamp"],
+        serde_json::to_value(SystemTime::UNIX_EPOCH + Duration::from_secs(10_054)).unwrap(),
+    );
+    // `fresh` skipped the listing batch read, so `borrow()` sees the embedded timestamp.
+    assert_eq!(
+        serde_json::to_value(fresh_sub.borrow().await?).unwrap()["last_client_keepalive_timestamp"],
+        serde_json::to_value(fresh_ts).unwrap(),
+    );
+    // `refresh()` bypasses the listing cache and reads both `aa_` and `ck_`.
+    assert_eq!(
+        serde_json::to_value(fresh_sub.refresh().await?).unwrap()["last_client_keepalive_timestamp"],
+        serde_json::to_value(SystemTime::UNIX_EPOCH + Duration::from_secs(10_054)).unwrap(),
+    );
+    assert_eq!(*store.batch_sizes.lock().await, vec![1]);
+    Ok(())
+}
+
+/// A queued row whose embedded timestamp was still outside the listing's
+/// keepalive margin when its 128-row batch was built may cross
+/// `client_action_timeout` before the timeout check runs on a fresh clock.
+/// Both `filter_operations` and `sweep_abandoned_queued_actions` must refresh
+/// the record and its `ck_` keepalive key before retiring it, propagate the
+/// refreshed snapshot to callers, and surface transient read errors without
+/// retiring the action.
+#[nativelink_test]
+async fn filter_and_sweep_refresh_live_keepalive_past_listing_timeout() -> Result<(), Error> {
+    // At t = 10_045 with ttl = 60s and margin = 10s, embedded_ts = 10_000 has
+    // deadline 10_060 > 10_055, so the listing batch skips reading `ck_`.
+    MockClock::set_time(Duration::from_secs(10_045));
+    let embedded_ts = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+    let live_keepalive_secs = 10_055;
+    let actions = vec![
+        AwaitedAction::new(
+            OperationId::from("row-first"),
+            make_cacheable_action_info(),
+            embedded_ts,
+        ),
+        AwaitedAction::new(
+            OperationId::from("row-second"),
+            make_cacheable_action_info(),
+            embedded_ts,
+        ),
+    ];
+    let mut store = ListingStore::new(&actions);
+    store.keepalive = Some(live_keepalive_secs);
+    let store = Arc::new(store);
+    let db = StoreAwaitedActionDb::new(
+        store.clone(),
+        Arc::new(Notify::new()),
+        MockInstantWrapped::default,
+        OperationId::default,
+        60,
+        60,
+        false,
+    )
+    .await?;
+    let state_manager = SimpleSchedulerStateManager::new(
+        0,
+        Duration::from_secs(600),
+        Duration::from_secs(60),
+        Duration::ZERO,
+        db,
+        MockInstantWrapped::default,
+        None,
+    );
+
+    let mut stream = state_manager
+        .filter_operations(OperationFilter {
+            stages: OperationStageFlags::Queued,
+            order_by_priority_direction: Some(OrderDirection::Desc),
+            ..Default::default()
+        })
+        .await?;
+
+    // Pulling the first item builds the 128-row listing batch at t = 10_045
+    // (skipping `ck_` for both rows) and evaluates only the first row.
+    let first = stream.next().await.expect("first row");
+    assert_eq!(first.as_state().await?.0.stage, ActionStage::Queued);
+    assert!(
+        store.batch_sizes.lock().await.is_empty(),
+        "both rows were outside the listing margin at batch time"
+    );
+
+    // The clock crosses `embedded_ts + 60s` before the second row is checked.
+    MockClock::set_time(Duration::from_secs(10_065));
+    let second = stream.next().await.expect("second row must stay live");
+    assert_eq!(second.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(
+        second.client_last_seen().await?,
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(live_keepalive_secs)),
+        "matching must receive the refreshed keepalive timestamp, not the stale listing snapshot"
+    );
+    assert_eq!(
+        store.updates_written.load(Ordering::Relaxed),
+        0,
+        "live action must not be retired as abandoned"
+    );
+
+    // A transient keepalive read failure during refresh must surface an error
+    // rather than retiring or silently dropping the row.
+    MockClock::set_time(Duration::from_secs(10_045));
+    let mut err_stream = state_manager
+        .filter_operations(OperationFilter {
+            stages: OperationStageFlags::Queued,
+            order_by_priority_direction: Some(OrderDirection::Desc),
+            ..Default::default()
+        })
+        .await?;
+    drop(err_stream.next().await.expect("first row"));
+    store.fail_keepalive.store(true, Ordering::Release);
+    MockClock::set_time(Duration::from_secs(10_065));
+    let second_err = err_stream
+        .next()
+        .await
+        .expect("refresh failure must surface as an error item")
+        .as_state()
+        .await
+        .expect_err("expected refresh error");
+    assert_eq!(second_err.code, Code::Unavailable);
+    assert_eq!(store.updates_written.load(Ordering::Relaxed), 0);
+
+    // The abandoned-action sweep must also refresh before retiring.
+    store.fail_keepalive.store(false, Ordering::Release);
+    MockClock::set_time(Duration::from_secs(10_065));
+    assert_eq!(state_manager.sweep_abandoned_queued_actions().await?, 0);
+    assert_eq!(store.updates_written.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+/// A failed keepalive batch read must not make stale-embedded rows look
+/// abandoned in either `filter_operations` or `sweep_abandoned_queued_actions`.
+#[nativelink_test]
+async fn failed_keepalive_batch_does_not_abandon_queued_actions() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(10_100));
+    let stale_ts = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+    let fresh_ts = SystemTime::UNIX_EPOCH + Duration::from_secs(10_090);
+    let mut actions = Vec::new();
+    for i in 0..5 {
+        actions.push(AwaitedAction::new(
+            OperationId::from(format!("stale-{i}")),
+            make_cacheable_action_info(),
+            stale_ts,
+        ));
+    }
+    for i in 0..2 {
+        actions.push(AwaitedAction::new(
+            OperationId::from(format!("fresh-{i}")),
+            make_cacheable_action_info(),
+            fresh_ts,
+        ));
+    }
+    let store = ListingStore::new(&actions);
+    store.fail_keepalive.store(true, Ordering::Release);
+    let store = Arc::new(store);
+    let db = StoreAwaitedActionDb::new(
+        store.clone(),
+        Arc::new(Notify::new()),
+        MockInstantWrapped::default,
+        OperationId::default,
+        60,
+        60,
+        false,
+    )
+    .await?;
+    let state_manager = SimpleSchedulerStateManager::new(
+        0,
+        Duration::from_secs(600),
+        Duration::from_secs(60),
+        Duration::ZERO,
+        db,
+        MockInstantWrapped::default,
+        None,
+    );
+
+    let items: Vec<_> = state_manager
+        .filter_operations(OperationFilter {
+            stages: OperationStageFlags::Queued,
+            order_by_priority_direction: Some(OrderDirection::Desc),
+            ..Default::default()
+        })
+        .await?
+        .collect()
+        .await;
+    assert_eq!(items.len(), 7);
+    let mut unavailable = 0;
+    let mut queued = 0;
+    for item in items {
+        match item.as_state().await {
+            Ok((state, _)) if state.stage == ActionStage::Queued => queued += 1,
+            Ok((state, _)) => panic!("unexpected stage {:?}", state.stage),
+            Err(err) if err.code == Code::Unavailable => unavailable += 1,
+            Err(err) => panic!("unexpected error {err:?}"),
+        }
+    }
+    assert_eq!(unavailable, 5);
+    assert_eq!(queued, 2);
+    assert_eq!(
+        store.updates_written.load(Ordering::Relaxed),
+        0,
+        "failed keepalive batch read must never write DeadlineExceeded timeouts"
+    );
+
+    let sweep_err = state_manager
+        .sweep_abandoned_queued_actions()
+        .await
+        .expect_err("sweep must surface keepalive batch read errors");
+    assert_eq!(sweep_err.code, Code::Unavailable);
+    assert_eq!(store.updates_written.load(Ordering::Relaxed), 0);
     Ok(())
 }
