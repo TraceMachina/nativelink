@@ -13,12 +13,24 @@ steps:
 
   - label: ":nix: Nix build"
     key: nix
-    if: pipeline.slug !~ /-forks$/
+    # Rebuilds every workspace crate, so it gates merges, not every push. CI_FULL=1 runs it on any build.
+    if: >-
+      pipeline.slug !~ /-forks$/ &&
+      (build.branch == "main" || build.branch =~ /^gh-readonly-queue\// || build.env("CI_FULL") == "1")
     command: .buildkite/nix-build.sh
     env:
       # A fixed commit, so a new commit on the fork gets the Attic token only after review here.
       ATTIC_CLIENT: github:TraceMachina/attic/53ad4f0271b7b8cace13d22df314a78d8e64be09
     timeout_in_minutes: 120
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 2
+
+  - label: ":redis: Redis store tester"
+    key: redis-store-tester
+    command: .buildkite/redis-store-tester.sh
+    timeout_in_minutes: 30
     retry:
       automatic:
         - exit_status: -1
