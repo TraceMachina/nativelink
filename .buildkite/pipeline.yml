@@ -13,7 +13,10 @@ steps:
 
   - label: ":nix: Nix build"
     key: nix
-    if: pipeline.slug !~ /-forks$/
+    # Rebuilds every workspace crate, so it gates merges, not every push. CI_FULL=1 runs it on any build.
+    if: >-
+      pipeline.slug !~ /-forks$/ &&
+      (build.branch == "main" || build.branch =~ /^gh-readonly-queue\// || build.env("CI_FULL") == "1")
     command: .buildkite/nix-build.sh
     env:
       # A fixed commit, so a new commit on the fork gets the Attic token only after review here.
