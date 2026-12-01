@@ -2907,8 +2907,6 @@ mod tests {
     #[nativelink_test]
     async fn upload_does_not_chmod_directories_outside_work_directory()
     -> Result<(), Box<dyn core::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
         const WORKER_ID: &str = "foo_worker_id";
 
         let (_, _, cas_store, ac_store) = setup_stores().await?;
@@ -2919,11 +2917,12 @@ mod tests {
             return Ok(());
         }
 
-        // Create a non-searchable host directory outside the worker's action
-        // directory, and ensure both an absolute symlink output (`out -> host`)
-        // and an output path crossing a symlink (`link/sub`) leave its mode
-        // untouched.
-        let outside_dir = make_temp_path("outside_dir");
+        // Create a non-searchable directory outside each action's `work`
+        // directory, and ensure an absolute symlink output (`out -> host`), an
+        // output path crossing a symlink (`link/sub`), and an escaping relative
+        // symlink (`rel_escape -> ../../outside_dir/sub/file.txt`) all leave
+        // its mode untouched.
+        let outside_dir = format!("{root_action_directory}/outside_dir");
         let outside_sub = format!("{outside_dir}/sub");
         fs::create_dir_all(&outside_sub).await?;
         std::fs::write(format!("{outside_sub}/file.txt"), b"outside")?;
@@ -2959,6 +2958,10 @@ mod tests {
             (
                 format!("rm -rf link && ln -s '{outside_dir}' link"),
                 "link/sub",
+            ),
+            (
+                "ln -s '../../outside_dir/sub/file.txt' rel_escape".to_string(),
+                "rel_escape",
             ),
         ] {
             let command = Command {

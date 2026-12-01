@@ -2488,42 +2488,62 @@ async fn upload_symlink(
     })
 }
 
+#[cfg(target_family = "unix")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirOpenOutcome {
+    /// Path is a real directory and now has owner read/search (`u+rx`).
+    Ready,
+    /// Path is missing or not a real directory (file or symlink).
+    NotDirectory,
+    /// Path is a real directory lacking `u+rx`, and `chmod` failed.
+    Failed,
+}
+
 /// Grants the owner `rwx` on `dir_path` if it is a real directory lacking
 /// owner read or search (`u+rx`).
-///
-/// Returns `None` if `dir_path` is missing or not a real directory (e.g. a
-/// file or symlink), `Some(true)` if it is now traversable, and `Some(false)`
-/// if `chmod` failed.
 #[cfg(target_family = "unix")]
-fn open_directory(dir_path: &Path) -> Option<bool> {
-    let metadata = std::fs::symlink_metadata(dir_path).ok()?;
+fn open_directory(dir_path: &Path) -> DirOpenOutcome {
+    let Ok(metadata) = std::fs::symlink_metadata(dir_path) else {
+        return DirOpenOutcome::NotDirectory;
+    };
     if !metadata.is_dir() {
-        return None;
+        return DirOpenOutcome::NotDirectory;
     }
     let mode = metadata.permissions().mode();
-    if mode & 0o500 != 0o500
-        && std::fs::set_permissions(dir_path, Permissions::from_mode(mode | 0o700)).is_err()
-    {
-        return Some(false);
+    if mode & 0o500 != 0o500 {
+        let new_mode = mode | 0o700;
+        if let Err(err) = std::fs::set_permissions(dir_path, Permissions::from_mode(new_mode)) {
+            debug!(
+                path = %dir_path.display(),
+                ?err,
+                "Failed to grant owner rwx on non-searchable output directory"
+            );
+            return DirOpenOutcome::Failed;
+        }
+        debug!(
+            path = %dir_path.display(),
+            old_mode = format_args!("{:o}", mode & 0o7777),
+            new_mode = format_args!("{:o}", new_mode & 0o7777),
+            "Granted owner rwx on non-searchable output directory before upload"
+        );
     }
-    Some(true)
+    DirOpenOutcome::Ready
 }
 
 /// Grants the owner `rwx` on `work_directory` and every directory from
 /// `work_directory` down to `path` that the owner cannot both list and search.
 ///
-/// Each directory is reached through real directories only: the walk ends at
-/// the first component that is missing or is not a directory, so it never
-/// follows a symlink out of `work_directory` and never changes a file, which
-/// may be a hardlink shared with the CAS. Returns whether every directory
-/// above `path` was reached, which is when repeating a denied access to
-/// `path` can succeed.
+/// Each component is checked with `symlink_metadata` before descending: the
+/// walk ends at the first component that is missing or is not a real
+/// directory, avoiding symlinks and files (which may be hardlinks shared with
+/// the CAS). Returns whether every directory above `path` was reached, which
+/// is when repeating a denied access to `path` can succeed.
 #[cfg(target_family = "unix")]
 fn open_directories(path: &Path, work_directory: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(work_directory) else {
         return false;
     };
-    if open_directory(work_directory) != Some(true) {
+    if open_directory(work_directory) != DirOpenOutcome::Ready {
         return false;
     }
     let mut current = work_directory.to_path_buf();
@@ -2537,9 +2557,9 @@ fn open_directories(path: &Path, work_directory: &Path) -> bool {
         };
         current.push(name);
         match open_directory(&current) {
-            Some(true) => {}
-            Some(false) => return false,
-            None => return components.peek().is_none(),
+            DirOpenOutcome::Ready => {}
+            DirOpenOutcome::Failed => return false,
+            DirOpenOutcome::NotDirectory => return components.peek().is_none(),
         }
     }
     true
@@ -2548,7 +2568,7 @@ fn open_directories(path: &Path, work_directory: &Path) -> bool {
 /// Resolves a relative symlink `target` from `link_path` lexically inside
 /// `work_directory`, returning `None` if it escapes `work_directory`.
 #[cfg(target_family = "unix")]
-fn resolve_relative_within_work_dir(
+fn resolve_relative_within_work_directory(
     link_path: &Path,
     target: &Path,
     work_directory: &Path,
@@ -4826,15 +4846,17 @@ impl RunningActionImpl {
                             let target_metadata = match fs::metadata(&full_path).await {
                                 #[cfg(target_family = "unix")]
                                 Err(e) if e.code == Code::PermissionDenied => {
-                                    if let Some(target_path) = resolve_relative_within_work_dir(
-                                        Path::new(&full_path),
-                                        &target,
-                                        Path::new(work_directory),
-                                    ) && try_open_directories(
-                                        &target_path,
-                                        Path::new(work_directory),
-                                    )
-                                    .await
+                                    if let Some(target_path) =
+                                        resolve_relative_within_work_directory(
+                                            Path::new(&full_path),
+                                            &target,
+                                            Path::new(work_directory),
+                                        )
+                                        && try_open_directories(
+                                            &target_path,
+                                            Path::new(work_directory),
+                                        )
+                                        .await
                                     {
                                         fs::metadata(&full_path).await
                                     } else {
