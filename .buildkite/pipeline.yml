@@ -1,0 +1,114 @@
+---
+# Used by nativelink-ci and nativelink-ci-forks; the forks pipeline reads it from main.
+steps:
+  - label: ":bazel: Bazel test"
+    key: bazel
+    command: .buildkite/test-bazel.sh
+    timeout_in_minutes: 180
+    retry:
+      automatic:
+        # The agent was lost.
+        - exit_status: -1
+          limit: 2
+
+  - label: ":nix: Nix build"
+    key: nix
+    # Rebuilds every workspace crate, so it gates merges, not every push. CI_FULL=1 runs it on any build.
+    if: >-
+      pipeline.slug !~ /-forks$/ &&
+      (build.branch == "main" || build.branch =~ /^gh-readonly-queue\// || build.env("CI_FULL") == "1")
+    command: .buildkite/nix-build.sh
+    env:
+      # A fixed commit, so a new commit on the fork gets the Attic token only after review here.
+      ATTIC_CLIENT: github:TraceMachina/attic/53ad4f0271b7b8cace13d22df314a78d8e64be09
+    timeout_in_minutes: 120
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 2
+
+  - label: ":redis: Redis store tester"
+    key: redis-store-tester
+    command: .buildkite/redis-store-tester.sh
+    timeout_in_minutes: 30
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 2
+
+  # CI / Cargo's Linux job. GitHub runs it on pull requests only when the nextest config changes.
+  - label: ":rust: Cargo"
+    key: cargo
+    command: .buildkite/cargo.sh
+    timeout_in_minutes: 60
+    if_changed:
+      - .config/nextest.toml
+      - .buildkite/cargo.sh
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 2
+
+  # Expensive, so release pull requests only, as on GitHub. CI_FULL=1 runs it on any build.
+  - label: ":bazel: asan"
+    key: asan
+    if: >-
+      (build.pull_request.id != null && build.branch =~ /^release\//) || build.env("CI_FULL") == "1"
+    command: .buildkite/test-bazel.sh test --config=asan //...
+    timeout_in_minutes: 60
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 2
+
+  - label: ":pre-commit: Pre-commit"
+    key: pre-commit
+    command: .buildkite/pre-commit.sh
+    timeout_in_minutes: 30
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 2
+
+  # GitHub's Vale check never fails either.
+  - label: ":memo: Vale"
+    key: vale
+    if: build.pull_request.id != null
+    command: .buildkite/vale.sh
+    soft_fail: true
+    timeout_in_minutes: 10
+
+  - label: ":books: Docs lint"
+    key: docs-lint
+    command: .buildkite/docs-lint.sh
+    timeout_in_minutes: 30
+    if_changed:
+      - web/apps/docs/**
+      - .buildkite/docs-lint.sh
+
+  - label: ":globe_with_meridians: Web"
+    key: web
+    if: build.pull_request.id != null
+    command: .buildkite/web.sh
+    timeout_in_minutes: 45
+    if_changed:
+      - web/**
+      - "**.md"
+      - nativelink-config/**
+      - tools/**
+      - "**.lock"
+      - "**.nix"
+      - .buildkite/web.sh
+
+  - label: ":link: Release references"
+    key: release-refs
+    if: build.pull_request.id != null
+    command: >-
+      nix shell --no-write-lock-file --inputs-from . nixpkgs#nodejs_22 --command
+      node web/apps/docs/scripts/check-release-refs.mjs
+    timeout_in_minutes: 10
+    if_changed:
+      - README.md
+      - web/apps/docs/content/**
+      - web/apps/web/content/**
+      - web/apps/docs/scripts/check-release-refs.mjs

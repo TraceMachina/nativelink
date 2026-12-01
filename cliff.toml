@@ -78,6 +78,26 @@ commit_parsers = [
 
   # Custom rules for specific commits.
 
+  # v1.9.1: pinned by subject, since their bodies trip the generic word rules.
+  { message = "Accept padded base64 in binary request headers", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Add --check for offline config validation", group = "<!-- 1 -->⛰️  Features" },
+  { message = "Add extra logging to ci_trusted_builds", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Add macOS process-group kill and rusage parity for actions", group = "<!-- 1 -->⛰️  Features" },
+  { message = "Collect config problems as structured values", group = "<!-- 6 -->⚙️ Miscellaneous" },
+  { message = "If BUILD_USER is missing in replay, add it", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Keep action matching alive on Worker API-only servers", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Keep example configs out of the root package", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Keep execution.completed.count attribute sets bounded", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Keep the operation's own id in the memory scheduler's records", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Keep the simulated clock behind a busy store", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Label pull requests by how many lines they change", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "References weren't making links in the Agentic CI blog post", group = "<!-- 3 -->📚 Documentation" },
+  { message = "Show collected config problems when none are expected", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "add \"Agentic Coding Is Breaking Your CI\" post", group = "<!-- 3 -->📚 Documentation" },
+  { message = "add prerequisites to the CMake and BuildStream tutorial post", group = "<!-- 3 -->📚 Documentation" },
+  { message = "judge another replica's worker by a lease in the shared store", group = "<!-- 1 -->⛰️  Features" },
+  { message = "upgrade rules_rs to 0.2.5", group = "<!-- 7 -->⬆️ Bumps & Version Updates" },
+
   # v1.9.0: pinned by subject, since their bodies trip the generic word rules.
   { message = "Bound the pre-build garbage collection wait on the retained client", group = "<!-- 4 -->🧪 Testing & CI" },
   { message = "Clone executable inputs into the directory cache on macOS", group = "<!-- 1 -->⛰️  Features" },

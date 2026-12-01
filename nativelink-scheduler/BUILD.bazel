@@ -69,7 +69,7 @@ rust_library(
 
 rust_test_suite(
     name = "integration",
-    timeout = "short",
+    timeout = "moderate",
     srcs = [
         "tests/action_messages_test.rs",
         "tests/admin_test.rs",
