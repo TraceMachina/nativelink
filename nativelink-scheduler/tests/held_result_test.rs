@@ -694,8 +694,8 @@ async fn executing_sweep_does_not_double_write_active_timeout_completion() -> Re
     let registry = Arc::new(WorkerRegistry::new());
     let state_manager = SimpleSchedulerStateManager::new(
         2,
-        Duration::from_secs(600),
-        Duration::from_secs(600),
+        Duration::from_mins(10),
+        Duration::from_mins(10),
         Duration::ZERO,
         db,
         MockInstantWrapped::default,

@@ -5915,7 +5915,18 @@ async fn worker_leaving_between_match_and_send_requeues_without_failing_pass() -
         }
     }
 
-    for reconnect in [false, true] {
+    #[derive(Clone, Copy, Debug)]
+    enum Departure {
+        RemoveWorker,
+        ReconnectWorker,
+        CloseChannelOnly,
+    }
+
+    for departure in [
+        Departure::RemoveWorker,
+        Departure::ReconnectWorker,
+        Departure::CloseChannelOnly,
+    ] {
         MockClock::set_time(Duration::from_secs(NOW_TIME));
         let task_change_notify = Arc::new(Notify::new());
         let (assigned_tx, mut assigned_rx) = mpsc::unbounded_channel();
@@ -5945,8 +5956,9 @@ async fn worker_leaving_between_match_and_send_requeues_without_failing_pass() -
         );
 
         let worker_id = WorkerId("leaving-worker".to_string());
-        let mut rx_initial =
-            setup_new_worker(&scheduler, worker_id.clone(), PlatformProperties::default()).await?;
+        let mut rx_initial = Some(
+            setup_new_worker(&scheduler, worker_id.clone(), PlatformProperties::default()).await?,
+        );
         let listener = setup_action(
             &scheduler,
             DigestInfo::new([41u8; 32], 512),
@@ -5958,14 +5970,29 @@ async fn worker_leaving_between_match_and_send_requeues_without_failing_pass() -
         let match_pass = scheduler.do_try_match_for_test();
         let remove_mid_dispatch = async {
             assigned_rx.recv().await.expect("assignment reached store");
-            worker_scheduler.remove_worker(&worker_id).await?;
-            let replacement_rx = if reconnect {
-                Some(
-                    setup_new_worker(&scheduler, worker_id.clone(), PlatformProperties::default())
+            let replacement_rx = match departure {
+                Departure::RemoveWorker => {
+                    worker_scheduler.remove_worker(&worker_id).await?;
+                    None
+                }
+                Departure::ReconnectWorker => {
+                    worker_scheduler.remove_worker(&worker_id).await?;
+                    Some(
+                        setup_new_worker(
+                            &scheduler,
+                            worker_id.clone(),
+                            PlatformProperties::default(),
+                        )
                         .await?,
-                )
-            } else {
-                None
+                    )
+                }
+                Departure::CloseChannelOnly => {
+                    // Drop the worker's receiver without calling remove_worker
+                    // first so `worker_notify_run_action` hits the common
+                    // "Worker Disconnected" send path.
+                    drop(rx_initial.take());
+                    None
+                }
             };
             resume.add_permits(1);
             Ok::<_, Error>(replacement_rx)
@@ -5975,18 +6002,20 @@ async fn worker_leaving_between_match_and_send_requeues_without_failing_pass() -
         assert_eq!(
             listener.as_state().await?.0.stage,
             ActionStage::Queued,
-            "reconnect={reconnect}: action must be requeued cleanly when worker connection leaves"
+            "departure={departure:?}: action must be requeued cleanly when worker connection leaves"
         );
         assert_eq!(
             scheduler.actions_dispatched_for_test(),
             0,
-            "reconnect={reconnect}: unsent dispatch must not be counted"
+            "departure={departure:?}: unsent dispatch must not be counted"
         );
-        while let Ok(msg) = rx_initial.try_recv() {
-            assert!(
-                !matches!(msg.update, Some(update_for_worker::Update::StartAction(_))),
-                "reconnect={reconnect}: departed worker must not receive StartAction, got {msg:?}"
-            );
+        if let Some(mut rx) = rx_initial {
+            while let Ok(msg) = rx.try_recv() {
+                assert!(
+                    !matches!(msg.update, Some(update_for_worker::Update::StartAction(_))),
+                    "departure={departure:?}: departed worker must not receive StartAction, got {msg:?}"
+                );
+            }
         }
     }
     Ok(())

@@ -282,6 +282,9 @@ pub fn channel_capacity(max_inflight_tasks: u64) -> usize {
     dispatches + CHANNEL_HEADROOM
 }
 
+/// Message appended by `send_msg_to_worker` when the worker's channel is closed.
+pub(crate) const WORKER_DISCONNECTED_ERR_MSG: &str = "Worker disconnected";
+
 fn send_msg_to_worker(
     tx: &Sender<UpdateForWorker>,
     msg: update_for_worker::Update,
@@ -293,7 +296,7 @@ fn send_msg_to_worker(
             "Worker channel full".to_string(),
         )),
         Err(err @ TrySendError::Closed(_)) => {
-            Err(Error::from_std_err(Code::Internal, &err).append("Worker disconnected"))
+            Err(Error::from_std_err(Code::Internal, &err).append(WORKER_DISCONNECTED_ERR_MSG))
         }
     }
 }

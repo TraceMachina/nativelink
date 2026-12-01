@@ -108,11 +108,11 @@ without changing the stored records, index definitions, or retention. Size
 Redis for queued and retained completed records, indexes, and query buffers.
 
 Sorted scheduler listings page past Redis Search's aggregate-result limit with
-filtered follow-up windows anchored on the last sort key, so queues deeper than
-10,000 rows still finish scanning. On Redis Stack 7.x, raising
-`MAXAGGREGATERESULTS` (inspect with `FT.CONFIG GET MAXAGGREGATERESULTS`) reduces
-the number of follow-up windows needed when queues routinely exceed the default
-cap; see the
+filtered follow-up windows anchored on the last sort key, scanning beyond
+10,000 rows as long as each window carries sort keys and cursor reads succeed.
+On Redis Stack 7.x, raising `MAXAGGREGATERESULTS` (inspect with
+`FT.CONFIG GET MAXAGGREGATERESULTS`) reduces the number of follow-up windows
+needed when queues routinely exceed the default cap; see the
 [Redis Search configuration reference](https://redis.io/docs/latest/develop/interact/search-and-query/administration/configuration/).
 
 <SourceLink file="nativelink-store/src/redis_store.rs" symbol="RedisStore" />

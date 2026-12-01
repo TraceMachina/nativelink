@@ -46,6 +46,7 @@ use nativelink_util::origin_event::{OriginMetadata, get_node_id};
 use nativelink_util::platform_properties::PlatformProperties;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::spawn;
+use nativelink_util::store_trait::ListingCompleteness;
 use nativelink_util::task::JoinHandleDropGuard;
 use opentelemetry::KeyValue;
 use opentelemetry::baggage::BaggageExt;
@@ -399,14 +400,16 @@ impl SimpleScheduler {
             .err_tip(|| "In SimpleScheduler::find_by_client_operation_id getting filter result")
     }
 
-    async fn get_queued_operations(&self) -> Result<ActionStateResultStream<'_>, Error> {
+    async fn get_queued_operations(
+        &self,
+    ) -> Result<(ActionStateResultStream<'_>, ListingCompleteness), Error> {
         let filter = OperationFilter {
             stages: OperationStageFlags::Queued,
             order_by_priority_direction: Some(OrderDirection::Desc),
             ..Default::default()
         };
         self.matching_engine_state_manager
-            .filter_operations(filter)
+            .filter_operations_tracked(filter)
             .await
             .err_tip(|| "In SimpleScheduler::get_queued_operations getting filter result")
     }
@@ -627,6 +630,7 @@ impl SimpleScheduler {
 
         /// A listed action with what matching needs of it.
         struct Loaded {
+            operation_id: Option<OperationId>,
             action_state_result: Box<dyn ActionStateResult>,
             action_info: ActionInfoWithProps,
             /// Workers a retry of this action should not go back to, and
@@ -689,6 +693,7 @@ impl SimpleScheduler {
                 .unwrap_or_default();
             let queued_since = facts.queued_since.unwrap_or(action_info.insert_timestamp);
             Ok(Some(Loaded {
+                operation_id: facts.operation_id,
                 action_state_result,
                 action_info: ActionInfoWithProps {
                     inner: action_info,
@@ -973,6 +978,7 @@ impl SimpleScheduler {
                         now,
                         Some(QueuedAction {
                             unique_qualifier: &loaded.action_info.inner.unique_qualifier,
+                            operation_id: loaded.operation_id.as_ref(),
                             insert_timestamp: loaded.action_info.inner.insert_timestamp,
                             avoid: &loaded.avoid,
                             avoid_nodes: &loaded.avoid_nodes,
@@ -1044,10 +1050,7 @@ impl SimpleScheduler {
         };
         let no_workers_reason = UnsatisfiableReason::no_workers();
 
-        let incomplete_listings_before = self
-            .matching_engine_state_manager
-            .incomplete_listings_count();
-        let mut stream = self
+        let (mut stream, listing_completeness) = self
             .get_queued_operations()
             .await
             .err_tip(|| "Failed to get queued operations in do_try_match")?;
@@ -1129,6 +1132,7 @@ impl SimpleScheduler {
                         unsatisfiable_pass.now,
                         Some(QueuedAction {
                             unique_qualifier: &loaded.action_info.inner.unique_qualifier,
+                            operation_id: loaded.operation_id.as_ref(),
                             insert_timestamp: loaded.action_info.inner.insert_timestamp,
                             avoid: &loaded.avoid,
                             avoid_nodes: &loaded.avoid_nodes,
@@ -1249,13 +1253,45 @@ impl SimpleScheduler {
             .min();
         // If the listing read the whole queue without dropping rows or
         // erroring, any held action the pass did not meet is gone and its hold
-        // can be released. Otherwise only expire holds past their deadline so
-        // a row dropped mid-listing does not lose its worker hold.
-        let listing_complete = !stream_had_error
-            && matching_engine_state_manager.incomplete_listings_count()
-                == incomplete_listings_before;
+        // can be released. When the listing was incomplete, check each unseen
+        // held action directly in the store (at most `max_held_workers` point
+        // reads) so actions placed by a peer or cancelled still release their
+        // holds promptly while actions merely skipped by the listing keep theirs.
+        let listing_complete = !stream_had_error && listing_completeness.is_complete();
+        let mut confirmed_gone = HashSet::new();
+        if !listing_complete {
+            for (action, maybe_op_id) in workers
+                .unseen_held_actions(hold_pass, unsatisfiable_pass.now)
+                .await
+            {
+                let Some(op_id) = maybe_op_id else {
+                    continue;
+                };
+                match matching_engine_state_manager
+                    .is_operation_queued(&op_id)
+                    .await
+                {
+                    Ok(false) => {
+                        confirmed_gone.insert(action);
+                    }
+                    Ok(true) => {}
+                    Err(err) => {
+                        warn!(
+                            %op_id,
+                            ?err,
+                            "Could not verify whether an unseen held action is still queued; keeping hold"
+                        );
+                    }
+                }
+            }
+        }
         workers
-            .end_pass_holds(hold_pass, unsatisfiable_pass.now, listing_complete)
+            .end_pass_holds(
+                hold_pass,
+                unsatisfiable_pass.now,
+                listing_complete,
+                &confirmed_gone,
+            )
             .await;
         record_parked_dispatched(placement.dispatched);
         record_matching_dispatches(dispatches.dispatched);
@@ -1725,11 +1761,44 @@ impl SimpleScheduler {
             let weak_inner = weak_self.clone();
             let task_worker_matching_spawn =
                 spawn!("simple_scheduler_task_worker_matching", async move {
+                    /// Coalesce `task_change_notify` wakeups while every
+                    /// connected worker is full (or none is connected). No
+                    /// queued action can be dispatched until a worker frees
+                    /// capacity (`worker_change_notify`, which still wakes
+                    /// immediately); scanning the entire queue on every
+                    /// arriving action would hammer the store with full-queue
+                    /// listings during submission bursts for zero dispatches.
+                    const FULL_FLEET_TASK_COALESCE: Duration = Duration::from_millis(250);
+
                     let mut last_match_successful = true;
+                    let mut last_full_fleet_pass: Option<SystemTime> = None;
                     let mut worker_match_logging_last: Option<Instant> = None;
                     // Break out of the loop only when the inner is dropped.
                     loop {
-                        let task_change_fut = task_change_notify.notified();
+                        let next_wake = match weak_inner.upgrade() {
+                            Some(scheduler) => scheduler.next_wake((scheduler.now_fn)()),
+                            None => return,
+                        };
+                        let last_full_fleet = last_full_fleet_pass;
+                        let task_change_fut = async {
+                            task_change_notify.notified().await;
+                            if let Some(last_full) = last_full_fleet
+                                && let Some(scheduler) = weak_inner.upgrade()
+                                && !scheduler
+                                    .worker_scheduler
+                                    .any_worker_can_accept_work()
+                                    .await
+                            {
+                                let remaining = FULL_FLEET_TASK_COALESCE.saturating_sub(
+                                    (scheduler.now_fn)()
+                                        .duration_since(last_full)
+                                        .unwrap_or_default(),
+                                );
+                                if !remaining.is_zero() {
+                                    tokio::time::sleep(remaining).await;
+                                }
+                            }
+                        };
                         let worker_change_fut = worker_change_notify.notified();
                         tokio::pin!(task_change_fut);
                         tokio::pin!(worker_change_fut);
@@ -1754,10 +1823,6 @@ impl SimpleScheduler {
                         // Wake in time to fail actions no worker can run,
                         // and to offer an action back to the workers it
                         // failed on, even when nothing else triggers a pass.
-                        let next_wake = weak_inner.upgrade().and_then(|scheduler| {
-                            let now = (scheduler.now_fn)();
-                            scheduler.next_wake(now)
-                        });
                         let max_wait = match (max_wait, next_wake) {
                             (Some(max_wait), Some(deadline)) => Some(max_wait.min(deadline)),
                             (max_wait, deadline) => max_wait.or(deadline),
@@ -1770,7 +1835,7 @@ impl SimpleScheduler {
                             let _ = state_changed.await;
                         }
 
-                        let result = match weak_inner.upgrade() {
+                        let (result, full_fleet_now) = match weak_inner.upgrade() {
                             Some(scheduler) => {
                                 let now = Instant::now();
                                 let full_worker_logging = {
@@ -1787,13 +1852,24 @@ impl SimpleScheduler {
                                 if full_worker_logging {
                                     worker_match_logging_last.replace(now);
                                 }
-                                res
+                                let full_fleet_now = if res.is_ok()
+                                    && !scheduler
+                                        .worker_scheduler
+                                        .any_worker_can_accept_work()
+                                        .await
+                                {
+                                    Some((scheduler.now_fn)())
+                                } else {
+                                    None
+                                };
+                                (res, full_fleet_now)
                             }
                             // If the inner went away it means the scheduler is shutting
                             // down, so we need to resolve our future.
                             None => return,
                         };
                         last_match_successful = result.is_ok();
+                        last_full_fleet_pass = full_fleet_now;
                         if let Err(err) = result {
                             error!(?err, "Error while running do_try_match");
                         }

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use core::ops::Bound;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,8 +30,8 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 };
 use nativelink_scheduler::api_worker_scheduler::hold_owner;
 use nativelink_scheduler::awaited_action_db::{
-    AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, PeerScheduler, SortedAwaitedAction,
-    SortedAwaitedActionState,
+    ActionListingOptions, AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, PeerScheduler,
+    SortedAwaitedAction, SortedAwaitedActionState,
 };
 use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
@@ -46,6 +46,7 @@ use nativelink_util::operation_state_manager::{
     ActionStateResult, ClientStateManager, UpdateOperationType,
 };
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
+use nativelink_util::store_trait::ListingCompleteness;
 use pretty_assertions::assert_eq;
 use tokio::sync::{Notify, mpsc};
 use utils::scheduler_utils::make_base_action_info;
@@ -902,19 +903,23 @@ async fn replicas_take_turns_holding() -> Result<(), Error> {
     Ok(())
 }
 
-/// A mid-listing rewrite can drop a queued row from a deferred-`LOAD` pass.
-/// When the listing signals an incomplete scan, `end_pass_holds` must keep
-/// non-expired holds (so smaller actions cannot steal a draining worker held
-/// for a large action), while still expiring holds past `max_hold_s` and
-/// releasing them on the next complete pass if the action is truly gone.
+/// A mid-listing rewrite can drop a queued row from a deferred-`LOAD` pass,
+/// and concurrent peer dispatches can make a listing incomplete. When a pass
+/// reports an incomplete listing, `do_try_match` checks each unseen held action
+/// directly in the store:
+/// - if the held action is still `Queued`, its worker hold stays intact so
+///   smaller actions cannot steal the draining worker;
+/// - if the held action is no longer `Queued` (e.g. a peer replica placed it),
+///   its hold is released immediately instead of waiting out `max_hold_s`;
+/// - holds past `max_hold_s` still expire even while the listing is incomplete;
+/// - a complete pass releases any unseen hold without per-action point reads.
 #[nativelink_test]
-async fn incomplete_listing_preserves_worker_hold() -> Result<(), Error> {
+async fn incomplete_listing_verifies_held_actions_directly() -> Result<(), Error> {
     #[derive(MetricsComponent)]
     struct DroppingDb<A: AwaitedActionDb> {
-        inner: A,
+        inner: Arc<A>,
         drop_large: Arc<AtomicBool>,
         mark_incomplete: Arc<AtomicBool>,
-        incomplete_listings: Arc<AtomicU64>,
     }
 
     impl<A: AwaitedActionDb> AwaitedActionDb for DroppingDb<A> {
@@ -949,40 +954,61 @@ async fn incomplete_listing_preserves_worker_hold() -> Result<(), Error> {
             end: Bound<SortedAwaitedAction>,
             desc: bool,
         ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
-            let mut items: Vec<_> = self
+            self.get_range_of_actions_tracked(
+                state,
+                start,
+                end,
+                desc,
+                ActionListingOptions::default(),
+            )
+            .await
+            .map(|(stream, _)| stream)
+        }
+
+        async fn get_range_of_actions_tracked(
+            &self,
+            state: SortedAwaitedActionState,
+            start: Bound<SortedAwaitedAction>,
+            end: Bound<SortedAwaitedAction>,
+            desc: bool,
+            options: ActionListingOptions,
+        ) -> Result<
+            (
+                impl Stream<Item = Result<Self::Subscriber, Error>> + Send,
+                ListingCompleteness,
+            ),
+            Error,
+        > {
+            let (raw_stream, completeness) = self
                 .inner
-                .get_range_of_actions(state, start, end, desc)
-                .await?
-                .collect()
-                .await;
-            if matches!(state, SortedAwaitedActionState::Queued)
-                && self.drop_large.load(Ordering::Acquire)
-            {
-                let mut filtered = Vec::with_capacity(items.len());
-                let mut dropped = false;
-                for item in items {
-                    let is_large = match &item {
-                        Ok(sub) => sub.borrow().await.is_ok_and(|action| {
-                            action
-                                .action_info()
-                                .platform_properties
-                                .get("memory_kb")
-                                .is_some_and(|v| v == &LARGE_KB.to_string())
-                        }),
-                        Err(_) => false,
-                    };
-                    if is_large {
-                        dropped = true;
-                    } else {
-                        filtered.push(item);
+                .get_range_of_actions_tracked(state, start, end, desc, options)
+                .await?;
+            let mut items: Vec<_> = raw_stream.collect().await;
+            if matches!(state, SortedAwaitedActionState::Queued) {
+                if self.drop_large.load(Ordering::Acquire) {
+                    let mut filtered = Vec::with_capacity(items.len());
+                    for item in items {
+                        let is_large = match &item {
+                            Ok(sub) => sub.borrow().await.is_ok_and(|action| {
+                                action
+                                    .action_info()
+                                    .platform_properties
+                                    .get("memory_kb")
+                                    .is_some_and(|v| v == &LARGE_KB.to_string())
+                            }),
+                            Err(_) => false,
+                        };
+                        if !is_large {
+                            filtered.push(item);
+                        }
                     }
+                    items = filtered;
                 }
-                if dropped && self.mark_incomplete.load(Ordering::Acquire) {
-                    self.incomplete_listings.fetch_add(1, Ordering::Release);
+                if self.mark_incomplete.load(Ordering::Acquire) {
+                    completeness.mark_incomplete();
                 }
-                items = filtered;
             }
-            Ok(futures::stream::iter(items))
+            Ok((futures::stream::iter(items), completeness))
         }
 
         async fn update_awaited_action(
@@ -1002,10 +1028,6 @@ async fn incomplete_listing_preserves_worker_hold() -> Result<(), Error> {
                 .add_action(client_operation_id, action_info, no_event_action_timeout)
                 .await
         }
-
-        fn incomplete_listings_count(&self) -> u64 {
-            self.incomplete_listings.load(Ordering::Acquire)
-        }
     }
 
     MockClock::set_time(Duration::from_secs(NOW_TIME));
@@ -1024,19 +1046,18 @@ async fn incomplete_listing_preserves_worker_hold() -> Result<(), Error> {
     };
     let drop_large = Arc::new(AtomicBool::new(false));
     let mark_incomplete = Arc::new(AtomicBool::new(true));
-    let incomplete_listings = Arc::new(AtomicU64::new(0));
     let task_change_notify = Arc::new(Notify::new());
+    let db_inner = Arc::new(memory_awaited_action_db_factory(
+        100_000,
+        &task_change_notify,
+        MockInstantWrapped::default,
+    ));
     let (scheduler, _worker_scheduler) = SimpleScheduler::new_with_callback(
         &spec,
         DroppingDb {
-            inner: memory_awaited_action_db_factory(
-                100_000,
-                &task_change_notify,
-                MockInstantWrapped::default,
-            ),
+            inner: db_inner.clone(),
             drop_large: drop_large.clone(),
             mark_incomplete: mark_incomplete.clone(),
-            incomplete_listings,
         },
         || async move {},
         task_change_notify,
@@ -1047,19 +1068,21 @@ async fn incomplete_listing_preserves_worker_hold() -> Result<(), Error> {
     let mut listeners = Listeners::new();
     let mut a = add_worker(&scheduler, "a").await?;
     let mut b = add_worker(&scheduler, "b").await?;
-    drop(two_busy_workers_and_a_large_action(&scheduler, &mut listeners, &mut a, &mut b).await?);
+    let (_, _, large_qualifier) =
+        two_busy_workers_and_a_large_action(&scheduler, &mut listeners, &mut a, &mut b).await?;
     pass_after(&scheduler, HOLD_AFTER_S).await?;
     let initial_held = held(&scheduler).await;
     assert_eq!(initial_held.len(), 1, "one worker must be held");
 
-    // Simulate the large action dropping out of a pass due to a mid-listing
-    // rewrite. The hold must remain intact and small actions must not steal it.
+    // 1. Simulate the large action dropping out of an incomplete pass while it
+    //    is still Queued in the store. The direct store check sees it is still
+    //    Queued, so the hold stays intact and small actions cannot steal it.
     drop_large.store(true, Ordering::Release);
     pass_after(&scheduler, 5).await?;
     assert_eq!(
         held(&scheduler).await,
         initial_held,
-        "an incomplete listing must not release a non-expired worker hold"
+        "an incomplete listing must preserve a hold whose action is still queued"
     );
     drop(add_action(&scheduler, &mut listeners, 20, SMALL_KB).await?);
     pass_after(&scheduler, 1).await?;
@@ -1067,10 +1090,53 @@ async fn incomplete_listing_preserves_worker_hold() -> Result<(), Error> {
     let held_dispatches = if initial_held[0] == "a" { on_a } else { on_b };
     assert!(
         held_dispatches.is_empty(),
-        "smaller actions must not steal the held worker after an incomplete listing"
+        "smaller actions must not steal the held worker while the large action is still queued"
     );
 
-    // Holds past `max_hold_s` still expire even when the listing is incomplete.
+    // 2. Simulate a peer replica taking the large action (moving it out of
+    //    Queued to Executing) while listings are STILL incomplete. The direct
+    //    check sees it is no longer Queued and releases the hold immediately
+    //    instead of holding the worker for the full `max_hold_s`.
+    let mut queued_stream = db_inner
+        .get_range_of_actions(
+            SortedAwaitedActionState::Queued,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            true,
+        )
+        .await?;
+    let mut large_action = None;
+    while let Some(sub) = queued_stream.next().await {
+        let action = sub?.borrow().await?;
+        if action.action_info().unique_qualifier == large_qualifier {
+            large_action = Some(action);
+            break;
+        }
+    }
+    let mut placed_by_peer = large_action.expect("large action must exist in queued state");
+    let now = UNIX_EPOCH + MockClock::time();
+    let mut next_state = placed_by_peer.state().as_ref().clone();
+    next_state.stage = ActionStage::Executing;
+    next_state.last_transition_timestamp = now;
+    placed_by_peer.set_worker_id(Some(WorkerId("peer-worker".to_string())), now);
+    placed_by_peer.worker_set_state(Arc::new(next_state), now);
+    db_inner.update_awaited_action(placed_by_peer).await?;
+
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "an incomplete pass must still release a hold once a direct check confirms the action is no longer queued"
+    );
+
+    // 3. Re-establish a hold for a new large action, drop it from incomplete
+    //    listings while it stays Queued, and verify holds past `max_hold_s`
+    //    still expire.
+    drop_large.store(false, Ordering::Release);
+    drop(add_action(&scheduler, &mut listeners, 21, LARGE_KB).await?);
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    assert_eq!(held(&scheduler).await.len(), 1);
+    drop_large.store(true, Ordering::Release);
     pass_after(&scheduler, MAX_HOLD_S).await?;
     assert_eq!(
         held(&scheduler).await,
@@ -1078,11 +1144,11 @@ async fn incomplete_listing_preserves_worker_hold() -> Result<(), Error> {
         "expired holds must still be released on an incomplete listing"
     );
 
-    // Re-establish a hold after cooldown, then run a *complete* pass where the
-    // large action is genuinely absent: the hold must now be released.
+    // 4. Re-establish a hold after cooldown, then run a *complete* pass where
+    //    the large action is absent: the hold is released immediately.
     drop_large.store(false, Ordering::Release);
     pass_after(&scheduler, MAX_HOLD_S).await?;
-    drop(add_action(&scheduler, &mut listeners, 21, LARGE_KB).await?);
+    drop(add_action(&scheduler, &mut listeners, 22, LARGE_KB).await?);
     pass_after(&scheduler, HOLD_AFTER_S).await?;
     assert_eq!(held(&scheduler).await.len(), 1);
     mark_incomplete.store(false, Ordering::Release);

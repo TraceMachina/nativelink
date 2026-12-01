@@ -241,11 +241,11 @@ fn publish_attempt_ended(
 const MAX_LOST_RESULTS: usize = 4096;
 
 /// Bound concurrent worker completion writes to the state manager, matching
-/// how `do_try_match` bounds concurrent dispatch writes. Keeps the worker-pool
-/// mutex unlocked during store I/O while preventing a synchronized wave of
-/// worker completions from saturating the store's connection pool alongside
-/// attached clients.
-const MAX_CONCURRENT_ACTION_UPDATES: usize = 8;
+/// `MAX_CONCURRENT_LEASE_WRITES` (64) and staying well below Redis's default
+/// `client_permits` (500). Keeps the worker-pool mutex unlocked during store
+/// I/O while sustaining high completion throughput even under elevated store
+/// RTT without letting a synchronized burst saturate the connection pool.
+const MAX_CONCURRENT_ACTION_UPDATES: usize = 64;
 
 /// A result kept for the executing sweep: the worker that sent it, its
 /// attempt's start, the result, and whether its original writer was cancelled.
@@ -617,6 +617,10 @@ impl MetricsComponent for Workers {
 struct Hold {
     /// The action the worker is kept for.
     action: ActionUniqueQualifier,
+    /// The operation id of the queued action, when known, so an incomplete
+    /// listing pass can check directly whether the action is still queued
+    /// instead of holding the worker until `until`.
+    operation_id: Option<OperationId>,
     /// When the hold is given up.
     until: SystemTime,
     /// The last matching pass that read the action, by `pass_generation`.
@@ -679,6 +683,7 @@ fn node_name_of(worker: &Worker) -> Option<&str> {
 #[derive(Debug, Clone, Copy)]
 pub struct QueuedAction<'a> {
     pub unique_qualifier: &'a ActionUniqueQualifier,
+    pub operation_id: Option<&'a OperationId>,
     pub insert_timestamp: SystemTime,
     /// Workers this action failed or timed out on: any other worker that
     /// can run it is preferred, and these only when none other has taken
@@ -1380,7 +1385,7 @@ impl ApiWorkerSchedulerImpl {
             }
             return;
         }
-        self.hold_worker_for(action, platform_properties, now, spec);
+        self.hold_worker_for(action, asking.operation_id, platform_properties, now, spec);
     }
 
     /// Whether `platform_properties` fits no matching worker that has an
@@ -1457,6 +1462,7 @@ impl ApiWorkerSchedulerImpl {
     fn hold_worker_for(
         &mut self,
         action: &ActionUniqueQualifier,
+        operation_id: Option<&OperationId>,
         platform_properties: &PlatformProperties,
         now: SystemTime,
         spec: ReservationHoldSpec,
@@ -1514,6 +1520,7 @@ impl ApiWorkerSchedulerImpl {
             worker_id.clone(),
             Hold {
                 action: action.clone(),
+                operation_id: operation_id.cloned(),
                 until: now.checked_add(hold_duration(spec)).unwrap_or(now),
                 seen_in: self.pass_generation,
                 dispatched: false,
@@ -1531,24 +1538,50 @@ impl ApiWorkerSchedulerImpl {
         self.pass_generation
     }
 
+    /// Unexpired, non-dispatched holds that no pass since `pass` began has met.
+    /// When a listing was incomplete, the caller checks each of these directly
+    /// in the store so holds whose action was placed by a peer or cancelled are
+    /// released promptly instead of waiting out `max_hold_s`.
+    fn unseen_held_actions(
+        &self,
+        pass: u64,
+        now: SystemTime,
+    ) -> Vec<(ActionUniqueQualifier, Option<OperationId>)> {
+        self.holds
+            .values()
+            .filter(|hold| hold.until > now && hold.seen_in < pass && !hold.dispatched)
+            .map(|hold| (hold.action.clone(), hold.operation_id.clone()))
+            .collect()
+    }
+
     /// Ends the holds past their time, whose action is then not held for
     /// again for as long (twice as long for each such expiry in a row on a
     /// worker that was idle, up to a bound: nothing kept the action off it
     /// but the action itself), and the ones no pass since `pass` began has
-    /// met, whose action is gone. A hold whose action is in flight to a
-    /// worker is not met by passes either and waits for the worker to
-    /// answer. Judged by generation rather than a flag so that two passes
-    /// in flight at once (a test entry point beside the matcher's own loop)
-    /// cannot clear each other's marks. A cooldown no pass has met since is
-    /// dropped the same way.
-    fn end_pass_holds(&mut self, pass: u64, now: SystemTime, listing_complete: bool) {
+    /// met, whose action is gone (either because `listing_complete` is true
+    /// or because a direct store check placed the action in `confirmed_gone`).
+    /// A hold whose action is in flight to a worker is not met by passes
+    /// either and waits for the worker to answer. Judged by generation rather
+    /// than a flag so that two passes in flight at once (a test entry point
+    /// beside the matcher's own loop) cannot clear each other's marks. A
+    /// cooldown no pass has met since is dropped the same way.
+    fn end_pass_holds(
+        &mut self,
+        pass: u64,
+        now: SystemTime,
+        listing_complete: bool,
+        confirmed_gone: &HashSet<ActionUniqueQualifier>,
+    ) {
         let ended: Vec<(WorkerId, &'static str)> = self
             .holds
             .iter()
             .filter_map(|(worker_id, hold)| {
                 if hold.until <= now {
                     Some((worker_id.clone(), "expired"))
-                } else if listing_complete && hold.seen_in < pass && !hold.dispatched {
+                } else if hold.seen_in < pass
+                    && !hold.dispatched
+                    && (listing_complete || confirmed_gone.contains(&hold.action))
+                {
                     Some((worker_id.clone(), "released"))
                 } else {
                     None
@@ -1585,16 +1618,27 @@ impl ApiWorkerSchedulerImpl {
         if listing_complete {
             self.hold_cooldowns
                 .retain(|_, cooldown| cooldown.seen_in >= pass);
+        } else if !confirmed_gone.is_empty() {
+            self.hold_cooldowns.retain(|action, cooldown| {
+                cooldown.seen_in >= pass || !confirmed_gone.contains(action)
+            });
         }
     }
 
     /// Marks the hold and the cooldown for `action`, if any, as met by the
     /// pass under way.
-    fn note_held_action_seen(&mut self, action: &ActionUniqueQualifier) {
+    fn note_held_action_seen(
+        &mut self,
+        action: &ActionUniqueQualifier,
+        operation_id: Option<&OperationId>,
+    ) {
         if let Some(worker_id) = self.holds_by_action.get(action)
             && let Some(hold) = self.holds.get_mut(worker_id)
         {
             hold.seen_in = self.pass_generation;
+            if let Some(operation_id) = operation_id {
+                hold.operation_id = Some(operation_id.clone());
+            }
         }
         if let Some(cooldown) = self.hold_cooldowns.get_mut(action) {
             cooldown.seen_in = self.pass_generation;
@@ -1887,6 +1931,9 @@ impl ApiWorkerSchedulerImpl {
         now: SystemTime,
         asking: Option<QueuedAction<'_>>,
     ) -> MatchOutcome {
+        if let Some(action) = asking {
+            self.note_held_action_seen(action.unique_qualifier, action.operation_id);
+        }
         let outcome = self.match_worker_for_action(
             platform_properties,
             full_worker_logging,
@@ -1916,7 +1963,7 @@ impl ApiWorkerSchedulerImpl {
         avoidance: Avoidance<'_>,
     ) -> MatchOutcome {
         if let Some(action) = asking {
-            self.note_held_action_seen(action);
+            self.note_held_action_seen(action, None);
         }
         if self.workers.is_empty() {
             if full_worker_logging {
@@ -2522,12 +2569,11 @@ impl ApiWorkerSchedulerImpl {
                     "Worker command failed, removing worker",
                 );
 
-                // A slightly nasty way of figuring out that the worker disconnected
-                // from send_msg_to_worker without introducing complexity to the
-                // code path from here to there.
                 let is_disconnect = notify_worker_result.code == Code::Internal
-                    && notify_worker_result.messages.len() == 1
-                    && notify_worker_result.messages[0] == "Worker Disconnected";
+                    && notify_worker_result
+                        .messages
+                        .iter()
+                        .any(|msg| msg == crate::worker::WORKER_DISCONNECTED_ERR_MSG);
 
                 let err = make_err!(
                     Code::Internal,
@@ -2556,6 +2602,9 @@ impl ApiWorkerSchedulerImpl {
                         }),
                     )
                     .await;
+                if is_disconnect {
+                    return evicted.merge(requeued).map(|()| false);
+                }
                 return Result::<(), _>::Err(err)
                     .merge(evicted)
                     .merge(requeued)
@@ -3147,6 +3196,16 @@ impl ApiWorkerScheduler {
         &self.scheduler_id
     }
 
+    /// Whether at least one connected worker can currently accept another task.
+    pub async fn any_worker_can_accept_work(&self) -> bool {
+        self.inner
+            .lock()
+            .await
+            .workers
+            .iter()
+            .any(|(_, w)| w.can_accept_work())
+    }
+
     /// Whether no worker is connected here and, as far as a trusted census
     /// says, to any peer either. False while the census cannot be trusted,
     /// so a peer we cannot see is assumed to have workers.
@@ -3364,13 +3423,29 @@ impl ApiWorkerScheduler {
         self.inner.lock().await.begin_pass_holds()
     }
 
-    /// Releases holds past their expiry, and when `listing_complete` is true
-    /// also releases holds and cooldowns that no pass since `pass` began met.
-    pub async fn end_pass_holds(&self, pass: u64, now: SystemTime, listing_complete: bool) {
+    /// Unexpired, non-dispatched holds that no pass since `pass` began has met.
+    pub async fn unseen_held_actions(
+        &self,
+        pass: u64,
+        now: SystemTime,
+    ) -> Vec<(ActionUniqueQualifier, Option<OperationId>)> {
+        self.inner.lock().await.unseen_held_actions(pass, now)
+    }
+
+    /// Releases holds past their expiry, and releases holds that no pass since
+    /// `pass` began met when `listing_complete` is true or a direct store check
+    /// placed the action in `confirmed_gone`.
+    pub async fn end_pass_holds(
+        &self,
+        pass: u64,
+        now: SystemTime,
+        listing_complete: bool,
+        confirmed_gone: &HashSet<ActionUniqueQualifier>,
+    ) {
         self.inner
             .lock()
             .await
-            .end_pass_holds(pass, now, listing_complete);
+            .end_pass_holds(pass, now, listing_complete, confirmed_gone);
     }
 
     /// `find_worker_for_action`, also returning the capacity generation read
@@ -4359,6 +4434,7 @@ mod peer_census_trusted_tests {
             w1.clone(),
             Hold {
                 action: held_action.clone(),
+                operation_id: None,
                 until: at(200),
                 seen_in: 1,
                 dispatched: false,

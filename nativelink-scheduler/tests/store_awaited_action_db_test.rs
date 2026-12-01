@@ -27,8 +27,8 @@ use mock_instant::thread_local::{MockClock, SystemTime as MockSystemTime};
 use nativelink_error::{Code, Error};
 use nativelink_macro::nativelink_test;
 use nativelink_scheduler::awaited_action_db::{
-    AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, PersistedSortKey, SortedAwaitedAction,
-    SortedAwaitedActionState,
+    ActionListingOptions, AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber,
+    PersistedSortKey, SortedAwaitedAction, SortedAwaitedActionState,
 };
 use nativelink_scheduler::simple_scheduler_state_manager::SimpleSchedulerStateManager;
 use nativelink_scheduler::store_awaited_action_db::{
@@ -771,6 +771,7 @@ struct ListingStore {
     updates_written: AtomicUsize,
     keepalive: Option<u64>,
     fail_keepalive: AtomicBool,
+    corrupt_keepalive: AtomicBool,
 }
 
 impl ListingStore {
@@ -792,6 +793,7 @@ impl ListingStore {
             updates_written: AtomicUsize::new(0),
             keepalive: None,
             fail_keepalive: AtomicBool::new(false),
+            corrupt_keepalive: AtomicBool::new(false),
         }
     }
 }
@@ -868,6 +870,9 @@ impl SchedulerStore for ListingStore {
                 Code::Unavailable,
                 "injected keepalive read failure"
             ));
+        }
+        if prefix == "ck" && self.corrupt_keepalive.load(Ordering::Acquire) {
+            return K::decode(0, Bytes::from_static(b"not-a-timestamp")).map(Some);
         }
         if prefix == "aa" {
             return match self.by_op_id.get(&key) {
@@ -1110,11 +1115,11 @@ async fn deep_listing_only_fetches_keepalives_for_stale_rows() -> Result<(), Err
     Ok(())
 }
 
-/// A keepalive batch read error must surface as a listing error instead of
-/// falling back to the stale embedded timestamp (which would make up to 128
-/// live actions look abandoned).
+/// A transient keepalive batch read error skips the affected rows and marks
+/// the listing incomplete (instead of falling back to the stale embedded
+/// timestamp or failing the entire listing).
 #[nativelink_test]
-async fn listing_surfaces_keepalive_batch_read_errors() -> Result<(), Error> {
+async fn listing_skips_failed_keepalive_rows_and_marks_incomplete() -> Result<(), Error> {
     MockClock::set_time(Duration::from_secs(10_100));
     let stale_ts = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
     let actions = vec![AwaitedAction::new(
@@ -1136,22 +1141,24 @@ async fn listing_surfaces_keepalive_batch_read_errors() -> Result<(), Error> {
     )
     .await?;
 
-    let items: Vec<_> = db
-        .get_range_of_actions(
+    let (stream, completeness) = db
+        .get_range_of_actions_tracked(
             SortedAwaitedActionState::Queued,
             Bound::Unbounded,
             Bound::Unbounded,
             true,
+            ActionListingOptions::default(),
         )
-        .await?
-        .collect::<Vec<_>>()
-        .await;
-    assert_eq!(items.len(), 1);
-    let err = items[0]
-        .as_ref()
-        .err()
-        .expect("keepalive batch failure must surface as an error");
-    assert_eq!(err.code, Code::Unavailable);
+        .await?;
+    let items: Vec<_> = stream.collect().await;
+    assert!(
+        items.is_empty(),
+        "stale row whose keepalive batch read failed must be skipped for this pass"
+    );
+    assert!(
+        !completeness.is_complete(),
+        "skipping rows on a failed keepalive batch must mark the listing incomplete"
+    );
     Ok(())
 }
 
@@ -1266,8 +1273,8 @@ async fn filter_and_sweep_refresh_live_keepalive_past_listing_timeout() -> Resul
     .await?;
     let state_manager = SimpleSchedulerStateManager::new(
         0,
-        Duration::from_secs(600),
-        Duration::from_secs(60),
+        Duration::from_mins(10),
+        Duration::from_mins(1),
         Duration::ZERO,
         db,
         MockInstantWrapped::default,
@@ -1306,11 +1313,12 @@ async fn filter_and_sweep_refresh_live_keepalive_past_listing_timeout() -> Resul
         "live action must not be retired as abandoned"
     );
 
-    // A transient keepalive read failure during refresh must surface an error
-    // rather than retiring or silently dropping the row.
+    // A transient keepalive read failure during refresh skips the row and
+    // marks the listing incomplete rather than retiring the row or failing
+    // the whole matching pass.
     MockClock::set_time(Duration::from_secs(10_045));
-    let mut err_stream = state_manager
-        .filter_operations(OperationFilter {
+    let (mut err_stream, completeness) = state_manager
+        .filter_operations_tracked(OperationFilter {
             stages: OperationStageFlags::Queued,
             order_by_priority_direction: Some(OrderDirection::Desc),
             ..Default::default()
@@ -1319,17 +1327,21 @@ async fn filter_and_sweep_refresh_live_keepalive_past_listing_timeout() -> Resul
     drop(err_stream.next().await.expect("first row"));
     store.fail_keepalive.store(true, Ordering::Release);
     MockClock::set_time(Duration::from_secs(10_065));
-    let second_err = err_stream
-        .next()
-        .await
-        .expect("refresh failure must surface as an error item")
-        .as_state()
-        .await
-        .expect_err("expected refresh error");
-    assert_eq!(second_err.code, Code::Unavailable);
+    assert!(
+        err_stream.next().await.is_none(),
+        "refresh failure during a listing pass must skip the row without failing the pass"
+    );
+    assert!(
+        !completeness.is_complete(),
+        "skipping a row on refresh error must mark the listing incomplete"
+    );
     assert_eq!(store.updates_written.load(Ordering::Relaxed), 0);
 
-    // The abandoned-action sweep must also refresh before retiring.
+    // The abandoned-action sweep also skips transient keepalive errors and
+    // refreshes live keepalives before retiring.
+    assert_eq!(state_manager.sweep_abandoned_queued_actions().await?, 0);
+    assert_eq!(store.updates_written.load(Ordering::Relaxed), 0);
+
     store.fail_keepalive.store(false, Ordering::Release);
     MockClock::set_time(Duration::from_secs(10_065));
     assert_eq!(state_manager.sweep_abandoned_queued_actions().await?, 0);
@@ -1337,8 +1349,9 @@ async fn filter_and_sweep_refresh_live_keepalive_past_listing_timeout() -> Resul
     Ok(())
 }
 
-/// A failed keepalive batch read must not make stale-embedded rows look
-/// abandoned in either `filter_operations` or `sweep_abandoned_queued_actions`.
+/// A failed keepalive batch read skips affected stale-embedded rows (marking
+/// the listing incomplete) without retiring them or failing the whole matching
+/// pass, while still yielding fresh rows in the same batch.
 #[nativelink_test]
 async fn failed_keepalive_batch_does_not_abandon_queued_actions() -> Result<(), Error> {
     MockClock::set_time(Duration::from_secs(10_100));
@@ -1374,47 +1387,161 @@ async fn failed_keepalive_batch_does_not_abandon_queued_actions() -> Result<(), 
     .await?;
     let state_manager = SimpleSchedulerStateManager::new(
         0,
-        Duration::from_secs(600),
-        Duration::from_secs(60),
+        Duration::from_mins(10),
+        Duration::from_mins(1),
         Duration::ZERO,
         db,
         MockInstantWrapped::default,
         None,
     );
 
-    let items: Vec<_> = state_manager
-        .filter_operations(OperationFilter {
+    let (stream, completeness) = state_manager
+        .filter_operations_tracked(OperationFilter {
             stages: OperationStageFlags::Queued,
             order_by_priority_direction: Some(OrderDirection::Desc),
             ..Default::default()
         })
-        .await?
-        .collect()
-        .await;
-    assert_eq!(items.len(), 7);
-    let mut unavailable = 0;
-    let mut queued = 0;
+        .await?;
+    let items: Vec<_> = stream.collect().await;
+    assert_eq!(
+        items.len(),
+        2,
+        "only fresh rows should be yielded; stale rows with failed keepalives are skipped without errors"
+    );
     for item in items {
-        match item.as_state().await {
-            Ok((state, _)) if state.stage == ActionStage::Queued => queued += 1,
-            Ok((state, _)) => panic!("unexpected stage {:?}", state.stage),
-            Err(err) if err.code == Code::Unavailable => unavailable += 1,
-            Err(err) => panic!("unexpected error {err:?}"),
-        }
+        let (state, _) = item.as_state().await?;
+        assert_eq!(state.stage, ActionStage::Queued);
     }
-    assert_eq!(unavailable, 5);
-    assert_eq!(queued, 2);
+    assert!(
+        !completeness.is_complete(),
+        "skipped keepalive-error rows must mark the listing incomplete"
+    );
     assert_eq!(
         store.updates_written.load(Ordering::Relaxed),
         0,
         "failed keepalive batch read must never write DeadlineExceeded timeouts"
     );
 
-    let sweep_err = state_manager
-        .sweep_abandoned_queued_actions()
-        .await
-        .expect_err("sweep must surface keepalive batch read errors");
-    assert_eq!(sweep_err.code, Code::Unavailable);
+    assert_eq!(state_manager.sweep_abandoned_queued_actions().await?, 0);
     assert_eq!(store.updates_written.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+/// A corrupted (non-integer) `ck_` value falls back to the embedded timestamp
+/// instead of permanently hiding a queued action.
+#[nativelink_test]
+async fn corrupted_keepalive_falls_back_to_embedded_timestamp() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(10_055));
+    // Embedded timestamp at 10_000 is within the 10s listing margin (deadline
+    // 10_060 <= 10_065), so the listing reads `ck_`, yet it is NOT past the
+    // 60s client timeout (10_000 + 60 >= 10_055).
+    let near_expiry_ts = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+    let actions = vec![AwaitedAction::new(
+        OperationId::from("corrupt-ck"),
+        make_cacheable_action_info(),
+        near_expiry_ts,
+    )];
+    let store = ListingStore::new(&actions);
+    store.corrupt_keepalive.store(true, Ordering::Release);
+    let store = Arc::new(store);
+    let db = StoreAwaitedActionDb::new(
+        store.clone(),
+        Arc::new(Notify::new()),
+        MockInstantWrapped::default,
+        OperationId::default,
+        60,
+        60,
+        false,
+    )
+    .await?;
+    let state_manager = SimpleSchedulerStateManager::new(
+        0,
+        Duration::from_mins(10),
+        Duration::from_mins(1),
+        Duration::ZERO,
+        db,
+        MockInstantWrapped::default,
+        None,
+    );
+
+    let (stream, completeness) = state_manager
+        .filter_operations_tracked(OperationFilter {
+            stages: OperationStageFlags::Queued,
+            order_by_priority_direction: Some(OrderDirection::Desc),
+            ..Default::default()
+        })
+        .await?;
+    let items: Vec<_> = stream.collect().await;
+    assert_eq!(
+        items.len(),
+        1,
+        "corrupted keepalive must fall back to embedded timestamp rather than hiding the action"
+    );
+    assert!(completeness.is_complete());
+    assert_eq!(items[0].as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(items[0].client_last_seen().await?, Some(near_expiry_ts));
+    Ok(())
+}
+
+/// `sweep_executing_actions` never uses client keepalives, so it must skip
+/// `ck_` reads completely and keep running even when `ck_` reads fail.
+#[nativelink_test]
+async fn executing_sweep_skips_client_keepalives_and_survives_keepalive_errors() -> Result<(), Error>
+{
+    MockClock::set_time(Duration::from_mins(170));
+    let old_ts = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+    let mut executing = AwaitedAction::new(
+        OperationId::from("exec-op"),
+        make_cacheable_action_info(),
+        old_ts,
+    );
+    let mut next_state = executing.state().as_ref().clone();
+    next_state.stage = ActionStage::Executing;
+    next_state.last_transition_timestamp = old_ts;
+    executing.set_worker_id(Some(WorkerId("w1".to_string())), old_ts);
+    executing.worker_set_state(Arc::new(next_state), old_ts);
+
+    let store = ListingStore::new(&[executing]);
+    store.fail_keepalive.store(true, Ordering::Release);
+    let store = Arc::new(store);
+    let db = StoreAwaitedActionDb::new(
+        store.clone(),
+        Arc::new(Notify::new()),
+        MockInstantWrapped::default,
+        OperationId::default,
+        60,
+        60,
+        false,
+    )
+    .await?;
+    let state_manager = SimpleSchedulerStateManager::new(
+        0,
+        Duration::from_mins(10),
+        Duration::from_mins(1),
+        Duration::ZERO,
+        db,
+        MockInstantWrapped::default,
+        None,
+    );
+
+    let mut lost_since = HashMap::new();
+    let report = state_manager
+        .sweep_executing_actions(
+            &|_worker_id, _op_id| Box::pin(async { None }),
+            &mut lost_since,
+            Duration::from_secs(30),
+        )
+        .await?;
+    assert_eq!(report.failed, 0);
+    assert!(
+        store.batch_sizes.lock().await.is_empty(),
+        "executing sweep must not batch-read client keepalives"
+    );
+    let reads = store.reads_by_prefix.lock().await;
+    assert_eq!(
+        reads.get("ck"),
+        None,
+        "executing sweep must perform zero client keepalive reads"
+    );
     Ok(())
 }

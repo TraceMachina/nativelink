@@ -64,8 +64,8 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     UpdateForWorker, update_for_worker,
 };
 use nativelink_scheduler::awaited_action_db::{
-    AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, PeerScheduler, SortedAwaitedAction,
-    SortedAwaitedActionState,
+    ActionListingOptions, AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, PeerScheduler,
+    SortedAwaitedAction, SortedAwaitedActionState,
 };
 use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
@@ -81,6 +81,7 @@ use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::{InstantWrapper, MockInstantWrapped};
 use nativelink_util::operation_state_manager::{ClientStateManager, UpdateOperationType};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
+use nativelink_util::store_trait::ListingCompleteness;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use utils::scheduler_utils::make_base_action_info;
@@ -136,10 +137,6 @@ impl<A: AwaitedActionDb> AwaitedActionDb for QueueProbe<A> {
         self.inner.shares_state()
     }
 
-    fn incomplete_listings_count(&self) -> u64 {
-        self.inner.incomplete_listings_count()
-    }
-
     async fn exchange_fleet_capabilities(
         &self,
         scheduler_id: &str,
@@ -171,6 +168,18 @@ impl<A: AwaitedActionDb> AwaitedActionDb for QueueProbe<A> {
         self.inner.get_all_awaited_actions().await
     }
 
+    async fn get_all_awaited_actions_tracked(
+        &self,
+    ) -> Result<
+        (
+            impl Stream<Item = Result<Self::Subscriber, Error>> + Send,
+            ListingCompleteness,
+        ),
+        Error,
+    > {
+        self.inner.get_all_awaited_actions_tracked().await
+    }
+
     async fn get_range_of_actions(
         &self,
         state: SortedAwaitedActionState,
@@ -178,6 +187,25 @@ impl<A: AwaitedActionDb> AwaitedActionDb for QueueProbe<A> {
         end: Bound<SortedAwaitedAction>,
         desc: bool,
     ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+        self.get_range_of_actions_tracked(state, start, end, desc, ActionListingOptions::default())
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    async fn get_range_of_actions_tracked(
+        &self,
+        state: SortedAwaitedActionState,
+        start: Bound<SortedAwaitedAction>,
+        end: Bound<SortedAwaitedAction>,
+        desc: bool,
+        options: ActionListingOptions,
+    ) -> Result<
+        (
+            impl Stream<Item = Result<Self::Subscriber, Error>> + Send,
+            ListingCompleteness,
+        ),
+        Error,
+    > {
         let queued = matches!(state, SortedAwaitedActionState::Queued);
         let task_id = tokio::task::try_id();
         if queued {
@@ -190,25 +218,26 @@ impl<A: AwaitedActionDb> AwaitedActionDb for QueueProbe<A> {
                 },
             );
         }
-        Ok(self
+        let (stream, completeness) = self
             .inner
-            .get_range_of_actions(state, start, end, desc)
+            .get_range_of_actions_tracked(state, start, end, desc, options)
             .await
-            .inspect_err(|err| eprintln!("listing_open_error={err}"))?
-            .inspect(move |row| {
-                if let Err(err) = row {
-                    eprintln!("listing_row_error={err}");
-                }
-                if queued {
-                    self.listed.fetch_add(1, Ordering::Relaxed);
-                    self.listings
-                        .lock()
-                        .unwrap()
-                        .get_mut(&task_id)
-                        .unwrap()
-                        .rows += 1;
-                }
-            }))
+            .inspect_err(|err| eprintln!("listing_open_error={err}"))?;
+        let stream = stream.inspect(move |row| {
+            if let Err(err) = row {
+                eprintln!("listing_row_error={err}");
+            }
+            if queued {
+                self.listed.fetch_add(1, Ordering::Relaxed);
+                self.listings
+                    .lock()
+                    .unwrap()
+                    .get_mut(&task_id)
+                    .unwrap()
+                    .rows += 1;
+            }
+        });
+        Ok((stream, completeness))
     }
 
     async fn update_awaited_action(&self, action: AwaitedAction) -> Result<(), Error> {

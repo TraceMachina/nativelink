@@ -17,7 +17,6 @@ use core::fmt::Debug;
 use core::marker::PhantomData;
 use core::ops::{Bound, RangeBounds};
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -39,9 +38,10 @@ use nativelink_util::common::DigestInfo;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
 use nativelink_util::metrics::{record_connection_acquired, record_connection_reconnect};
 use nativelink_util::store_trait::{
-    BoolValue, RemoveCallback, SchedulerCurrentVersionProvider, SchedulerIndexProvider,
-    SchedulerStore, SchedulerStoreDataProvider, SchedulerStoreDecodeTo, SchedulerStoreKeyProvider,
-    SchedulerSubscription, SchedulerSubscriptionManager, StoreDriver, StoreKey, UploadSizeInfo,
+    BoolValue, ListingCompleteness, RemoveCallback, SchedulerCurrentVersionProvider,
+    SchedulerIndexProvider, SchedulerStore, SchedulerStoreDataProvider, SchedulerStoreDecodeTo,
+    SchedulerStoreKeyProvider, SchedulerSubscription, SchedulerSubscriptionManager, StoreDriver,
+    StoreKey, UploadSizeInfo,
 };
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn};
@@ -496,11 +496,6 @@ where
     has_remove_callback_subscribe: OnceCell<()>,
 
     remove_callbacks: Arc<async_lock::Mutex<Vec<RemoveCallback>>>,
-
-    /// Monotonic counter bumped whenever `search_by_index_prefix` drops a
-    /// nil/empty row during deferred `LOAD` or stops early with an error, so
-    /// callers do not treat an incomplete scan as having seen the whole queue.
-    incomplete_listings: AtomicU64,
 }
 
 impl<C, M> Debug for RedisStore<C, M>
@@ -642,7 +637,6 @@ where
             key_ttl,
             has_remove_callback_subscribe: OnceCell::const_new(),
             remove_callbacks,
-            incomplete_listings: AtomicU64::new(0),
         })
     }
 
@@ -3066,6 +3060,26 @@ where
     >
     where
         K: SchedulerIndexProvider + SchedulerStoreDecodeTo + Send,
+        <K as SchedulerStoreDecodeTo>::DecodeOutput: Send,
+    {
+        self.search_by_index_prefix_tracked(index)
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    async fn search_by_index_prefix_tracked<K>(
+        &self,
+        index: K,
+    ) -> Result<
+        (
+            impl Stream<Item = Result<<K as SchedulerStoreDecodeTo>::DecodeOutput, Error>> + Send,
+            ListingCompleteness,
+        ),
+        Error,
+    >
+    where
+        K: SchedulerIndexProvider + SchedulerStoreDecodeTo + Send,
+        <K as SchedulerStoreDecodeTo>::DecodeOutput: Send,
     {
         type AggregateRowStream =
             Pin<Box<dyn Stream<Item = Result<FtAggregateItem, RedisError>> + Send>>;
@@ -3091,6 +3105,8 @@ where
             /// Latest sort key and raw `data` payloads yielded in this window.
             last_sort_key: Option<String>,
             current_boundary_seen: HashSet<Bytes>,
+            /// Per-listing completeness flag for this stream alone.
+            completeness: ListingCompleteness,
         }
 
         let index_value = index.index_value().into_owned();
@@ -3100,6 +3116,7 @@ where
                 format!("In RedisStore::search_by_index_prefix::try_sanitize - {index_value:?}")
             })?;
         let rows = self.open_index_rows::<K>(&index_value, None).await?;
+        let completeness = ListingCompleteness::new();
         let initial_state = SearchState {
             rows: Some(rows),
             index_value,
@@ -3110,6 +3127,7 @@ where
             prev_boundary_seen: HashSet::new(),
             last_sort_key: None,
             current_boundary_seen: HashSet::new(),
+            completeness: completeness.clone(),
         };
 
         // Retiring a migrated index closes the cursors other processes still
@@ -3246,10 +3264,7 @@ where
                         dropped_rows,
                     })) => {
                         if dropped_rows > 0 {
-                            state
-                                .store
-                                .incomplete_listings
-                                .fetch_add(1, Ordering::Release);
+                            state.completeness.mark_incomplete();
                         }
                         let capped = match state.window_cap {
                             None => {
@@ -3283,10 +3298,7 @@ where
                                     continue;
                                 }
                                 Err(err) => {
-                                    state
-                                        .store
-                                        .incomplete_listings
-                                        .fetch_add(1, Ordering::Release);
+                                    state.completeness.mark_incomplete();
                                     state.rows = None;
                                     return Some((Err(err), state));
                                 }
@@ -3296,10 +3308,7 @@ where
                             // Hit the aggregate cap without being able to advance a
                             // keyset window (e.g. an unsorted index or identical sort
                             // keys across the whole window), so the scan stopped short.
-                            state
-                                .store
-                                .incomplete_listings
-                                .fetch_add(1, Ordering::Release);
+                            state.completeness.mark_incomplete();
                         }
                         return None;
                     }
@@ -3328,20 +3337,14 @@ where
                         {
                             Ok(reopened) => state.rows = Some(reopened),
                             Err(reopen_err) => {
-                                state
-                                    .store
-                                    .incomplete_listings
-                                    .fetch_add(1, Ordering::Release);
+                                state.completeness.mark_incomplete();
                                 state.rows = None;
                                 return Some((Err(reopen_err.merge(err)), state));
                             }
                         }
                     }
                     Some(Err(err)) => {
-                        state
-                            .store
-                            .incomplete_listings
-                            .fetch_add(1, Ordering::Release);
+                        state.completeness.mark_incomplete();
                         state.rows = None;
                         return Some((
                             Err(Error::from(err)).err_tip(
@@ -3355,7 +3358,7 @@ where
             }
         });
 
-        Ok(stream)
+        Ok((stream, completeness))
     }
 
     async fn count_by_index_prefix<K>(&self, index: K) -> Result<u64, Error>
@@ -3399,10 +3402,6 @@ where
                 )
             }),
         }
-    }
-
-    fn incomplete_listings_count(&self) -> u64 {
-        self.incomplete_listings.load(Ordering::Acquire)
     }
 
     async fn get_many_and_decode<K>(

@@ -4218,13 +4218,12 @@ async fn real_redis_cursor_drops_row_rewritten_by_version_script() -> Result<(),
                 .await
                 .unwrap();
         }
-        let incomplete_before = store.incomplete_listings_count();
-        let mut listing = store
-            .search_by_index_prefix(SearchByContentPrefix {
+        let (listing, completeness) = store
+            .search_by_index_prefix_tracked(SearchByContentPrefix {
                 prefix: prefix.clone(),
             })
-            .await?
-            .boxed();
+            .await?;
+        let mut listing = listing.boxed();
         assert_eq!(listing.next().await.unwrap()?.content, "body-00");
         // Rewrite the last document using the production Lua CAS script (DEL + HSET).
         let updated: (i64, i64) = redis::Script::new(LUA_VERSION_SET_SCRIPT)
@@ -4248,18 +4247,16 @@ async fn real_redis_cursor_drops_row_rewritten_by_version_script() -> Result<(),
             "protocol={proto}: DEL+HSET mid-cursor must drop the rewritten row cleanly"
         );
         assert!(
-            store.incomplete_listings_count() > incomplete_before,
-            "protocol={proto}: dropped deferred-LOAD row must bump incomplete_listings_count"
+            !completeness.is_complete(),
+            "protocol={proto}: dropped deferred-LOAD row must mark its listing incomplete"
         );
         assert!(rest.iter().all(|row| row.version == 1));
-        let incomplete_before_fresh = store.incomplete_listings_count();
-        let fresh: Vec<_> = store
-            .search_by_index_prefix(SearchByContentPrefix { prefix })
-            .await?
-            .try_collect()
+        let (fresh_stream, fresh_completeness) = store
+            .search_by_index_prefix_tracked(SearchByContentPrefix { prefix })
             .await?;
+        let fresh: Vec<_> = fresh_stream.try_collect().await?;
         assert_eq!(fresh.len(), 8);
-        assert_eq!(store.incomplete_listings_count(), incomplete_before_fresh);
+        assert!(fresh_completeness.is_complete());
         assert_eq!(fresh.last().unwrap().version, 2);
         assert_eq!(fresh.last().unwrap().content, "rewritten-by-script");
         let _: () = redis::cmd("DEL")
@@ -4354,8 +4351,9 @@ async fn real_redis_search_pages_past_max_aggregate_results() -> Result<(), Erro
 }
 
 /// Both RESP2 empty-array rows and RESP3 `extra_attributes: Nil` rows dropped
-/// during deferred `LOAD` must bump `incomplete_listings_count`, while a clean
-/// listing leaves the counter unchanged.
+/// during deferred `LOAD` must mark their own listing's `ListingCompleteness`
+/// incomplete without affecting another concurrent or clean listing on the same
+/// store.
 #[nativelink_test]
 async fn search_by_index_tracks_incomplete_listings_on_dropped_rows() -> Result<(), Error> {
     let make_cmd = || {
@@ -4448,32 +4446,32 @@ async fn search_by_index_tracks_incomplete_listings_on_dropped_rows() -> Result<
         prefix: "Searchable".to_string(),
     };
 
-    assert_eq!(store.incomplete_listings_count(), 0);
-    let clean: Vec<_> = store
-        .search_by_index_prefix(provider())
-        .await?
-        .try_collect()
-        .await?;
-    assert_eq!(clean.len(), 1);
-    assert_eq!(clean[0].content, "clean");
-    assert_eq!(store.incomplete_listings_count(), 0);
+    // Open a clean listing and an incomplete listing concurrently on the same
+    // store: the incomplete one must not taint the clean listing's handle.
+    let (clean_stream, clean_completeness) =
+        store.search_by_index_prefix_tracked(provider()).await?;
+    let (resp2_stream, resp2_completeness) =
+        store.search_by_index_prefix_tracked(provider()).await?;
 
-    let resp2: Vec<_> = store
-        .search_by_index_prefix(provider())
-        .await?
-        .try_collect()
-        .await?;
+    let resp2: Vec<_> = resp2_stream.try_collect().await?;
     assert_eq!(resp2.len(), 1);
     assert_eq!(resp2[0].content, "kept-resp2");
-    assert_eq!(store.incomplete_listings_count(), 1);
+    assert!(!resp2_completeness.is_complete());
+    assert!(
+        clean_completeness.is_complete(),
+        "an incomplete listing must not taint another listing's completeness"
+    );
 
-    let resp3: Vec<_> = store
-        .search_by_index_prefix(provider())
-        .await?
-        .try_collect()
-        .await?;
+    let clean: Vec<_> = clean_stream.try_collect().await?;
+    assert_eq!(clean.len(), 1);
+    assert_eq!(clean[0].content, "clean");
+    assert!(clean_completeness.is_complete());
+
+    let (resp3_stream, resp3_completeness) =
+        store.search_by_index_prefix_tracked(provider()).await?;
+    let resp3: Vec<_> = resp3_stream.try_collect().await?;
     assert_eq!(resp3.len(), 1);
     assert_eq!(resp3[0].content, "kept-resp3");
-    assert_eq!(store.incomplete_listings_count(), 2);
+    assert!(!resp3_completeness.is_complete());
     Ok(())
 }
