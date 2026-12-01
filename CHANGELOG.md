@@ -3,6 +3,69 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.9.1](https://github.com/TraceMachina/nativelink/compare/v1.9.0..v1.9.1) - 2026-12-01
+
+### Upgrade and rollback
+
+- No config schema or wire-breaking changes; rolling upgrades from and
+  rollbacks to v1.9.0 are safe.
+- `nativelink --check <config>` validates a configuration file offline and
+  exits without starting services.
+- On macOS, worker actions now run in their own process group so timeouts and
+  cancellations clean up child processes, and `rusage` metrics are populated in
+  execution metadata.
+- Multi-replica schedulers backed by a shared store now track worker liveness
+  via leases in the shared store.
+- `checksum.sri` validation now accepts `sha384` and `sha512` digests.
+- Inbound gRPC `-bin` request metadata headers now accept both padded and
+  unpadded base64.
+- `execution.completed.count` OTLP metric attributes are now bounded to prevent
+  unbounded cardinality growth.
+
+### ⛰️  Features
+
+- Add macOS process-group kill and rusage parity for actions ([#2634](https://github.com/TraceMachina/nativelink/issues/2634)) - ([dbcd3f1](https://github.com/TraceMachina/nativelink/commit/dbcd3f11ef7fa9827b9a48ec2bc97d04814480b6))
+- Add --check for offline config validation ([#3291](https://github.com/TraceMachina/nativelink/issues/3291)) - ([4fd9389](https://github.com/TraceMachina/nativelink/commit/4fd93892de38d9dbffc18d53031c4507d237c8d5))
+- Add support for sha384 and sha512 algorithms in checksum.sri validation ([#3289](https://github.com/TraceMachina/nativelink/issues/3289)) - ([cc31c00](https://github.com/TraceMachina/nativelink/commit/cc31c00c4604d3d4c3e3a3e513902996c7c85b96))
+- judge another replica's worker by a lease in the shared store ([#3269](https://github.com/TraceMachina/nativelink/issues/3269)) - ([6134346](https://github.com/TraceMachina/nativelink/commit/6134346b7adac05fd27e8b4b755e09fe80afa4a3))
+
+### 🐛 Bug Fixes
+
+- Keep example configs out of the root package ([#3316](https://github.com/TraceMachina/nativelink/issues/3316)) - ([8c8e9e1](https://github.com/TraceMachina/nativelink/commit/8c8e9e1262125757b79e23d9e5c004665a3de6df))
+- Keep the operation's own id in the memory scheduler's records ([#3290](https://github.com/TraceMachina/nativelink/issues/3290)) - ([504109e](https://github.com/TraceMachina/nativelink/commit/504109ec854489152125e739f2a735289b7a33be))
+- Keep action matching alive on Worker API-only servers ([#3277](https://github.com/TraceMachina/nativelink/issues/3277)) - ([7243692](https://github.com/TraceMachina/nativelink/commit/7243692be4408309716095dde912039df3f78bd0))
+- Keep execution.completed.count attribute sets bounded ([#3283](https://github.com/TraceMachina/nativelink/issues/3283)) - ([a57f95d](https://github.com/TraceMachina/nativelink/commit/a57f95da6f7d310c42a24007dbd3df1e3361a759))
+- Accept padded base64 in binary request headers ([#3155](https://github.com/TraceMachina/nativelink/issues/3155)) - ([5c75564](https://github.com/TraceMachina/nativelink/commit/5c755645afb999989e70efb04526b4e773afc12d))
+
+### 📚 Documentation
+
+- *(blog)* add "Agentic Coding Is Breaking Your CI" post ([#3306](https://github.com/TraceMachina/nativelink/issues/3306)) - ([f59ecf8](https://github.com/TraceMachina/nativelink/commit/f59ecf8e4b79657eac3ff777a3c2af4e2bd0a575))
+- References weren't making links in the Agentic CI blog post ([#3322](https://github.com/TraceMachina/nativelink/issues/3322)) - ([c9cbaa4](https://github.com/TraceMachina/nativelink/commit/c9cbaa40056df01211d90c2d9d2ab7580166e2a0))
+- document RUST_MIN_STACK as the worker stack size ([#3253](https://github.com/TraceMachina/nativelink/issues/3253)) - ([85c325d](https://github.com/TraceMachina/nativelink/commit/85c325d86a544a5282d42747a1826b5687ddf1db))
+- add prerequisites to the CMake and BuildStream tutorial post ([#3305](https://github.com/TraceMachina/nativelink/issues/3305)) - ([298cb18](https://github.com/TraceMachina/nativelink/commit/298cb1818b25fcd0b37b948764fc9328fc65b52a))
+- rewrite the silicon and large builds use case for chip and EDA teams ([#3302](https://github.com/TraceMachina/nativelink/issues/3302)) - ([eb60a0b](https://github.com/TraceMachina/nativelink/commit/eb60a0b846acfd65a610395b58c7f6edc5e232bb))
+- Update example configs to the current service format ([#3299](https://github.com/TraceMachina/nativelink/issues/3299)) - ([40a0164](https://github.com/TraceMachina/nativelink/commit/40a016472c420f500cad0b403bf9c66efff7fa82))
+
+### 🧪 Testing & CI
+
+- *(cargo)* add macos-15 lane and run tests via cargo-nextest ([#3281](https://github.com/TraceMachina/nativelink/issues/3281)) - ([021ceb0](https://github.com/TraceMachina/nativelink/commit/021ceb0331d1e3f566331ddf06f5889eb7aeb210))
+- *(store)* spawn node directly in azurite test runner to avoid Windows hang ([#3288](https://github.com/TraceMachina/nativelink/issues/3288)) - ([c2ab779](https://github.com/TraceMachina/nativelink/commit/c2ab779beb724767c6be049fd3407e6e1c09aa61))
+- Show collected config problems when none are expected ([#3320](https://github.com/TraceMachina/nativelink/issues/3320)) - ([98d09c8](https://github.com/TraceMachina/nativelink/commit/98d09c848c6a183060c7c1cc3adcc042f6861ada))
+- Label pull requests by how many lines they change ([#3318](https://github.com/TraceMachina/nativelink/issues/3318)) - ([679bc87](https://github.com/TraceMachina/nativelink/commit/679bc87fff8a8a1dfb44169a840acaf3ef53f762))
+- Fetch prettier's pnpm store with fetchPnpmDeps ([#3295](https://github.com/TraceMachina/nativelink/issues/3295)) - ([6702594](https://github.com/TraceMachina/nativelink/commit/6702594e2791913dab2bcdabc157a2efd5f5f2a3))
+- If BUILD_USER is missing in replay, add it ([#3280](https://github.com/TraceMachina/nativelink/issues/3280)) - ([00e70f1](https://github.com/TraceMachina/nativelink/commit/00e70f10e12b5c0bf581cf7665ff56d41de9792c))
+- only let maintainers trigger /build-image ([#3287](https://github.com/TraceMachina/nativelink/issues/3287)) - ([05c7cb4](https://github.com/TraceMachina/nativelink/commit/05c7cb41a6e6d92d66b348e124985d413a047be6))
+- Add extra logging to ci_trusted_builds ([#3282](https://github.com/TraceMachina/nativelink/issues/3282)) - ([c44dd8a](https://github.com/TraceMachina/nativelink/commit/c44dd8ade2d7582713e425cfa6f14beb4d4cea7d))
+- Keep the simulated clock behind a busy store ([#3274](https://github.com/TraceMachina/nativelink/issues/3274)) - ([7e0e573](https://github.com/TraceMachina/nativelink/commit/7e0e5730d86db100beea63a47eb2cfce56aca552))
+
+### ⚙️ Miscellaneous
+
+- Collect config problems as structured values ([#3298](https://github.com/TraceMachina/nativelink/issues/3298)) - ([5c199af](https://github.com/TraceMachina/nativelink/commit/5c199af403ac7e57e330d4339adec00ab7befc64))
+
+### ⬆️ Bumps & Version Updates
+
+- *(bazel)* upgrade rules_rs to 0.2.5 ([#3325](https://github.com/TraceMachina/nativelink/issues/3325)) - ([17688be](https://github.com/TraceMachina/nativelink/commit/17688be3e1e9feb09e9194467b928c4415e4b27d))
+
 ## [1.9.0](https://github.com/TraceMachina/nativelink/compare/v1.8.7..v1.9.0) - 2026-11-23
 
 ### Upgrade and rollback
