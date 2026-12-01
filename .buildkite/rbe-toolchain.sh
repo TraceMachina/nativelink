@@ -17,6 +17,10 @@ rm -rf /tmp/nativelink
 # that root never gets. A fresh HOME each run: a Bazel output base kept from an
 # earlier run abandons uploads to the new local NativeLink, which logs them as
 # errors. Only the repository cache, which holds downloads by hash, is kept.
+# A force-killed run skips the exit trap and leaves its home and Bazel server.
+# Each agent owns its volume and runs one job, so whatever is left is stale.
+pkill -u ubuntu || true
+rm -rf /cache/rbe-home /cache/rbe-home.*
 home=$(mktemp -d /cache/rbe-home.XXXXXX)
 repository_cache=/cache/rbe-repository-cache
 mkdir -p "$repository_cache"
