@@ -61,6 +61,21 @@ steps:
         - exit_status: -1
           limit: 2
 
+  # Needs the trusted warm agents' Docker daemon. Builds NativeLink, so like
+  # the Nix step it gates merges; release pull requests run it too, as on GitHub.
+  - label: ":docker: Integration"
+    key: integration
+    if: >-
+      pipeline.slug !~ /-forks$/ &&
+      (build.branch == "main" || build.branch =~ /^gh-readonly-queue\// || build.env("CI_FULL") == "1" ||
+       (build.pull_request.id != null && build.branch =~ /^release\//))
+    command: .buildkite/integration.sh
+    timeout_in_minutes: 60
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 2
+
   - label: ":pre-commit: Pre-commit"
     key: pre-commit
     command: .buildkite/pre-commit.sh

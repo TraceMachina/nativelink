@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# CI / Integration: builds the Compose image, then runs run_integration_tests.sh
+# against it, on the Docker daemon beside the trusted warm agents.
+set -euo pipefail
+
+: "${DOCKER_HOST:?This agent has no Docker daemon.}"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+endpoint=grpcs://ci.nativelink.com:443
+worker_image=docker.io/library/node:22-bookworm@sha256:0e5f906573693feaa1e21057ebdcfdb5bd5021f050b2dc7c9deceb629c7da2a8
+
+# Only main uploads local results, as in test-bazel.sh.
+upload=false
+if [ "$BUILDKITE_BRANCH" = main ] && [ "$BUILDKITE_PULL_REQUEST" = false ]; then
+    upload=true
+fi
+
+# The image build mounts these as secrets, so the key never lands in a layer.
+NL_API_KEY=$(buildkite-agent secret get NATIVELINK_API_KEY)
+{
+    echo "common --config=nl-cache"
+    echo "common --config=nl-rbe"
+    echo "common --remote_cache=$endpoint"
+    echo "common --remote_executor=$endpoint"
+    echo "common --remote_instance_name=main"
+    echo "common --remote_default_exec_properties=container-image=$worker_image"
+    echo "common --remote_default_exec_properties=cpu_count=1000"
+    echo "common --remote_default_exec_properties=memory_kb=2000000"
+    echo "common --remote_default_exec_properties=disk_kb=1000000"
+    echo "common --remote_upload_local_results=$upload"
+    echo "common --remote_header=x-nativelink-api-key=$NL_API_KEY"
+    echo "common --remote_header=x-nativelink-project=nativelink-github-ci"
+} > "$work/user.bazelrc"
+{
+    echo "common --build_metadata=ROLE=CI"
+    echo "common --build_metadata=ci=buildkite"
+    echo "common --build_metadata=pipeline=$BUILDKITE_PIPELINE_SLUG"
+    echo "common --build_metadata=job=$BUILDKITE_BUILD_NUMBER"
+    echo "common --build_metadata=stage=$BUILDKITE_STEP_KEY"
+    echo "common --build_metadata=ci_url=$BUILDKITE_BUILD_URL"
+    echo "common --build_metadata=commit=$(git rev-parse HEAD)"
+} > "$work/ci-metadata.bazelrc"
+
+echo "--- :docker: Building the Compose image"
+docker build \
+    --file deployment-examples/docker-compose/Dockerfile \
+    --build-arg OPT_LEVEL=fastbuild \
+    --build-arg ADDITIONAL_BAZEL_FLAGS=--extra_toolchains=@rust_toolchains//:all \
+    --secret id=nativelink-bazelrc,src="$work/user.bazelrc" \
+    --secret id=ci-metadata,src="$work/ci-metadata.bazelrc" \
+    --tag trace_machina/nativelink:latest \
+    .
+
+# The runner calls sudo, which the agent lacks and root doesn't need, and perl.
+mkdir "$work/bin"
+printf '#!/bin/sh\nexec "$@"\n' > "$work/bin/sudo"
+chmod +x "$work/bin/sudo"
+PERL=$(nix build --no-link --print-out-paths --no-write-lock-file --inputs-from . nixpkgs#perl)
+SHIMS=$work/bin
+export PERL SHIMS
+# Upload-dependent tests (chunking_cache_test, simple_cache_test) skip unless 1.
+NL_LOCAL_UPLOADS=$([ "$upload" = true ] && echo 1 || echo 0)
+export NL_LOCAL_UPLOADS
+
+echo "+++ :docker: Integration tests"
+# Expands inside the dev shell. Host Bazel must not load its C++ libraries.
+# shellcheck disable=SC2016
+nix develop --impure --command bash -euo pipefail -c '
+unset LD_LIBRARY_PATH
+PATH=$SHIMS:$PERL/bin:$PATH
+./run_integration_tests.sh
+'
