@@ -660,7 +660,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             .get(new_awaited_action.operation_id())
             .ok_or_else(|| {
                 make_err!(
-                    Code::Internal,
+                    Code::Aborted,
                     "OperationId does not exist in map in AwaitedActionDb::update_awaited_action"
                 )
             })?;
