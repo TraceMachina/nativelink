@@ -40,9 +40,9 @@ Agent traffic stretches both. Wall time rises with the queue. CPU time rises bec
   <img src="/assets/agentic-ci-cache-collapse.png" alt="Cache hit rate collapse: a warm cache, then a burst of micro-commits shatters it" width="1200" height="675" loading="lazy" />
 </figure>
 
-Bazel doesn't send every action to your executors. It asks the action cache first (GetActionResult) and only calls Execute on a miss [1][2]. Load on your workers therefore scales with cache misses, not pushes.
+Bazel doesn't send every action to your executors. It asks the action cache first (GetActionResult) and only calls Execute on a miss (see [Bazel remote caching documentation](https://bazel.build/remote/caching) and [Remote Execution API (REAPI v2)](https://github.com/bazelbuild/remote-apis)). Load on your workers therefore scales with cache misses, not pushes.
 
-Agent traffic raises the number of pushes _and_ lowers the hit rate. Thirty near-identical variants of the same change each produce slightly different action keys, which fill the cache with entries nobody will reuse and push out the ones people would. Touch a shared header or a lockfile and a wide slice of the graph misses at once. Teams that publish numbers report hit rates in the 70 to 90% range on mature, hermetic setups [5][6], and a former Google Bazel engineer argues caching only really fixes build times above about 90% [7]. Agent churn pulls you down from there.
+Agent traffic raises the number of pushes _and_ lowers the hit rate. Thirty near-identical variants of the same change each produce slightly different action keys, which fill the cache with entries nobody will reuse and push out the ones people would. Touch a shared header or a lockfile and a wide slice of the graph misses at once. [Teams that publish numbers report hit rates in the 70 to 90% range on mature, hermetic setups](https://tuist.dev/blog/2026/09/09/bazel), and [a former Google Bazel engineer argues caching only really fixes build times above about 90%](https://jmmv.dev/2021/02/google-monorepos-and-caching.html). Agent churn pulls you down from there.
 
 ## Queue depth goes vertical
 
@@ -60,7 +60,7 @@ Worse, many of those runs are obsolete before they start. Commit 12 is supersede
   <img src="/assets/agentic-ci-hermeticity.png" alt="Hermeticity degrades: a clean sandbox cracked by inputs nobody declared" width="1200" height="675" loading="lazy" />
 </figure>
 
-Caching only works if an action's key really describes its inputs. Agents are great at making things pass and bad at noticing _why_ they pass. A test that reads `$HOME`, a script that calls whatever `python3` is on the path, or a fetch from the network at build time all work fine locally. Each one is an undeclared input. The key stays the same while the result changes, so you get cache misses at best and wrong cached results at worst. One team rolling out remote execution found most of its misses came from exactly this: toolchain paths, locale, timestamps and test environment variables [6].
+Caching only works if an action's key really describes its inputs. Agents are great at making things pass and bad at noticing _why_ they pass. A test that reads `$HOME`, a script that calls whatever `python3` is on the path, or a fetch from the network at build time all work fine locally. Each one is an undeclared input. The key stays the same while the result changes, so you get cache misses at best and wrong cached results at worst. [One team rolling out remote execution found most of its misses came from exactly this: toolchain paths, locale, timestamps and test environment variables](https://fred-dev-blog.ellijobs.com/posts/bazel-rbe-action-boundary/).
 
 ## Presubmit is now a product
 
@@ -72,7 +72,7 @@ Presubmit is the gate a change must pass before merge. Postsubmit is the record 
 
 ## What NativeLink does about it
 
-NativeLink is an open source remote cache and remote execution server that speaks the same Remote Execution API as Bazel [2]. It runs on your own hardware. Any client that speaks that API can use its cache and execution. Buck2 does, for example [10], though Bazel is by far the most common and best-documented path, and it's the one this post uses.
+NativeLink is an open source remote cache and remote execution server that speaks the same [Remote Execution API](https://github.com/bazelbuild/remote-apis) as Bazel. It runs on your own hardware. Any client that speaks that API can use its cache and execution. [Buck2 does](https://buck2.build/docs/users/remote_execution/), for example, though Bazel is by far the most common and best-documented path, and it's the one this post uses.
 
 Here's a trimmed server config. It shows a filesystem CAS and action cache, each wrapped in `cache_metrics` so hit rates get reported, a scheduler that matches on CPU count, and a mutual-TLS listener. Check the reference configs in the repo for the full shape.
 
@@ -156,7 +156,7 @@ build --tls_client_key=/etc/bazel/client.key
 
 `--remote_executor` implies the remote cache, so you don't also need `--remote_cache`. One gotcha: `--remote_default_exec_properties` is ignored for any platform that sets its own `exec_properties`, so put `cpu_count` and `OSFamily` on the platform.
 
-Watch four metrics, exported over OTLP (set `OTEL_EXPORTER_OTLP_ENDPOINT`) [9]:
+[Watch four metrics, exported over OTLP](https://github.com/TraceMachina/nativelink/tree/main/deployment-examples/metrics) (set `OTEL_EXPORTER_OTLP_ENDPOINT`):
 
 - `cache.operations`, for hit rate. It's only emitted for stores wrapped in `cache_metrics`.
 - `scheduler.queue.depth`, for how far arrivals are outrunning workers.
@@ -214,9 +214,9 @@ That makes adoption incremental. Start with `--remote_cache` on one pipeline and
 
 Two separate savings are at work here, and it's worth keeping them apart.
 
-**Saving one: the cache cuts minutes wherever CI runs.** A cache hit replaces an action's full CPU time with a lookup and a download. That works the same whether your runners are GitHub's or your own, so you can point hosted runners at a remote cache and bill fewer minutes the same day. Tuist's public dashboard for one Bazel project shows 88.9% of action cache lookups served from cache over 30 days [5]. An independent team reported a 71% average after fixing non-hermetic inputs [6]. Spotify cut CI feedback from 80 to 20 minutes with a remote cache, remote execution and affected-target selection [8]. Treat 70 to 90% as what mature, hermetic setups report, not a starting point.
+**Saving one: the cache cuts minutes wherever CI runs.** A cache hit replaces an action's full CPU time with a lookup and a download. That works the same whether your runners are GitHub's or your own, so you can point hosted runners at a remote cache and bill fewer minutes the same day. [Tuist's public dashboard for one Bazel project shows 88.9% of action cache lookups served from cache over 30 days](https://tuist.dev/blog/2026/09/09/bazel). [An independent team reported a 71% average after fixing non-hermetic inputs](https://fred-dev-blog.ellijobs.com/posts/bazel-rbe-action-boundary/). [Spotify cut CI feedback from 80 to 20 minutes with a remote cache, remote execution and affected-target selection](https://engineering.atspotify.com/2023/10/switching-build-systems-seamlessly). Treat 70 to 90% as what mature, hermetic setups report, not a starting point.
 
-**Saving two: owning the hardware changes the price of the minutes left.** GitHub Actions charges $0.006 a minute for a 2-core Linux runner and $0.022 for 8 cores, rounded up per job [3]. At 1,000 uncached 8-core minutes a day, that's about $660 a month, and it grows in a straight line with agent volume. Some providers, like Buildkite, charge per user instead, so compare total monthly cost, not per-minute rates [4]. On owned machines, the monthly cost is hardware divided by its useful life, plus power, plus rack or data center space, plus the share of an engineer's time spent running it. Self-hosting tends to win when the leftover minutes are high and steady, and to lose when they're small or spiky.
+**Saving two: owning the hardware changes the price of the minutes left.** <span title="checked November 28, 2026">[GitHub Actions charges $0.006 a minute for a 2-core Linux runner and $0.022 for 8 cores, rounded up per job](https://docs.github.com/en/billing/reference/actions-runner-pricing)</span>. At 1,000 uncached 8-core minutes a day, that's about $660 a month, and it grows in a straight line with agent volume. Some providers, <span title="checked November 28, 2026">[like Buildkite, charge per user instead](https://buildkite.com/pricing)</span>, so compare total monthly cost, not per-minute rates. On owned machines, the monthly cost is hardware divided by its useful life, plus power, plus rack or data center space, plus the share of an engineer's time spent running it. Self-hosting tends to win when the leftover minutes are high and steady, and to lose when they're small or spiky.
 
 **Data locality and control.** Source and artifacts never go to a third party. You also set queue policy, worker sizes and retention, so agent traffic gets its own lane.
 
@@ -227,16 +227,3 @@ Build performance used to be a quality-of-life problem. Slow CI annoyed engineer
 The teams that win with coding agents won't be the ones with the cleverest prompts. They'll be the ones whose build systems give fast, trustworthy answers again and again at machine speed: hermetic builds, high hit rates, short queues, and telemetry that can tell an agent from a human.
 
 Your agents are only as fast as your CI. Build CI for the agents.
-
-## References
-
-1. [Bazel remote caching documentation](https://bazel.build/remote/caching)
-2. [Remote Execution API (REAPI v2)](https://github.com/bazelbuild/remote-apis)
-3. [GitHub Actions runner pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing), checked November 28, 2026
-4. [Buildkite pricing](https://buildkite.com/pricing), checked November 28, 2026
-5. [Tuist, "Bazel remote caching and insights in Tuist"](https://tuist.dev/blog/2026/09/09/bazel)
-6. [Fred's Dev Blog, Bazel remote execution case study](https://fred-dev-blog.ellijobs.com/posts/bazel-rbe-action-boundary/) (Korean)
-7. [Julio Merino, "How does Google keep build times low?"](https://jmmv.dev/2021/02/google-monorepos-and-caching.html)
-8. [Spotify Engineering, "Switching Build Systems, Seamlessly"](https://engineering.atspotify.com/2023/10/switching-build-systems-seamlessly)
-9. [NativeLink metrics README](https://github.com/TraceMachina/nativelink/tree/main/deployment-examples/metrics)
-10. [Buck2 remote execution documentation](https://buck2.build/docs/users/remote_execution/)

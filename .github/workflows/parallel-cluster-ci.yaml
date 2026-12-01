@@ -99,6 +99,10 @@ jobs:
         if: steps.route.outputs.local == 'true'
         run: mkdir -p "$RUNNER_TEMP/bep"
 
+      - name: Test Bazel retry behavior
+        if: steps.route.outputs.local == 'true'
+        run: python3 tools/test-bazel-retry.py -v
+
       - name: Run project-pinned Bazel tests
         if: steps.route.outputs.local == 'true'
         run: |
@@ -163,6 +167,9 @@ jobs:
 
       - name: Write Bazel CI metadata
         uses: ./.github/actions/ci-metadata
+
+      - name: Test Bazel retry behavior
+        run: python3 tools/test-bazel-retry.py -v
 
       - name: Test CI reporting and credential isolation
         run: python3 -m unittest discover -s .github/scripts -p 'test_ci*.py' -v
