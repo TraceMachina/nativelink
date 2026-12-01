@@ -2428,6 +2428,10 @@ fn drop_all_fs_read_caps() -> Result<(), Error> {
 // There are no capabilities to drop off Linux; a non-root run already gets
 // permission errors, which is all these tests need.
 #[cfg(all(unix, not(target_os = "linux")))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "Keeps the Linux signature, which can fail"
+)]
 const fn drop_all_fs_read_caps() -> Result<(), Error> {
     Ok(())
 }
