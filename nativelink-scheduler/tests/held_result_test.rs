@@ -785,8 +785,9 @@ async fn executing_sweep_does_not_double_write_active_timeout_completion() -> Re
                 Duration::from_secs(10),
             )
             .await?;
-        assert!(
-            report.results_written.is_empty(),
+        assert_eq!(
+            report.results_written,
+            Vec::new(),
             "sweep must not concurrently write an active in-flight result"
         );
         assert_eq!(report.requeued, 0);

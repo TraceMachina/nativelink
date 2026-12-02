@@ -1376,11 +1376,11 @@ async fn scheduler_batch_reads_survive_a_deep_queue_with_one_client_permit() -> 
         }
         assert_eq!(store.get_and_decode(key(0)).await?.unwrap().content, "0");
     }
-    assert!(
+    assert_eq!(
         store
             .get_many_and_decode(Vec::<TestSchedulerDataUnversioned>::new())
-            .await
-            .is_empty()
+            .await,
+        Vec::new(),
     );
     Ok(())
 }
@@ -3784,7 +3784,7 @@ async fn real_redis_cursor_retains_versions_before_loading_later_bodies() -> Res
         .await?
         .try_collect()
         .await?;
-    assert!(initial.is_empty());
+    assert_eq!(initial, Vec::new());
     let keys: Vec<_> = (0..32).map(|i| format!("test:{prefix}-{i:02}")).collect();
     for (i, key) in keys.iter().enumerate() {
         let _: () = redis::cmd("HSET")
@@ -4244,7 +4244,7 @@ async fn real_redis_cursor_drops_row_rewritten_by_version_script() -> Result<(),
             .await?
             .try_collect()
             .await?;
-        assert!(initial.is_empty());
+        assert_eq!(initial, Vec::new());
         let keys: Vec<_> = (0..8).map(|i| format!("test:{prefix}-{i:02}")).collect();
         for (i, key) in keys.iter().enumerate() {
             let _: () = redis::cmd("HSET")
@@ -4340,7 +4340,7 @@ async fn real_redis_search_pages_past_max_aggregate_results() -> Result<(), Erro
         .await?
         .try_collect()
         .await?;
-    assert!(initial.is_empty());
+    assert_eq!(initial, Vec::new());
 
     let mut keys = Vec::with_capacity(TOTAL);
     for chunk_start in (0..TOTAL).step_by(500) {

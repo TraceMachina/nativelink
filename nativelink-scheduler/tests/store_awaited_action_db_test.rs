@@ -1032,8 +1032,9 @@ async fn listed_subscriber_borrows_without_reading_the_record_again() -> Result<
         None,
         "fresh embedded timestamps skip keepalive reads"
     );
-    assert!(
-        store.batch_sizes.lock().await.is_empty(),
+    assert_eq!(
+        *store.batch_sizes.lock().await,
+        Vec::<usize>::new(),
         "no keepalive batch is issued when every row on the page is fresh"
     );
     Ok(())
@@ -1151,8 +1152,9 @@ async fn listing_skips_failed_keepalive_rows_and_marks_incomplete() -> Result<()
         )
         .await?;
     let items: Vec<_> = stream.collect().await;
-    assert!(
-        items.is_empty(),
+    assert_eq!(
+        items.len(),
+        0,
         "stale row whose keepalive batch read failed must be skipped for this pass"
     );
     assert!(
@@ -1293,8 +1295,9 @@ async fn filter_and_sweep_refresh_live_keepalive_past_listing_timeout() -> Resul
     // (skipping `ck_` for both rows) and evaluates only the first row.
     let first = stream.next().await.expect("first row");
     assert_eq!(first.as_state().await?.0.stage, ActionStage::Queued);
-    assert!(
-        store.batch_sizes.lock().await.is_empty(),
+    assert_eq!(
+        *store.batch_sizes.lock().await,
+        Vec::<usize>::new(),
         "both rows were outside the listing margin at batch time"
     );
 
@@ -1533,8 +1536,9 @@ async fn executing_sweep_skips_client_keepalives_and_survives_keepalive_errors()
         )
         .await?;
     assert_eq!(report.failed, 0);
-    assert!(
-        store.batch_sizes.lock().await.is_empty(),
+    assert_eq!(
+        *store.batch_sizes.lock().await,
+        Vec::<usize>::new(),
         "executing sweep must not batch-read client keepalives"
     );
     let reads = store.reads_by_prefix.lock().await;
