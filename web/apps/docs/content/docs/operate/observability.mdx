@@ -405,6 +405,43 @@ how long actions wait:
 histogram_quantile(0.95, sum(rate(nativelink_scheduler_matching_duration_bucket[5m])) by (le))
 ```
 
+Starting with the next release, compare that duration with actions dispatched
+per pass and the time until the first match attempt. The dispatch counter
+counts successful sends, including actions that were waiting for capacity
+earlier in the pass. Empty passes have no first-attempt observation.
+
+```text
+sum(rate(nativelink_scheduler_matching_dispatched_total[5m])) /
+sum(rate(nativelink_scheduler_matching_passes_total[5m]))
+
+histogram_quantile(0.95, sum(rate(nativelink_scheduler_matching_first_attempt_bucket[5m])) by (le))
+```
+
+A rising first-attempt time points toward listing or loading the first
+action. A short first-attempt time with a long pass points toward work
+later in the pass; compare dispatch rate and worker capacity to distinguish
+placement cost from a full fleet.
+
+<SourceLink file="nativelink-util/src/metrics.rs" symbol="SchedulerOtlpMetrics" />
+The release pinned by this link predates these two metrics.
+
+Low worker CPU during a backlog needs two checks. First, compare executing
+actions and their reserved cores with eligible worker capacity: empty slots
+alongside queued, compatible work point toward dispatch or placement delays.
+Then compare each action's CPU seconds with its wall seconds and reserved
+cores. For example, an action reserving four cores for ten seconds but using
+eight CPU seconds uses 20 percent of that reservation. More assignments can
+fill empty slots, but do not change an action's CPU use within its reservation.
+
+Worker CPU samples feed `nativelink_execution_cpu_time`; only sampled actions
+with nonzero reported CPU time contribute. Use matching action records for
+CPU-to-wall-time ratios, and keep host capacity, container limits, and CPU
+requests separate when interpreting a fleet utilization percentage. A ratio
+of these histogram sums is not an exact fleet utilization measure when the
+sampled populations differ.
+
+<SourceLink file="nativelink-scheduler/src/api_worker_scheduler.rs" symbol="record_action_resource_usage" />
+
 gRPC error rate per method, across every process:
 
 ```text

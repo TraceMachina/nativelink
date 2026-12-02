@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The Bazel command and its arguments; `test //...` unless given.
+if [[ $# -eq 0 ]]; then set -- test //...; fi
+command=$1
+shift
+
 endpoint=grpcs://ci.nativelink.com:443
 worker_image=docker.io/library/node:22-bookworm@sha256:0e5f906573693feaa1e21057ebdcfdb5bd5021f050b2dc7c9deceb629c7da2a8
 
@@ -54,7 +59,7 @@ if [[ $BUILDKITE_PIPELINE_SLUG == *-forks ]]; then
     fi
     # Set by nix develop's lre.bazelrc on trusted builds, and part of every cache key.
     flags+=(--action_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1)
-    exec ./tools/bazel-retry.sh test //... "${flags[@]}"
+    exec ./tools/bazel-retry.sh "$command" "${flags[@]}" "$@"
 fi
 
 # Only main uploads local results; remote actions are cached either way.
@@ -79,4 +84,4 @@ flags+=(
 
 # Host Bazel must not load the dev shell's C++ libraries.
 exec nix develop --impure --command \
-    env -u LD_LIBRARY_PATH ./tools/bazel-retry.sh test //... "${flags[@]}"
+    env -u LD_LIBRARY_PATH ./tools/bazel-retry.sh "$command" "${flags[@]}" "$@"

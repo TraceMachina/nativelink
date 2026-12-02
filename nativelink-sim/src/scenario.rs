@@ -595,7 +595,7 @@ impl Scenario {
         let clock = match world.redis() {
             Some(redis) => {
                 let redis = redis.clone();
-                clock.stepped(Arc::new(move || redis.commands_total()))
+                clock.stepped(Arc::new(move || redis.activity_ticks()))
             }
             None => clock,
         };
