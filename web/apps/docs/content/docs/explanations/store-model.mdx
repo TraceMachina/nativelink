@@ -79,6 +79,12 @@ default to **off**:
 | `verify_size` | `false` | Nearly nothing; a running byte count |
 | `verify_hash` | `false` | One hash pass over every uploaded byte |
 
+Reads need no wrapper. A read of a digest key that ends short of the digest's
+size, or runs past it, fails with `DataLoss` instead of ending cleanly, and
+the cached copy that served it is dropped so the next read fetches it again.
+A `fast_slow` store hashes what it copies into its fast tier before the tier
+keeps it, and one read in sixteen through a configured store is hashed too.
+
 A cache with no `verify` store in the write path is a cache that will store,
 and later serve, whatever a buggy or hostile client claims. That is not a
 NativeLink-specific hazard (it is how the REAPI is specified), but the

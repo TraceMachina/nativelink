@@ -89,7 +89,9 @@ async fn test_push_blob() -> Result<(), Status> {
         "95eb05bf25e3e14275625ecb8d99bc8a82b4b2afec7334dd696dc19107eb9b05",
         28,
     )?;
-    let raw_data = push_store.get_part_unchunked(digest, 0, None).await?;
+    let raw_data = push_store
+        .get_part_unchunked_unverified(digest, 0, None)
+        .await?;
 
     let decoded_asset_artifact = RemoteAssetArtifact::decode(raw_data).unwrap();
     assert_eq!(

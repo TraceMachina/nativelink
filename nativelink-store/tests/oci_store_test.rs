@@ -234,7 +234,7 @@ async fn get_object_returns_bytes() -> Result<(), Error> {
     let store = store_with(mock.clone()).await?;
 
     let got = store
-        .get_part_unchunked(DigestInfo::try_new(VALID_HASH1, 1000)?, 0, None)
+        .get_part_unchunked_unverified(DigestInfo::try_new(VALID_HASH1, 1000)?, 0, None)
         .await?;
     assert_eq!(got, VALUE.as_bytes());
     mock.assert_requests_match(&[]);
@@ -261,7 +261,7 @@ async fn ranged_get_sends_range_header_path_style() -> Result<(), Error> {
     let store = store_with(mock.clone()).await?;
 
     store
-        .get_part_unchunked(
+        .get_part_unchunked_unverified(
             DigestInfo::try_new(VALID_HASH1, 1000)?,
             OFFSET as u64,
             Some(LENGTH as u64),

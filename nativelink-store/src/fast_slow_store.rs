@@ -88,6 +88,9 @@ pub struct FastSlowStore {
     /// See [`FastSlowSpec::leader_inactivity_timeout_s`]. `None` never
     /// times a fill out.
     leader_inactivity_timeout: Option<Duration>,
+    /// Whether a cache fill is hashed against its key before the fast store
+    /// commits it. See [`FastSlowStore::new_verifying_fills`].
+    verify_fills: bool,
 }
 
 /// One slow-store write in flight. `has()` waiters wait on `size` for as
@@ -254,7 +257,32 @@ impl Drop for LoaderGuard<'_> {
 }
 
 impl FastSlowStore {
+    /// A store whose fills are held to their key's length but not hashed
+    /// against it. Tests build stores this way and keep blobs under made-up
+    /// digests of the right length, which a hash check would refuse; the
+    /// store factory builds with [`Self::new_verifying_fills`].
     pub fn new(spec: &FastSlowSpec, fast_store: Store, slow_store: Store) -> Arc<Self> {
+        Self::new_inner(spec, fast_store, slow_store, false)
+    }
+
+    /// As [`Self::new`], and every cache fill is hashed against its key
+    /// before the fast store commits it: what a fill stores is served to
+    /// every later reader. This is what the store factory builds, so every
+    /// configured store verifies its fills.
+    pub fn new_verifying_fills(
+        spec: &FastSlowSpec,
+        fast_store: Store,
+        slow_store: Store,
+    ) -> Arc<Self> {
+        Self::new_inner(spec, fast_store, slow_store, true)
+    }
+
+    fn new_inner(
+        spec: &FastSlowSpec,
+        fast_store: Store,
+        slow_store: Store,
+        verify_fills: bool,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|weak_self| Self {
             fast_store,
             fast_direction: spec.fast_direction,
@@ -270,7 +298,22 @@ impl FastSlowStore {
                 .then(|| Duration::from_secs(spec.has_slow_write_wait_timeout_s as u64)),
             leader_inactivity_timeout: (spec.leader_inactivity_timeout_s > 0)
                 .then(|| Duration::from_secs(spec.leader_inactivity_timeout_s as u64)),
+            verify_fills,
         })
+    }
+
+    /// Whether uploads stop at the fast tier because the slow store is
+    /// read-only, get-only or a noop store. The fast tier then holds the
+    /// only copy of a new blob, and the slow store is not this store's to
+    /// change.
+    fn slow_takes_no_writes(&self, key: StoreKey<'_>) -> bool {
+        matches!(
+            self.slow_direction,
+            StoreDirection::ReadOnly | StoreDirection::Get
+        ) || self
+            .slow_store
+            .inner_store(Some(key))
+            .optimized_for(StoreOptimizations::NoopUpdates)
     }
 
     fn register_in_flight_slow_write(&self, key: StoreKey<'_>) -> InFlightSlowWriteGuard {
@@ -408,6 +451,9 @@ impl FastSlowStore {
         maybe_writer: Option<&mut DropCloserWriteHalf>,
         offset: u64,
         length: Option<u64>,
+        // The reader said the value is not the blob its key names, so the
+        // fill's own read of the slow store is not held to the key either.
+        unverified: bool,
     ) -> Result<(), Error> {
         // A `NotFound` for a digest key carries the digest as typed
         // context, so the worker can report it as the missing input and the
@@ -490,7 +536,17 @@ impl FastSlowStore {
             .map(|_| Arc::new(FillActivity::default()));
         let data_stream_activity = fill_activity.clone();
         let (mut fast_tx, fast_rx) = make_buf_channel_pair();
-        let (slow_tx, mut slow_rx) = make_buf_channel_pair();
+        let (mut slow_tx, mut slow_rx) = make_buf_channel_pair();
+        if unverified {
+            slow_tx.set_unverified();
+        } else if self.verify_fills {
+            // Hashed as it passes, so a mismatch withholds the EOF the fast
+            // store commits on.
+            slow_tx.request_hash_check();
+        }
+        if self.slow_takes_no_writes(key.borrow()) {
+            slow_tx.keep_source();
+        }
         let data_stream_fut = async move {
             let mut maybe_writer_pin = maybe_writer.map(Pin::new);
             loop {
@@ -666,7 +722,7 @@ impl FastSlowStore {
 
         self.get_loader(key.borrow())
             .get_or_try_init(|| {
-                Pin::new(self).populate_and_maybe_stream(key.borrow(), None, 0, None)
+                Pin::new(self).populate_and_maybe_stream(key.borrow(), None, 0, None, false)
             })
             .await
             .err_tip(|| "Failed to populate()")
@@ -711,24 +767,31 @@ impl StoreDriver for FastSlowStore {
     }
 
     /// Both tiers drop their copy: the fast one is the cache this store
-    /// keeps, the slow one may be a cache of its own.
+    /// keeps, the slow one may be a cache of its own. A slow store that takes
+    /// no writes from this store keeps its copy.
     async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
         let fast = self
             .fast_store
             .as_store_driver_pin()
             .remove(key.borrow())
             .await?;
+        if self.slow_takes_no_writes(key.borrow()) {
+            return Ok(fast);
+        }
         let slow = self.slow_store.as_store_driver_pin().remove(key).await?;
         Ok(fast || slow)
     }
 
     /// Only the fast tier is a cache; the slow tier keeps its own copy.
+    /// Under a slow store that takes no writes the fast tier is where a new
+    /// blob lives, not a cache of it, so it is kept as well.
     async fn remove_cached(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
-        let fast = self
-            .fast_store
-            .as_store_driver_pin()
-            .remove(key.borrow())
-            .await?;
+        let fast = !self.slow_takes_no_writes(key.borrow())
+            && self
+                .fast_store
+                .as_store_driver_pin()
+                .remove(key.borrow())
+                .await?;
         let slow = self
             .slow_store
             .as_store_driver_pin()
@@ -1167,6 +1230,7 @@ impl StoreDriver for FastSlowStore {
         // on a filesystem fast store is a syscall.
         let mut offset = offset;
         let mut length = length;
+        let unverified = writer.is_unverified();
         let in_fast_store = self.fast_store.has(key.borrow()).await?.is_some();
         if !in_fast_store {
             record_store_tier_read("fast", "miss");
@@ -1300,13 +1364,19 @@ impl StoreDriver for FastSlowStore {
             if is_leader {
                 loader_guard
                     .get_or_try_init(|| {
-                        self.populate_and_maybe_stream(key.borrow(), writer.take(), offset, length)
+                        self.populate_and_maybe_stream(
+                            key.borrow(),
+                            writer.take(),
+                            offset,
+                            length,
+                            unverified,
+                        )
                     })
                     .await?;
                 false
             } else {
                 let load_fut = loader_guard.get_or_try_init(|| {
-                    self.populate_and_maybe_stream(key.borrow(), None, offset, length)
+                    self.populate_and_maybe_stream(key.borrow(), None, offset, length, unverified)
                 });
                 match tokio::time::timeout(LEADER_WAIT_TIMEOUT, load_fut).await {
                     Ok(result) => {

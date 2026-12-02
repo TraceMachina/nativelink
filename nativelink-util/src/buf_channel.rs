@@ -25,6 +25,9 @@ use nativelink_error::{Code, Error, ResultExt, error_if, make_err, make_input_er
 use tokio::sync::mpsc;
 use tracing::warn;
 
+use crate::common::PackedHash;
+use crate::digest_hasher::{DigestHasher, DigestHasherFunc, DigestHasherImpl};
+
 const ZERO_DATA: Bytes = Bytes::new();
 
 /// Create a channel pair that can be used to transport buffer objects around to
@@ -45,6 +48,11 @@ pub fn make_buf_channel_pair() -> (DropCloserWriteHalf, DropCloserReadHalf) {
             tx: Some(tx),
             bytes_written: 0,
             eof_sent: eof_sent.clone(),
+            read_check: ReadCheck::Unset,
+            read_check_failure: None,
+            hash_check_requested: false,
+            read_hash: None,
+            source_kept: false,
         },
         DropCloserReadHalf {
             rx,
@@ -59,15 +67,217 @@ pub fn make_buf_channel_pair() -> (DropCloserWriteHalf, DropCloserReadHalf) {
     )
 }
 
+/// What a store read has to deliver through a writer before its EOF is
+/// accepted. The store facade sets it; the writer enforces it, because the
+/// EOF is the moment a reader starts treating what it got as the whole value.
+#[derive(Debug, Clone, Copy)]
+enum ReadCheck {
+    /// Nobody has said what this read should deliver.
+    Unset,
+    /// The value is not the blob its key names, so its length is not known.
+    Unverified,
+    /// EOF is accepted once `bytes_written` is exactly `end`.
+    Exact { end: u64 },
+}
+
+/// A chunk larger than this is hashed in slices with a yield between them,
+/// so a store that sends a whole blob as one chunk does not hold a runtime
+/// thread for the length of the blob.
+const HASH_SLICE_SIZE: usize = 1024 * 1024;
+
+/// The hash of a read, taken as its bytes are forwarded.
+#[derive(Debug)]
+struct ReadHash {
+    expected: PackedHash,
+    hashers: Vec<(DigestHasherFunc, DigestHasherImpl)>,
+}
+
+impl ReadHash {
+    fn new(expected: PackedHash, function: Option<DigestHasherFunc>) -> Self {
+        // A key does not record which function made it, so without the
+        // request's function the bytes may match under either.
+        let functions = function.map_or_else(
+            || vec![DigestHasherFunc::Sha256, DigestHasherFunc::Blake3],
+            |function| vec![function],
+        );
+        Self {
+            expected,
+            hashers: functions
+                .into_iter()
+                .map(|function| (function, function.hasher()))
+                .collect(),
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        for (_, hasher) in &mut self.hashers {
+            hasher.update(bytes);
+        }
+    }
+
+    fn matches(&mut self) -> bool {
+        self.hashers
+            .iter_mut()
+            .any(|(_, hasher)| *hasher.finalize_digest().packed_hash() == self.expected)
+    }
+
+    fn mismatch_error(&self) -> Error {
+        let functions: Vec<String> = self
+            .hashers
+            .iter()
+            .map(|(function, _)| function.to_string())
+            .collect();
+        make_err!(
+            Code::DataLoss,
+            "Read has the length its digest names but does not hash to it under {}",
+            functions.join(" or ")
+        )
+    }
+}
+
 /// Writer half of the pair.
 #[derive(Debug)]
 pub struct DropCloserWriteHalf {
     tx: Option<mpsc::Sender<Bytes>>,
     bytes_written: u64,
     eof_sent: Arc<AtomicBool>,
+    read_check: ReadCheck,
+    read_check_failure: Option<Error>,
+    hash_check_requested: bool,
+    read_hash: Option<ReadHash>,
+    source_kept: bool,
 }
 
 impl DropCloserWriteHalf {
+    /// Marks reads through this writer as not checked against their key.
+    /// For values a digest key does not describe (an action result, an
+    /// encoded frame). Does nothing once a check is set: an inner layer
+    /// cannot loosen what an outer one asked for.
+    pub const fn set_unverified(&mut self) {
+        if matches!(self.read_check, ReadCheck::Unset) {
+            self.read_check = ReadCheck::Unverified;
+        }
+    }
+
+    /// Whether [`Self::set_unverified`] applies to this writer.
+    #[must_use]
+    pub const fn is_unverified(&self) -> bool {
+        matches!(self.read_check, ReadCheck::Unverified)
+    }
+
+    /// Requires exactly `expected` more bytes before the EOF. Returns whether
+    /// this call set the check; `false` means an outer caller already decided
+    /// for this writer and that decision stands.
+    pub const fn expect_exact(&mut self, expected: u64) -> bool {
+        if !matches!(self.read_check, ReadCheck::Unset) {
+            return false;
+        }
+        self.read_check = ReadCheck::Exact {
+            end: self.bytes_written.saturating_add(expected),
+        };
+        true
+    }
+
+    /// Asks for the next whole read of a digest key through this writer to
+    /// be hashed against the key as well. A cache fill asks: what it stores
+    /// is served to every later reader.
+    pub const fn request_hash_check(&mut self) {
+        self.hash_check_requested = true;
+    }
+
+    /// Whether [`Self::request_hash_check`] was called for this writer.
+    #[must_use]
+    pub const fn hash_check_requested(&self) -> bool {
+        self.hash_check_requested
+    }
+
+    /// Keeps a read through this writer that fails its check from deleting
+    /// the copy it came from; only cache copies inside that store are
+    /// dropped. For a store read by one that must not write to it.
+    pub const fn keep_source(&mut self) {
+        self.source_kept = true;
+    }
+
+    /// Whether [`Self::keep_source`] was called for this writer.
+    #[must_use]
+    pub const fn source_kept(&self) -> bool {
+        self.source_kept
+    }
+
+    /// Adds the key's hash to a check set by [`Self::expect_exact`]: the
+    /// bytes must hash to `expected` under `function`, or under either
+    /// supported function when the read's function is not known.
+    pub fn expect_hash(&mut self, expected: PackedHash, function: Option<DigestHasherFunc>) {
+        if matches!(self.read_check, ReadCheck::Exact { .. }) {
+            self.read_hash = Some(ReadHash::new(expected, function));
+        }
+    }
+
+    /// Ends the check set by [`Self::expect_exact`] and returns its verdict.
+    /// `read_ok` is whether the read itself reported success: a read that
+    /// failed for another reason is not also a short read.
+    pub fn finish_read_check(&mut self, read_ok: bool) -> Result<(), Error> {
+        let check = core::mem::replace(&mut self.read_check, ReadCheck::Unset);
+        let read_hash = self.read_hash.take();
+        self.hash_check_requested = false;
+        if let Some(err) = self.read_check_failure.take() {
+            return Err(err);
+        }
+        let ReadCheck::Exact { end } = check else {
+            return Ok(());
+        };
+        if !read_ok {
+            return Ok(());
+        }
+        if self.bytes_written != end {
+            return Err(Self::short_read_error(
+                end.saturating_sub(self.bytes_written),
+            ));
+        }
+        // Still here when the store returned without sending an EOF.
+        if let Some(mut read_hash) = read_hash
+            && !read_hash.matches()
+        {
+            return Err(read_hash.mismatch_error());
+        }
+        Ok(())
+    }
+
+    fn short_read_error(short_by: u64) -> Error {
+        make_err!(
+            Code::DataLoss,
+            "Read ended {short_by} bytes short of the length its digest names"
+        )
+    }
+
+    /// Closes the channel without an EOF, so the reader gets an error
+    /// instead of a clean end, and keeps `err` as the check's verdict. The
+    /// store writing here is not told: it would retry a read that cannot
+    /// succeed, and the facade that set the check reports the failure.
+    fn fail_read_check(&mut self, err: Error) {
+        self.tx = None;
+        self.read_check_failure = Some(err);
+    }
+
+    /// Whether `buf_len` more bytes may be forwarded. A chunk that takes the
+    /// read past its expected length fails the check; everything after a
+    /// failed check is counted and dropped.
+    fn read_check_allows(&mut self, buf_len: u64) -> bool {
+        let total = self.bytes_written.saturating_add(buf_len);
+        if self.read_check_failure.is_none() {
+            match self.read_check {
+                ReadCheck::Exact { end } if total > end => self.fail_read_check(make_err!(
+                    Code::DataLoss,
+                    "Read ran at least {} bytes past the length its digest names",
+                    total - end
+                )),
+                _ => return true,
+            }
+        }
+        self.bytes_written = total;
+        false
+    }
+
     /// Sends data over the channel to the receiver.
     pub fn send(&mut self, buf: Bytes) -> impl Future<Output = Result<(), Error>> + '_ {
         self.send_get_bytes_on_error(buf).map_err(|err| err.0)
@@ -75,16 +285,22 @@ impl DropCloserWriteHalf {
 
     /// Sends data over the channel to the receiver from a blocking thread.
     pub fn blocking_send(&mut self, buf: Bytes) -> Result<(), Error> {
-        let tx = self
-            .tx
-            .as_ref()
-            .ok_or_else(|| make_err!(Code::Internal, "Tried to send while stream is closed"))?;
         let buf_len = u64::try_from(buf.len()).err_tip(|| "Could not convert usize to u64")?;
         if buf_len == 0 {
             return Err(make_input_err!(
                 "Cannot send EOF in blocking_send(). Instead use send_eof()"
             ));
         }
+        if !self.read_check_allows(buf_len) {
+            return Ok(());
+        }
+        if let Some(read_hash) = self.read_hash.as_mut() {
+            read_hash.update(&buf);
+        }
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| make_err!(Code::Internal, "Tried to send while stream is closed"))?;
         if let Err(err) = tx.blocking_send(buf) {
             self.tx = None;
             return Err(make_err!(
@@ -100,17 +316,27 @@ impl DropCloserWriteHalf {
     /// Sends data over the channel to the receiver.
     #[inline]
     async fn send_get_bytes_on_error(&mut self, buf: Bytes) -> Result<(), (Error, Bytes)> {
-        let tx = match self
-            .tx
-            .as_ref()
-            .ok_or_else(|| make_err!(Code::Internal, "Tried to send while stream is closed"))
-        {
-            Ok(tx) => tx,
-            Err(e) => return Err((e, buf)),
-        };
         let Ok(buf_len) = u64::try_from(buf.len()) else {
             return Err((
                 make_err!(Code::Internal, "Could not convert usize to u64"),
+                buf,
+            ));
+        };
+        if buf_len != 0 && !self.read_check_allows(buf_len) {
+            return Ok(());
+        }
+        if let Some(read_hash) = self.read_hash.as_mut() {
+            let mut slices = buf.chunks(HASH_SLICE_SIZE).peekable();
+            while let Some(slice) = slices.next() {
+                read_hash.update(slice);
+                if slices.peek().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        let Some(tx) = self.tx.as_ref() else {
+            return Err((
+                make_err!(Code::Internal, "Tried to send while stream is closed"),
                 buf,
             ));
         };
@@ -180,6 +406,23 @@ impl DropCloserWriteHalf {
     /// Sends an EOF (End of File) message to the receiver which will gracefully let the
     /// stream know it has no more data. This will close the stream.
     pub fn send_eof(&mut self) -> Result<(), Error> {
+        if self.read_check_failure.is_some() {
+            return Ok(());
+        }
+        if let ReadCheck::Exact { end } = self.read_check
+            && self.bytes_written != end
+            && !self.eof_sent.load(Ordering::Acquire)
+        {
+            self.fail_read_check(Self::short_read_error(end - self.bytes_written));
+            return Ok(());
+        }
+        if let Some(mut read_hash) = self.read_hash.take()
+            && !self.eof_sent.load(Ordering::Acquire)
+            && !read_hash.matches()
+        {
+            self.fail_read_check(read_hash.mismatch_error());
+            return Ok(());
+        }
         // Flag that we have sent the EOF.
         let eof_was_sent = self.eof_sent.swap(true, Ordering::Release);
         if eof_was_sent {

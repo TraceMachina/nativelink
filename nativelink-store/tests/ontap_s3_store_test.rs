@@ -371,7 +371,7 @@ async fn simple_get_ac() -> Result<(), Error> {
     )?;
 
     let store_data = store
-        .get_part_unchunked(DigestInfo::try_new(VALID_HASH1, AC_ENTRY_SIZE)?, 0, None)
+        .get_part_unchunked_unverified(DigestInfo::try_new(VALID_HASH1, AC_ENTRY_SIZE)?, 0, None)
         .await?;
 
     assert_eq!(
@@ -428,7 +428,7 @@ async fn smoke_test_get_part() -> Result<(), Error> {
     )?;
 
     store
-        .get_part_unchunked(
+        .get_part_unchunked_unverified(
             DigestInfo::try_new(VALID_HASH1, AC_ENTRY_SIZE)?,
             OFFSET as u64,
             Some(LENGTH as u64),

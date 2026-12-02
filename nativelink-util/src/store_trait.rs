@@ -20,6 +20,7 @@ use core::hash::{Hash, Hasher};
 use core::ops::{Bound, RangeBounds};
 use core::pin::Pin;
 use core::ptr::addr_eq;
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher as StdHasher;
@@ -31,11 +32,12 @@ use bytes::{Bytes, BytesMut};
 use futures::{Future, FutureExt, Stream, join, try_join};
 use nativelink_error::{Code, Error, ResultExt, error_if, make_err};
 use nativelink_metric::MetricsComponent;
-use opentelemetry::KeyValue;
+use opentelemetry::{Context, KeyValue};
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::time::timeout;
 use tracing::warn;
 
 use crate::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair};
@@ -144,6 +146,184 @@ pub async fn slow_update_store_with_file<S: StoreDriver + ?Sized>(
     tokio::pin!(read_data_fut);
     let (update_res, read_res) = tokio::join!(update_fut, read_data_fut);
     read_res.merge(update_res)
+}
+
+/// One in this many whole reads of a digest key through a sampling handle
+/// is hashed against the key.
+///
+/// Cache fills are always hashed, so the sample only has to find a copy
+/// that went bad after it was cached with its length intact, and it matters
+/// most for the copies read most. A copy read k times is caught with
+/// probability `1 - (15/16)^k`: half by the 11th read, 95 percent by the
+/// 47th. The cost is a sixteenth of the hash cost on the reads a cache
+/// serves. Nothing in a deployment's shape moves either number, so this is
+/// a constant.
+pub const READ_HASH_SAMPLE_EVERY: u64 = 16;
+
+/// Whether the read being counted on `sampler` is one to hash.
+fn sampled(sampler: Option<&AtomicU64>) -> bool {
+    sampler.is_some_and(|reads| {
+        reads.fetch_add(1, Ordering::Relaxed) % READ_HASH_SAMPLE_EVERY == READ_HASH_SAMPLE_EVERY - 1
+    })
+}
+
+/// One read held to what its key names. The second value is set when this
+/// call set the check and it failed; the error is then `DataLoss`.
+///
+/// A digest names its blob's length, so a read of `length` bytes from
+/// `offset` is the part of it that range covers. A whole read is hashed as
+/// well when the writer asks for it or the read is one `sampler` picks.
+async fn read_checked<S: StoreDriver + ?Sized>(
+    store: Pin<&S>,
+    key: StoreKey<'_>,
+    writer: &mut DropCloserWriteHalf,
+    offset: u64,
+    length: Option<u64>,
+    sampler: Option<&AtomicU64>,
+) -> (Result<(), Error>, Option<FailedCheck>) {
+    let StoreKey::Digest(digest) = &key else {
+        // A string key names no length, and a layer below may re-key this
+        // read as a digest.
+        writer.set_unverified();
+        return (store.get_part(key, writer, offset, length).await, None);
+    };
+    let to_end = digest.size_bytes().saturating_sub(offset);
+    let expected = length.map_or(to_end, |length| length.min(to_end));
+    if !writer.expect_exact(expected) {
+        return (store.get_part(key, writer, offset, length).await, None);
+    }
+    let whole = offset == 0 && expected == digest.size_bytes();
+    let hashed = whole && (writer.hash_check_requested() || sampled(sampler));
+    if hashed {
+        // A request names its digest function in the task's context; only
+        // tasks that do not know it pay for both.
+        let function = Context::current().get::<DigestHasherFunc>().copied();
+        writer.expect_hash(*digest.packed_hash(), function);
+    }
+    let result = store.get_part(key.borrow(), writer, offset, length).await;
+    let failed = Some(FailedCheck { hashed, whole });
+    match (writer.finish_read_check(result.is_ok()), result) {
+        (Ok(()), result) => (result, None),
+        // The store's own error names where the read failed; keep it when it
+        // already carries the code.
+        (Err(_), Err(err)) if err.code == Code::DataLoss => (Err(err), failed),
+        (Err(data_loss), Err(err)) => (Err(data_loss.merge(err)), failed),
+        (Err(data_loss), Ok(())) => (
+            Err(data_loss.append(format!(
+                "Reading {} from {}",
+                key.as_str(),
+                store.get_name()
+            ))),
+            failed,
+        ),
+    }
+}
+
+/// A read that failed the check its own call set.
+#[derive(Clone, Copy)]
+struct FailedCheck {
+    /// Whether the read was hashed as well as counted.
+    hashed: bool,
+    /// Whether the read covered the whole blob.
+    whole: bool,
+}
+
+/// How long the repair's second read of a blob may take. Past it the copy
+/// that read finds is left in place, as for a second read that errors: the
+/// repair runs before the failed read returns, inside a cache fill when the
+/// read was one, so it must not hold either for the length of a large blob.
+/// The copies a repair can delete live in memory, on local disk or in Redis,
+/// which deliver gigabytes in this time.
+const REPAIR_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The read every store is reached through. A read of a digest key that ends
+/// short of the digest's length, or runs past it, fails with `DataLoss`
+/// before its EOF is sent, so no reader takes the bytes for the whole blob.
+/// The copy that served it is then dropped so the next read fetches it again.
+async fn checked_get_part<S: StoreDriver + ?Sized>(
+    store: Pin<&S>,
+    key: StoreKey<'_>,
+    writer: &mut DropCloserWriteHalf,
+    offset: u64,
+    length: Option<u64>,
+    sampler: Option<&AtomicU64>,
+) -> Result<(), Error> {
+    let (result, failed_check) =
+        read_checked(store, key.borrow(), writer, offset, length, sampler).await;
+    if let Some(failed_check) = failed_check {
+        let source_kept = writer.source_kept();
+        let removed = async {
+            let cached = store.remove_cached(key.borrow()).await?;
+            // After a ranged read only the cached copy goes: judging what is
+            // left takes a whole read, which can cost far more than the range
+            // did, and the next read fetches the blob again anyway.
+            if source_kept || !failed_check.whole {
+                return Ok(cached);
+            }
+            // A bad cache copy must not cost the only good one: what is left
+            // is dropped only when it fails the same check on its own.
+            let (mut tx, mut rx) = make_buf_channel_pair();
+            if failed_check.hashed {
+                // Judged the same way, so wrong bytes of the right length
+                // do not pass for a good copy.
+                tx.request_hash_check();
+            }
+            let reread_key = key.borrow();
+            // The writer lives in the read's future, so a read that fails
+            // closes the channel and the drain ends with it.
+            let reread_fut = async move {
+                read_checked(store, reread_key, &mut tx, 0, None, None)
+                    .await
+                    .1
+                    .is_some()
+            };
+            let rest_is_bad = timeout(REPAIR_READ_TIMEOUT, async {
+                join!(reread_fut, rx.drain()).0
+            })
+            .await
+            .unwrap_or(false);
+            if rest_is_bad {
+                return Ok(store.remove(key.borrow()).await? || cached);
+            }
+            Ok::<_, Error>(cached)
+        }
+        .await;
+        match removed {
+            Ok(removed) => warn!(%key, removed, "Dropped a copy that failed its read check"),
+            Err(remove_err) => {
+                warn!(%key, ?remove_err, "Could not drop a copy that failed its read check");
+            }
+        }
+    }
+    result
+}
+
+/// Reads a part of `key` into one buffer through the checked read.
+async fn collect_part<S: StoreDriver + ?Sized>(
+    store: Pin<&S>,
+    key: StoreKey<'_>,
+    mut tx: DropCloserWriteHalf,
+    mut rx: DropCloserReadHalf,
+    offset: u64,
+    length: Option<u64>,
+    sampler: Option<&AtomicU64>,
+) -> Result<Bytes, Error> {
+    let length_usize = length
+        .map(|v| usize::try_from(v).err_tip(|| "Could not convert length to usize"))
+        .transpose()?;
+
+    // TODO(palfrey) This is extremely inefficient, since we have exactly
+    // what we need here. Maybe we could instead make a version of the stream
+    // that can take objects already fully in memory instead?
+    let (data_res, get_part_res) = join!(
+        rx.consume(length_usize),
+        // We use a closure here to ensure that the `tx` is dropped when the
+        // future is done.
+        async move { checked_get_part(store, key, &mut tx, offset, length, sampler).await },
+    );
+    get_part_res
+        .err_tip(|| "Failed to get_part in get_part_unchunked")
+        .merge(data_res.err_tip(|| "Failed to read stream to completion in get_part_unchunked"))
 }
 
 /// Optimizations that stores may want to expose to the callers.
@@ -374,10 +554,12 @@ impl Display for StoreKey<'_> {
 }
 
 #[derive(Clone, MetricsComponent)]
-#[repr(transparent)]
 pub struct Store {
     #[metric]
     inner: Arc<dyn StoreDriver>,
+    /// Counts the whole reads of digest keys through this handle and its
+    /// clones, when the handle samples them for hashing.
+    read_sampler: Option<Arc<AtomicU64>>,
 }
 
 impl Debug for Store {
@@ -388,7 +570,19 @@ impl Debug for Store {
 
 impl Store {
     pub fn new(inner: Arc<dyn StoreDriver>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            read_sampler: None,
+        }
+    }
+
+    /// Makes this handle hash one in [`READ_HASH_SAMPLE_EVERY`] whole reads
+    /// of a digest key against the key. The store manager does this for the
+    /// handles it gives out, which are the ones services read through.
+    #[must_use]
+    pub fn with_read_sampling(mut self) -> Self {
+        self.read_sampler = Some(Arc::new(AtomicU64::new(0)));
+        self
     }
 
     /// Returns the immediate inner store driver.
@@ -432,6 +626,11 @@ impl StoreLike for Store {
         self.inner.as_ref()
     }
 
+    #[inline]
+    fn read_sampler(&self) -> Option<&AtomicU64> {
+        self.read_sampler.as_deref()
+    }
+
     fn as_pin(&self) -> Pin<&Self> {
         Pin::new(self)
     }
@@ -457,6 +656,13 @@ pub trait StoreLike: Send + Sync + Sized + Unpin + 'static {
 
     /// Utility function to return a pinned reference to self.
     fn as_pin(&self) -> Pin<&Self>;
+
+    /// The counter that picks which whole reads through this handle are
+    /// hashed, if it samples them. See [`Store::with_read_sampling`].
+    #[inline]
+    fn read_sampler(&self) -> Option<&AtomicU64> {
+        None
+    }
 
     /// Utility function to return a pinned reference to the store driver.
     #[inline]
@@ -581,6 +787,14 @@ pub trait StoreLike: Send + Sync + Sized + Unpin + 'static {
     }
 
     /// Retrieves part of the data from the store and writes it to the given writer.
+    ///
+    /// A digest key names its blob, so the read delivers exactly the part of
+    /// it that `offset` and `length` cover, or fails with `DataLoss`: it
+    /// never ends early with an EOF and never delivers more. A string key
+    /// names no length and is not checked. A value stored under a digest
+    /// that is not that digest's blob (an action result, an encoded frame)
+    /// is read with [`StoreLike::get_part_unchunked_unverified`], or through
+    /// a writer marked [`DropCloserWriteHalf::set_unverified`].
     #[inline]
     fn get_part<'a>(
         &'a self,
@@ -595,9 +809,15 @@ pub trait StoreLike: Send + Sync + Sized + Unpin + 'static {
         // is done due to the complex interaction between the DropCloserWriteHalf
         // and the DropCloserReadHalf during drop().
         async move {
-            self.as_store_driver_pin()
-                .get_part(key, writer.borrow_mut(), offset, length)
-                .await
+            checked_get_part(
+                self.as_store_driver_pin(),
+                key,
+                writer.borrow_mut(),
+                offset,
+                length,
+                self.read_sampler(),
+            )
+            .await
         }
     }
 
@@ -606,9 +826,27 @@ pub trait StoreLike: Send + Sync + Sized + Unpin + 'static {
     fn get<'a>(
         &'a self,
         key: impl Into<StoreKey<'a>>,
-        writer: DropCloserWriteHalf,
+        mut writer: DropCloserWriteHalf,
     ) -> impl Future<Output = Result<(), Error>> + Send + 'a {
-        self.as_store_driver_pin().get(key.into(), writer)
+        let key = key.into();
+        async move {
+            let store = self.as_store_driver_pin();
+            checked_get_part(store, key, &mut writer, 0, None, self.read_sampler()).await
+        }
+    }
+
+    /// Like `.get_part_unchunked()`, for a value its key does not describe:
+    /// an action result, an asset record or an encoded frame stored under a
+    /// digest. Its length is not checked against the key.
+    #[inline]
+    fn get_part_unchunked_unverified<'a>(
+        &'a self,
+        key: impl Into<StoreKey<'a>>,
+        offset: u64,
+        length: Option<u64>,
+    ) -> impl Future<Output = Result<Bytes, Error>> + Send + 'a {
+        self.as_store_driver_pin()
+            .get_part_unchunked_unverified(key.into(), offset, length)
     }
 
     /// Utility that will return all the bytes at once instead of in a streaming manner.
@@ -619,8 +857,12 @@ pub trait StoreLike: Send + Sync + Sized + Unpin + 'static {
         offset: u64,
         length: Option<u64>,
     ) -> impl Future<Output = Result<Bytes, Error>> + Send + 'a {
-        self.as_store_driver_pin()
-            .get_part_unchunked(key.into(), offset, length)
+        let key = key.into();
+        async move {
+            let (tx, rx) = make_buf_channel_pair();
+            let store = self.as_store_driver_pin();
+            collect_part(store, key, tx, rx, offset, length, self.read_sampler()).await
+        }
     }
 
     /// Default implementation of the health check. Some stores may want to override this
@@ -657,11 +899,12 @@ pub trait StoreDriver:
     }
 
     /// Like [`StoreDriver::remove`], but only for copies in cache tiers
-    /// inside this store; the copy reads fall back to is kept.
-    /// Stores that forward `remove` must forward this too.
-    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
-        Ok(false)
-    }
+    /// inside this store; the copy reads fall back to is kept. A read that
+    /// fails its check calls this on the store it went through, so a store
+    /// that wraps others has to pass it on or the bad copy beneath it is
+    /// served again. Required for that reason: a store with nothing beneath
+    /// it holds a single copy and returns `Ok(false)`.
+    async fn remove_cached(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error>;
 
     /// See: [`StoreLike::has`] for details.
     #[inline]
@@ -774,7 +1017,9 @@ pub trait StoreDriver:
         Ok(())
     }
 
-    /// See: [`StoreLike::get_part`] for details.
+    /// See: [`StoreLike::get_part`] for details. This is the one read a
+    /// store implements; callers reach it through the provided read methods,
+    /// which hold it to the key.
     async fn get_part(
         self: Pin<&Self>,
         key: StoreKey<'_>,
@@ -790,7 +1035,7 @@ pub trait StoreDriver:
         key: StoreKey<'_>,
         mut writer: DropCloserWriteHalf,
     ) -> Result<(), Error> {
-        self.get_part(key, &mut writer, 0, None).await
+        checked_get_part(self, key, &mut writer, 0, None, None).await
     }
 
     /// See: [`StoreLike::get_part_unchunked`] for details.
@@ -800,24 +1045,20 @@ pub trait StoreDriver:
         offset: u64,
         length: Option<u64>,
     ) -> Result<Bytes, Error> {
-        let length_usize = length
-            .map(|v| usize::try_from(v).err_tip(|| "Could not convert length to usize"))
-            .transpose()?;
+        let (tx, rx) = make_buf_channel_pair();
+        collect_part(self, key, tx, rx, offset, length, None).await
+    }
 
-        // TODO(palfrey) This is extremely inefficient, since we have exactly
-        // what we need here. Maybe we could instead make a version of the stream
-        // that can take objects already fully in memory instead?
-        let (mut tx, mut rx) = make_buf_channel_pair();
-
-        let (data_res, get_part_res) = join!(
-            rx.consume(length_usize),
-            // We use a closure here to ensure that the `tx` is dropped when the
-            // future is done.
-            async move { self.get_part(key, &mut tx, offset, length).await },
-        );
-        get_part_res
-            .err_tip(|| "Failed to get_part in get_part_unchunked")
-            .merge(data_res.err_tip(|| "Failed to read stream to completion in get_part_unchunked"))
+    /// See: [`StoreLike::get_part_unchunked_unverified`] for details.
+    async fn get_part_unchunked_unverified(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<Bytes, Error> {
+        let (mut tx, rx) = make_buf_channel_pair();
+        tx.set_unverified();
+        collect_part(self, key, tx, rx, offset, length, None).await
     }
 
     /// See: [`StoreLike::check_health`] for details.

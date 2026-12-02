@@ -133,6 +133,10 @@ mod recording_store {
             Err(make_err!(Code::NotFound, "Not found"))
         }
 
+        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+            Ok(false)
+        }
+
         fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
             self
         }
@@ -193,7 +197,7 @@ async fn simple_smoke_test() -> Result<(), Error> {
     )
     .err_tip(|| "Failed to create compression store")?;
 
-    let digest = DigestInfo::try_new(VALID_HASH, DUMMY_DATA_SIZE).unwrap();
+    let digest = DigestInfo::try_new(VALID_HASH, RAW_INPUT.len()).unwrap();
     store.update_oneshot(digest, RAW_INPUT.into()).await?;
 
     let store_data = store
@@ -232,7 +236,7 @@ async fn partial_reads_test() -> Result<(), Error> {
     .err_tip(|| "Failed to create compression store")?;
     let store = Pin::new(&store_owned);
 
-    let digest = DigestInfo::try_new(VALID_HASH, DUMMY_DATA_SIZE).unwrap();
+    let digest = DigestInfo::try_new(VALID_HASH, RAW_DATA.len()).unwrap();
     store
         .update_oneshot(digest, RAW_DATA.as_ref().into())
         .await?;
@@ -282,7 +286,7 @@ async fn rand_5mb_smoke_test() -> Result<(), Error> {
     let mut rng = SmallRng::seed_from_u64(1);
     rng.fill(&mut value[..]);
 
-    let digest = DigestInfo::try_new(VALID_HASH, DUMMY_DATA_SIZE).unwrap();
+    let digest = DigestInfo::try_new(VALID_HASH, value.len()).unwrap();
     store.update_oneshot(digest, value.clone().into()).await?;
 
     let store_data = store
@@ -309,7 +313,7 @@ async fn sanity_check_zero_bytes_test() -> Result<(), Error> {
     .err_tip(|| "Failed to create compression store")?;
     let store = Pin::new(&store_owned);
 
-    let digest = DigestInfo::try_new(VALID_HASH, DUMMY_DATA_SIZE).unwrap();
+    let digest = DigestInfo::try_new(VALID_HASH, 0).unwrap();
     store.update_oneshot(digest, vec![].into()).await?;
 
     let store_data = store
@@ -324,7 +328,7 @@ async fn sanity_check_zero_bytes_test() -> Result<(), Error> {
     );
 
     let compressed_data = Pin::new(inner_store.as_ref())
-        .get_part_unchunked(digest, 0, None)
+        .get_part_unchunked_unverified(digest, 0, None)
         .await
         .err_tip(|| "Failed to get from inner store")?;
     assert_eq!(
@@ -365,7 +369,7 @@ async fn check_header_test() -> Result<(), Error> {
     .err_tip(|| "Failed to create compression store")?;
     let store = Pin::new(&store_owned);
 
-    let digest = DigestInfo::try_new(VALID_HASH, DUMMY_DATA_SIZE).unwrap();
+    let digest = DigestInfo::try_new(VALID_HASH, RAW_INPUT.len()).unwrap();
 
     let (mut tx, rx) = make_buf_channel_pair();
     let send_fut = async move {
@@ -379,7 +383,7 @@ async fn check_header_test() -> Result<(), Error> {
     res1.merge(res2)?;
 
     let compressed_data = Pin::new(inner_store.as_ref())
-        .get_part_unchunked(digest, 0, None)
+        .get_part_unchunked_unverified(digest, 0, None)
         .await
         .err_tip(|| "Failed to get from inner store")?;
 
@@ -499,11 +503,11 @@ async fn check_footer_test() -> Result<(), Error> {
     // Fill first half of data with random data that is not compressible.
     rng.fill(&mut value[..(data_len / 2)]);
 
-    let digest = DigestInfo::try_new(VALID_HASH, DUMMY_DATA_SIZE).unwrap();
+    let digest = DigestInfo::try_new(VALID_HASH, value.len()).unwrap();
     store.update_oneshot(digest, value.clone().into()).await?;
 
     let compressed_data = Pin::new(inner_store.as_ref())
-        .get_part_unchunked(digest, 0, None)
+        .get_part_unchunked_unverified(digest, 0, None)
         .await
         .err_tip(|| "Failed to get from inner store")?;
 

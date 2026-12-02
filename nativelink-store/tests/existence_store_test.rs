@@ -272,6 +272,10 @@ impl StoreDriver for SilentlyEvictingStore {
             .await
     }
 
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
         self
     }
@@ -714,7 +718,7 @@ async fn truncated_cache_entry_is_evicted_and_refills_from_durable() -> Result<(
         .update_oneshot(digest, "12".into())
         .await?;
     assert_eq!(
-        fast.get_part_unchunked(digest, 0, None).await?,
+        fast.get_part_unchunked_unverified(digest, 0, None).await?,
         b"12".as_slice(),
         "fast tier holds the truncated copy"
     );

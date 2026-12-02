@@ -25,7 +25,7 @@ use nativelink_proto::build::bazel::remote::execution::v2::action_cache_server::
 use nativelink_proto::build::bazel::remote::execution::v2::{
     ActionResult, GetActionResultRequest, UpdateActionResultRequest,
 };
-use nativelink_store::ac_utils::{ESTIMATED_DIGEST_SIZE, get_and_decode_digest};
+use nativelink_store::ac_utils::{ESTIMATED_DIGEST_SIZE, get_and_decode_unverified};
 use nativelink_store::grpc_store::GrpcStore;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::common::DigestInfo;
@@ -103,7 +103,7 @@ impl AcServer {
             return grpc_store.get_action_result(Request::new(request)).await;
         }
 
-        let res = get_and_decode_digest::<ActionResult>(&store_info.store, digest.into()).await;
+        let res = get_and_decode_unverified::<ActionResult>(&store_info.store, digest.into()).await;
         match res {
             Ok(action_result) => Ok(Response::new(action_result)),
             Err(mut e) => {

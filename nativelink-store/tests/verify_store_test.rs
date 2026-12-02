@@ -81,6 +81,10 @@ async fn verify_preserves_inner_update_error_when_forwarding_fails() -> Result<(
         ) -> Result<(), Error> {
             unimplemented!()
         }
+        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+            Ok(false)
+        }
+
         fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
             self
         }
@@ -167,6 +171,36 @@ async fn verify_size_false_passes_on_update() -> Result<(), Error> {
         Ok(Some(VALUE1.len() as u64)),
         "Expected data to exist in store after update"
     );
+    Ok(())
+}
+
+/// A configuration that asks for the size check alone gets that check
+/// alone: a blob hashed under a function other than the request's (none is
+/// set here, so the default) still uploads.
+#[nativelink_test]
+async fn a_size_only_verify_store_from_config_does_not_hash() -> Result<(), Error> {
+    use std::sync::Arc;
+
+    use nativelink_store::ac_utils::compute_buf_digest;
+    use nativelink_store::default_store_factory::store_factory;
+    use nativelink_store::store_manager::StoreManager;
+
+    let store = store_factory(
+        &StoreSpec::Verify(Box::new(VerifySpec {
+            backend: StoreSpec::Memory(MemorySpec::default()),
+            verify_size: true,
+            verify_hash: false,
+        })),
+        &Arc::new(StoreManager::new()),
+        None,
+    )
+    .await?;
+    let digest = compute_buf_digest(b"123", &mut DigestHasherFunc::Blake3.hasher());
+    store.update_oneshot(digest, "123".into()).await?;
+
+    let wrong_size = DigestInfo::new(**digest.packed_hash(), 4);
+    let err = store.update_oneshot(wrong_size, "123".into()).await;
+    assert_eq!(err.unwrap_err().code, Code::InvalidArgument);
     Ok(())
 }
 
@@ -521,10 +555,7 @@ async fn verify_size_true_fails_a_short_read() -> Result<(), Error> {
     let result = store.get_part_unchunked(digest, 0, None).await;
     let err = result.unwrap_err();
     assert_eq!(err.code, Code::DataLoss, "{err:?}");
-    assert!(
-        err.to_string().contains("Read 4 bytes of the 10 expected"),
-        "{err:?}"
-    );
+    assert!(err.to_string().contains("6 bytes short"), "{err:?}");
     // The failed read dropped the copy, so a range past its end now finds
     // nothing at all.
     let result = store.get_part_unchunked(digest, 1, Some(5)).await;
@@ -615,6 +646,10 @@ async fn verify_size_true_fails_when_the_inner_read_errors_after_some_data() -> 
             writer.send("1234".into()).await?;
             Err(make_err!(Code::NotFound, "key removed under the read"))
         }
+        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+            Ok(false)
+        }
+
         fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
             self
         }
@@ -722,6 +757,10 @@ async fn verify_size_true_reports_data_loss_on_an_over_long_read() -> Result<(),
             }
             writer.send_eof()
         }
+        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+            Ok(false)
+        }
+
         fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
             self
         }
@@ -757,10 +796,7 @@ async fn verify_size_true_reports_data_loss_on_an_over_long_read() -> Result<(),
     .expect("an over-long read must not hang")
     .unwrap_err();
     assert_eq!(err.code, Code::DataLoss, "{err:?}");
-    assert!(
-        err.to_string().contains("more than the 10 expected"),
-        "{err:?}"
-    );
+    assert!(err.to_string().contains("past the length"), "{err:?}");
     Ok(())
 }
 
@@ -832,7 +868,10 @@ async fn verify_repair_keeps_the_durable_copy_under_a_bad_cache() -> Result<(), 
     use nativelink_store::store_manager::StoreManager;
 
     let payload = "v".repeat(78);
-    let digest = DigestInfo::try_new(VALID_HASH1, payload.len())?;
+    let digest = nativelink_store::ac_utils::compute_buf_digest(
+        payload.as_ref(),
+        &mut DigestHasherFunc::Sha256.hasher(),
+    );
     for (nested, corrupt) in [(false, "cache"), (true, "memory"), (true, "cache")] {
         let directory = tempfile::tempdir()?;
         let manager = Arc::new(StoreManager::new());
@@ -1057,6 +1096,10 @@ mod failing {
         async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
             self.inner.as_store_driver_pin().remove(key).await
         }
+        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+            Ok(false)
+        }
+
         fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
             self
         }
@@ -1088,7 +1131,10 @@ async fn repair_with_a_failing_tier(durable_unreadable: bool) -> Result<(), Erro
     use nativelink_store::store_manager::StoreManager;
 
     let payload = "v".repeat(78);
-    let digest = DigestInfo::try_new(VALID_HASH1, payload.len())?;
+    let digest = nativelink_store::ac_utils::compute_buf_digest(
+        payload.as_ref(),
+        &mut DigestHasherFunc::Sha256.hasher(),
+    );
     let manager = Arc::new(StoreManager::new());
     let memory_spec = StoreSpec::Memory(MemorySpec::default());
     let memory = || store_factory(&memory_spec, &manager, None);

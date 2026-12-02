@@ -34,7 +34,7 @@ use nativelink_util::store_trait::{
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-use crate::ac_utils::{get_and_decode_digest, get_size_and_decode_digest};
+use crate::ac_utils::{get_and_decode_digest, get_size_and_decode_unverified};
 
 /// Given a proto action result, return all relevant digests and
 /// output directories that need to be checked.
@@ -165,7 +165,7 @@ impl CompletenessCheckingStore {
             .map(|(i, digest)| {
                 async move {
                     // Note: We don't err_tip here because often have NotFound here which is ok.
-                    let (action_result, size) = get_size_and_decode_digest::<ProtoActionResult>(
+                    let (action_result, size) = get_size_and_decode_unverified::<ProtoActionResult>(
                         &self.ac_store,
                         digest.borrow(),
                     )
@@ -387,6 +387,14 @@ impl StoreDriver for CompletenessCheckingStore {
             ));
         }
         self.ac_store.get_part(key, writer, offset, length).await
+    }
+
+    async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        self.ac_store.as_store_driver_pin().remove(key).await
+    }
+
+    async fn remove_cached(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        self.ac_store.as_store_driver_pin().remove_cached(key).await
     }
 
     fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {

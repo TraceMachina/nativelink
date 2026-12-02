@@ -638,7 +638,7 @@ async fn test_get() -> Result<(), Error> {
 
     let store = create_test_store(Arc::clone(&mock), None, None)?;
     let result = store
-        .get_part_unchunked(create_test_digest()?, 0, None)
+        .get_part_unchunked(DigestInfo::try_new(TEST_HASH, VALUE.len())?, 0, None)
         .await?;
 
     assert_eq!(result, VALUE.as_bytes());
@@ -704,7 +704,7 @@ async fn test_get_with_retries() -> Result<(), Error> {
 
     let store = create_test_store(Arc::clone(&mock), Some(retry), None)?;
     let result = store
-        .get_part_unchunked(create_test_digest()?, 0, None)
+        .get_part_unchunked(DigestInfo::try_new(TEST_HASH, VALUE.len())?, 0, None)
         .await?;
 
     assert_eq!(result, VALUE.as_bytes());
@@ -736,7 +736,7 @@ async fn a_throttled_download_waits_for_the_retry_after_header() -> Result<(), E
 
     let started = tokio::time::Instant::now();
     let result = store
-        .get_part_unchunked(create_test_digest()?, 0, None)
+        .get_part_unchunked(DigestInfo::try_new(TEST_HASH, VALUE.len())?, 0, None)
         .await?;
 
     assert_eq!(result, VALUE.as_bytes());
@@ -773,7 +773,7 @@ async fn a_throttled_download_waits_at_most_the_cap() -> Result<(), Error> {
 
     let started = tokio::time::Instant::now();
     let result = store
-        .get_part_unchunked(create_test_digest()?, 0, None)
+        .get_part_unchunked(DigestInfo::try_new(TEST_HASH, VALUE.len())?, 0, None)
         .await?;
 
     assert_eq!(result, VALUE.as_bytes());
@@ -809,7 +809,7 @@ async fn throttles_do_not_spend_the_retry_budget() -> Result<(), Error> {
 
     let started = tokio::time::Instant::now();
     let result = store
-        .get_part_unchunked(create_test_digest()?, 0, None)
+        .get_part_unchunked(DigestInfo::try_new(TEST_HASH, VALUE.len())?, 0, None)
         .await?;
 
     assert_eq!(result, VALUE.as_bytes());
@@ -852,7 +852,7 @@ async fn consecutive_throttles_double_from_the_floor_up_to_the_cap() -> Result<(
 
     let started = tokio::time::Instant::now();
     let result = store
-        .get_part_unchunked(create_test_digest()?, 0, None)
+        .get_part_unchunked(DigestInfo::try_new(TEST_HASH, VALUE.len())?, 0, None)
         .await?;
 
     assert_eq!(result, VALUE.as_bytes());
@@ -884,7 +884,7 @@ async fn a_throttled_download_without_a_header_waits_the_configured_floor() -> R
 
     let started = tokio::time::Instant::now();
     let result = store
-        .get_part_unchunked(create_test_digest()?, 0, None)
+        .get_part_unchunked(DigestInfo::try_new(TEST_HASH, VALUE.len())?, 0, None)
         .await?;
 
     assert_eq!(result, VALUE.as_bytes());
@@ -1128,7 +1128,7 @@ async fn a_body_longer_than_the_digest_is_handed_on_whole() -> Result<(), Error>
 
     let store = create_test_store(Arc::clone(&mock), None, None)?;
     let result = store
-        .get_part_unchunked(DigestInfo::try_new(TEST_HASH, CONTENT)?, 0, None)
+        .get_part_unchunked_unverified(DigestInfo::try_new(TEST_HASH, CONTENT)?, 0, None)
         .await?;
 
     assert_eq!(result, stored);
@@ -1227,7 +1227,7 @@ async fn throttled_reads_halve_the_read_limit_and_successes_regrow_it() -> Resul
     assert_eq!(store.read_limit(), Some(16));
 
     let result = store
-        .get_part_unchunked(create_test_digest()?, 0, None)
+        .get_part_unchunked(DigestInfo::try_new(TEST_HASH, VALUE.len())?, 0, None)
         .await?;
     assert_eq!(result, VALUE.as_bytes());
     assert_eq!(mock.request_count(), 3);
@@ -1242,7 +1242,7 @@ async fn throttled_reads_halve_the_read_limit_and_successes_regrow_it() -> Resul
     for _ in 0..15 {
         mock.push_download(download_ok(StatusCode::Ok, VALUE.as_bytes().to_vec()));
         store
-            .get_part_unchunked(create_test_digest()?, 0, None)
+            .get_part_unchunked(DigestInfo::try_new(TEST_HASH, VALUE.len())?, 0, None)
             .await?;
     }
     assert_eq!(store.read_limit(), Some(5));
@@ -1314,7 +1314,7 @@ async fn a_fixed_read_limit_does_not_move_on_a_throttle() -> Result<(), Error> {
     )?;
 
     store
-        .get_part_unchunked(create_test_digest()?, 0, None)
+        .get_part_unchunked(DigestInfo::try_new(TEST_HASH, VALUE.len())?, 0, None)
         .await?;
     assert_eq!(store.read_limit(), Some(8));
     Ok(())

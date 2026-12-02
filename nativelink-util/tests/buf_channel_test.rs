@@ -19,6 +19,8 @@ use futures::poll;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_util::buf_channel::make_buf_channel_pair;
+use nativelink_util::common::PackedHash;
+use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use pretty_assertions::assert_eq;
 use tokio::try_join;
 
@@ -398,5 +400,190 @@ async fn try_reset_stream_mid_replay_test() -> Result<(), Error> {
         Bytes::from(format!("{DATA1}{DATA2}"))
     );
     assert_eq!(rx.get_bytes_received(), 6);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn an_expected_count_met_exactly_ends_cleanly() -> Result<(), Error> {
+    let (mut tx, mut rx) = make_buf_channel_pair();
+    assert!(tx.expect_exact(6), "an undecided writer takes the check");
+    tx.send(DATA1.into()).await?;
+    tx.send(DATA2.into()).await?;
+    tx.send_eof()?;
+    assert_eq!(tx.finish_read_check(true), Ok(()));
+    assert_eq!(rx.consume(None).await?, Bytes::from("foobar"));
+    Ok(())
+}
+
+#[nativelink_test]
+async fn an_eof_before_the_expected_count_reaches_the_reader_as_an_error() -> Result<(), Error> {
+    let (mut tx, mut rx) = make_buf_channel_pair();
+    assert!(tx.expect_exact(10));
+    tx.send(DATA1.into()).await?;
+    // The writing store is not told: it would retry a read that cannot succeed.
+    assert_eq!(tx.send_eof(), Ok(()));
+    assert_eq!(rx.recv().await?, Bytes::from(DATA1));
+    assert_eq!(
+        rx.recv().await.map_err(|err| err.code),
+        Err(Code::Internal),
+        "the reader must not see a clean end after a short read"
+    );
+    let verdict = tx.finish_read_check(true).expect_err("the check failed");
+    assert_eq!(verdict.code, Code::DataLoss);
+    assert!(
+        verdict.message_string().contains("7 bytes short"),
+        "{verdict:?}"
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn bytes_past_the_expected_count_are_dropped() -> Result<(), Error> {
+    let (mut tx, mut rx) = make_buf_channel_pair();
+    assert!(tx.expect_exact(4));
+    tx.send(DATA1.into()).await?;
+    // Takes the read to six of four bytes: dropped whole, like all that follows.
+    assert_eq!(tx.send(DATA2.into()).await, Ok(()));
+    assert_eq!(tx.send(DATA3.into()).await, Ok(()));
+    assert_eq!(tx.send_eof(), Ok(()));
+    assert_eq!(rx.recv().await?, Bytes::from(DATA1));
+    assert_eq!(rx.recv().await.map_err(|err| err.code), Err(Code::Internal));
+    assert_eq!(
+        tx.get_bytes_written(),
+        16,
+        "dropped bytes still count, so a store's own resume arithmetic holds"
+    );
+    let verdict = tx.finish_read_check(true).expect_err("the check failed");
+    assert_eq!(verdict.code, Code::DataLoss);
+    assert!(
+        verdict.message_string().contains("past the length"),
+        "{verdict:?}"
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_read_that_failed_for_another_reason_is_not_a_short_read() -> Result<(), Error> {
+    let (mut tx, _rx) = make_buf_channel_pair();
+    assert!(tx.expect_exact(10));
+    tx.send(DATA1.into()).await?;
+    // No EOF: the store returned its own error after three bytes.
+    assert_eq!(tx.finish_read_check(false), Ok(()));
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_read_reported_ok_without_its_bytes_fails_the_check() -> Result<(), Error> {
+    let (mut tx, _rx) = make_buf_channel_pair();
+    assert!(tx.expect_exact(10));
+    tx.send(DATA1.into()).await?;
+    let verdict = tx.finish_read_check(true).expect_err("three of ten bytes");
+    assert_eq!(verdict.code, Code::DataLoss);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn the_first_decision_for_a_writer_stands() -> Result<(), Error> {
+    // Unverified first: a layer below cannot start checking.
+    let (mut tx, mut rx) = make_buf_channel_pair();
+    tx.set_unverified();
+    assert!(tx.is_unverified());
+    assert!(!tx.expect_exact(100));
+    tx.send(DATA1.into()).await?;
+    tx.send_eof()?;
+    assert_eq!(rx.consume(None).await?, Bytes::from(DATA1));
+
+    // A check first: a layer below cannot loosen it.
+    let (mut tx, mut rx) = make_buf_channel_pair();
+    assert!(tx.expect_exact(100));
+    tx.set_unverified();
+    assert!(!tx.is_unverified());
+    assert!(!tx.expect_exact(3), "the outer check is kept");
+    tx.send(DATA1.into()).await?;
+    tx.send_eof()?;
+    assert_eq!(rx.recv().await?, Bytes::from(DATA1));
+    assert!(rx.recv().await.is_err());
+
+    // A finished check leaves the writer undecided again.
+    assert!(tx.finish_read_check(true).is_err());
+    assert!(tx.expect_exact(0));
+    Ok(())
+}
+
+fn hash_of(function: DigestHasherFunc, data: &[u8]) -> PackedHash {
+    let mut hasher = function.hasher();
+    hasher.update(data);
+    *hasher.finalize_digest().packed_hash()
+}
+
+#[nativelink_test]
+async fn a_hashed_read_accepts_its_bytes_under_either_digest_function() -> Result<(), Error> {
+    for function in [DigestHasherFunc::Sha256, DigestHasherFunc::Blake3] {
+        let (mut tx, mut rx) = make_buf_channel_pair();
+        assert!(tx.expect_exact(6));
+        tx.expect_hash(hash_of(function, b"foobar"), None);
+        tx.send(DATA1.into()).await?;
+        tx.send(DATA2.into()).await?;
+        tx.send_eof()?;
+        assert_eq!(tx.finish_read_check(true), Ok(()), "{function:?}");
+        assert_eq!(rx.consume(None).await?, Bytes::from("foobar"));
+    }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn wrong_bytes_of_the_right_length_never_reach_an_eof() -> Result<(), Error> {
+    let (mut tx, mut rx) = make_buf_channel_pair();
+    assert!(tx.expect_exact(6));
+    tx.expect_hash(hash_of(DigestHasherFunc::Sha256, b"foobar"), None);
+    tx.send(DATA1.into()).await?;
+    tx.send("baz".into()).await?;
+    assert_eq!(tx.send_eof(), Ok(()));
+    assert_eq!(rx.recv().await?, Bytes::from(DATA1));
+    assert_eq!(rx.recv().await?, Bytes::from("baz"));
+    assert_eq!(rx.recv().await.map_err(|err| err.code), Err(Code::Internal));
+    let verdict = tx.finish_read_check(true).expect_err("the hash differs");
+    assert_eq!(verdict.code, Code::DataLoss);
+    assert!(
+        verdict.message_string().contains("does not hash to it"),
+        "{verdict:?}"
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_chunk_larger_than_a_hash_slice_hashes_to_the_same_value() -> Result<(), Error> {
+    // Two and a half slices in one chunk, as a memory store sends a blob.
+    let blob = Bytes::from(vec![0x5a_u8; 2 * 1024 * 1024 + 512 * 1024]);
+    let (mut tx, mut rx) = make_buf_channel_pair();
+    assert!(tx.expect_exact(blob.len() as u64));
+    tx.expect_hash(hash_of(DigestHasherFunc::Blake3, &blob), None);
+    let (sent, received) = tokio::join!(
+        async {
+            tx.send(blob.clone()).await?;
+            tx.send_eof()
+        },
+        rx.consume(None)
+    );
+    sent?;
+    assert_eq!(received?.len(), blob.len());
+    assert_eq!(tx.finish_read_check(true), Ok(()));
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_hash_is_only_added_to_a_set_check() -> Result<(), Error> {
+    let (mut tx, mut rx) = make_buf_channel_pair();
+    tx.set_unverified();
+    tx.request_hash_check();
+    tx.expect_hash(hash_of(DigestHasherFunc::Sha256, b"something else"), None);
+    tx.send(DATA1.into()).await?;
+    tx.send_eof()?;
+    assert_eq!(rx.consume(None).await?, Bytes::from(DATA1));
+    assert_eq!(tx.finish_read_check(true), Ok(()));
+    assert!(
+        !tx.hash_check_requested(),
+        "a finished check clears the request"
+    );
     Ok(())
 }

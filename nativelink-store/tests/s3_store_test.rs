@@ -306,7 +306,7 @@ async fn simple_get_ac() -> Result<(), Error> {
     )?;
 
     let store_data = store
-        .get_part_unchunked(DigestInfo::try_new(VALID_HASH1, AC_ENTRY_SIZE)?, 0, None)
+        .get_part_unchunked_unverified(DigestInfo::try_new(VALID_HASH1, AC_ENTRY_SIZE)?, 0, None)
         .await?;
     assert_eq!(
         store_data,
@@ -351,7 +351,7 @@ async fn smoke_test_get_part() -> Result<(), Error> {
     )?;
 
     store
-        .get_part_unchunked(
+        .get_part_unchunked_unverified(
             DigestInfo::try_new(VALID_HASH1, AC_ENTRY_SIZE)?,
             OFFSET as u64,
             Some(LENGTH as u64),
@@ -420,7 +420,7 @@ async fn get_part_simple_retries() -> Result<(), Error> {
         MockInstantWrapped::default,
     )?;
 
-    let digest = DigestInfo::try_new(VALID_HASH1, 100).unwrap();
+    let digest = DigestInfo::try_new(VALID_HASH1, 0).unwrap();
     let result = store.get_part_unchunked(digest, 0, None).await;
     assert!(result.is_ok(), "Expected to find item, got: {result:?}");
     Ok(())

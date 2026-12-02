@@ -238,6 +238,16 @@ impl StoreDriver for ShardStore {
             .err_tip(|| "In ShardStore::get_part()")
     }
 
+    async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        let store = self.get_store(&key);
+        store.as_store_driver_pin().remove(key).await
+    }
+
+    async fn remove_cached(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        let store = self.get_store(&key);
+        store.as_store_driver_pin().remove_cached(key).await
+    }
+
     fn inner_store(&self, key: Option<StoreKey>) -> &'_ dyn StoreDriver {
         let Some(key) = key else {
             return self;

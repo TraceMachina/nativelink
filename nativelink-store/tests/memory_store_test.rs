@@ -186,7 +186,10 @@ async fn streamed_uploads_validate_transfer_size_instead_of_digest_size() -> Res
     ];
     for (size_info, payload) in cases {
         update_streamed(&store, digest, payload, size_info).await?;
-        assert_eq!(store.get_part_unchunked(digest, 0, None).await?, payload);
+        assert_eq!(
+            store.get_part_unchunked_unverified(digest, 0, None).await?,
+            payload
+        );
     }
     Ok(())
 }

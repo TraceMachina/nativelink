@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use nativelink_config::stores::VerifySpec;
-use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
+use nativelink_error::{Error, ResultExt, make_input_err};
 use nativelink_metric::MetricsComponent;
 use nativelink_util::buf_channel::{
     DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair,
@@ -31,8 +31,11 @@ use nativelink_util::metrics_utils::CounterWithTime;
 use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
-use tracing::warn;
 
+/// Checks uploads against their key: the size the digest names when
+/// `verify_size` is set, the hash under the request's digest function when
+/// `verify_hash` is set. Reads pass through; every store read is held to its
+/// key where it is made.
 #[derive(Debug, MetricsComponent)]
 pub struct VerifyStore {
     #[metric(group = "inner_store")]
@@ -152,46 +155,6 @@ impl VerifyStore {
     }
 }
 
-impl VerifyStore {
-    async fn inner_check_read(
-        &self,
-        mut rx: DropCloserReadHalf,
-        writer: &mut DropCloserWriteHalf,
-        expected: u64,
-        key: StoreKey<'_>,
-    ) -> Result<(), Error> {
-        let mut sum_size: u64 = 0;
-        loop {
-            let chunk = rx
-                .recv()
-                .await
-                .err_tip(|| "Failed to read chunk in check_read in verify store")?;
-            if chunk.is_empty() {
-                if sum_size != expected {
-                    self.size_verification_failures.inc();
-                    return Err(make_err!(
-                        Code::DataLoss,
-                        "Read {sum_size} bytes of the {expected} expected for {key:?} in verify store"
-                    ));
-                }
-                return writer.send_eof().err_tip(|| "In verify_store::check_read");
-            }
-            sum_size += chunk.len() as u64;
-            if sum_size > expected {
-                self.size_verification_failures.inc();
-                return Err(make_err!(
-                    Code::DataLoss,
-                    "Read {sum_size} bytes, more than the {expected} expected for {key:?} in verify store"
-                ));
-            }
-            writer
-                .send(chunk)
-                .await
-                .err_tip(|| "Failed to forward chunk in verify store")?;
-        }
-    }
-}
-
 #[async_trait]
 impl StoreDriver for VerifyStore {
     async fn post_init(self: Arc<Self>) -> Result<(), Error> {
@@ -284,87 +247,7 @@ impl StoreDriver for VerifyStore {
         offset: u64,
         length: Option<u64>,
     ) -> Result<(), Error> {
-        // A digest names its size, so a read that ends short of it is a
-        // truncated blob, whatever tier below lost the tail: handed on as
-        // EOF it would be cached as complete by every store above and fed
-        // to actions as an input. The hash is not recomputed on reads.
-        let expected = match &key {
-            StoreKey::Digest(digest) if self.verify_size => {
-                let to_end = digest.size_bytes().saturating_sub(offset);
-                Some(length.map_or(to_end, |length| length.min(to_end)))
-            }
-            _ => None,
-        };
-        let Some(expected) = expected else {
-            return self.inner_store.get_part(key, writer, offset, length).await;
-        };
-        let (mut tx, rx) = make_buf_channel_pair();
-        // The writer half lives inside the read future, so an inner read that
-        // fails after some data closes the channel as it returns; held out
-        // here it kept the forwarding loop waiting for bytes that never came.
-        let read_key = key.borrow().into_owned();
-        let read_fut = async move {
-            self.inner_store
-                .get_part(read_key, &mut tx, offset, length)
-                .await
-        };
-        let check_fut = self.inner_check_read(rx, writer, expected, key.borrow());
-        let (read_res, check_res) = tokio::join!(read_fut, check_fut);
-        // The checker's verdict first: on a read past the expected size it
-        // drops its receiver and the inner send then fails with Internal,
-        // which must not hide the DataLoss. Otherwise the inner error (a
-        // NotFound from below) comes before the checker's closed-channel
-        // Internal, as `update` orders the same pair.
-        let result = match (read_res, check_res) {
-            (_, Err(e)) if e.code == Code::DataLoss => Err(e),
-            (Err(e), _) | (Ok(()), Err(e)) => Err(e),
-            (Ok(()), Ok(())) => Ok(()),
-        };
-        if let Err(err) = &result
-            && err.code == Code::DataLoss
-        {
-            // Keep the durable copy unless it is the wrong size too: a bad
-            // cache copy must not cost the only good one. Read it back
-            // rather than trust `has`, which for a filesystem store is the
-            // size indexed at write time, not the file's.
-            let inner = self.inner_store.as_store_driver_pin();
-            let removed = async {
-                let cached = inner.remove_cached(key.borrow()).await?;
-                let durable_is_bad = match &key {
-                    StoreKey::Digest(digest) => {
-                        let (mut tx, mut rx) = make_buf_channel_pair();
-                        let read_key = key.borrow().into_owned();
-                        let read_fut = async move {
-                            self.inner_store.get_part(read_key, &mut tx, 0, None).await
-                        };
-                        let (read_res, drained) = tokio::join!(read_fut, rx.drain());
-                        match read_res.and(drained) {
-                            Ok(size) => size != digest.size_bytes(),
-                            // Other errors mean unchecked, not bad.
-                            Err(err) => err.code == Code::DataLoss,
-                        }
-                    }
-                    StoreKey::Str(_) => false,
-                };
-                if durable_is_bad {
-                    return Ok(inner.remove(key.borrow()).await? || cached);
-                }
-                Ok::<_, Error>(cached)
-            }
-            .await;
-            match removed {
-                Ok(removed) => warn!(
-                    ?key,
-                    removed, "Dropped a copy that failed size verification"
-                ),
-                Err(remove_err) => warn!(
-                    ?key,
-                    ?remove_err,
-                    "Could not drop a copy that failed size verification"
-                ),
-            }
-        }
-        result
+        self.inner_store.get_part(key, writer, offset, length).await
     }
 
     async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {

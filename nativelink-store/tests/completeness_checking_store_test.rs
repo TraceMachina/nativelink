@@ -117,6 +117,22 @@ async fn setup() -> Result<(Arc<CompletenessCheckingStore>, Arc<MemoryStore>, Di
     Ok((ac_store, cas_store, action_result_digest))
 }
 
+/// An action cache entry is keyed by the action's digest, whose size is
+/// not the result's, so the result is read without holding it to the key.
+#[nativelink_test]
+async fn a_result_under_the_action_digest_is_found() -> Result<(), Error> {
+    let (ac_store, _cas_store, result_digest) = setup().await?;
+    let result = ac_store.get_part_unchunked(result_digest, 0, None).await?;
+    let action_digest = DigestInfo::new([9u8; 32], 142);
+    ac_store
+        .update_oneshot(action_digest, result.clone())
+        .await?;
+
+    let res = ac_store.has_many(&[action_digest.into()]).await?;
+    assert_eq!(res[0], Some(result.len() as u64));
+    Ok(())
+}
+
 #[nativelink_test]
 async fn verify_has_function_call_checks_cas() -> Result<(), Error> {
     {
@@ -296,6 +312,10 @@ impl StoreDriver for AlwaysErrStore {
         _length: Option<u64>,
     ) -> Result<(), Error> {
         Err(make_err!(self.code, "injected backend failure in get_part"))
+    }
+
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
     }
 
     fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {

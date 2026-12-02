@@ -89,6 +89,11 @@ impl StoreDriver for NoopStore {
         Err(make_err!(Code::NotFound, "Not found in noop store"))
     }
 
+    /// A single copy: whether it is a cache is for the store above to say.
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
         self
     }

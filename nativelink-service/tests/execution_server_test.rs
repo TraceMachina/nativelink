@@ -959,6 +959,13 @@ impl StoreDriver for SilentStore {
             .await
     }
 
+    async fn remove_cached(
+        self: Pin<&Self>,
+        _key: nativelink_util::store_trait::StoreKey<'_>,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     fn inner_store(
         &self,
         _key: Option<nativelink_util::store_trait::StoreKey>,

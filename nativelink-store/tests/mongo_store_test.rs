@@ -1051,7 +1051,13 @@ async fn incomplete_upload_preserves_mongo_value() -> Result<(), Error> {
                 send
             );
             assert!(result.is_err());
-            assert_eq!(helper.store.get_part_unchunked(key, 0, None).await?, good);
+            assert_eq!(
+                helper
+                    .store
+                    .get_part_unchunked_unverified(key, 0, None)
+                    .await?,
+                good
+            );
         }
     }
     Ok(())

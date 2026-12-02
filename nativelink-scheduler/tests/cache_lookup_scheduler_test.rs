@@ -88,6 +88,10 @@ impl StoreDriver for AlwaysErrStore {
         Err(make_err!(Code::Unavailable, "injected AC backend failure"))
     }
 
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
         self
     }

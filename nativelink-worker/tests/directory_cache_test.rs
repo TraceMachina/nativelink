@@ -128,7 +128,7 @@ async fn add_missing_file_to_cache() -> Result<(), Error> {
 }
 
 async fn single_insert(config: DirectoryCacheConfig) -> Result<(), Error> {
-    let digest1 = DigestInfo::new([1u8; 32], 5);
+    let digest1 = DigestInfo::new([1u8; 32], 0);
     let store = MemoryStore::new(&MemorySpec::default());
     assert_eq!(
         store.update_oneshot(digest1, Bytes::from_static(b"")).await,
@@ -162,8 +162,8 @@ async fn double_insert_with_data(
     second: Bytes,
 ) -> Result<(), Error> {
     let working_directory = PathBuf::from(make_temp_path("working_directory"));
-    let digest1 = DigestInfo::new([1u8; 32], 5);
-    let digest2 = DigestInfo::new([2u8; 32], 5);
+    let digest1 = DigestInfo::new([1u8; 32], first.len() as u64);
+    let digest2 = DigestInfo::new([2u8; 32], second.len() as u64);
     assert_eq!(store.update_oneshot(digest1, first).await, Ok(()));
     assert_eq!(store.update_oneshot(digest2, second).await, Ok(()));
     let cache = DirectoryCache::new(config, make_cas_store(store).await).await?;
@@ -226,7 +226,7 @@ async fn evicts_because_max_entries() -> Result<(), Error> {
     assert!(!logs_contain("ERROR"));
     assert!(!logs_contain("WARN"));
     assert!(logs_contain(
-        "Evicting cached directory digest=DigestInfo(\"0101010101010101010101010101010101010101010101010101010101010101-5\") size=0"
+        "Evicting cached directory digest=DigestInfo(\"0101010101010101010101010101010101010101010101010101010101010101-0\") size=0"
     ));
     Ok(())
 }
@@ -242,11 +242,11 @@ async fn evict_with_directory_entry() -> Result<(), Error> {
     let file_digest = DigestInfo::new([3u8; 32], 5);
     assert_eq!(
         store
-            .update_oneshot(file_digest, Bytes::from_static(b""))
+            .update_oneshot(file_digest, Bytes::from_static(b"12345"))
             .await,
         Ok(())
     );
-    let directory_digest = DigestInfo::new([4u8; 32], 5);
+    let directory_digest = DigestInfo::new([4u8; 32], 0);
     assert_eq!(
         store
             .update_oneshot(
@@ -285,6 +285,7 @@ async fn evict_with_directory_entry() -> Result<(), Error> {
         }
         .encode_to_vec(),
     );
+    let encoded_len = encoded_directory.len();
     double_insert_with_data(config, store, encoded_directory.clone(), encoded_directory).await?;
     assert!(!logs_contain("ERROR"));
     assert!(!logs_contain("WARN"));
@@ -292,9 +293,9 @@ async fn evict_with_directory_entry() -> Result<(), Error> {
     // single `demo file` node declares size 5); the empty `demo_subdir`
     // contributes 0. This is digest-derived accounting (OPT #2), not a
     // filesystem walk, so it reflects the declared digest size.
-    assert!(logs_contain(
-        "Evicting cached directory digest=DigestInfo(\"0101010101010101010101010101010101010101010101010101010101010101-5\") size=5"
-    ));
+    assert!(logs_contain(&format!(
+        "Evicting cached directory digest=DigestInfo(\"0101010101010101010101010101010101010101010101010101010101010101-{encoded_len}\") size=5"
+    )));
     Ok(())
 }
 
@@ -376,6 +377,10 @@ impl StoreDriver for ConcurrencyTrackingStore {
             .await;
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         result
+    }
+
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
     }
 
     fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
@@ -1150,6 +1155,10 @@ impl StoreDriver for FlakyStore {
             .as_store_driver_pin()
             .get_part(key, writer, offset, length)
             .await
+    }
+
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
     }
 
     fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {

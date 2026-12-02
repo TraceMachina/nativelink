@@ -29,6 +29,7 @@ use nativelink_config::stores::{
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
+use nativelink_store::ac_utils::compute_buf_digest;
 use nativelink_store::compression_store::CompressionStore;
 use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_store::filesystem_store::{FileEntry, FileEntryImpl, FilesystemStore};
@@ -41,6 +42,7 @@ use nativelink_util::buf_channel::{
     DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair,
 };
 use nativelink_util::common::{DigestInfo, fs, make_temp_path};
+use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::store_trait::{
@@ -105,6 +107,32 @@ async fn check_data(
 }
 
 const VALID_HASH: &str = "0123456789abcdef000000000000000000010000000000000123456789abcdef";
+
+/// The digest a client would compute for `data`, for the tests whose stores
+/// hash what they fill.
+fn digest_of(data: &[u8]) -> DigestInfo {
+    compute_buf_digest(data, &mut DigestHasherFunc::Sha256.hasher())
+}
+
+/// A fast-slow store over `slow_store` as the store factory builds it: its
+/// fills are hashed against their keys.
+fn make_verifying_stores(slow_store: Store) -> (Store, Store, Store) {
+    let fast_store = Store::new(MemoryStore::new(&MemorySpec::default()));
+    let fast_slow_store = Store::new(FastSlowStore::new_verifying_fills(
+        &FastSlowSpec {
+            fast: StoreSpec::Memory(MemorySpec::default()),
+            slow: StoreSpec::Memory(MemorySpec::default()),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        fast_store.clone(),
+        slow_store.clone(),
+    ));
+    (fast_slow_store, fast_store, slow_store)
+}
 
 #[nativelink_test]
 async fn filesystem_fast_tier_recovers_missing_files_on_upload_and_read() -> Result<(), Error> {
@@ -223,7 +251,7 @@ async fn write_large_amount_to_both_stores_test() -> Result<(), Error> {
     let (store, fast_store, slow_store) = make_stores();
 
     let original_data = make_random_data(20 * MEGABYTE_SZ);
-    let digest = DigestInfo::try_new(VALID_HASH, 100).unwrap();
+    let digest = DigestInfo::try_new(VALID_HASH, original_data.len()).unwrap();
     store
         .update_oneshot(digest, original_data.clone().into())
         .await?;
@@ -240,7 +268,7 @@ async fn fetch_slow_store_puts_in_fast_store_test() -> Result<(), Error> {
     let (fast_slow_store, fast_store, slow_store) = make_stores();
 
     let original_data = make_random_data(MEGABYTE_SZ);
-    let digest = DigestInfo::try_new(VALID_HASH, 100).unwrap();
+    let digest = DigestInfo::try_new(VALID_HASH, original_data.len()).unwrap();
     slow_store
         .update_oneshot(digest, original_data.clone().into())
         .await?;
@@ -270,7 +298,7 @@ async fn partial_reads_copy_full_to_fast_store_test() -> Result<(), Error> {
     let (fast_slow_store, fast_store, slow_store) = make_stores();
 
     let original_data = make_random_data(MEGABYTE_SZ);
-    let digest = DigestInfo::try_new(VALID_HASH, 100).unwrap();
+    let digest = DigestInfo::try_new(VALID_HASH, original_data.len()).unwrap();
     slow_store
         .update_oneshot(digest, original_data.clone().into())
         .await?;
@@ -432,6 +460,10 @@ async fn drop_on_eof_completes_store_futures() -> Result<(), Error> {
             let data = vec![0_u8; usize::try_from(bytes).unwrap_or(usize::MAX)];
             writer.send(Bytes::copy_from_slice(&data)).await?;
             writer.send_eof()
+        }
+
+        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+            Ok(false)
         }
 
         fn inner_store(&self, _digest: Option<StoreKey>) -> &'_ dyn StoreDriver {
@@ -782,6 +814,10 @@ fn make_stores_with_lazy_slow_over(fast_store: Store) -> (Store, Store, Store) {
             LAZY_SLOW_MAX_UPLOAD_SIZE
         }
 
+        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+            Ok(false)
+        }
+
         fn inner_store(&self, _digest: Option<StoreKey>) -> &'_ dyn StoreDriver {
             self
         }
@@ -865,10 +901,14 @@ async fn lazy_slow_read_fills_a_compression_fast_tier_with_an_ac_entry() -> Resu
         .update_oneshot(digest, original_data.clone().into())
         .await?;
 
-    let retrieved_data = fast_slow_store.get_part_unchunked(digest, 0, None).await?;
+    let retrieved_data = fast_slow_store
+        .get_part_unchunked_unverified(digest, 0, None)
+        .await?;
     assert_eq!(retrieved_data.as_ref(), original_data.as_slice());
 
-    let from_fast = fast_store.get_part_unchunked(digest, 0, None).await?;
+    let from_fast = fast_store
+        .get_part_unchunked_unverified(digest, 0, None)
+        .await?;
     assert_eq!(from_fast.as_ref(), original_data.as_slice());
     Ok(())
 }
@@ -963,6 +1003,10 @@ impl StoreDriver for SizeRecordingStore {
         Pin::new(self.inner.as_ref())
             .get_part(key, writer, offset, length)
             .await
+    }
+
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
     }
 
     fn inner_store(&self, _digest: Option<StoreKey>) -> &'_ dyn StoreDriver {
@@ -1114,6 +1158,10 @@ impl StoreDriver for InstrumentedSlowStore {
             writer.send(Bytes::copy_from_slice(&self.data)).await?;
         }
         writer.send_eof()
+    }
+
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
     }
 
     fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
@@ -1371,6 +1419,10 @@ async fn has_sees_in_flight_slow_writes() -> Result<(), Error> {
             writer.send_eof()
         }
 
+        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+            Ok(false)
+        }
+
         fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
             self
         }
@@ -1538,6 +1590,10 @@ async fn has_stops_waiting_on_wedged_in_flight_write() -> Result<(), Error> {
             writer.send_eof()
         }
 
+        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+            Ok(false)
+        }
+
         fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
             self
         }
@@ -1680,6 +1736,10 @@ async fn dropped_writer_does_not_remove_successors_in_flight_entry() -> Result<(
             _length: Option<u64>,
         ) -> Result<(), Error> {
             writer.send_eof()
+        }
+
+        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+            Ok(false)
         }
 
         fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
@@ -1825,6 +1885,10 @@ async fn has_does_not_consult_fast_store_when_slow_store_hits() -> Result<(), Er
                 .await
         }
 
+        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+            Ok(false)
+        }
+
         fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
             self
         }
@@ -1936,6 +2000,10 @@ impl StoreDriver for GatedSlowStore2 {
         _length: Option<u64>,
     ) -> Result<(), Error> {
         writer.send_eof()
+    }
+
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
     }
 
     fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
@@ -2097,6 +2165,10 @@ impl StoreDriver for MapBackedSlow {
     ) -> Result<(), Error> {
         w.send_eof()
     }
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     fn inner_store(&self, _k: Option<StoreKey>) -> &'_ dyn StoreDriver {
         self
     }
@@ -2276,6 +2348,10 @@ impl StoreDriver for CountingSlowStore {
         Pin::new(self.inner.as_ref())
             .get_part(key, writer, offset, length)
             .await
+    }
+
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
     }
 
     fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
@@ -2542,6 +2618,10 @@ impl StoreDriver for StaleFastStore {
         ))
     }
 
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     fn inner_store(&self, _digest: Option<StoreKey>) -> &'_ dyn StoreDriver {
         self
     }
@@ -2731,6 +2811,10 @@ impl StoreDriver for PartialThenGoneStore {
         Err(make_err!(Code::NotFound, "the key is gone under the read"))
     }
 
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     fn inner_store(&self, _digest: Option<StoreKey>) -> &'_ dyn StoreDriver {
         self
     }
@@ -2886,7 +2970,10 @@ async fn incomplete_upload_preserves_memory_and_filesystem_values() -> Result<()
             };
             let (result, _) = tokio::join!(store.update(key, rx, size_info), send);
             assert_eq!(result.unwrap_err().code, Code::InvalidArgument);
-            assert_eq!(store.get_part_unchunked(key, 0, None).await?, good);
+            assert_eq!(
+                store.get_part_unchunked_unverified(key, 0, None).await?,
+                good
+            );
         }
         // A normal write still uses the payload size rather than the key's size.
         let (mut tx, rx) = make_buf_channel_pair();
@@ -3073,6 +3160,10 @@ impl StoreDriver for GatedCommitFastStore {
         _length: Option<u64>,
     ) -> Result<(), Error> {
         writer.send_eof()
+    }
+
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
     }
 
     fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
@@ -3300,5 +3391,329 @@ async fn nested_fast_slow_reads_object_expired_for_has() -> Result<(), Error> {
             .code,
         Code::NotFound,
     );
+    Ok(())
+}
+
+/// A slow store that takes no writes leaves the fast tier as the only home of
+/// a new blob, so a repair must not treat that tier as a disposable cache.
+#[nativelink_test]
+async fn the_fast_tier_of_a_read_only_slow_store_is_not_a_cache() -> Result<(), Error> {
+    let digest = DigestInfo::try_new(VALID_HASH, 4)?;
+    for (slow_direction, kept) in [
+        (StoreDirection::ReadOnly, true),
+        (StoreDirection::Get, true),
+        (StoreDirection::default(), false),
+    ] {
+        let (store, fast_store, _slow_store) =
+            make_stores_direction(StoreDirection::default(), slow_direction);
+        fast_store.update_oneshot(digest, "good".into()).await?;
+
+        let dropped = store
+            .as_store_driver_pin()
+            .remove_cached(digest.into())
+            .await?;
+
+        assert_eq!(dropped, !kept, "{slow_direction:?}");
+        assert_eq!(
+            fast_store.has(digest).await?.is_some(),
+            kept,
+            "{slow_direction:?}"
+        );
+    }
+
+    // A noop slow store drops every upload, so the same holds.
+    let fast_store = Store::new(MemoryStore::new(&MemorySpec::default()));
+    let store = FastSlowStore::new(
+        &FastSlowSpec {
+            fast: StoreSpec::Memory(MemorySpec::default()),
+            slow: StoreSpec::Noop(NoopSpec::default()),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        fast_store.clone(),
+        Store::new(NoopStore::new()),
+    );
+    fast_store.update_oneshot(digest, "good".into()).await?;
+    assert!(
+        !Pin::new(store.as_ref())
+            .remove_cached(digest.into())
+            .await?
+    );
+    assert!(fast_store.has(digest).await?.is_some(), "noop slow store");
+
+    // The only copy, and it is bad: it goes once a second read has confirmed
+    // it, so the blob turns missing and a client uploads it again.
+    let (store, fast_store, _slow_store) =
+        make_stores_direction(StoreDirection::default(), StoreDirection::ReadOnly);
+    fast_store.update_oneshot(digest, "ba".into()).await?;
+    let err = store.get_part_unchunked(digest, 0, None).await.unwrap_err();
+    assert_eq!(err.code, Code::DataLoss, "{err:?}");
+    assert_eq!(store.has(digest).await?, None);
+    Ok(())
+}
+
+/// The repair of a bad fast copy ends in `remove` when the fast copy cannot
+/// be dropped as a cache. That must not reach a slow store this store does
+/// not write, which may hold the good copy.
+#[nativelink_test]
+async fn a_bad_fast_copy_never_costs_the_slow_copy_of_a_store_it_does_not_write()
+-> Result<(), Error> {
+    const GOOD: &[u8] = b"the good copy";
+    let digest = DigestInfo::try_new(VALID_HASH, GOOD.len())?;
+    for slow_direction in [StoreDirection::ReadOnly, StoreDirection::Get] {
+        let (store, fast_store, slow_store) =
+            make_stores_direction(StoreDirection::default(), slow_direction);
+        slow_store.update_oneshot(digest, GOOD.into()).await?;
+        fast_store
+            .update_oneshot(digest, Bytes::from_static(&GOOD[..4]))
+            .await?;
+
+        let err = store.get_part_unchunked(digest, 0, None).await.unwrap_err();
+        assert_eq!(err.code, Code::DataLoss, "{slow_direction:?}: {err:?}");
+        assert_eq!(
+            slow_store.has(digest).await?,
+            Some(GOOD.len() as u64),
+            "{slow_direction:?}: the good copy was deleted"
+        );
+        // The bad fast copy is gone, so the next read fills from the slow store.
+        assert_eq!(
+            store.get_part_unchunked(digest, 0, None).await?,
+            GOOD,
+            "{slow_direction:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A fill that reads a bad copy from a slow store this store does not write
+/// leaves that copy where it is; a slow store it writes loses it.
+#[nativelink_test]
+async fn a_failed_fill_deletes_nothing_in_a_slow_store_it_does_not_write() -> Result<(), Error> {
+    const GOOD: &[u8] = b"the good copy";
+    let digest = DigestInfo::try_new(VALID_HASH, GOOD.len())?;
+    for (slow_direction, kept) in [
+        (StoreDirection::ReadOnly, true),
+        (StoreDirection::Get, true),
+        (StoreDirection::default(), false),
+    ] {
+        let (store, fast_store, slow_store) =
+            make_stores_direction(StoreDirection::default(), slow_direction);
+        slow_store
+            .update_oneshot(digest, Bytes::from_static(&GOOD[..4]))
+            .await?;
+
+        let err = store.get_part_unchunked(digest, 0, None).await.unwrap_err();
+        assert_eq!(err.code, Code::DataLoss, "{slow_direction:?}: {err:?}");
+        assert_eq!(fast_store.has(digest).await?, None, "{slow_direction:?}");
+        assert_eq!(
+            slow_store.has(digest).await?.is_some(),
+            kept,
+            "{slow_direction:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A slow tier that answers existence lazily gives a fill no size to hold
+/// the read to, so before fills were checked against the key a read cut
+/// short under it (a key evicted between two range reads) was committed to
+/// the fast tier and served as the blob from then on.
+#[nativelink_test]
+async fn a_fill_that_ends_short_caches_nothing() -> Result<(), Error> {
+    let (store, fast_store, slow_store) = make_stores_with_lazy_slow();
+    let whole = make_random_data(4096);
+    let digest = DigestInfo::try_new(VALID_HASH, whole.len())?;
+    slow_store
+        .update_oneshot(digest, Bytes::copy_from_slice(&whole[..1024]))
+        .await?;
+
+    let err = store.get_part_unchunked(digest, 0, None).await.unwrap_err();
+    assert_eq!(err.code, Code::DataLoss, "{err:?}");
+    assert!(err.message_string().contains("3072 bytes short"), "{err:?}");
+    assert_eq!(
+        fast_store.has(digest).await?,
+        None,
+        "a short fill must not reach the fast tier"
+    );
+
+    // Once the slow tier holds the blob again, the same read fills and passes.
+    slow_store
+        .update_oneshot(digest, whole.clone().into())
+        .await?;
+    assert_eq!(store.get_part_unchunked(digest, 0, None).await?, whole);
+    assert_eq!(fast_store.get_part_unchunked(digest, 0, None).await?, whole);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_fill_with_the_wrong_bytes_caches_nothing() -> Result<(), Error> {
+    for lazy in [false, true] {
+        let slow_store = if lazy {
+            make_stores_with_lazy_slow().2
+        } else {
+            Store::new(MemoryStore::new(&MemorySpec::default()))
+        };
+        let (store, fast_store, slow_store) = make_verifying_stores(slow_store);
+        let whole = make_random_data(4096);
+        let digest = digest_of(&whole);
+        let mut wrong = whole.clone();
+        wrong[2000] ^= 0x01;
+
+        // A ranged read fills the fast tier with the whole blob, so it is
+        // hashed like any other fill.
+        for (offset, length) in [(0, None), (100, Some(50))] {
+            slow_store
+                .update_oneshot(digest, wrong.clone().into())
+                .await?;
+            let err = store
+                .get_part_unchunked(digest, offset, length)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, Code::DataLoss, "lazy={lazy}: {err:?}");
+            assert!(
+                err.message_string().contains("does not hash to it"),
+                "lazy={lazy}: {err:?}"
+            );
+            assert_eq!(fast_store.has(digest).await?, None, "lazy={lazy}");
+        }
+        if !lazy {
+            // A memory tier drops a copy that failed twice, so the blob is
+            // reported missing and a client uploads it again.
+            assert_eq!(store.has(digest).await?, None);
+        }
+
+        slow_store
+            .update_oneshot(digest, whole.clone().into())
+            .await?;
+        assert_eq!(store.get_part_unchunked(digest, 0, None).await?, whole);
+        assert_eq!(fast_store.has(digest).await?, Some(4096), "lazy={lazy}");
+    }
+    Ok(())
+}
+
+/// A blob stored under a BLAKE3 digest passes a fill whatever digest
+/// function the task context names: the key does not record its function.
+#[nativelink_test]
+async fn a_fill_accepts_a_digest_made_with_either_function() -> Result<(), Error> {
+    let (store, fast_store, slow_store) =
+        make_verifying_stores(Store::new(MemoryStore::new(&MemorySpec::default())));
+    let whole = make_random_data(4096);
+    let digest = compute_buf_digest(&whole, &mut DigestHasherFunc::Blake3.hasher());
+    slow_store
+        .update_oneshot(digest, whole.clone().into())
+        .await?;
+    assert_eq!(store.get_part_unchunked(digest, 0, None).await?, whole);
+    assert_eq!(fast_store.has(digest).await?, Some(4096));
+    Ok(())
+}
+
+/// Every fast-slow store built from configuration hashes its fills.
+#[nativelink_test]
+async fn a_configured_store_hashes_its_fills() -> Result<(), Error> {
+    use nativelink_config::stores::RefSpec;
+    use nativelink_store::default_store_factory::store_factory;
+    use nativelink_store::store_manager::StoreManager;
+
+    let manager = Arc::new(StoreManager::new());
+    let slow_store = Store::new(MemoryStore::new(&MemorySpec::default()));
+    manager.add_store("slow", slow_store.clone())?;
+    let store = store_factory(
+        &StoreSpec::FastSlow(Box::new(FastSlowSpec {
+            fast: StoreSpec::Memory(MemorySpec::default()),
+            slow: StoreSpec::RefStore(RefSpec {
+                name: "slow".to_string(),
+            }),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        })),
+        &manager,
+        None,
+    )
+    .await?;
+    store.clone().into_inner().post_init().await?;
+
+    let whole = make_random_data(4096);
+    let digest = digest_of(&whole);
+    let mut wrong = whole;
+    wrong[0] ^= 0x80;
+    slow_store.update_oneshot(digest, wrong.into()).await?;
+
+    let err = store.get_part_unchunked(digest, 0, None).await.unwrap_err();
+    assert_eq!(err.code, Code::DataLoss, "{err:?}");
+    assert!(
+        err.message_string().contains("does not hash to it"),
+        "{err:?}"
+    );
+    Ok(())
+}
+
+/// The filesystem tier answers for a size from its index, not from the file.
+/// A file shorter than its name used to be read to its end and served.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn a_truncated_file_in_the_filesystem_tier_is_dropped_and_refilled() -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let filesystem_spec = FilesystemSpec {
+        content_path: make_temp_path("content_path"),
+        temp_path: make_temp_path("temp_path"),
+        block_size: 1,
+        ..Default::default()
+    };
+    let filesystem = FilesystemStore::<FileEntryImpl>::new(&filesystem_spec).await?;
+    let fast = Store::new(filesystem.clone());
+    let slow = Store::new(MemoryStore::new(&MemorySpec::default()));
+    let store = Store::new(FastSlowStore::new(
+        &FastSlowSpec {
+            fast: StoreSpec::Filesystem(filesystem_spec),
+            slow: StoreSpec::Memory(MemorySpec::default()),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        fast.clone(),
+        slow.clone(),
+    ));
+    let content = Bytes::from(make_random_data(200_000));
+    let digest = DigestInfo::try_new(VALID_HASH, content.len())?;
+    store.update_oneshot(digest, content.clone()).await?;
+
+    filesystem
+        .get_file_entry_for_digest(&digest)
+        .await?
+        .get_file_path_locked(|path| async move {
+            // Stored files are read-only; the truncation needs to write.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(65_536)?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+    assert_eq!(
+        fast.has(digest).await?,
+        Some(200_000),
+        "the index still vouches for the whole blob"
+    );
+
+    let err = store.get_part_unchunked(digest, 0, None).await.unwrap_err();
+    assert_eq!(err.code, Code::DataLoss, "{err:?}");
+    assert!(
+        err.message_string().contains("134464 bytes short"),
+        "{err:?}"
+    );
+
+    // The failed read dropped the short file and refilled the tier.
+    assert_eq!(fast.get_part_unchunked(digest, 0, None).await?, content);
+    assert_eq!(store.get_part_unchunked(digest, 0, None).await?, content);
     Ok(())
 }

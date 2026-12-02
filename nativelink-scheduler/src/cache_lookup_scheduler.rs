@@ -22,7 +22,7 @@ use nativelink_metric::{MetricsComponent, RootMetricsComponent};
 use nativelink_proto::build::bazel::remote::execution::v2::{
     ActionResult as ProtoActionResult, GetActionResultRequest,
 };
-use nativelink_store::ac_utils::get_and_decode_digest;
+use nativelink_store::ac_utils::get_and_decode_unverified;
 use nativelink_store::grpc_store::GrpcStore;
 use nativelink_util::action_messages::{
     ActionInfo, ActionStage, ActionState, ActionUniqueKey, ActionUniqueQualifier, OperationId,
@@ -102,7 +102,7 @@ async fn get_action_from_store(
             .await
             .map(Response::into_inner)
     } else {
-        get_and_decode_digest::<ProtoActionResult>(ac_store, action_digest.into()).await
+        get_and_decode_unverified::<ProtoActionResult>(ac_store, action_digest.into()).await
     }
 }
 

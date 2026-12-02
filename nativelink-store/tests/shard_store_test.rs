@@ -103,7 +103,7 @@ async fn has_with_one_digest() -> Result<(), Error> {
     let (shard_store, stores) = make_stores(&[1, 1]);
 
     let original_data = make_random_data(MEGABYTE_SZ);
-    let digest1 = DigestInfo::try_new(STORE0_HASH, 100).unwrap();
+    let digest1 = DigestInfo::try_new(STORE0_HASH, MEGABYTE_SZ).unwrap();
     stores[0]
         .update_oneshot(digest1, original_data.clone().into())
         .await?;
@@ -116,8 +116,8 @@ async fn has_with_one_digest() -> Result<(), Error> {
 async fn has_with_many_digests_both_missing() -> Result<(), Error> {
     let (shard_store, _stores) = make_stores(&[1, 1]);
 
-    let missing_digest1 = DigestInfo::try_new(STORE0_HASH, 100).unwrap();
-    let missing_digest2 = DigestInfo::try_new(STORE1_HASH, 100).unwrap();
+    let missing_digest1 = DigestInfo::try_new(STORE0_HASH, MEGABYTE_SZ).unwrap();
+    let missing_digest2 = DigestInfo::try_new(STORE1_HASH, MEGABYTE_SZ).unwrap();
 
     assert_eq!(
         shard_store
@@ -133,8 +133,8 @@ async fn has_with_many_digests_one_missing() -> Result<(), Error> {
     let (shard_store, stores) = make_stores(&[1, 1]);
 
     let original_data = make_random_data(MEGABYTE_SZ);
-    let digest1 = DigestInfo::try_new(STORE0_HASH, 100).unwrap();
-    let missing_digest = DigestInfo::try_new(STORE1_HASH, 100).unwrap();
+    let digest1 = DigestInfo::try_new(STORE0_HASH, MEGABYTE_SZ).unwrap();
+    let missing_digest = DigestInfo::try_new(STORE1_HASH, MEGABYTE_SZ).unwrap();
     stores[0]
         .update_oneshot(digest1, original_data.clone().into())
         .await?;
@@ -154,8 +154,8 @@ async fn has_with_many_digests_both_exist() -> Result<(), Error> {
 
     let original_data1 = make_random_data(MEGABYTE_SZ);
     let original_data2 = make_random_data(2 * MEGABYTE_SZ);
-    let digest1 = DigestInfo::try_new(STORE0_HASH, 100).unwrap();
-    let digest2 = DigestInfo::try_new(STORE1_HASH, 100).unwrap();
+    let digest1 = DigestInfo::try_new(STORE0_HASH, MEGABYTE_SZ).unwrap();
+    let digest2 = DigestInfo::try_new(STORE1_HASH, MEGABYTE_SZ).unwrap();
     stores[0]
         .update_oneshot(digest1, original_data1.clone().into())
         .await?;
@@ -180,7 +180,7 @@ async fn get_part_reads_store0() -> Result<(), Error> {
     let (shard_store, stores) = make_stores(&[1, 1]);
 
     let original_data1 = make_random_data(MEGABYTE_SZ);
-    let digest1 = DigestInfo::try_new(STORE0_HASH, 100).unwrap();
+    let digest1 = DigestInfo::try_new(STORE0_HASH, MEGABYTE_SZ).unwrap();
     stores[0]
         .update_oneshot(digest1, original_data1.clone().into())
         .await?;
@@ -197,7 +197,7 @@ async fn get_part_reads_store1() -> Result<(), Error> {
     let (shard_store, stores) = make_stores(&[1, 1]);
 
     let original_data1 = make_random_data(MEGABYTE_SZ);
-    let digest1 = DigestInfo::try_new(STORE1_HASH, 100).unwrap();
+    let digest1 = DigestInfo::try_new(STORE1_HASH, MEGABYTE_SZ).unwrap();
     stores[1]
         .update_oneshot(digest1, original_data1.clone().into())
         .await?;
@@ -214,7 +214,7 @@ async fn upload_store0() -> Result<(), Error> {
     let (shard_store, stores) = make_stores(&[1, 1]);
 
     let original_data1 = make_random_data(MEGABYTE_SZ);
-    let digest1 = DigestInfo::try_new(STORE0_HASH, 100).unwrap();
+    let digest1 = DigestInfo::try_new(STORE0_HASH, MEGABYTE_SZ).unwrap();
     shard_store
         .update_oneshot(digest1, original_data1.clone().into())
         .await?;
@@ -231,7 +231,7 @@ async fn upload_store1() -> Result<(), Error> {
     let (shard_store, stores) = make_stores(&[1, 1]);
 
     let original_data1 = make_random_data(MEGABYTE_SZ);
-    let digest1 = DigestInfo::try_new(STORE1_HASH, 100).unwrap();
+    let digest1 = DigestInfo::try_new(STORE1_HASH, MEGABYTE_SZ).unwrap();
     shard_store
         .update_oneshot(digest1, original_data1.clone().into())
         .await?;
@@ -248,7 +248,7 @@ async fn upload_download_has_check() -> Result<(), Error> {
     let (shard_store, _stores) = make_stores(&[1, 1]);
 
     let original_data1 = make_random_data(MEGABYTE_SZ);
-    let digest1 = DigestInfo::try_new(STORE1_HASH, 100).unwrap();
+    let digest1 = DigestInfo::try_new(STORE1_HASH, MEGABYTE_SZ).unwrap();
 
     assert_eq!(shard_store.has(digest1).await, Ok(None));
     shard_store
@@ -268,7 +268,7 @@ async fn weights_send_to_proper_store() -> Result<(), Error> {
     let (shard_store, stores) = make_stores(&[100_000, 1]);
 
     let original_data1 = make_random_data(MEGABYTE_SZ);
-    let digest1 = DigestInfo::try_new(STORE1_HASH, 100).unwrap();
+    let digest1 = DigestInfo::try_new(STORE1_HASH, MEGABYTE_SZ).unwrap();
     shard_store
         .update_oneshot(digest1, original_data1.clone().into())
         .await?;

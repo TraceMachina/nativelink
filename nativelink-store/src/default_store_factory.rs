@@ -117,7 +117,7 @@ pub fn store_factory<'a>(
                 store_factory(&spec.backend, store_manager, None).await?,
                 store_factory(&spec.cas_store, store_manager, None).await?,
             ),
-            StoreSpec::FastSlow(spec) => FastSlowStore::new(
+            StoreSpec::FastSlow(spec) => FastSlowStore::new_verifying_fills(
                 spec,
                 store_factory(&spec.fast, store_manager, None).await?,
                 store_factory(&spec.slow, store_manager, None).await?,

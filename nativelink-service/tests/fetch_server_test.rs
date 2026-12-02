@@ -571,7 +571,10 @@ async fn freshness_reuses_recent_records_and_http_errors_are_not_cached() {
     assert_cas(&cas, &fetch(&server, request.clone()).await, b"fresh").await;
     let index = stores.get_store("test_fetch_store").unwrap();
     let key = RemoteAssetQuery::new(origin.url.clone(), vec![]).digest();
-    let record = index.get_part_unchunked(key, 0, None).await.unwrap();
+    let record = index
+        .get_part_unchunked_unverified(key, 0, None)
+        .await
+        .unwrap();
     let artifact = <RemoteAssetArtifact as prost::Message>::decode(record).unwrap();
     let fetched_at = artifact.fetched_at.unwrap();
     let mut constrained = request.clone();
@@ -770,7 +773,10 @@ async fn download_honors_blake3_digest_function_on_cache_reuse() {
             let index = stores.get_store("test_fetch_store").unwrap();
             let key =
                 RemoteAssetQuery::new(origin.url.clone(), request.qualifiers.clone()).digest();
-            let raw = index.get_part_unchunked(key, 0, None).await.unwrap();
+            let raw = index
+                .get_part_unchunked_unverified(key, 0, None)
+                .await
+                .unwrap();
             let mut record = <RemoteAssetArtifact as prost::Message>::decode(raw).unwrap();
             record.digest_function = 0;
             index.update_oneshot(key, record.as_bytes()).await.unwrap();
@@ -1025,7 +1031,7 @@ async fn different_uris_download_and_register_independently_with_the_same_checks
         let record = stores
             .get_store("test_fetch_store")
             .unwrap()
-            .get_part_unchunked(key, 0, None)
+            .get_part_unchunked_unverified(key, 0, None)
             .await
             .unwrap();
         let artifact = <RemoteAssetArtifact as prost::Message>::decode(record).unwrap();
@@ -1090,7 +1096,10 @@ async fn freshness_migrates_records_without_timestamps_only_when_required() {
         nanos: 0,
     });
     assert_cas(&cas, &fetch(&server, constrained.clone()).await, b"legacy").await;
-    let record = index.get_part_unchunked(key, 0, None).await.unwrap();
+    let record = index
+        .get_part_unchunked_unverified(key, 0, None)
+        .await
+        .unwrap();
     let updated = <RemoteAssetArtifact as prost::Message>::decode(record).unwrap();
     assert!(updated.fetched_at.is_some());
     assert_eq!(updated.digest(), key);

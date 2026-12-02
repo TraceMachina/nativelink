@@ -541,7 +541,9 @@ impl StoreDriver for CompressionStore {
             return Ok(());
         }
 
-        let (tx, mut rx) = make_buf_channel_pair();
+        let (mut tx, mut rx) = make_buf_channel_pair();
+        // The backend holds the encoded frame, not the blob the key names.
+        tx.set_unverified();
 
         let inner_store = self.inner_store.clone();
         let key = key.into_owned();
@@ -749,6 +751,18 @@ impl StoreDriver for CompressionStore {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// The frame is stored under the blob's key, so dropping one drops the other.
+    async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        self.inner_store.as_store_driver_pin().remove(key).await
+    }
+
+    async fn remove_cached(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        self.inner_store
+            .as_store_driver_pin()
+            .remove_cached(key)
+            .await
     }
 
     fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {

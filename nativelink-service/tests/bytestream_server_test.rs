@@ -2261,6 +2261,10 @@ impl StoreDriver for GatedStore {
         self.inner.get_part(key, writer, offset, length).await
     }
 
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
         self
     }

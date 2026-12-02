@@ -51,7 +51,7 @@ async fn upload_file_to_store_with_large_file() -> Result<(), Error> {
     let filepath = make_temp_path("test.txt").await;
     let expected_data = vec![0x88; 1024 * 1024]; // 1MB.
     let store = MemoryStore::new(&MemorySpec::default());
-    let digest = DigestInfo::try_new(HASH1, HASH1_SIZE)?; // Dummy hash data.
+    let digest = DigestInfo::try_new(HASH1, expected_data.len())?; // Dummy hash data.
     {
         // Write 1MB of 0x88s to the file.
         let mut file = tokio::fs::File::create(&filepath)

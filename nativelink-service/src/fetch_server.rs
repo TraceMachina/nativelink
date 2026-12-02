@@ -418,7 +418,7 @@ impl FetchServer {
             let asset_digest = asset_request.digest();
             let asset_response_possible = store_info
                 .store
-                .get_part_unchunked(asset_digest, 0, None)
+                .get_part_unchunked_unverified(asset_digest, 0, None)
                 .await;
 
             info!(

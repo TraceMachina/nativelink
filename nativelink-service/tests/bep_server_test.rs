@@ -142,6 +142,10 @@ impl StoreDriver for FlakyStore {
         todo!();
     }
 
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
         self
     }
@@ -206,6 +210,10 @@ impl StoreDriver for SlowStore {
         _length: Option<u64>,
     ) -> Result<(), Error> {
         Err(make_err!(Code::NotFound, "SlowStore keeps nothing"))
+    }
+
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
     }
 
     fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {

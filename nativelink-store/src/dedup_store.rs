@@ -131,7 +131,7 @@ impl DedupStore {
         let index_entries = {
             let maybe_data = self
                 .index_store
-                .get_part_unchunked(key.borrow(), 0, None)
+                .get_part_unchunked_unverified(key.borrow(), 0, None)
                 .await
                 .err_tip(|| "Failed to read index store in dedup store");
             let data = match maybe_data {
@@ -301,7 +301,7 @@ impl StoreDriver for DedupStore {
         let index_entries = {
             let data = self
                 .index_store
-                .get_part_unchunked(key, 0, None)
+                .get_part_unchunked_unverified(key, 0, None)
                 .await
                 .err_tip(|| "Failed to read index store in dedup store")?;
             wincode::config::deserialize::<DedupIndex, WincodeConfig>(&data, self.wincode_config)
@@ -395,6 +395,20 @@ impl StoreDriver for DedupStore {
             .send_eof()
             .err_tip(|| "Failed to write EOF out from get_part dedup")?;
         Ok(())
+    }
+
+    /// Drops the index entry, which is what makes the blob readable. Chunks
+    /// are shared between blobs and stay.
+    async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        self.index_store.as_store_driver_pin().remove(key).await
+    }
+
+    /// A bad chunk is dropped by its own read; this reaches the index.
+    async fn remove_cached(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        self.index_store
+            .as_store_driver_pin()
+            .remove_cached(key)
+            .await
     }
 
     fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {

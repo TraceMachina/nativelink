@@ -556,7 +556,7 @@ async fn test_large_downloads_are_chunked() -> Result<(), Error> {
     const READ_CHUNK_SIZE: usize = 1024;
     let data = Bytes::from(vec![0u8; READ_CHUNK_SIZE + 128]);
 
-    let digest = DigestInfo::try_new(VALID_HASH1, 1)?;
+    let digest = DigestInfo::try_new(VALID_HASH1, data.len())?;
     let packed_hash_hex = format!("{digest}");
 
     let temp_key = make_temp_key(&packed_hash_hex);
@@ -630,7 +630,7 @@ async fn yield_between_sending_packets_in_update() -> Result<(), Error> {
     data.extend_from_slice(&data_p2);
     let data = data.freeze();
 
-    let digest = DigestInfo::try_new(VALID_HASH1, 2)?;
+    let digest = DigestInfo::try_new(VALID_HASH1, data.len())?;
     let packed_hash_hex = format!("{digest}");
 
     let temp_key = make_temp_key(&packed_hash_hex);
@@ -649,14 +649,19 @@ async fn yield_between_sending_packets_in_update() -> Result<(), Error> {
                 .arg(real_key.clone())
                 .cmd("EXISTS")
                 .arg(real_key.clone()),
-            Ok(vec![Value::Int(2), Value::Int(1)]),
+            Ok(vec![
+                Value::Int(data.len().try_into().unwrap()),
+                Value::Int(1),
+            ]),
         ),
         MockCmd::new(
             redis::cmd("GETRANGE")
                 .arg(real_key.clone())
                 .arg(0)
                 .arg((DEFAULT_READ_CHUNK_SIZE - 1).try_into().unwrap_or(i64::MAX)),
-            Ok(Value::BulkString(data.clone().to_vec())),
+            Ok(Value::BulkString(
+                data.slice(..DEFAULT_READ_CHUNK_SIZE).to_vec(),
+            )),
         ),
         MockCmd::new(
             redis::cmd("GETRANGE")
@@ -667,7 +672,10 @@ async fn yield_between_sending_packets_in_update() -> Result<(), Error> {
                         .try_into()
                         .unwrap_or(i64::MAX),
                 ),
-            Ok(Value::BulkString(data.clone().to_vec())),
+            Ok(Value::BulkString(
+                data.slice(DEFAULT_READ_CHUNK_SIZE..DEFAULT_READ_CHUNK_SIZE * 2)
+                    .to_vec(),
+            )),
         ),
         MockCmd::new(
             redis::cmd("GETRANGE")
@@ -678,7 +686,9 @@ async fn yield_between_sending_packets_in_update() -> Result<(), Error> {
                         .try_into()
                         .unwrap_or(i64::MAX),
                 ),
-            Ok(Value::BulkString(data.clone().to_vec())),
+            Ok(Value::BulkString(
+                data.slice(DEFAULT_READ_CHUNK_SIZE * 2..).to_vec(),
+            )),
         ),
     ];
 

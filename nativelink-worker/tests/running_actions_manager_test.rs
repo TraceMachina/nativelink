@@ -67,7 +67,9 @@ mod tests {
     use nativelink_proto::google::rpc::Status;
     #[cfg(target_family = "unix")]
     use nativelink_store::ac_utils::compute_buf_digest;
-    use nativelink_store::ac_utils::{get_and_decode_digest, serialize_and_upload_message};
+    use nativelink_store::ac_utils::{
+        get_and_decode_digest, get_and_decode_unverified, serialize_and_upload_message,
+    };
     use nativelink_store::fast_slow_store::FastSlowStore;
     use nativelink_store::filesystem_store::FilesystemStore;
     use nativelink_store::memory_store::MemoryStore;
@@ -513,18 +515,17 @@ mod tests {
 
         let root_directory_digest = {
             // Make and insert (into store) our digest info needed to create our directory & files.
-            let file1_content_digest = DigestInfo::new([2u8; 32], 32);
+            let file1_content_digest = DigestInfo::new([2u8; 32], FILE1_CONTENT.len() as u64);
             slow_store
                 .as_ref()
                 .update_oneshot(file1_content_digest, FILE1_CONTENT.into())
                 .await?;
-            let file2_content_digest = DigestInfo::new([3u8; 32], 32);
+            let file2_content_digest = DigestInfo::new([3u8; 32], FILE2_CONTENT.len() as u64);
             slow_store
                 .as_ref()
                 .update_oneshot(file2_content_digest, FILE2_CONTENT.into())
                 .await?;
 
-            let root_directory_digest = DigestInfo::new([1u8; 32], 32);
             let root_directory = Directory {
                 files: vec![
                     FileNode {
@@ -552,6 +553,8 @@ mod tests {
                 ..Default::default()
             };
 
+            let root_directory_digest =
+                DigestInfo::new([1u8; 32], root_directory.encoded_len() as u64);
             slow_store
                 .as_ref()
                 .update_oneshot(root_directory_digest, root_directory.encode_to_vec().into())
@@ -614,7 +617,6 @@ mod tests {
             .as_ref()
             .update_oneshot(exec, "#!/bin/".into())
             .await?;
-        let root = DigestInfo::new([11u8; 32], 32);
         let directory = Directory {
             files: vec![
                 FileNode {
@@ -632,6 +634,7 @@ mod tests {
             ],
             ..Default::default()
         };
+        let root = DigestInfo::new([11u8; 32], directory.encoded_len() as u64);
         slow_store
             .as_ref()
             .update_oneshot(root, directory.encode_to_vec().into())
@@ -989,9 +992,8 @@ mod tests {
 
         let root_directory_digest = {
             // Make and insert (into store) our digest info needed to create our directory & files.
-            let directory1_digest = DigestInfo::new([1u8; 32], 32);
-            {
-                let file1_content_digest = DigestInfo::new([2u8; 32], 32);
+            let directory1_digest = {
+                let file1_content_digest = DigestInfo::new([2u8; 32], FILE1_CONTENT.len() as u64);
                 slow_store
                     .as_ref()
                     .update_oneshot(file1_content_digest, FILE1_CONTENT.into())
@@ -1004,12 +1006,14 @@ mod tests {
                     }],
                     ..Default::default()
                 };
+                let directory1_digest = DigestInfo::new([1u8; 32], directory1.encoded_len() as u64);
                 slow_store
                     .as_ref()
                     .update_oneshot(directory1_digest, directory1.encode_to_vec().into())
                     .await?;
-            }
-            let directory2_digest = DigestInfo::new([3u8; 32], 32);
+                directory1_digest
+            };
+            let directory2_digest = DigestInfo::new([3u8; 32], 0);
             {
                 // Now upload an empty directory.
                 slow_store
@@ -1020,7 +1024,6 @@ mod tests {
                     )
                     .await?;
             }
-            let root_directory_digest = DigestInfo::new([5u8; 32], 32);
             {
                 let root_directory = Directory {
                     directories: vec![
@@ -1035,12 +1038,14 @@ mod tests {
                     ],
                     ..Default::default()
                 };
+                let root_directory_digest =
+                    DigestInfo::new([5u8; 32], root_directory.encoded_len() as u64);
                 slow_store
                     .as_ref()
                     .update_oneshot(root_directory_digest, root_directory.encode_to_vec().into())
                     .await?;
+                root_directory_digest
             }
-            root_directory_digest
         };
 
         let download_dir = {
@@ -1324,7 +1329,6 @@ mod tests {
         // branch (i.e. NotFound from get_file_entry_for_digest is handled
         // by every caller, not just the root). The cas_store is a
         // FastSlowStore, so the subdir Directory proto must live in slow.
-        let nested_dir_digest = DigestInfo::new([9u8; 32], 96);
         let nested_dir = Directory {
             files: vec![FileNode {
                 name: NESTED_EMPTY_FILE_NAME.to_string(),
@@ -1333,12 +1337,12 @@ mod tests {
             }],
             ..Default::default()
         };
+        let nested_dir_digest = DigestInfo::new([9u8; 32], nested_dir.encoded_len() as u64);
         slow_store
             .as_ref()
             .update_oneshot(nested_dir_digest, nested_dir.encode_to_vec().into())
             .await?;
 
-        let root_directory_digest = DigestInfo::new([8u8; 32], 64);
         let root_directory = Directory {
             files: vec![
                 FileNode {
@@ -1365,6 +1369,7 @@ mod tests {
             }],
             ..Default::default()
         };
+        let root_directory_digest = DigestInfo::new([8u8; 32], root_directory.encoded_len() as u64);
         slow_store
             .as_ref()
             .update_oneshot(root_directory_digest, root_directory.encode_to_vec().into())
@@ -1427,13 +1432,12 @@ mod tests {
 
         let root_directory_digest = {
             // Make and insert (into store) our digest info needed to create our directory & files.
-            let file_content_digest = DigestInfo::new([1u8; 32], 32);
+            let file_content_digest = DigestInfo::new([1u8; 32], FILE_CONTENT.len() as u64);
             slow_store
                 .as_ref()
                 .update_oneshot(file_content_digest, FILE_CONTENT.into())
                 .await?;
 
-            let root_directory_digest = DigestInfo::new([2u8; 32], 32);
             let root_directory = Directory {
                 files: vec![FileNode {
                     name: FILE_NAME.to_string(),
@@ -1449,6 +1453,8 @@ mod tests {
                 ..Default::default()
             };
 
+            let root_directory_digest =
+                DigestInfo::new([2u8; 32], root_directory.encoded_len() as u64);
             slow_store
                 .as_ref()
                 .update_oneshot(root_directory_digest, root_directory.encode_to_vec().into())
@@ -1533,7 +1539,6 @@ mod tests {
 
         // The deepest level, holding every node kind that is not a plain
         // hardlink, three directories below the root.
-        let leaf_digest = DigestInfo::new([24u8; 32], 128);
         let leaf = Directory {
             files: vec![
                 FileNode {
@@ -1570,12 +1575,12 @@ mod tests {
             }],
             ..Default::default()
         };
+        let leaf_digest = DigestInfo::new([24u8; 32], leaf.encoded_len() as u64);
         slow_store
             .as_ref()
             .update_oneshot(leaf_digest, leaf.encode_to_vec().into())
             .await?;
 
-        let middle_digest = DigestInfo::new([25u8; 32], 96);
         let middle = Directory {
             directories: vec![DirectoryNode {
                 name: "leaf".to_string(),
@@ -1588,6 +1593,7 @@ mod tests {
             }],
             ..Default::default()
         };
+        let middle_digest = DigestInfo::new([25u8; 32], middle.encoded_len() as u64);
         slow_store
             .as_ref()
             .update_oneshot(middle_digest, middle.encode_to_vec().into())
@@ -1595,7 +1601,6 @@ mod tests {
 
         // A sibling of `middle`, so the batch creates directories that are not
         // on a single root-to-leaf path.
-        let sibling_digest = DigestInfo::new([26u8; 32], 64);
         let sibling = Directory {
             files: vec![FileNode {
                 name: "sibling.txt".to_string(),
@@ -1604,12 +1609,12 @@ mod tests {
             }],
             ..Default::default()
         };
+        let sibling_digest = DigestInfo::new([26u8; 32], sibling.encoded_len() as u64);
         slow_store
             .as_ref()
             .update_oneshot(sibling_digest, sibling.encode_to_vec().into())
             .await?;
 
-        let root_digest = DigestInfo::new([27u8; 32], 128);
         let root = Directory {
             directories: vec![
                 DirectoryNode {
@@ -1628,6 +1633,7 @@ mod tests {
             }],
             ..Default::default()
         };
+        let root_digest = DigestInfo::new([27u8; 32], root.encoded_len() as u64);
         slow_store
             .as_ref()
             .update_oneshot(root_digest, root.encode_to_vec().into())
@@ -4717,6 +4723,10 @@ exit 0
             result
         }
 
+        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+            Ok(false)
+        }
+
         fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
             self
         }
@@ -4807,11 +4817,11 @@ exit 0
                 node_properties: None,
             });
         }
-        let root_digest = DigestInfo::new(digest_bytes(tree, 0xEE), 32);
         let root = Directory {
             files: nodes,
             ..Default::default()
         };
+        let root_digest = DigestInfo::new(digest_bytes(tree, 0xEE), root.encoded_len() as u64);
         slow_store
             .inner
             .as_ref()
@@ -5048,6 +5058,10 @@ exit 0
                 .await
         }
 
+        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+            Ok(false)
+        }
+
         fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
             self
         }
@@ -5151,6 +5165,10 @@ exit 0
                 .get_part(key, writer, offset, length)
                 .await
         }
+        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+            Ok(false)
+        }
+
         fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
             self
         }
@@ -5294,6 +5312,10 @@ exit 0
                 .get_part(key, writer, offset, length)
                 .await
         }
+        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+            Ok(false)
+        }
+
         fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
             self
         }
@@ -8084,7 +8106,7 @@ exec \"$@\"
             .await?;
 
         let retrieved_result =
-            get_and_decode_digest::<ProtoActionResult>(ac_store.as_ref(), action_digest.into())
+            get_and_decode_unverified::<ProtoActionResult>(ac_store.as_ref(), action_digest.into())
                 .await?;
 
         let proto_result: ProtoActionResult = action_result.try_into()?;
@@ -8171,7 +8193,7 @@ exec \"$@\"
             .await?;
 
         let retrieved_result =
-            get_and_decode_digest::<ProtoActionResult>(ac_store.as_ref(), action_digest.into())
+            get_and_decode_unverified::<ProtoActionResult>(ac_store.as_ref(), action_digest.into())
                 .await?;
 
         let proto_result: ProtoActionResult = action_result.try_into()?;
@@ -8710,7 +8732,7 @@ exec \"$@\"
             DigestInfo::try_new(action_result_hash, action_result_size.parse::<i64>()?)?
         };
 
-        let retrieved_result = get_and_decode_digest::<ProtoActionResult>(
+        let retrieved_result = get_and_decode_unverified::<ProtoActionResult>(
             ac_store.as_ref(),
             action_result_digest.into(),
         )
@@ -11071,7 +11093,7 @@ done
                 use_namespaces: use_namespaces(),
             })?);
         let operation_id = OperationId::default().to_string();
-        let file_content_digest = DigestInfo::new([2u8; 32], 32);
+        let file_content_digest = DigestInfo::new([2u8; 32], 5);
         slow_store
             .as_ref()
             .update_oneshot(file_content_digest, "hello".into())

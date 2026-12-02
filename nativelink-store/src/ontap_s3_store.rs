@@ -749,6 +749,11 @@ where
             .await
     }
 
+    /// A single copy: whether it is a cache is for the store above to say.
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
         self
     }

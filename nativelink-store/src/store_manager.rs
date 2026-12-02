@@ -40,7 +40,9 @@ impl StoreManager {
                 "Store name '{name}' already exists in the store manager"
             ));
         }
-        stores.insert(name.to_string(), store);
+        // The handles given out from here are the ones services and workers
+        // read through, so they sample their reads for hashing.
+        stores.insert(name.to_string(), store.with_read_sampling());
         Ok(())
     }
 

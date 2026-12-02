@@ -138,7 +138,10 @@ fn fast_slow(fast: StoreSpec, slow: StoreSpec) -> StoreSpec {
 
 async fn repair_truncated_cache(corrupt_tier: &str, truncated: &'static str) -> Result<(), Error> {
     let payload = "v".repeat(78);
-    let digest = DigestInfo::try_new(VALID_HASH, payload.len())?;
+    let digest = nativelink_store::ac_utils::compute_buf_digest(
+        payload.as_ref(),
+        &mut nativelink_util::digest_hasher::DigestHasherFunc::Sha256.hasher(),
+    );
     // Use the real RedisStore with a local protocol fixture for the durable
     // copy. Its default remove() must retain that copy during cache repair.
     let mut responses = fake_redis_stream();
@@ -235,12 +238,20 @@ async fn repair_truncated_cache(corrupt_tier: &str, truncated: &'static str) -> 
     .expect("the corrupt read must finish")
     .unwrap_err();
     assert_eq!(err.code, Code::DataLoss, "{err:?}");
-    // The repair reads the durable copy back, which refills both caches.
-    assert_eq!(
-        memory.get_part_unchunked(digest, 0, None).await?,
-        payload.as_bytes(),
-        "bad memory copy must be replaced"
-    );
+    // The repair runs at the hop whose check failed and reads the durable
+    // copy back through it, which refills that hop's tiers. Under a bad
+    // filesystem copy that hop is the inner fast_slow store; the memory tier
+    // above it was being filled from the failed read, so it holds nothing
+    // until the next read below.
+    if corrupt_tier == "memory" {
+        assert_eq!(
+            memory.get_part_unchunked(digest, 0, None).await?,
+            payload.as_bytes(),
+            "bad memory copy must be replaced"
+        );
+    } else {
+        assert_eq!(memory.has(digest).await?, None);
+    }
     assert_eq!(
         filesystem.get_part_unchunked(digest, 0, None).await?,
         payload.as_bytes(),
@@ -338,7 +349,9 @@ async fn verification_preserves_the_only_copy_by_default() -> Result<(), Error> 
                 let error = store.get_part_unchunked(digest, 0, None).await.unwrap_err();
                 assert_eq!(error.code, Code::DataLoss, "{error:?}");
                 assert_eq!(
-                    durable.get_part_unchunked(digest, 0, None).await?,
+                    durable
+                        .get_part_unchunked_unverified(digest, 0, None)
+                        .await?,
                     truncated.as_bytes()
                 );
             }

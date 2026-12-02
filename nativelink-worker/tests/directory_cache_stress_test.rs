@@ -142,6 +142,10 @@ impl StoreDriver for JitteredDelayStore {
         result
     }
 
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
         self
     }

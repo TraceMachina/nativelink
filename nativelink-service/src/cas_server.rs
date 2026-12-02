@@ -711,7 +711,11 @@ impl CasServer {
     ) -> Option<SplitBlobResponse> {
         let layout_bytes = chunking_instance
             .index_store
-            .get_part_unchunked(blob_digest, 0, Some(chunking_instance.max_layout_size()))
+            .get_part_unchunked_unverified(
+                blob_digest,
+                0,
+                Some(chunking_instance.max_layout_size()),
+            )
             .await
             .ok()?;
         let layout = SplitBlobResponse::decode(layout_bytes).ok()?;

@@ -51,15 +51,47 @@ pub async fn get_size_and_decode_digest<T: Message + Default + 'static>(
     store: &impl StoreLike,
     key: impl Into<StoreKey<'_>>,
 ) -> Result<(T, u64), Error> {
-    let key = key.into();
+    fetch_and_decode(store, key.into(), true).await
+}
+
+/// Like [`get_and_decode_digest`], for a message stored under a key that is
+/// not its own digest: an action result under the digest of its action. Its
+/// length is not checked against the key.
+pub async fn get_and_decode_unverified<T: Message + Default + 'static>(
+    store: &impl StoreLike,
+    key: StoreKey<'_>,
+) -> Result<T, Error> {
+    get_size_and_decode_unverified(store, key)
+        .map_ok(|(v, _)| v)
+        .await
+}
+
+/// Like [`get_size_and_decode_digest`]; see [`get_and_decode_unverified`].
+pub async fn get_size_and_decode_unverified<T: Message + Default + 'static>(
+    store: &impl StoreLike,
+    key: impl Into<StoreKey<'_>>,
+) -> Result<(T, u64), Error> {
+    fetch_and_decode(store, key.into(), false).await
+}
+
+async fn fetch_and_decode<T: Message + Default + 'static>(
+    store: &impl StoreLike,
+    key: StoreKey<'_>,
+    key_names_the_message: bool,
+) -> Result<(T, u64), Error> {
     // Note: For unknown reasons we appear to be hitting:
     // https://github.com/rust-lang/rust/issues/92096
     // or a smiliar issue if we try to use the non-store driver function, so we
     // are using the store driver function here.
-    let mut store_data_resp = store
-        .as_store_driver_pin()
-        .get_part_unchunked(key.borrow(), 0, Some(MAX_ACTION_MSG_SIZE as u64))
-        .await;
+    let store = store.as_store_driver_pin();
+    let max_size = Some(MAX_ACTION_MSG_SIZE as u64);
+    let mut store_data_resp = if key_names_the_message {
+        store.get_part_unchunked(key.borrow(), 0, max_size).await
+    } else {
+        store
+            .get_part_unchunked_unverified(key.borrow(), 0, max_size)
+            .await
+    };
     if let Err(err) = &mut store_data_resp
         && err.code == Code::NotFound
         && matches!(err.context, ErrorContext::MissingDigest { .. })

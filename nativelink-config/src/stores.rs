@@ -1247,6 +1247,9 @@ pub struct VerifySpec {
     /// an upload of data.
     ///
     /// This should be set to false for AC, but true for CAS stores.
+    ///
+    /// Reads do not depend on this store: every store read of a digest key
+    /// is held to the digest's length wherever it is made.
     #[serde(default, deserialize_with = "convert_boolean_with_shellexpand")]
     pub verify_size: bool,
 
