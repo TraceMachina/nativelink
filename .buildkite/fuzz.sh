@@ -26,7 +26,10 @@ docker run --rm \
     nativelink-fuzz-builder compile
 
 mapfile -t targets < <(find "$out" -maxdepth 1 -type f -executable -printf '%f\n' | grep -v -E '\.|^llvm-symbolizer$' | sort)
-[ "${#targets[@]}" -gt 0 ] || { echo "No fuzz targets were built." >&2; exit 1; }
+[ "${#targets[@]}" -gt 0 ] || {
+    echo "No fuzz targets were built." >&2
+    exit 1
+}
 
 echo "+++ :bug: Fuzzing ${targets[*]} for $seconds s each"
 pids=()
