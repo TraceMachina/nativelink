@@ -5937,16 +5937,25 @@ side this is indistinguishable from a busy queue.
 
 Schedulers sharing an awaited-action database can list the same queued
 operation. Only one assignment can succeed. Starting with the next
-release, a scheduler that loses this race skips actions with the same
-typed platform properties for the rest of its current matching pass,
-including actions waiting for capacity earlier in that pass. Other
-property combinations remain eligible. The next pass considers every
-combination again; this does not change the action's requirements or
-consume a job retry.
+release, a scheduler that loses this race skips only that operation.
+Other actions remain eligible in the same pass, including actions with
+identical platform properties. Losing the race does not consume a job retry.
 
-The fallback matching interval provides another opportunity when no event
-wakes the matcher. If that interval is disabled, a skipped action waits for
-the next task or worker notification. See the matching loop in
+The matcher reserves worker slots and `minimum` resources in queue order
+before committing assignments. A bounded set of store writes can then run
+concurrently. A failed or cancelled assignment releases its reservation;
+a successful send transfers it to the running action. The version used for
+the write is the one whose properties were matched. A changed version must
+be matched again, so a memory escalation cannot dispatch with an older,
+smaller reservation.
+
+Once a property shape finds the fleet full, the matcher can reuse that
+decision until capacity changes. Retry avoidance and worker holds still
+receive individual placement decisions. A completed action releases its
+worker capacity before its result is written to the store; a refused write
+leaves the result available to the executing sweep.
+
+See the matching loop in
 <SourceLink file="nativelink-scheduler/src/simple_scheduler.rs" symbol="SimpleScheduler" />;
 the release pinned by this link predates this change.
 
@@ -11174,6 +11183,30 @@ work queues instead of piling onto Redis and blowing through
 `command_timeout_ms`. Lower it if you see timeouts under load; that is almost
 always the right first move.
 
+Starting with the next release, scheduler listings read client keepalives
+in bounded pipelines, with one client permit per batch. They reuse the
+listed action and its version when assigning a worker. The versioned update
+script publishes the change after the write, so an assignment without a
+version conflict needs one round trip once the script is loaded. A conflict sends
+nothing to the worker and requires a fresh match. This reduces scheduling
+latency without increasing `max_client_permits`.
+
+Listings retain versions while sorting, then load action bodies as each
+cursor page is read. This reduces temporary Redis memory for deep queues
+without changing the stored records, index definitions, or retention. Size
+Redis for queued and retained completed records, indexes, and query buffers.
+
+Sorted scheduler listings page past Redis Search's aggregate-result limit with
+filtered follow-up windows anchored on the last sort key, scanning beyond
+10,000 rows as long as each window carries sort keys and cursor reads succeed.
+On Redis Stack 7.x, raising `MAXAGGREGATERESULTS` (inspect with
+`FT.CONFIG GET MAXAGGREGATERESULTS`) reduces the number of follow-up windows
+needed when queues routinely exceed the default cap; see the
+[Redis Search configuration reference](https://redis.io/docs/latest/develop/interact/search-and-query/administration/configuration/).
+
+<SourceLink file="nativelink-store/src/redis_store.rs" symbol="RedisStore" />
+The release pinned by this link predates these scheduler changes.
+
 Peak memory in the client process is roughly
 `read_chunk_size × max_chunk_uploads_per_update × concurrent uploads`. Working
 backwards from available memory, divide by about ten to leave room for
@@ -16244,6 +16277,43 @@ how long actions wait:
 ```text
 histogram_quantile(0.95, sum(rate(nativelink_scheduler_matching_duration_bucket[5m])) by (le))
 ```
+
+Starting with the next release, compare that duration with actions dispatched
+per pass and the time until the first match attempt. The dispatch counter
+counts successful sends, including actions that were waiting for capacity
+earlier in the pass. Empty passes have no first-attempt observation.
+
+```text
+sum(rate(nativelink_scheduler_matching_dispatched_total[5m])) /
+sum(rate(nativelink_scheduler_matching_passes_total[5m]))
+
+histogram_quantile(0.95, sum(rate(nativelink_scheduler_matching_first_attempt_bucket[5m])) by (le))
+```
+
+A rising first-attempt time points toward listing or loading the first
+action. A short first-attempt time with a long pass points toward work
+later in the pass; compare dispatch rate and worker capacity to distinguish
+placement cost from a full fleet.
+
+<SourceLink file="nativelink-util/src/metrics.rs" symbol="SchedulerOtlpMetrics" />
+The release pinned by this link predates these two metrics.
+
+Low worker CPU during a backlog needs two checks. First, compare executing
+actions and their reserved cores with eligible worker capacity: empty slots
+alongside queued, compatible work point toward dispatch or placement delays.
+Then compare each action's CPU seconds with its wall seconds and reserved
+cores. For example, an action reserving four cores for ten seconds but using
+eight CPU seconds uses 20 percent of that reservation. More assignments can
+fill empty slots, but do not change an action's CPU use within its reservation.
+
+Worker CPU samples feed `nativelink_execution_cpu_time`; only sampled actions
+with nonzero reported CPU time contribute. Use matching action records for
+CPU-to-wall-time ratios, and keep host capacity, container limits, and CPU
+requests separate when interpreting a fleet utilization percentage. A ratio
+of these histogram sums is not an exact fleet utilization measure when the
+sampled populations differ.
+
+<SourceLink file="nativelink-scheduler/src/api_worker_scheduler.rs" symbol="record_action_resource_usage" />
 
 gRPC error rate per method, across every process:
 
