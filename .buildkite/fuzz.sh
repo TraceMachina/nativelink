@@ -14,11 +14,18 @@ out=$root/out
 crashes=$root/crashes/$BUILDKITE_JOB_ID
 rm -rf "$out"
 mkdir -p "$out" "$crashes" "$root/target" "$root/registry" "$root/corpus"
-trap 'rm -rf "$out" "$crashes"' EXIT
+# Named per job, so a cancelled or timed-out job stops its own containers.
+name=fuzz-$BUILDKITE_JOB_ID
+cleanup() {
+    docker ps -aq --filter "name=^$name-" | xargs -r docker rm -f > /dev/null || true
+    rm -rf "$out" "$crashes"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM INT
 
 echo "--- :docker: Building the fuzz targets"
 docker build --file .clusterfuzzlite/Dockerfile --tag nativelink-fuzz-builder .
-docker run --rm \
+docker run --rm --name "$name-compile" \
     --env FUZZING_LANGUAGE=rust --env SANITIZER=address --env ARCHITECTURE=x86_64 \
     --volume "$out:/out" \
     --volume "$root/target:/src/nativelink/nativelink-test/fuzz/target" \
@@ -35,8 +42,9 @@ echo "+++ :bug: Fuzzing ${targets[*]} for $seconds s each"
 pids=()
 for target in "${targets[@]}"; do
     mkdir -p "$root/corpus/$target"
-    # LeakSanitizer stops the process's threads with ptrace.
-    docker run --rm --cap-add SYS_PTRACE --shm-size 2g \
+    # LeakSanitizer stops the process's threads with ptrace. --init forwards
+    # signals, which run_fuzzer as PID 1 would ignore.
+    docker run --rm --init --name "$name-$target" --cap-add SYS_PTRACE --shm-size 2g \
         --env FUZZING_ENGINE=libfuzzer --env SANITIZER=address --env RUN_FUZZER_MODE=batch \
         --env CORPUS_DIR=/corpus \
         --volume "$out:/out:ro" \
@@ -48,10 +56,17 @@ for target in "${targets[@]}"; do
     pids+=("$!")
 done
 
+# A crash leaves an input under -artifact_prefix; any other failure doesn't.
+crashed=()
 failed=()
 for i in "${!targets[@]}"; do
+    target=${targets[$i]}
     if ! wait "${pids[$i]}"; then
-        failed+=("${targets[$i]}")
+        if compgen -G "$crashes/$target-*" > /dev/null; then
+            crashed+=("$target")
+        else
+            failed+=("$target")
+        fi
     fi
 done
 
@@ -60,9 +75,14 @@ for target in "${targets[@]}"; do
     tail -n 40 "$crashes/$target.log"
 done
 
-if [ "${#failed[@]}" -gt 0 ]; then
-    echo "+++ :warning: Crashes in ${failed[*]}; inputs are this job's artifacts"
+if [ "${#crashed[@]}" -gt 0 ]; then
+    echo "+++ :warning: Crashes in ${crashed[*]}; inputs are this job's artifacts"
     (cd "$crashes" && buildkite-agent artifact upload "*")
+fi
+if [ "${#failed[@]}" -gt 0 ]; then
+    echo "+++ :x: ${failed[*]} failed without a crash; see the logs above"
+fi
+if [ "${#crashed[@]}" -gt 0 ] || [ "${#failed[@]}" -gt 0 ]; then
     exit 1
 fi
 echo "No crashes in ${targets[*]}."

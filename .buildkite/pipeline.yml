@@ -77,14 +77,17 @@ steps:
     timeout_in_minutes: 60
     retry: *retry
 
-  # Expensive and doesn't gate merges, so as on GitHub: release pull requests,
-  # nightly (a pipeline schedule) and CI_FULL=1. Needs the trusted Docker daemon.
+  # Expensive and doesn't gate merges: release pull requests into main, nightly
+  # (a pipeline schedule) and CI_FULL=1. Needs the trusted Docker daemon, so a
+  # release pull request from a fork is fuzzed only if its owner is a trusted
+  # contributor (branch owner:release/...).
   - label: ":bug: Fuzz"
     key: fuzz
     if: >-
       pipeline.slug !~ /-forks$/ &&
       (build.source == "schedule" || build.env("CI_FULL") == "1" ||
-       (build.pull_request.id != null && build.branch =~ /(^|:)release\//))
+       (build.pull_request.id != null && build.pull_request.base_branch == "main" &&
+        build.branch =~ /(^|:)release\//))
     command: .buildkite/fuzz.sh
     timeout_in_minutes: 45
     retry: *retry
