@@ -40,7 +40,9 @@ use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, MatchingEngineStateManager,
     OperationFilter, OperationStageFlags, OrderDirection, UpdateOperationType,
 };
-use nativelink_util::origin_event::{OriginMetadata, get_node_id};
+use nativelink_util::origin_event::{
+    KIND_SCHEDULER_START_EXECUTE, OriginMetadata, get_node_id, reserve_origin_event,
+};
 use nativelink_util::platform_properties::PlatformProperties;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::spawn;
@@ -331,36 +333,6 @@ impl SimpleScheduler {
             event: Some(event::Event::Request(RequestEvent {
                 event: Some(request_event::Event::SchedulerStartExecute(start_execute)),
             })),
-        }
-    }
-
-    async fn publish_scheduler_start_execute(
-        maybe_origin_event_tx: Option<&mpsc::Sender<OriginEvent>>,
-        origin_metadata: &OriginMetadata,
-        event_id: String,
-        event: Event,
-    ) {
-        let Some(origin_event_tx) = maybe_origin_event_tx else {
-            return;
-        };
-
-        let origin_event = OriginEvent {
-            version: 0,
-            event_id,
-            parent_event_id: String::new(),
-            bazel_request_metadata: origin_metadata.bazel_metadata.clone(),
-            identity: origin_metadata.identity.clone(),
-            event: Some(event),
-        };
-
-        // Awaited send (not try_send): backpressure rather than drop, so the
-        // start-execute event that later resource-usage events reference as
-        // their parent isn't silently lost when the queue is full.
-        if let Err(err) = origin_event_tx.send(origin_event).await {
-            warn!(
-                ?err,
-                "Failed to publish scheduler start execute origin event"
-            );
         }
     }
 
@@ -741,16 +713,22 @@ impl SimpleScheduler {
                 }
 
                 let mut action_info = action_info;
-                let scheduler_start_execute_event = maybe_origin_event_tx.map(|_| {
-                    let event = SimpleScheduler::scheduler_start_execute_event(
-                        &worker_id,
-                        &operation_id,
-                        &action_info,
-                    );
-                    let event_id = SimpleScheduler::origin_event_id(&event);
-                    action_info.scheduler_start_execute_event_id = Some(event_id.clone());
-                    (event_id, event)
-                });
+                // The start event's place in the queue is taken before the
+                // worker is told. Later events of this attempt name the
+                // start event as their parent, so its id is only given out
+                // once it is known that the event will not be dropped.
+                let scheduler_start_execute_event = maybe_origin_event_tx
+                    .and_then(|tx| reserve_origin_event(tx, KIND_SCHEDULER_START_EXECUTE))
+                    .map(|place| {
+                        let event = SimpleScheduler::scheduler_start_execute_event(
+                            &worker_id,
+                            &operation_id,
+                            &action_info,
+                        );
+                        let event_id = SimpleScheduler::origin_event_id(&event);
+                        action_info.scheduler_start_execute_event_id = Some(event_id.clone());
+                        (place, event_id, event)
+                    });
 
                 debug!(%worker_id, %operation_id, ?action_info, "Notifying worker of operation");
                 let dispatched_at = now_fn()
@@ -764,14 +742,17 @@ impl SimpleScheduler {
                         "Failed to run worker_notify_run_action in SimpleScheduler::do_try_match"
                     })?;
 
-                if let Some((event_id, event)) = scheduler_start_execute_event {
-                    SimpleScheduler::publish_scheduler_start_execute(
-                        maybe_origin_event_tx,
-                        &event_origin_metadata,
+                // Only once the worker was told; a failed notify above
+                // gives the place back with nothing published.
+                if let Some((place, event_id, event)) = scheduler_start_execute_event {
+                    place.send(OriginEvent {
+                        version: 0,
                         event_id,
-                        event,
-                    )
-                    .await;
+                        parent_event_id: String::new(),
+                        bazel_request_metadata: event_origin_metadata.bazel_metadata.clone(),
+                        identity: event_origin_metadata.identity.clone(),
+                        event: Some(event),
+                    });
                 }
 
                 Ok(Dispatch::Sent)

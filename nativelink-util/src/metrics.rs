@@ -1938,3 +1938,158 @@ pub fn record_retry_outcome(client: &'static str, outcome: &'static str) {
         ],
     );
 }
+
+// Metric attribute keys for build telemetry delivery.
+pub const TELEMETRY_DROP_REASON: &str = "telemetry.drop.reason";
+pub const TELEMETRY_EVENT_KIND: &str = "telemetry.event.kind";
+pub const TELEMETRY_SEGMENT_RESULT: &str = "telemetry.segment.result";
+
+/// Global metrics for the delivery of build telemetry (build events and
+/// scheduler origin events) to its store.
+pub static TELEMETRY_METRICS: LazyLock<TelemetryMetrics> = LazyLock::new(|| {
+    let meter = global::meter_with_scope(InstrumentationScope::builder("nativelink").build());
+
+    TelemetryMetrics {
+        origin_events_dropped: meter
+            .u64_counter("telemetry.origin_events.dropped")
+            .with_description(
+                "Origin events that were not published, by kind (scheduler_start_execute, action_resource_usage, action_attempt_ended, other) and reason: the queue was full (full), the publisher had stopped (closed), or the event store refused the batch after every retry (store_failed)",
+            )
+            .with_unit("{event}")
+            .build(),
+
+        spool_bytes: meter
+            .i64_up_down_counter("telemetry.spool.bytes")
+            .with_description(
+                "Bytes of build events held in the telemetry spool: acknowledged and not yet in a stored segment",
+            )
+            .with_unit("By")
+            .build(),
+
+        spool_records: meter
+            .i64_up_down_counter("telemetry.spool.records")
+            .with_description("Build events held in the telemetry spool")
+            .with_unit("{record}")
+            .build(),
+
+        truncated_events: meter
+            .u64_counter("telemetry.spool.truncated.events")
+            .with_description(
+                "Build events acknowledged and dropped because the telemetry spool was full",
+            )
+            .with_unit("{event}")
+            .build(),
+
+        truncated_bytes: meter
+            .u64_counter("telemetry.spool.truncated.bytes")
+            .with_description(
+                "Bytes of build events acknowledged and dropped because the telemetry spool was full",
+            )
+            .with_unit("By")
+            .build(),
+
+        lost_events: meter
+            .u64_counter("telemetry.spool.lost.events")
+            .with_description(
+                "Build events acknowledged, held in the telemetry spool, and lost when their segment was given up: at shutdown with the segment store failing or out of time",
+            )
+            .with_unit("{event}")
+            .build(),
+
+        lost_bytes: meter
+            .u64_counter("telemetry.spool.lost.bytes")
+            .with_description(
+                "Bytes, as counted in telemetry.spool.bytes, of build events lost when their segment was given up",
+            )
+            .with_unit("By")
+            .build(),
+
+        segments: meter
+            .u64_counter("telemetry.segments")
+            .with_description(
+                "Telemetry segments by result: written to the segment store (stored), one failed write attempt (write_failed), or given up with their records (lost)",
+            )
+            .with_unit("{segment}")
+            .build(),
+
+        pointers_dropped: meter
+            .u64_counter("telemetry.pointers.dropped")
+            .with_description(
+                "Stored telemetry segments that were not announced; a reader finds them by listing the segment store",
+            )
+            .with_unit("{pointer}")
+            .build(),
+    }
+});
+
+/// Metrics for the delivery of build telemetry.
+#[derive(Debug)]
+pub struct TelemetryMetrics {
+    /// Origin events that were not published, by reason and kind.
+    pub origin_events_dropped: metrics::Counter<u64>,
+    /// Bytes held in the spool.
+    pub spool_bytes: metrics::UpDownCounter<i64>,
+    /// Records held in the spool.
+    pub spool_records: metrics::UpDownCounter<i64>,
+    /// Build events dropped at a full spool.
+    pub truncated_events: metrics::Counter<u64>,
+    /// Bytes of build events dropped at a full spool.
+    pub truncated_bytes: metrics::Counter<u64>,
+    /// Build events lost with a segment that was given up.
+    pub lost_events: metrics::Counter<u64>,
+    /// Bytes of build events lost with a segment that was given up.
+    pub lost_bytes: metrics::Counter<u64>,
+    /// Segments, by result.
+    pub segments: metrics::Counter<u64>,
+    /// Stored segments that were not announced.
+    pub pointers_dropped: metrics::Counter<u64>,
+}
+
+/// Records a change in what the telemetry spool holds. The byte figure
+/// staying near the spool's bound means the segment store is not keeping up.
+pub fn record_spool_held(bytes_delta: i64, records_delta: i64) {
+    TELEMETRY_METRICS.spool_bytes.add(bytes_delta, &[]);
+    TELEMETRY_METRICS.spool_records.add(records_delta, &[]);
+}
+
+/// Records build events dropped because the spool had no room. Any rate
+/// above zero is builds whose telemetry is incomplete.
+pub fn record_spool_truncated(events: u64, bytes: u64) {
+    TELEMETRY_METRICS.truncated_events.add(events, &[]);
+    TELEMETRY_METRICS.truncated_bytes.add(bytes, &[]);
+}
+
+/// Records the build events of a segment that was given up. Unlike events
+/// dropped at a full spool, these have no marker: a reader sees a gap.
+pub fn record_spool_lost(events: u64, bytes: u64) {
+    TELEMETRY_METRICS.lost_events.add(events, &[]);
+    TELEMETRY_METRICS.lost_bytes.add(bytes, &[]);
+}
+
+/// Records what became of a telemetry segment: `stored`, `write_failed`
+/// (one attempt) or `lost`.
+pub fn record_segment(result: &'static str) {
+    TELEMETRY_METRICS
+        .segments
+        .add(1, &[KeyValue::new(TELEMETRY_SEGMENT_RESULT, result)]);
+}
+
+/// Records a stored segment that was not announced to readers.
+pub fn record_pointer_dropped() {
+    TELEMETRY_METRICS.pointers_dropped.add(1, &[]);
+}
+
+/// Records origin events of one kind that were not published: `full` and
+/// `closed` at the queue, `store_failed` when the publisher gave a batch up.
+/// A rising `full` count means the event store is slower than the scheduler
+/// emits. The kind says what readers lose: a start event is the parent of
+/// an attempt's later events, a usage event is what sizing learns from.
+pub fn record_origin_events_dropped(reason: &'static str, kind: &'static str, events: u64) {
+    TELEMETRY_METRICS.origin_events_dropped.add(
+        events,
+        &[
+            KeyValue::new(TELEMETRY_DROP_REASON, reason),
+            KeyValue::new(TELEMETRY_EVENT_KIND, kind),
+        ],
+    );
+}

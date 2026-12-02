@@ -78,9 +78,11 @@ async fn make_store_manager() -> Result<Arc<StoreManager>, Error> {
 fn make_bep_server(store_manager: &StoreManager) -> Result<BepServer, Error> {
     BepServer::new(
         &BepConfig {
-            store: BEP_STORE_NAME.to_string(),
+            store: Some(BEP_STORE_NAME.to_string()),
+            segments: None,
         },
         store_manager,
+        None,
     )
 }
 

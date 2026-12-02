@@ -901,3 +901,60 @@ fn simple_spec_from_config_defaults_matches_an_empty_section() {
         )
     );
 }
+
+/// A build event service configured before `segments` existed loads as it
+/// did, and the three shapes of the block load as written.
+#[test]
+fn bep_config_loads_with_and_without_segments() {
+    use nativelink_config::cas_server::{BepConfig, BepSegmentsConfig};
+
+    let keys_only: BepConfig = serde_json5::from_str(r#"{ store: "BEP_STORE" }"#).unwrap();
+    assert_eq!(keys_only.store.as_deref(), Some("BEP_STORE"));
+    assert_eq!(keys_only.segments, None);
+
+    let segments_only: BepConfig =
+        serde_json5::from_str(r#"{ segments: { store: "TELEMETRY_SEGMENTS" } }"#).unwrap();
+    assert_eq!(segments_only.store, None);
+    assert_eq!(
+        segments_only.segments,
+        Some(BepSegmentsConfig {
+            store: "TELEMETRY_SEGMENTS".to_string(),
+            pointers: None,
+        })
+    );
+
+    let both: BepConfig = serde_json5::from_str(
+        r#"{
+            store: "BEP_STORE",
+            segments: { store: "TELEMETRY_SEGMENTS", pointers: "TELEMETRY_REDIS" },
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(both.store.as_deref(), Some("BEP_STORE"));
+    assert_eq!(
+        both.segments.unwrap().pointers.as_deref(),
+        Some("TELEMETRY_REDIS")
+    );
+
+    // A misspelt key in the block is an error, not a silently ignored one.
+    assert!(
+        serde_json5::from_str::<BepConfig>(r#"{ segments: { store: "S", pointer: "R" } }"#)
+            .is_err()
+    );
+    // The segment store is not optional once the block is there.
+    assert!(serde_json5::from_str::<BepConfig>(r#"{ segments: { pointers: "R" } }"#).is_err());
+}
+
+/// A misspelt `segments` must stop the process at startup. Read as an
+/// unknown key and ignored, it would leave events on the key store, written
+/// before every acknowledgement, with nothing to say so.
+#[test]
+fn bep_config_refuses_a_key_it_does_not_know() {
+    use nativelink_config::cas_server::BepConfig;
+
+    let err = serde_json5::from_str::<BepConfig>(
+        r#"{ store: "BEP_STORE", segmets: { store: "TELEMETRY_SEGMENTS" } }"#,
+    )
+    .expect_err("a misspelt segments block was ignored");
+    assert!(err.to_string().contains("segmets"), "{err}");
+}

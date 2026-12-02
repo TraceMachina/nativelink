@@ -52,7 +52,7 @@ use nativelink_util::metrics::{
 use nativelink_util::operation_state_manager::{
     Decline, Escalation, LossEscalation, UpdateOperationType, WorkerStateManager,
 };
-use nativelink_util::origin_event::get_node_id;
+use nativelink_util::origin_event::{get_node_id, publish_origin_event};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use tokio::sync::{Notify, mpsc};
@@ -193,8 +193,8 @@ fn attempt_end_reason(update: &UpdateOperationType) -> Option<(AttemptEndReason,
 /// Publishes that an attempt ended, as a child of its start event, so the
 /// telemetry can say why an action ran more than once. Called once the
 /// state manager took the update, so a rejected one reports nothing.
-/// `try_send`: this runs under the scheduler's lock, and a full queue must
-/// not stall scheduling for a report; a dropped one is logged.
+/// Never waited on: this runs under the scheduler's lock, and a full queue
+/// must not stall scheduling for a report; a dropped one is counted.
 fn publish_attempt_ended(
     tx: Option<&mpsc::Sender<OriginEvent>>,
     action_info: &ActionInfoWithProps,
@@ -231,9 +231,7 @@ fn publish_attempt_ended(
         identity: action_info.origin_metadata.identity.clone(),
         event: Some(event),
     };
-    if let Err(err) = tx.try_send(origin_event) {
-        warn!(%operation_id, ?reason, ?err, "Dropped an attempt-ended origin event");
-    }
+    publish_origin_event(tx, origin_event);
 }
 
 /// How many refused results `LostResults` keeps; past it the oldest goes, and
@@ -3372,12 +3370,13 @@ impl WorkerScheduler for ApiWorkerScheduler {
             identity: action_info.origin_metadata.identity,
             event: Some(event),
         };
-        // Awaited send (not try_send): apply backpressure when the publisher
-        // queue is full instead of silently dropping the resource-usage event,
-        // which is what drives action-level resource sizing in the UI.
-        if let Err(err) = origin_event_tx.send(origin_event).await {
-            warn!(?err, "Failed to publish action resource usage origin event");
-        }
+        // Never waited on: a worker's report must not stall behind the event
+        // store. A report dropped here is lost to every reader of origin
+        // events. The sketch above has it only when one is configured and
+        // the report was sampled; where sizing is computed outside the
+        // scheduler this event was the only copy, so the drop is counted
+        // under its own kind.
+        publish_origin_event(origin_event_tx, origin_event);
         Ok(())
     }
 

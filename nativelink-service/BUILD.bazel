@@ -70,6 +70,7 @@ rust_test_suite(
     srcs = [
         "tests/ac_server_test.rs",
         "tests/bep_server_test.rs",
+        "tests/bep_spool_test.rs",
         "tests/bytestream_server_test.rs",
         "tests/capabilities_server_test.rs",
         "tests/cas_server_test.rs",

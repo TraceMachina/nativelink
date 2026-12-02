@@ -16,19 +16,25 @@ use core::pin::Pin;
 use core::time::Duration;
 use std::borrow::Cow;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
-use nativelink_error::{Error, ResultExt};
-use nativelink_proto::com::github::trace_machina::nativelink::events::{BepEvent, bep_event};
+use nativelink_config::cas_server::{BepConfig, BepSegmentsConfig};
+use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
+use nativelink_proto::com::github::trace_machina::nativelink::events::{
+    BepEvent, bep_event, segment_record,
+};
 use nativelink_proto::google::devtools::build::v1::publish_build_event_server::{
     PublishBuildEvent, PublishBuildEventServer,
 };
 use nativelink_proto::google::devtools::build::v1::{
     PublishBuildToolEventStreamRequest, PublishBuildToolEventStreamResponse,
-    PublishLifecycleEventRequest,
+    PublishLifecycleEventRequest, StreamId,
 };
+use nativelink_store::filesystem_store::FilesystemStore;
+use nativelink_store::redis_store::segment_pointers;
 use nativelink_store::store_manager::StoreManager;
-use nativelink_util::store_trait::{Store, StoreDriver, StoreKey, StoreLike};
+use nativelink_util::store_trait::{Store, StoreKey, StoreLike};
+use nativelink_util::telemetry_spool::{Sealer, SpoolLimits, TelemetrySpool};
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::Context;
 use opentelemetry_semantic_conventions::attribute::ENDUSER_ID;
@@ -59,21 +65,110 @@ fn get_identity() -> Option<String> {
         .map(|value| value.as_str().to_string())
 }
 
+/// Makes the spool `segments` describes and the task that writes it out. A
+/// process makes one, shared by every build event service in it, so that all
+/// streams draw on one byte budget.
+pub fn segment_spool(
+    config: &BepSegmentsConfig,
+    store_manager: &StoreManager,
+) -> Result<(TelemetrySpool, Sealer), Error> {
+    let store = store_manager.get_store(&config.store).err_tip(|| {
+        format!(
+            "'segments.store': '{}' does not exist in the stores map",
+            config.store
+        )
+    })?;
+    // Refused here, at startup: left to run, every write would fail and
+    // every build's events would be dropped for as long as the process lives.
+    if store.downcast_ref::<FilesystemStore>(None).is_some() {
+        return Err(make_input_err!(
+            "'segments.store': '{}' is a filesystem store, which cannot hold a segment: the key has '/' in it. Name a cloud object store (experimental_cloud_object_store: S3 and S3 compatible, GCS or Azure Blob)",
+            config.store
+        ));
+    }
+    let pointers = config
+        .pointers
+        .as_ref()
+        .map(|name| {
+            let store = store_manager.get_store(name).err_tip(|| {
+                format!("'segments.pointers': '{name}' does not exist in the stores map")
+            })?;
+            segment_pointers(store).ok_or_else(|| {
+                make_input_err!(
+                    "'segments.pointers': '{name}' must be a Redis store in standard or sentinel mode"
+                )
+            })
+        })
+        .transpose()?;
+    // A pod's name, where there is one.
+    let pod = std::env::var("HOSTNAME").unwrap_or_default();
+    Ok(TelemetrySpool::new(
+        store,
+        pointers,
+        &pod,
+        SpoolLimits::default(),
+    ))
+}
+
+/// Hands an event to the spool. Never waits and never fails: an event there
+/// is no room for is dropped and noted, and the client is acknowledged
+/// either way.
+fn spool_event(
+    spool: &TelemetrySpool,
+    event: BepEvent,
+    stream_id: &StreamId,
+    sequence_number: i64,
+    lifecycle: bool,
+) {
+    if let Err(bytes) = spool.try_push(segment_record::Body::Bep(event)) {
+        spool.truncated(
+            &stream_id.build_id,
+            &stream_id.invocation_id,
+            lifecycle,
+            sequence_number,
+            bytes,
+        );
+    }
+}
+
 #[derive(Debug)]
 pub struct BepServer {
-    store: Store,
+    /// One key per event, written before the acknowledgement.
+    store: Option<Store>,
+    /// Events are acknowledged from here when there is no `store`.
+    spool: Option<TelemetrySpool>,
 }
 
 impl BepServer {
+    /// `spool` is the process's spool from [`segment_spool`], given exactly
+    /// when `config.segments` is set.
     pub fn new(
-        config: &nativelink_config::cas_server::BepConfig,
+        config: &BepConfig,
         store_manager: &StoreManager,
+        spool: Option<TelemetrySpool>,
     ) -> Result<Self, Error> {
-        let store = store_manager
-            .get_store(&config.store)
-            .err_tip(|| format!("Expected store {} to exist in store manager", config.store))?;
+        let store = config
+            .store
+            .as_ref()
+            .map(|name| {
+                store_manager
+                    .get_store(name)
+                    .err_tip(|| format!("Expected store {name} to exist in store manager"))
+            })
+            .transpose()?;
+        if store.is_none() && config.segments.is_none() {
+            return Err(make_input_err!(
+                "experimental_bep needs 'store', 'segments' or both: there is nowhere to put build events"
+            ));
+        }
+        if config.segments.is_some() != spool.is_some() {
+            return Err(make_err!(
+                Code::Internal,
+                "The build event service was given a spool without 'segments' configured, or the reverse"
+            ));
+        }
 
-        Ok(Self { store })
+        Ok(Self { store, spool })
     }
 
     pub fn into_service(self) -> PublishBuildEventServer<Self> {
@@ -101,23 +196,31 @@ impl BepServer {
             stream_id.build_id, stream_id.invocation_id, sequence_number,
         )));
 
+        let stream_id = stream_id.clone();
         let bep_event = BepEvent {
             version: BEP_EVENT_VERSION,
             identity: identity.unwrap_or_default(),
             event: Some(bep_event::Event::LifecycleEvent(request)),
         };
+        let Some(store) = self.store.as_ref() else {
+            // Acknowledged from the spool: nothing below this is on the
+            // client's path.
+            if let Some(spool) = self.spool.as_ref() {
+                spool_event(spool, bep_event, &stream_id, sequence_number, true);
+            }
+            return Ok(Response::new(()));
+        };
         let mut buf = BytesMut::new();
         bep_event
             .encode(&mut buf)
             .err_tip(|| "Could not encode PublishLifecycleEventRequest proto")?;
+        if let Some(spool) = self.spool.as_ref() {
+            spool_event(spool, bep_event, &stream_id, sequence_number, true);
+        }
 
         let data = buf.freeze();
         for attempt in 1..=MAX_BEP_UPLOAD_ATTEMPTS {
-            match self
-                .store
-                .update_oneshot(store_key.borrow(), data.clone())
-                .await
-            {
+            match store.update_oneshot(store_key.borrow(), data.clone()).await {
                 Ok(()) => break,
                 Err(err) if attempt < MAX_BEP_UPLOAD_ATTEMPTS => {
                     warn!(
@@ -147,11 +250,20 @@ impl BepServer {
         stream: Streaming<PublishBuildToolEventStreamRequest>,
         identity: Option<String>,
     ) -> Result<Response<PublishBuildToolEventStreamStream>, Error> {
-        async fn process_request(
-            store: Pin<&dyn StoreDriver>,
+        /// What is left to do for one event once it has been looked at in
+        /// arrival order: its acknowledgement, and its key write if the key
+        /// store is configured.
+        type Prepared = (
+            PublishBuildToolEventStreamResponse,
+            Option<(StoreKey<'static>, Bytes)>,
+        );
+
+        fn prepare(
+            spool: Option<&TelemetrySpool>,
+            with_key_write: bool,
             request: PublishBuildToolEventStreamRequest,
             identity: String,
-        ) -> Result<PublishBuildToolEventStreamResponse, Status> {
+        ) -> Result<Prepared, Status> {
             let ordered_build_event = request
                 .ordered_build_event
                 .as_ref()
@@ -169,17 +281,37 @@ impl BepServer {
                 identity,
                 event: Some(bep_event::Event::BuildToolEvent(request)),
             };
-            let mut buf = BytesMut::new();
+            let key_write = if with_key_write {
+                let mut buf = BytesMut::new();
+                bep_event
+                    .encode(&mut buf)
+                    .err_tip(|| "Could not encode PublishBuildToolEventStreamRequest proto")?;
+                let store_key = StoreKey::Str(Cow::Owned(format!(
+                    "BepEvent:be:{}:{}:{}",
+                    stream_id.build_id, stream_id.invocation_id, sequence_number,
+                )));
+                Some((store_key, buf.freeze()))
+            } else {
+                None
+            };
+            if let Some(spool) = spool {
+                spool_event(spool, bep_event, &stream_id, sequence_number, false);
+            }
 
-            bep_event
-                .encode(&mut buf)
-                .err_tip(|| "Could not encode PublishBuildToolEventStreamRequest proto")?;
+            Ok((
+                PublishBuildToolEventStreamResponse {
+                    stream_id: Some(stream_id),
+                    sequence_number,
+                },
+                key_write,
+            ))
+        }
 
-            let store_key = StoreKey::Str(Cow::Owned(format!(
-                "BepEvent:be:{}:{}:{}",
-                stream_id.build_id, stream_id.invocation_id, sequence_number,
-            )));
-            let data = buf.freeze();
+        async fn write_key(
+            store: &Store,
+            store_key: StoreKey<'static>,
+            data: Bytes,
+        ) -> Result<(), Status> {
             for attempt in 1..=MAX_BEP_UPLOAD_ATTEMPTS {
                 match store.update_oneshot(store_key.borrow(), data.clone()).await {
                     Ok(()) => break,
@@ -200,23 +332,30 @@ impl BepServer {
                     }
                 }
             }
-
-            Ok(PublishBuildToolEventStreamResponse {
-                stream_id: Some(stream_id.clone()),
-                sequence_number,
-            })
+            Ok(())
         }
 
         let store = self.store.clone();
+        let spool = self.spool.clone();
         let identity = identity.unwrap_or_default();
         let response_stream = stream
             .map(move |request| {
+                // Here, in arrival order and before any write of this stream
+                // is in flight, so its events reach the spool in the order
+                // the client sent them.
+                let prepared = request
+                    .err_tip(|| "While receiving message in publish_build_tool_event_stream")
+                    .map_err(Status::from)
+                    .and_then(|request| {
+                        prepare(spool.as_ref(), store.is_some(), request, identity.clone())
+                    });
                 let store = store.clone();
-                let identity = identity.clone();
                 async move {
-                    let request = request
-                        .err_tip(|| "While receiving message in publish_build_tool_event_stream")?;
-                    process_request(store.as_store_driver_pin(), request, identity).await
+                    let (response, key_write) = prepared?;
+                    if let (Some(store), Some((store_key, data))) = (store, key_write) {
+                        write_key(&store, store_key, data).await?;
+                    }
+                    Ok(response)
                 }
             })
             .buffered(MAX_IN_FLIGHT_BEP_EVENTS);

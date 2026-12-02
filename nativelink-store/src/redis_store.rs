@@ -41,9 +41,11 @@ use nativelink_util::metrics::{record_connection_acquired, record_connection_rec
 use nativelink_util::store_trait::{
     BoolValue, RemoveCallback, SchedulerCurrentVersionProvider, SchedulerIndexProvider,
     SchedulerStore, SchedulerStoreDataProvider, SchedulerStoreDecodeTo, SchedulerStoreKeyProvider,
-    SchedulerSubscription, SchedulerSubscriptionManager, StoreDriver, StoreKey, UploadSizeInfo,
+    SchedulerSubscription, SchedulerSubscriptionManager, Store, StoreDriver, StoreKey,
+    UploadSizeInfo,
 };
 use nativelink_util::task::JoinHandleDropGuard;
+use nativelink_util::telemetry_spool::{SegmentPointer, SegmentPointers};
 use nativelink_util::{background_spawn, spawn};
 use parking_lot::{Mutex, RwLock};
 use patricia_tree::StringPatriciaMap;
@@ -1395,6 +1397,69 @@ where
         }
 
         Ok(blob_len.try_into().unwrap_or(0))
+    }
+}
+
+/// The stream stored telemetry segments are announced on, under the store's
+/// key prefix. A reader is a consumer group on it.
+pub const SEGMENT_POINTER_STREAM: &str = "telemetry:segments";
+
+/// About how many announcements the stream keeps. One is some 200 bytes, so
+/// the stream stays near 20 MiB; at a segment every two seconds from each of
+/// two writers that is more than a day for a reader to catch up in.
+const SEGMENT_POINTER_STREAM_MAX_LEN: usize = 100_000;
+
+/// `store` as the place to announce telemetry segments, when it is a Redis
+/// store in standard or sentinel mode; `None` for any other store.
+pub fn segment_pointers(store: Store) -> Option<Arc<dyn SegmentPointers>> {
+    let redis = store
+        .into_inner()
+        .as_any_arc()
+        .downcast::<RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>>>()
+        .ok()?;
+    Some(redis)
+}
+
+#[async_trait]
+impl<C, M> SegmentPointers for RedisStore<C, M>
+where
+    C: ConnectionLike + Clone + Send + Sync + 'static,
+    M: RedisManager<C> + Send + Sync + 'static,
+{
+    /// One `XADD`. The caller tries again; a pointer added twice names the
+    /// same segment twice, which a reader keys on.
+    async fn announce(&self, pointer: &SegmentPointer) -> Result<(), Error> {
+        let stream = StoreKey::from(SEGMENT_POINTER_STREAM);
+        let mut client = self.get_client().await?;
+        let added = redis::cmd("XADD")
+            .arg(self.encode_key(&stream).as_ref())
+            .arg("MAXLEN")
+            .arg("~")
+            .arg(SEGMENT_POINTER_STREAM_MAX_LEN)
+            .arg("*")
+            .arg("key")
+            .arg(&pointer.key)
+            .arg("bytes")
+            .arg(pointer.bytes)
+            .arg("records")
+            .arg(pointer.records)
+            .arg("first_ms")
+            .arg(pointer.first_ms)
+            .arg("last_ms")
+            .arg(pointer.last_ms)
+            .query_async::<String>(&mut client.connection_manager)
+            .await;
+        match added {
+            Ok(_id) => Ok(()),
+            Err(err) => {
+                // So the next attempt does not reuse a connection to a
+                // server that is gone or was demoted.
+                if is_retryable_redis_error(&err) {
+                    client.reconnect(&self.connection_manager).await?;
+                }
+                Err(Error::from(err).append("In RedisStore::announce"))
+            }
+        }
     }
 }
 

@@ -39,6 +39,8 @@ pub mod shutdown_guard;
 pub mod store_trait;
 pub mod task;
 pub mod telemetry;
+pub mod telemetry_segment;
+pub mod telemetry_spool;
 pub mod tls_utils;
 pub mod wire_compression;
 

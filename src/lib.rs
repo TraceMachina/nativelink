@@ -37,15 +37,16 @@ use hyper_util::rt::tokio::TokioIo;
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use nativelink_config::cas_server::{
-    CasConfig, CasStoreConfig, ConfigProblem, HttpCompressionAlgorithm, ListenerConfig,
-    SchedulerConfig, ServerConfig, Severity, StoreConfig, WithInstanceName, WorkerConfig,
+    BepSegmentsConfig, CasConfig, CasStoreConfig, ConfigProblem, HttpCompressionAlgorithm,
+    ListenerConfig, SchedulerConfig, ServerConfig, Severity, StoreConfig, WithInstanceName,
+    WorkerConfig,
 };
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_scheduler::default_scheduler_factory::scheduler_factory;
 #[cfg(test)]
 use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
 use nativelink_service::ac_server::AcServer;
-use nativelink_service::bep_server::BepServer;
+use nativelink_service::bep_server::{BepServer, segment_spool};
 use nativelink_service::bytestream_server::ByteStreamServer;
 use nativelink_service::capabilities_server::CapabilitiesServer;
 use nativelink_service::cas_server::CasServer;
@@ -61,6 +62,7 @@ use nativelink_util::health_utils::HealthRegistryBuilder;
 use nativelink_util::origin_event_publisher::OriginEventPublisher;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::task::TaskExecutor;
+use nativelink_util::telemetry_spool::TelemetrySpool;
 use nativelink_util::{background_spawn, fs, spawn};
 use nativelink_worker::local_worker::{WorkerRegistration, new_local_worker};
 use rustls_pki_types::pem::PemObject;
@@ -415,6 +417,10 @@ async fn construct_server(
         .cloned()
         .collect();
 
+    // The process's one build event spool, with the config it was made for,
+    // so every build event stream draws on the same byte budget.
+    let mut bep_spool: Option<(BepSegmentsConfig, TelemetrySpool)> = None;
+
     for server_cfg in server_cfgs {
         let services = server_cfg
             .services
@@ -429,6 +435,32 @@ async fn construct_server(
             .map(|cfg| ExecutionServer::new(cfg, &action_schedulers, &store_manager))
             .transpose()
             .err_tip(|| "Could not create Execution service")?;
+
+        let bep_server = services
+            .experimental_bep
+            .as_ref()
+            .map(|cfg| {
+                let spool = match (&cfg.segments, &bep_spool) {
+                    (None, _) => None,
+                    (Some(segments), Some((made_for, spool))) if segments == made_for => {
+                        Some(spool.clone())
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(make_input_err!(
+                            "Every experimental_bep in one process must name the same 'segments': they share one spool"
+                        ));
+                    }
+                    (Some(segments), None) => {
+                        let (spool, sealer) = segment_spool(segments, &store_manager)?;
+                        root_futures.push(Box::pin(sealer.run(&shutdown_tx).map(Ok)));
+                        bep_spool = Some((segments.clone(), spool.clone()));
+                        Some(spool)
+                    }
+                };
+                BepServer::new(cfg, &store_manager, spool)
+            })
+            .transpose()
+            .err_tip(|| "Could not create BEP service")?;
 
         let capabilities_configs = services.capabilities.as_deref().unwrap_or_default();
         let remote_cache_compression_instances =
@@ -521,13 +553,7 @@ async fn construct_server(
                     .err_tip(|| "Could not create WorkerApi service")?,
             )
             .add_optional_service(
-                services
-                    .experimental_bep
-                    .map_or(Ok(None), |cfg| {
-                        BepServer::new(&cfg, &store_manager)
-                            .map(|v| Some(service_setup!(v.into_service(), http_config)))
-                    })
-                    .err_tip(|| "Could not create BEP service")?,
+                bep_server.map(|v| service_setup!(v.into_service(), http_config)),
             );
 
         let health_registry = health_registry_builder.lock().await.build();
@@ -1544,5 +1570,77 @@ mod tests {
         assert!(message.contains("BAD_CAS"), "{message}");
         assert!(message.contains("BAD_AC"), "{message}");
         Ok(())
+    }
+
+    /// A server with two listeners, each serving build events as `bep`
+    /// says for it.
+    async fn build_server_with_bep(first: &str, second: &str) -> Result<Server, Error> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let listener = |name: &str, bep: &str| -> Result<String, Error> {
+            Ok(format!(
+                r#"{{
+                    name: "{name}",
+                    listener: {{ http: {{ socket_address: "127.0.0.1:{}" }} }},
+                    services: {{ experimental_bep: {bep} }},
+                }}"#,
+                get_ephemeral_port()?
+            ))
+        };
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [
+                    {{ name: "KEYS", memory: {{}} }},
+                    {{ name: "SEGMENTS", memory: {{}} }},
+                    {{ name: "OTHER_SEGMENTS", memory: {{}} }},
+                ],
+                servers: [ {}, {} ],
+            }}"#,
+            listener("first", first)?,
+            listener("second", second)?,
+        ))
+        .unwrap();
+        build_server(config, shutdown_tx, scheduler_shutdown_tx).await
+    }
+
+    // Two listeners serving build events into segments share the process's
+    // one spool: one task drains it, so there is one byte budget.
+    #[nativelink_test]
+    async fn bep_listeners_share_one_spool() -> Result<(), Error> {
+        let keys = r#"{ store: "KEYS" }"#;
+        let segments = r#"{ segments: { store: "SEGMENTS" } }"#;
+        let without = build_server_with_bep(keys, keys).await?.root_futures.len();
+        let one = build_server_with_bep(keys, segments)
+            .await?
+            .root_futures
+            .len();
+        let two = build_server_with_bep(segments, segments)
+            .await?
+            .root_futures
+            .len();
+        assert_eq!(one, without + 1, "a spool is drained by one task");
+        assert_eq!(
+            two,
+            without + 1,
+            "a second listener did not start a second spool"
+        );
+        Ok(())
+    }
+
+    #[nativelink_test]
+    async fn bep_listeners_naming_different_segments_are_refused() {
+        let Err(err) = build_server_with_bep(
+            r#"{ segments: { store: "SEGMENTS" } }"#,
+            r#"{ segments: { store: "OTHER_SEGMENTS" } }"#,
+        )
+        .await
+        else {
+            panic!("two spools in one process were accepted");
+        };
+        assert_eq!(err.code, Code::InvalidArgument);
+        assert!(
+            err.to_string().contains("must name the same 'segments'"),
+            "{err}"
+        );
     }
 }

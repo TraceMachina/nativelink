@@ -330,3 +330,69 @@ pub mod bep_event {
         ),
     }
 }
+/// / One record of a telemetry segment. A segment is a file of these, written
+/// / by the build event service when it is configured to spool events instead
+/// / of storing one key per event.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SegmentRecord {
+    /// / When the service received the record, in nanoseconds since the Unix
+    /// / epoch.
+    #[prost(uint64, tag = "4")]
+    pub received_unix_nanos: u64,
+    #[prost(oneof = "segment_record::Body", tags = "1, 2, 3")]
+    pub body: ::core::option::Option<segment_record::Body>,
+}
+/// Nested message and enum types in `SegmentRecord`.
+pub mod segment_record {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Body {
+        /// / A build event, as stored under a `BepEvent:` key.
+        #[prost(message, tag = "1")]
+        Bep(super::BepEvent),
+        /// / A batch of origin events, as stored under an `OriginEvents:` key.
+        #[prost(message, tag = "2")]
+        Origin(super::OriginEvents),
+        /// / Build events that were acknowledged to the client but not kept.
+        #[prost(message, tag = "3")]
+        Truncated(super::Truncated),
+    }
+}
+/// / Build events of one stream that were acknowledged to the client and then
+/// / dropped because the spool had no room. A reader marks the build's
+/// / telemetry as incomplete.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Truncated {
+    /// / The invocation of the dropped events' stream id. May be empty for
+    /// / lifecycle events that belong to a build and no invocation.
+    #[prost(string, tag = "1")]
+    pub invocation_id: ::prost::alloc::string::String,
+    /// / The lowest sequence number dropped, inclusive.
+    #[prost(int64, tag = "2")]
+    pub first_sequence: i64,
+    /// / The highest sequence number dropped, inclusive. Events between the
+    /// / two that were not dropped are stored as usual; `events` is the count
+    /// / that was dropped.
+    #[prost(int64, tag = "3")]
+    pub last_sequence: i64,
+    /// / How many events were dropped.
+    #[prost(uint64, tag = "4")]
+    pub events: u64,
+    /// / The encoded size of the dropped events.
+    #[prost(uint64, tag = "5")]
+    pub bytes: u64,
+    /// / The build of the dropped events' stream id.
+    #[prost(string, tag = "6")]
+    pub build_id: ::prost::alloc::string::String,
+    /// / True when the dropped events were lifecycle events, which have their
+    /// / own sequence numbers; false for build tool events.
+    #[prost(bool, tag = "7")]
+    pub lifecycle: bool,
+    /// / True for the one record a segment may carry that sums the drops of
+    /// / streams it does not name: more streams lost events than a segment
+    /// / lists one by one, or a stream's ids were too long to list. Its ids
+    /// / are empty and its sequence numbers zero; `events` and `bytes` are the
+    /// / sums. A reader knows from it that builds it cannot name are
+    /// / incomplete, and finds them by the gaps in their sequence numbers.
+    #[prost(bool, tag = "8")]
+    pub overflow: bool,
+}

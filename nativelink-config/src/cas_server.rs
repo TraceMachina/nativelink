@@ -576,12 +576,64 @@ pub struct HealthConfig {
 }
 
 #[derive(Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub struct BepConfig {
-    /// The store to publish build events to.
+    /// The store to publish build events to, one key per event. The client
+    /// is acknowledged once the event is written, so this store is on the
+    /// path of every build that waits for its event upload.
+    /// The store name referenced in the `stores` map in the main config.
+    ///
+    /// Optional when `segments` is set. With both set, both are written and
+    /// the acknowledgement still waits for this store.
+    #[serde(default, deserialize_with = "convert_optional_string_with_shellexpand")]
+    pub store: Option<StoreRefName>,
+
+    /// Spool build events in memory and write them to an object store in
+    /// segment files. With `segments` set and `store` unset, the client is
+    /// acknowledged as soon as an event is in the spool, and no store or
+    /// network call is on the path of a build. The spool is bounded (64 MiB
+    /// for the process): when the segment store falls that far behind,
+    /// events are still acknowledged, then dropped, counted in the
+    /// `telemetry.spool.truncated.events` metric and recorded in the next
+    /// segment, so a build never fails or waits for telemetry and a reader
+    /// can tell which builds are incomplete. Events held in memory are lost
+    /// if the process is killed.
+    ///
+    /// Every `experimental_bep` of one process must name the same `segments`.
+    ///
+    /// Default: unset (events are written to `store` only).
+    #[serde(default)]
+    pub segments: Option<BepSegmentsConfig>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct BepSegmentsConfig {
+    /// The object store segment files are written to, under keys of the form
+    /// `telemetry/v1/<UTC date>/<pod>-<boot id>-<number>.seg`. Retention is
+    /// the store's own (a lifecycle rule on the bucket or prefix); nothing
+    /// here deletes a segment.
+    ///
+    /// Must be a cloud object store (`experimental_cloud_object_store`: S3
+    /// and S3 compatible, GCS or Azure Blob), where a key may contain `/`.
+    /// A `filesystem` store cannot hold such a key and is refused at
+    /// startup.
     /// The store name referenced in the `stores` map in the main config.
     #[serde(deserialize_with = "convert_string_with_shellexpand")]
     pub store: StoreRefName,
+
+    /// A Redis store, in standard or sentinel mode, on which each stored
+    /// segment is announced as an entry of the stream `telemetry:segments`
+    /// (under the store's key prefix), so a reader learns of a segment in
+    /// seconds. Losing an announcement loses no data: without this, or
+    /// while Redis is down, a reader finds segments by listing the segment
+    /// store.
+    ///
+    /// Default: unset (segments are not announced).
+    #[serde(default, deserialize_with = "convert_optional_string_with_shellexpand")]
+    pub pointers: Option<StoreRefName>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
@@ -612,8 +664,10 @@ pub struct OriginEventsSpec {
     /// The publisher configuration for origin events.
     pub publisher: OriginEventsPublisherSpec,
 
-    /// The maximum number of events to queue before applying back pressure.
-    /// IMPORTANT: Backpressure causes all clients to slow down significantly.
+    /// The maximum number of events queued for the publisher. An event that
+    /// arrives while the queue is full is dropped and counted in the
+    /// `telemetry.origin_events.dropped` metric; the scheduler never waits
+    /// for room.
     /// Zero is default.
     ///
     /// Default: 65536 (zero defaults to this)
@@ -2554,7 +2608,21 @@ impl CasConfig {
                 }
             }
             if let Some(bep) = &services.experimental_bep {
-                checker.store(&format!("{prefix}.experimental_bep.store"), &bep.store);
+                if let Some(store) = &bep.store {
+                    checker.store(&format!("{prefix}.experimental_bep.store"), store);
+                }
+                if let Some(segments) = &bep.segments {
+                    checker.store(
+                        &format!("{prefix}.experimental_bep.segments.store"),
+                        &segments.store,
+                    );
+                    if let Some(pointers) = &segments.pointers {
+                        checker.store(
+                            &format!("{prefix}.experimental_bep.segments.pointers"),
+                            pointers,
+                        );
+                    }
+                }
             }
         }
 

@@ -20,14 +20,20 @@ use std::sync::Arc;
 use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
+use nativelink_proto::build::bazel::remote::execution::v2::GetCapabilitiesRequest;
 use nativelink_proto::com::github::trace_machina::nativelink::events::{
     Event, OriginEvent, RequestEvent, ResponseEvent, StreamEvent, event, request_event,
     response_event, stream_event,
 };
+use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
+    ActionAttemptEnded, ActionResourceUsage, StartExecute,
+};
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::default_health_status_indicator;
 use nativelink_util::health_utils::HealthStatusIndicator;
-use nativelink_util::origin_event::get_id_for_event;
+use nativelink_util::origin_event::{
+    get_id_for_event, origin_event_kind, publish_origin_event, reserve_origin_event,
+};
 use nativelink_util::origin_event_publisher::OriginEventPublisher;
 use nativelink_util::store_trait::{RemoveCallback, Store, StoreDriver, StoreKey, UploadSizeInfo};
 use tokio::sync::{broadcast, mpsc};
@@ -359,4 +365,74 @@ fn get_id_for_event_test() {
     test_event!(Stream, WriteRequest);
     test_event!(Stream, Operation);
     test_event!(Stream, Closed);
+}
+
+#[nativelink_test]
+async fn publish_origin_event_drops_instead_of_waiting() {
+    let (tx, mut rx) = mpsc::channel::<OriginEvent>(1);
+    assert!(publish_origin_event(&tx, test_event_with_id("queued")));
+    // Full: returns at once and the event is gone.
+    assert!(!publish_origin_event(&tx, test_event_with_id("dropped")));
+    assert_eq!(rx.recv().await.unwrap().event_id, "queued");
+    // Room again.
+    assert!(publish_origin_event(&tx, test_event_with_id("next")));
+    assert_eq!(rx.recv().await.unwrap().event_id, "next");
+    // The publisher is gone.
+    drop(rx);
+    assert!(!publish_origin_event(&tx, test_event_with_id("closed")));
+}
+
+// A place taken in the queue cannot be lost afterwards, and one that cannot
+// be taken is known before the event's id is handed to anyone.
+#[nativelink_test]
+async fn a_reserved_place_in_the_queue_is_kept() {
+    let (tx, mut rx) = mpsc::channel::<OriginEvent>(1);
+    let place = reserve_origin_event(&tx, "scheduler_start_execute").unwrap();
+    // The one place is taken: nothing else fits, by either way in.
+    assert!(reserve_origin_event(&tx, "scheduler_start_execute").is_none());
+    assert!(!publish_origin_event(&tx, test_event_with_id("dropped")));
+    place.send(test_event_with_id("reserved"));
+    assert_eq!(rx.recv().await.unwrap().event_id, "reserved");
+
+    // A place given back is free again.
+    drop(reserve_origin_event(&tx, "scheduler_start_execute").unwrap());
+    assert!(publish_origin_event(&tx, test_event_with_id("next")));
+    drop(rx);
+    assert!(reserve_origin_event(&tx, "scheduler_start_execute").is_none());
+}
+
+#[test]
+fn origin_event_kinds_are_the_three_the_scheduler_emits_and_other() {
+    let request = |event| Event {
+        event: Some(event::Event::Request(RequestEvent { event: Some(event) })),
+    };
+    let response = |event| Event {
+        event: Some(event::Event::Response(ResponseEvent { event: Some(event) })),
+    };
+    assert_eq!(
+        origin_event_kind(Some(&request(request_event::Event::SchedulerStartExecute(
+            StartExecute::default()
+        )))),
+        "scheduler_start_execute"
+    );
+    assert_eq!(
+        origin_event_kind(Some(&response(response_event::Event::ActionResourceUsage(
+            ActionResourceUsage::default()
+        )))),
+        "action_resource_usage"
+    );
+    assert_eq!(
+        origin_event_kind(Some(&response(response_event::Event::ActionAttemptEnded(
+            ActionAttemptEnded::default()
+        )))),
+        "action_attempt_ended"
+    );
+    assert_eq!(
+        origin_event_kind(Some(&request(
+            request_event::Event::GetCapabilitiesRequest(GetCapabilitiesRequest::default())
+        ))),
+        "other"
+    );
+    assert_eq!(origin_event_kind(Some(&Event { event: None })), "other");
+    assert_eq!(origin_event_kind(None), "other");
 }

@@ -43,6 +43,7 @@ use nativelink_util::store_trait::{
     SchedulerSubscription, SchedulerSubscriptionManager, Store, StoreDriver, StoreKey, StoreLike,
     TrueValue, UploadSizeInfo,
 };
+use nativelink_util::telemetry_spool::{SegmentPointer, SegmentPointers};
 use pretty_assertions::assert_eq;
 use redis::{PushInfo, RedisError, Value, make_extension_error};
 use redis_test::{MockCmd, MockRedisConnection};
@@ -3681,4 +3682,81 @@ async fn incomplete_upload_never_renames_redis_temp_key() -> Result<(), Error> {
         assert_eq!(result.unwrap_err().code, Code::InvalidArgument);
     }
     Ok(())
+}
+
+fn a_segment_pointer() -> SegmentPointer {
+    SegmentPointer {
+        key: "telemetry/v1/2026-11-24/gateway-0-0123456789abcdef-0000000007.seg".to_string(),
+        bytes: 4096,
+        records: 120,
+        first_ms: 1_795_564_797_000,
+        last_ms: 1_795_564_799_000,
+    }
+}
+
+/// The one command a reader's consumer group depends on, as it goes on the
+/// wire for [`a_segment_pointer`].
+fn xadd_a_segment_pointer(stream: &str) -> redis::Cmd {
+    let mut cmd = redis::cmd("XADD");
+    cmd.arg(stream)
+        .arg("MAXLEN")
+        .arg("~")
+        .arg(100_000)
+        .arg("*")
+        .arg("key")
+        .arg("telemetry/v1/2026-11-24/gateway-0-0123456789abcdef-0000000007.seg")
+        .arg("bytes")
+        .arg(4096)
+        .arg("records")
+        .arg(120)
+        .arg("first_ms")
+        .arg(1_795_564_797_000u64)
+        .arg("last_ms")
+        .arg(1_795_564_799_000u64);
+    cmd
+}
+
+#[nativelink_test]
+async fn a_stored_segment_is_announced_with_one_xadd() -> Result<(), Error> {
+    let store = make_mock_store(vec![MockCmd::new(
+        xadd_a_segment_pointer("telemetry:segments"),
+        Ok("1795564799001-0"),
+    )])
+    .await;
+    store.announce(&a_segment_pointer()).await
+}
+
+#[nativelink_test]
+async fn the_pointer_stream_is_under_the_key_prefix() -> Result<(), Error> {
+    let store = make_mock_store_with_prefix(
+        vec![MockCmd::new(
+            xadd_a_segment_pointer("tlm:telemetry:segments"),
+            Ok("1795564799001-0"),
+        )],
+        "tlm:".to_string(),
+    )
+    .await;
+    store.announce(&a_segment_pointer()).await
+}
+
+// A failed announcement is an error to the caller, which tries again; the
+// second attempt is the same command.
+#[nativelink_test]
+async fn a_failed_announcement_is_reported_and_can_be_sent_again() -> Result<(), Error> {
+    let store = make_mock_store(vec![
+        MockCmd::new(
+            xadd_a_segment_pointer("telemetry:segments"),
+            Err::<Value, _>(RedisError::from(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connection reset by peer",
+            ))),
+        ),
+        MockCmd::new(
+            xadd_a_segment_pointer("telemetry:segments"),
+            Ok("1795564799001-0"),
+        ),
+    ])
+    .await;
+    assert!(store.announce(&a_segment_pointer()).await.is_err());
+    store.announce(&a_segment_pointer()).await
 }

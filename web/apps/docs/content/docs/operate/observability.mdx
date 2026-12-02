@@ -325,6 +325,7 @@ each one decides where you have to point the collector:
 | Store tier | `nativelink_store_tier_*` | Any process with a `fast_slow` store | Fast and slow tier hits, misses and stale reads, and bytes read from each tier |
 | Health | `nativelink_health_checks_*` | Every process, on each run of the health endpoint | Health check outcomes per component: `ok`, `initializing`, `warning`, `failed` or `timeout` |
 | Connection pool | `nativelink_connection_*` | Any process with a gRPC connection pool or a Redis store | Pool headroom, acquisitions that had to queue, and reconnects |
+| Telemetry delivery | `nativelink_telemetry_*` | The process serving build events with `segments` set, and the scheduler for origin events | Bytes and events the build event spool holds, events dropped because it was full, segments stored, failed or lost, and origin events that were not published |
 
 Three things worth knowing before you build a dashboard:
 

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use core::time::Duration;
+use std::collections::BTreeMap;
 
 use bytes::BytesMut;
 use futures::{FutureExt, future};
@@ -23,6 +24,8 @@ use tokio::time::sleep;
 use tracing::{error, info, warn};
 use uuid::{Timestamp, Uuid};
 
+use crate::metrics::record_origin_events_dropped;
+use crate::origin_event::origin_event_kind;
 use crate::shutdown_guard::{Priority, ShutdownGuard};
 use crate::store_trait::{Store, StoreLike};
 
@@ -124,6 +127,7 @@ impl OriginEventPublisher {
             now.subsec_nanos(),
         );
         let uuid = Uuid::new_v6(ts, &self.node_id);
+        let event_count = batch.len();
         let events = OriginEvents {
             #[expect(
                 clippy::drain_collect,
@@ -166,8 +170,20 @@ impl OriginEventPublisher {
                     sleep(Duration::from_secs_f32(0.1 * attempt as f32)).await;
                 }
                 Err(err) => {
+                    // Given up, so counted by kind: nothing else says these
+                    // are gone, or which readers miss them.
+                    let mut by_kind: BTreeMap<&'static str, u64> = BTreeMap::new();
+                    for event in &events.events {
+                        *by_kind
+                            .entry(origin_event_kind(event.event.as_ref()))
+                            .or_default() += 1;
+                    }
+                    for (kind, count) in by_kind {
+                        record_origin_events_dropped("store_failed", kind, count);
+                    }
                     error!(
                         attempts = MAX_UPLOAD_ATTEMPTS,
+                        events = event_count,
                         ?err,
                         "Failed to upload origin events after retries"
                     );

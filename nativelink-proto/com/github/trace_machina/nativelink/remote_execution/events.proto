@@ -193,3 +193,65 @@ message BepEvent {
 
     reserved 5; // NextId.
 }
+
+/// One record of a telemetry segment. A segment is a file of these, written
+/// by the build event service when it is configured to spool events instead
+/// of storing one key per event.
+message SegmentRecord {
+    oneof body {
+        /// A build event, as stored under a `BepEvent:` key.
+        BepEvent bep = 1;
+
+        /// A batch of origin events, as stored under an `OriginEvents:` key.
+        OriginEvents origin = 2;
+
+        /// Build events that were acknowledged to the client but not kept.
+        Truncated truncated = 3;
+    }
+
+    /// When the service received the record, in nanoseconds since the Unix
+    /// epoch.
+    uint64 received_unix_nanos = 4;
+
+    reserved 5; // NextId.
+}
+
+/// Build events of one stream that were acknowledged to the client and then
+/// dropped because the spool had no room. A reader marks the build's
+/// telemetry as incomplete.
+message Truncated {
+    /// The invocation of the dropped events' stream id. May be empty for
+    /// lifecycle events that belong to a build and no invocation.
+    string invocation_id = 1;
+
+    /// The lowest sequence number dropped, inclusive.
+    int64 first_sequence = 2;
+
+    /// The highest sequence number dropped, inclusive. Events between the
+    /// two that were not dropped are stored as usual; `events` is the count
+    /// that was dropped.
+    int64 last_sequence = 3;
+
+    /// How many events were dropped.
+    uint64 events = 4;
+
+    /// The encoded size of the dropped events.
+    uint64 bytes = 5;
+
+    /// The build of the dropped events' stream id.
+    string build_id = 6;
+
+    /// True when the dropped events were lifecycle events, which have their
+    /// own sequence numbers; false for build tool events.
+    bool lifecycle = 7;
+
+    /// True for the one record a segment may carry that sums the drops of
+    /// streams it does not name: more streams lost events than a segment
+    /// lists one by one, or a stream's ids were too long to list. Its ids
+    /// are empty and its sequence numbers zero; `events` and `bytes` are the
+    /// sums. A reader knows from it that builds it cannot name are
+    /// incomplete, and finds them by the gaps in their sequence numbers.
+    bool overflow = 8;
+
+    reserved 9; // NextId.
+}
