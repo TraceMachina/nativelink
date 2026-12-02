@@ -1774,6 +1774,46 @@ async fn a_prior_holds_only_until_its_dimension_is_measured() -> Result<(), Erro
     Ok(())
 }
 
+/// CPU sampled at zero is a light action, not an unmeasured one: it takes
+/// the floor, and the prior stays for CPU with no sample at all.
+#[nativelink_test]
+async fn cpu_sampled_at_zero_takes_the_floor_not_the_prior() -> Result<(), Error> {
+    let hints_file = write_hints_file("[]");
+    let mut spec = dimension_spec(hints_file.clone());
+    spec.classes = vec![class("xl", 7000, 16 * GIB, 0)];
+    spec.class_by_mnemonic = HashMap::from([("Javac".to_string(), "xl".to_string())]);
+    let (mock_scheduler, scheduler) = make_scheduler_with_spec(&spec);
+    let base = make_base_action_info(UNIX_EPOCH, DigestInfo::zero_digest());
+    observe(&scheduler, "//light", Some(0), 3 * GIB);
+    observe(&scheduler, "//unsampled", None, 3 * GIB);
+    assert_eq!(
+        numbers(
+            &properties_after_add(
+                &scheduler,
+                &mock_scheduler,
+                base.clone(),
+                Some(("//light", "Javac"))
+            )
+            .await?
+        ),
+        (250, 3_932_160, 2 * GIB)
+    );
+    assert_eq!(
+        numbers(
+            &properties_after_add(
+                &scheduler,
+                &mock_scheduler,
+                base,
+                Some(("//unsampled", "Javac"))
+            )
+            .await?
+        ),
+        (7000, 3_932_160, 2 * GIB)
+    );
+    drop(fs::remove_file(hints_file));
+    Ok(())
+}
+
 /// A vector no known worker shape holds has its CPU lowered to the most a
 /// shape holding its memory and disk has; a vector one shape holds is
 /// left alone.

@@ -14274,6 +14274,54 @@ done
         Ok(())
     }
 
+    /// The same without a leaf: the process sampler misses most of these
+    /// processes, and the action's own figure at exit counts them.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn cpu_is_counted_for_exited_processes_without_a_leaf()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (_, _, cas_store, _ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        let manager = enforcing_manager(
+            &root_action_directory,
+            &cas_store,
+            ExecutionConfiguration::default(),
+        )
+        .await?;
+        let command = Command {
+            arguments: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "for n in $(seq 20); do sh -c 'i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done'; done"
+                    .to_string(),
+            ],
+            working_directory: ".".to_string(),
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".to_string(),
+                value: env::var("PATH").unwrap(),
+            }],
+            ..Default::default()
+        };
+        let action_digest = upload_action(&cas_store, &command).await?;
+        let action = manager
+            .create_and_add_action(
+                "foo_worker_id".to_string(),
+                dispatch_with_properties(action_digest, &[]),
+            )
+            .await?;
+        let result = run_action(action.clone()).await?;
+        let usage = action
+            .resource_usage()
+            .expect("usage is reported for every executed action");
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        assert!(
+            usage.cpu_time_ms * 2 >= usage.wall_time_ms,
+            "a busy action's CPU time is most of its wall time: {usage:?}"
+        );
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[nativelink_test]
     async fn the_kernel_kills_at_twice_the_soft_line() -> Result<(), Box<dyn core::error::Error>> {

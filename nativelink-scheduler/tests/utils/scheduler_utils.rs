@@ -296,19 +296,25 @@ pub(crate) struct ReplayChecked {
 
 impl ReplayChecked {
     /// Waits for the journal to replay `operation` at `version` or later.
-    /// Within the reply bound the write is durable; one answered past it
-    /// lands later, so this reads a few times before it gives up.
+    /// Within the reply bound the write is durable; one whose reply was lost
+    /// lands when the journal sends it again after its retry delay, so this
+    /// waits by time: a count of reads ends first on a fast machine.
     async fn check(&self, operation: &OperationId, version: i64) {
-        let mut seen = None;
-        for _ in 0..200 {
+        // Real time, and a yield rather than a sleep: other tasks keep the
+        // interleaving they have with an immediate write.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
             let replayed = self.reader.read().await.expect("the journal reads");
-            seen = replayed.version_of(operation);
+            let seen = replayed.version_of(operation);
             if seen.is_some_and(|seen| seen >= version) {
                 return;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the journal replays {operation} at {seen:?}, not version {version} as written"
+            );
             tokio::task::yield_now().await;
         }
-        panic!("the journal replays {operation} at {seen:?}, not version {version} as written");
     }
 }
 

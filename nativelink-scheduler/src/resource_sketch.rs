@@ -1086,14 +1086,9 @@ fn gpu_slice(classes: &[SizeClassSpec], gpu_memory_kb: u64) -> (u64, u64, Option
 /// class is consulted but a GPU slice.
 fn shape_by_dimension(policy: &Policy, entry: &Entry) -> Shaped {
     let headroom = policy.headroom_percent;
-    let measured = |reserved: bool, upper: u64, max: u64, floor: u64| {
-        let value = with_headroom(p95_capped(upper, max), headroom);
-        if !reserved || value == 0 {
-            0
-        } else {
-            round_up(value, floor)
-        }
-    };
+    // CPU keeps its zero samples, so a key sampled at no CPU is a light
+    // action and takes the floor; the prior is for a key never sampled.
+    let cpu_sampled = entry.current.cpu.total() > 0 || entry.previous.cpu.total() > 0;
     let mut memory_kb = with_headroom(
         p95_capped(entry.memory_p95_upper(), entry.max_memory_kb()),
         headroom,
@@ -1119,12 +1114,17 @@ fn shape_by_dimension(policy: &Policy, entry: &Entry) -> Shaped {
             (0, 0, None)
         };
     Shaped {
-        cpu_count: measured(
-            policy.reserve_cpu,
-            entry.cpu_p95_upper(),
-            entry.max_cpu_millicores(),
-            CPU_FLOOR,
-        ),
+        cpu_count: if policy.reserve_cpu && cpu_sampled {
+            round_up(
+                with_headroom(
+                    p95_capped(entry.cpu_p95_upper(), entry.max_cpu_millicores()),
+                    headroom,
+                ),
+                CPU_FLOOR,
+            )
+        } else {
+            0
+        },
         memory_kb: if policy.reserve_memory && memory_kb > 0 {
             round_up(memory_kb, MEMORY_FLOOR_KB)
         } else {

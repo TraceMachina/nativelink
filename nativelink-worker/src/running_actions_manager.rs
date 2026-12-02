@@ -202,6 +202,8 @@ struct SampledResourceUsage {
     /// The most the action's own files under its directory came to, when
     /// disk was measured; 0 otherwise.
     peak_disk_kb: u64,
+    /// `cpu_time_ms` is the cgroup leaf's, which counts every process in it.
+    cpu_from_leaf: bool,
 }
 
 /// Why the worker ended an action before the action ended itself.
@@ -1015,6 +1017,52 @@ async fn sample_action_resource_usage(
         ),
         last_memory_kb,
         peak_disk_kb,
+        cpu_from_leaf: leaf_cpu_usec.is_some(),
+    }
+}
+
+/// CPU milliseconds of `pid` and every descendant it waited for, read from
+/// its zombie so the wait that follows still reaps it; `None` once reaped.
+/// Descendants it never waited for, such as a double fork's, are missed.
+#[cfg(target_os = "linux")]
+async fn cpu_ms_at_exit(pid: u32) -> Option<u64> {
+    use tokio::signal::unix::{SignalKind, signal};
+    // Taken before the first look, so an exit between the look and the
+    // await still wakes it.
+    let mut exits = signal(SignalKind::child()).ok()?;
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    loop {
+        // SAFETY: all-zero bytes are a valid siginfo_t and rusage.
+        let (mut info, mut usage): (libc::siginfo_t, libc::rusage) =
+            unsafe { (core::mem::zeroed(), core::mem::zeroed()) };
+        // The raw syscall, as glibc's waitid takes no rusage. Under WNOWAIT
+        // the kernel fills RUSAGE_BOTH for the zombie and leaves it there.
+        // SAFETY: both pointers are to locals that outlive the call.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_waitid,
+                libc::P_PID,
+                pid,
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                &raw mut usage,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        // SAFETY: the kernel set `info` for a WEXITED wait; a pid of 0 is
+        // a child still running.
+        if unsafe { info.si_pid() } == pid {
+            let ms = |time: libc::timeval| {
+                u64::try_from(time.tv_sec)
+                    .unwrap_or(0)
+                    .saturating_mul(1000)
+                    .saturating_add(u64::try_from(time.tv_usec).unwrap_or(0) / 1000)
+            };
+            return Some(ms(usage.ru_utime).saturating_add(ms(usage.ru_stime)));
+        }
+        exits.recv().await?;
     }
 }
 
@@ -5030,7 +5078,16 @@ impl RunningActionImpl {
                         )));
                     }
                 },
-                maybe_exit_status = child_process_guard.wait() => {
+                (maybe_exit_status, cpu_at_exit_ms) = async {
+                    #[cfg(target_os = "linux")]
+                    let cpu = match child_process_guard.id() {
+                        Some(pid) => cpu_ms_at_exit(pid).await,
+                        None => None,
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let cpu: Option<u64> = None;
+                    (child_process_guard.wait().await, cpu)
+                } => {
                     // Defuse our guard so it does not try to cleanup and make senseless logs.
                     drop(ScopeGuard::<_, _>::into_inner(child_process_guard));
                     drop(over_limit_keepalive.take());
@@ -5087,12 +5144,18 @@ impl RunningActionImpl {
                         maybe_all_stderr.err_tip(|| "Internal error reading from stderr of worker task")??,
                     );
 
-                    let sampled_usage = match maybe_resource_usage_sampler.take() {
+                    let mut sampled_usage = match maybe_resource_usage_sampler.take() {
                         Some(sampler) => finish_action_resource_usage_sampler(sampler)
                             .await
                             .unwrap_or_default(),
                         None => SampledResourceUsage::default(),
                     };
+                    // The sampler misses a process that starts and ends between
+                    // two samples. The two figures overlap, so the larger stands.
+                    if !sampled_usage.cpu_from_leaf {
+                        sampled_usage.cpu_time_ms =
+                            sampled_usage.cpu_time_ms.max(cpu_at_exit_ms.unwrap_or(0));
+                    }
                     // Read before the leaf goes back: what its counters say
                     // the kernel did to the action, and for a kill at the
                     // bound whether another leaf shared it, as it was then.
