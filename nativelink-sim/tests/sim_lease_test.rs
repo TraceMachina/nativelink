@@ -316,21 +316,29 @@ fn a_worker_that_never_returns_has_its_actions_rerun_after_the_hold() -> Result<
 }
 
 /// Every replica of the store is lost five seconds in, for good. The
-/// primary still applies the lease, so the leader leads on: no worker or
-/// client is turned away, and every action runs once.
+/// primary still applies the lease, so the leader leads on: from the loss
+/// no worker or client is turned away, and every action runs once. Before
+/// it, a client that calls before the first lease is taken can be.
 #[test]
 fn every_store_replica_lost_mid_build_stops_nothing() -> Result<(), Error> {
     let scenario =
         build("lease-replicas-lost", 99, None).at(FAILOVER_AT_MS, Step::RedisReplicas { count: 0 });
     let report = nothing_twice_and_nothing_lost(&scenario)?;
+    let from_the_loss = |of: fn(&Event) -> bool| {
+        report
+            .records
+            .iter()
+            .filter(|r| r.at_ms >= FAILOVER_AT_MS && of(&r.event))
+            .count()
+    };
     assert_eq!(
-        report.count(|e| matches!(e, Event::WorkerDisconnected { .. })),
+        from_the_loss(|e| matches!(e, Event::WorkerDisconnected { .. })),
         0,
         "{}",
         report.tail(60)
     );
     assert_eq!(
-        report.count(|e| matches!(e, Event::ClientReconnect { .. })),
+        from_the_loss(|e| matches!(e, Event::ClientReconnect { .. })),
         0,
         "{}",
         report.tail(60)

@@ -574,6 +574,7 @@ impl WorkerConnection {
             self.scheduler
                 .worker_running_operations_reported(
                     &self.worker_id,
+                    self.connection,
                     running
                         .operation_ids
                         .into_iter()
@@ -589,18 +590,10 @@ impl WorkerConnection {
     }
 
     async fn inner_going_away(&self, going_away_request: GoingAwayRequest) -> Result<(), Error> {
-        if going_away_request.drain {
-            self.scheduler
-                .set_drain_worker(&self.worker_id, true)
-                .await
-                .err_tip(|| "While draining worker in WorkerApiServer::inner_going_away")?;
-            return Ok(());
-        }
         self.scheduler
-            .remove_worker(&self.worker_id)
+            .worker_going_away(&self.worker_id, self.connection, going_away_request.drain)
             .await
-            .err_tip(|| "While calling WorkerApiServer::inner_going_away")?;
-        Ok(())
+            .err_tip(|| "While calling WorkerApiServer::inner_going_away")
     }
 
     /// Any message from the worker proves it is alive, not only keepalives.
@@ -701,7 +694,13 @@ impl WorkerConnection {
             why.push_str(&execute_declined.detail);
         }
         self.scheduler
-            .worker_dispatch_declined(&self.worker_id, &operation_id, why, needs_kb)
+            .worker_dispatch_declined(
+                &self.worker_id,
+                self.connection,
+                &operation_id,
+                why,
+                needs_kb,
+            )
             .await
             .err_tip(|| format!("Failed to record decline of operation {operation_id}"))?;
         self.touch_liveness_best_effort().await;

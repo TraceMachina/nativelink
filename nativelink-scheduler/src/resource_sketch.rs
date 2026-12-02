@@ -262,9 +262,9 @@ pub struct Entry {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Observation {
     pub peak_memory_kb: u64,
-    /// `None` when the worker reported no wall time; `Some(0)` is a real
-    /// measurement of no CPU and is kept (the reservation it ran under is
-    /// not a measurement).
+    /// `None` when the worker reported no wall time or the attempt was
+    /// killed partway; `Some(0)` is a real measurement of no CPU and is
+    /// kept (the reservation it ran under is not a measurement).
     pub cpu_millicores: Option<u64>,
     pub peak_disk_kb: u64,
     /// Device memory the attempt held on its GPU, as its wrapper reported

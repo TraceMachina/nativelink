@@ -287,7 +287,13 @@ async fn a_released_action_is_restored_once_on_every_path() -> Result<(), Error>
                 Leaves::Declined => {
                     bed.on
                         .worker_scheduler
-                        .worker_dispatch_declined(&bed.worker_id, &first, "busy".to_string(), None)
+                        .worker_dispatch_declined(
+                            &bed.worker_id,
+                            0,
+                            &first,
+                            "busy".to_string(),
+                            None,
+                        )
                         .await?;
                 }
             }

@@ -25,8 +25,8 @@ use std::process::Stdio;
 use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use futures::future::BoxFuture;
-use futures::stream::FuturesUnordered;
+use futures::future::{self, BoxFuture, Either};
+use futures::stream::{FusedStream, FuturesUnordered};
 use futures::{Future, FutureExt, StreamExt, TryFutureExt, select};
 use nativelink_config::cas_server::{
     DiskEnforcement, EnvironmentSource, LocalWorkerConfig, MemoryEnforcement,
@@ -843,8 +843,20 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                 }
                 return Ok(());
             }
+            // A stream that ended while draining answers every poll with its
+            // end: the drain waits on the rest of the loop instead of
+            // spinning on it.
+            let next_update = if shutting_down && update_for_worker_stream.is_terminated() {
+                Either::Left(future::pending())
+            } else {
+                Either::Right(crate::liveness::next_unless_silent(
+                    &mut update_for_worker_stream,
+                    heard_at,
+                    self.silence_timeout,
+                ))
+            };
             select! {
-                maybe_update = crate::liveness::next_unless_silent(&mut update_for_worker_stream, heard_at, self.silence_timeout).fuse() => if !shutting_down || !matches!(maybe_update, Ok(None)) {
+                maybe_update = next_update.fuse() => if !shutting_down || !matches!(maybe_update, Ok(None)) {
                     let maybe_update = maybe_update?;
                     heard_at = time::Instant::now();
                     match maybe_update

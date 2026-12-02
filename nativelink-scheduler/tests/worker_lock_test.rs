@@ -466,7 +466,7 @@ async fn a_declined_dispatch_holds_up_only_itself() -> Result<(), Error> {
             Box::new(move |workers| {
                 Box::pin(async move {
                     workers
-                        .worker_dispatch_declined(&busy(), &operation, "load".to_string(), None)
+                        .worker_dispatch_declined(&busy(), 0, &operation, "load".to_string(), None)
                         .await
                 })
             }),
@@ -509,7 +509,7 @@ async fn unreported_operations_hold_up_only_their_report() -> Result<(), Error> 
         // Left out once is not yet lost.
         running
             .workers
-            .worker_running_operations_reported(&busy(), Vec::new())
+            .worker_running_operations_reported(&busy(), 0, Vec::new())
             .await?;
         holds_up_only_itself(
             backend,
@@ -517,7 +517,7 @@ async fn unreported_operations_hold_up_only_their_report() -> Result<(), Error> 
             Box::new(|workers| {
                 Box::pin(async move {
                     workers
-                        .worker_running_operations_reported(&busy(), Vec::new())
+                        .worker_running_operations_reported(&busy(), 0, Vec::new())
                         .await
                 })
             }),
@@ -587,7 +587,7 @@ async fn a_requeue_inside_a_pass_adds_no_wait_of_its_own() -> Result<(), Error> 
         // Queued again, with the busy worker paused.
         running
             .workers
-            .worker_dispatch_declined(&busy(), &running.operations[0], "load".to_string(), None)
+            .worker_dispatch_declined(&busy(), 0, &running.operations[0], "load".to_string(), None)
             .await?;
         hold_appends(running.fake.as_ref());
         let scheduler = running.scheduler.clone();

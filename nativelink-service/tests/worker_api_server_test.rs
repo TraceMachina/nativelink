@@ -2350,3 +2350,172 @@ async fn a_reconnecting_worker_is_told_to_stop_what_is_no_longer_its_own()
     );
     Ok(())
 }
+
+/// A worker that runs an action on its first connection, then reconnects
+/// reporting it while the first is still open, and is adopted on the
+/// second. What the first still carries was sent before the reconnect.
+struct Reconnected {
+    scheduler: Arc<ApiWorkerScheduler>,
+    state_manager: Arc<MockWorkerStateManager>,
+    _server: WorkerApiServer,
+    worker_id: WorkerId,
+    operation_id: OperationId,
+    _first_stream: ConnectWorkerStream,
+    first_tx: mpsc::Sender<Update>,
+    second_stream: ConnectWorkerStream,
+    second_tx: mpsc::Sender<Update>,
+}
+
+async fn reconnected() -> Result<Reconnected, Box<dyn core::error::Error>> {
+    let (scheduler, state_manager, server) = answered_server()?;
+    let (worker_id, mut first_stream, first_tx) = connect_as(&server, keeper_request(&[])).await?;
+    let operation_id = run_on(&scheduler, &worker_id, &mut first_stream, 1).await?;
+    state_manager.executing(&operation_id, uncacheable_action(1));
+    let (told, second_stream, second_tx) =
+        connect_and_read_result(&server, keeper_request(&[&operation_id])).await?;
+    assert!(told.adopts);
+    assert!(
+        scheduler
+            .running_action_info(&worker_id, &operation_id)
+            .await
+            .is_some(),
+        "the second connection adopted the operation"
+    );
+    Ok(Reconnected {
+        scheduler,
+        state_manager,
+        _server: server,
+        worker_id,
+        operation_id,
+        _first_stream: first_stream,
+        first_tx,
+        second_stream,
+        second_tx,
+    })
+}
+
+impl Reconnected {
+    /// Waits for `line` to be logged, as `logged` reads the test's log,
+    /// then checks the operation was not requeued and still runs on the
+    /// worker.
+    async fn ignored(&self, logged: impl Fn(&str) -> bool, line: &str, what: &str) {
+        for _ in 0..1_000 {
+            if logged(line) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                self.state_manager.expect_update_operation(Ok(())),
+            )
+            .await
+            .is_err(),
+            "{what} from the replaced connection requeued the operation"
+        );
+        assert!(logged(line), "{what} was not ignored");
+        assert!(
+            self.scheduler
+                .running_action_info(&self.worker_id, &self.operation_id)
+                .await
+                .is_some(),
+            "{what} took the operation off the worker"
+        );
+    }
+}
+
+/// A decline the first connection delivers after the reconnect is for a
+/// dispatch the worker has since taken again: it requeues nothing.
+#[nativelink_test]
+async fn a_decline_from_a_replaced_connection_requeues_nothing()
+-> Result<(), Box<dyn core::error::Error>> {
+    let r = reconnected().await?;
+    r.first_tx
+        .send(Update::ExecuteDeclined(ExecuteDeclined {
+            operation_id: r.operation_id.to_string(),
+            reason: execute_declined::Reason::AtCapacity as i32,
+            detail: String::new(),
+            needed_kb: 0,
+            free_kb: 0,
+        }))
+        .await?;
+    r.ignored(
+        logs_contain,
+        "Ignoring a decline from a replaced connection",
+        "a decline",
+    )
+    .await;
+    Ok(())
+}
+
+/// A `GoingAway` the first connection delivers after the reconnect neither
+/// removes the worker, requeueing what it runs, nor drains it.
+#[nativelink_test]
+async fn a_going_away_from_a_replaced_connection_removes_and_drains_nothing()
+-> Result<(), Box<dyn core::error::Error>> {
+    let r = reconnected().await?;
+    r.first_tx
+        .send(Update::GoingAwayRequest(GoingAwayRequest { drain: true }))
+        .await?;
+    r.ignored(
+        logs_contain,
+        "Ignoring a drain from a replaced connection",
+        "a drain",
+    )
+    .await;
+    r.first_tx
+        .send(Update::GoingAwayRequest(GoingAwayRequest { drain: false }))
+        .await?;
+    r.ignored(
+        logs_contain,
+        "Ignoring a going away from a replaced connection",
+        "a going away",
+    )
+    .await;
+    assert!(r.scheduler.contains_worker_for_test(&r.worker_id).await);
+    let summary = r
+        .scheduler
+        .worker_snapshot()
+        .await
+        .into_iter()
+        .find(|summary| summary.id == r.worker_id.0)
+        .expect("the worker is listed");
+    assert!(!summary.is_draining, "the drain reached the new connection");
+    Ok(())
+}
+
+/// A result is the worker's answer whichever connection carries it: one the
+/// first connection delivers after the reconnect is applied, once. The same
+/// result sent again on the second is acknowledged, not applied again.
+#[nativelink_test]
+async fn a_result_from_a_replaced_connection_is_applied_once()
+-> Result<(), Box<dyn core::error::Error>> {
+    let mut r = reconnected().await?;
+    let (sent, (updated, updated_by, update)) = join!(
+        r.first_tx.send(result_for(&r.operation_id)),
+        r.state_manager.expect_update_operation(Ok(())),
+    );
+    sent?;
+    assert_eq!(
+        (updated, updated_by),
+        (r.operation_id.clone(), r.worker_id.clone())
+    );
+    assert!(
+        matches!(update, UpdateOperationType::UpdateWithActionStage(_)),
+        "{update:?}"
+    );
+    assert_eq!(
+        next_message(&mut r.second_stream).await,
+        Some(accepted(&r.operation_id))
+    );
+
+    // A second update would wait on the state manager and leave the stream
+    // silent.
+    r.second_tx.send(result_for(&r.operation_id)).await?;
+    assert_eq!(
+        next_message(&mut r.second_stream).await,
+        Some(accepted(&r.operation_id))
+    );
+    Ok(())
+}

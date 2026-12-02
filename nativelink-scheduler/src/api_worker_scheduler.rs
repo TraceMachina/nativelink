@@ -2982,15 +2982,37 @@ impl ApiWorkerSchedulerImpl {
     /// failure the client sees rather than running forever. A requeue the
     /// store refuses is logged, not raised: the keepalive that carried the
     /// report must not fail over it, and the executing sweep tries again.
+    /// Whether `connection` is one the worker has since replaced. A
+    /// reconnected worker's earlier connection can still deliver what it
+    /// queued before the loss; that predates what the worker was given since
+    /// and is ignored, `what` naming it for the log.
+    fn replaced_connection(&self, worker_id: &WorkerId, connection: u64, what: &str) -> bool {
+        let replaced = self
+            .workers
+            .peek(worker_id)
+            .is_some_and(|worker| worker.connection != connection);
+        if replaced {
+            debug!(
+                ?worker_id,
+                connection, "Ignoring {what} from a replaced connection"
+            );
+        }
+        replaced
+    }
+
     async fn running_operations_reported(
         &mut self,
         worker_id: &WorkerId,
+        connection: u64,
         reported: &HashSet<OperationId>,
     ) {
         debug_assert!(
             deferring(),
             "changed under the worker lock outside a deferral"
         );
+        if self.replaced_connection(worker_id, connection, "a running report") {
+            return;
+        }
         let Some(worker) = self.workers.0.peek_mut(worker_id) else {
             return;
         };
@@ -3409,6 +3431,33 @@ struct Keepalives {
 }
 
 impl ApiWorkerScheduler {
+    /// Removes the worker, unless `connection` is one it has since replaced.
+    async fn remove_worker_unless_replaced(
+        &self,
+        worker_id: &WorkerId,
+        connection: Option<u64>,
+    ) -> Result<(), Error> {
+        let (result, durable) = self
+            .decide_under_lock(async |inner| {
+                if connection.is_some_and(|connection| {
+                    inner.replaced_connection(worker_id, connection, "a going away")
+                }) {
+                    return Ok(());
+                }
+                self.worker_registry.remove_worker(worker_id).await;
+                inner
+                    .immediate_evict_worker(
+                        worker_id,
+                        make_err!(Code::Internal, "Received request to remove worker"),
+                        false,
+                        WorkerDisconnectReason::Removed,
+                    )
+                    .await
+            })
+            .await;
+        durable.and(result)
+    }
+
     /// Whether `worker_id`, connected to this scheduler, still holds
     /// `operation_id`. `None` when the worker is not connected here.
     pub async fn running_on_worker(
@@ -4569,7 +4618,17 @@ impl WorkerScheduler for ApiWorkerScheduler {
                 .flatten();
             let observation = Observation {
                 peak_memory_kb: resource_usage.peak_memory_kb,
-                cpu_millicores: (resource_usage.wall_time_ms > 0).then(|| {
+                // A kill for memory or disk, or from outside, ends the attempt
+                // partway, often in the fill that got it killed, so its CPU
+                // over that span is not the action's.
+                cpu_millicores: (resource_usage.wall_time_ms > 0
+                    && matches!(
+                        outcome,
+                        ResourceOutcome::Unknown
+                            | ResourceOutcome::Completed
+                            | ResourceOutcome::KilledTimeout
+                    ))
+                .then(|| {
                     resource_usage.cpu_time_ms.saturating_mul(1000) / resource_usage.wall_time_ms
                 }),
                 peak_disk_kb: resource_usage.peak_disk_kb,
@@ -4840,12 +4899,17 @@ impl WorkerScheduler for ApiWorkerScheduler {
     async fn worker_dispatch_declined(
         &self,
         worker_id: &WorkerId,
+        connection: u64,
         operation_id: &OperationId,
         reason: String,
         needs_kb: Option<u64>,
     ) -> Result<(), Error> {
         let (declined, durable) = self
             .decide_under_lock(async |inner| {
+                // The operation may have been dispatched to it again since.
+                if inner.replaced_connection(worker_id, connection, "a decline") {
+                    return Ok(false);
+                }
                 inner
                     .dispatch_declined(worker_id, operation_id, reason, needs_kb)
                     .await
@@ -4873,13 +4937,14 @@ impl WorkerScheduler for ApiWorkerScheduler {
     async fn worker_running_operations_reported(
         &self,
         worker_id: &WorkerId,
+        connection: u64,
         operation_ids: Vec<OperationId>,
     ) -> Result<(), Error> {
         let reported: HashSet<OperationId> = operation_ids.into_iter().collect();
         let ((), durable) = self
             .decide_under_lock(async |inner| {
                 inner
-                    .running_operations_reported(worker_id, &reported)
+                    .running_operations_reported(worker_id, connection, &reported)
                     .await;
             })
             .await;
@@ -4919,21 +4984,26 @@ impl WorkerScheduler for ApiWorkerScheduler {
     }
 
     async fn remove_worker(&self, worker_id: &WorkerId) -> Result<(), Error> {
-        self.worker_registry.remove_worker(worker_id).await;
+        self.remove_worker_unless_replaced(worker_id, None).await
+    }
 
-        let (result, durable) = self
-            .decide_under_lock(async |inner| {
-                inner
-                    .immediate_evict_worker(
-                        worker_id,
-                        make_err!(Code::Internal, "Received request to remove worker"),
-                        false,
-                        WorkerDisconnectReason::Removed,
-                    )
-                    .await
-            })
-            .await;
-        durable.and(result)
+    async fn worker_going_away(
+        &self,
+        worker_id: &WorkerId,
+        connection: u64,
+        drain: bool,
+    ) -> Result<(), Error> {
+        if !drain {
+            return self
+                .remove_worker_unless_replaced(worker_id, Some(connection))
+                .await;
+        }
+        let mut inner = self.inner.lock().await;
+        if inner.replaced_connection(worker_id, connection, "a drain") {
+            return Ok(());
+        }
+        let drain = inner.drain_now(worker_id, DrainSource::Worker);
+        inner.set_drain_worker(worker_id, Some(drain))
     }
 
     async fn worker_result_settled(

@@ -225,7 +225,7 @@ async fn check(backend: Backend, leaves: Leaves, max_inflight_tasks: u64) -> Res
         }
         Leaves::Declined => {
             worker_scheduler
-                .worker_dispatch_declined(&worker_id, first, "busy".to_string(), None)
+                .worker_dispatch_declined(&worker_id, 0, first, "busy".to_string(), None)
                 .await?;
             // A worker that sent work back is offered nothing until it says
             // it is ready; meanwhile it holds one action fewer.

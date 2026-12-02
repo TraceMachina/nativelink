@@ -219,6 +219,7 @@ async fn a_decline_requeues_untried_and_pauses_until_the_load_fits() -> Result<(
     worker_scheduler
         .worker_dispatch_declined(
             &worker_id(),
+            0,
             &OperationId::from(first.operation_id.as_str()),
             "load".to_string(),
             Some(2_000),
@@ -240,6 +241,7 @@ async fn a_decline_requeues_untried_and_pauses_until_the_load_fits() -> Result<(
     worker_scheduler
         .worker_dispatch_declined(
             &worker_id(),
+            0,
             &OperationId::from(second.operation_id.as_str()),
             "at_capacity".to_string(),
             None,
@@ -324,6 +326,7 @@ async fn a_decline_from_an_idle_worker_lifts_and_is_not_offered_again() -> Resul
     worker_scheduler
         .worker_dispatch_declined(
             &worker_id(),
+            0,
             &OperationId::from(first.operation_id.as_str()),
             "load".to_string(),
             Some(5_000),
@@ -382,6 +385,7 @@ async fn a_decline_from_a_worker_that_admits_when_idle_lifts_once_it_holds_nothi
     worker_scheduler
         .worker_dispatch_declined(
             &worker_id(),
+            0,
             &OperationId::from(first.operation_id.as_str()),
             "load".to_string(),
             Some(2_000),
@@ -423,6 +427,7 @@ async fn a_busy_worker_that_admits_when_idle_waits_for_room() -> Result<(), Erro
     worker_scheduler
         .worker_dispatch_declined(
             &worker_id(),
+            0,
             &OperationId::from(first.operation_id.as_str()),
             "load".to_string(),
             Some(2_000),
@@ -584,6 +589,7 @@ async fn a_late_decline_does_not_pause_the_worker() -> Result<(), Error> {
     worker_scheduler
         .worker_dispatch_declined(
             &worker_id(),
+            0,
             &OperationId::from(first.operation_id.as_str()),
             "load".to_string(),
             Some(5_000),

@@ -710,6 +710,7 @@ async fn a_dispatch_the_keepalives_report_is_acknowledged() -> Result<(), Error>
             scheduler
                 .worker_running_operations_reported(
                     &worker_id,
+                    0,
                     vec![OperationId::from(operation_id.as_str())],
                 )
                 .await?;

@@ -101,6 +101,11 @@ struct Fixture {
 
 /// One connected worker holding one dispatched operation.
 async fn dispatched() -> Result<Fixture, Error> {
+    dispatched_on(0).await
+}
+
+/// As `dispatched`, with the worker on its `connection`th connection.
+async fn dispatched_on(connection: u64) -> Result<Fixture, Error> {
     let state_manager = Arc::new(RecordingStateManager::default());
     let scheduler = ApiWorkerScheduler::new(
         state_manager.clone(),
@@ -121,15 +126,9 @@ async fn dispatched() -> Result<Fixture, Error> {
     );
     let worker_id = WorkerId::from(String::from("worker"));
     let (tx, mut rx) = mpsc::channel(8);
-    scheduler
-        .add_worker(Worker::new(
-            worker_id.clone(),
-            PlatformProperties::default(),
-            tx,
-            NOW,
-            0,
-        ))
-        .await?;
+    let mut worker = Worker::new(worker_id.clone(), PlatformProperties::default(), tx, NOW, 0);
+    worker.connection = connection;
+    scheduler.add_worker(worker).await?;
     let operation_id = OperationId::default();
     scheduler
         .worker_notify_run_action(
@@ -166,14 +165,14 @@ async fn acknowledged_operation_left_out_of_two_reports_is_requeued() -> Result<
     // Reported: nothing to do, however often.
     for _ in 0..3 {
         f.scheduler
-            .worker_running_operations_reported(&f.worker_id, vec![f.operation_id.clone()])
+            .worker_running_operations_reported(&f.worker_id, 0, vec![f.operation_id.clone()])
             .await?;
     }
     assert_eq!(f.state_manager.errors(), vec![]);
 
     // Left out once: the report may have crossed the dispatch.
     f.scheduler
-        .worker_running_operations_reported(&f.worker_id, vec![])
+        .worker_running_operations_reported(&f.worker_id, 0, vec![])
         .await?;
     assert_eq!(f.state_manager.errors(), vec![]);
     assert!(
@@ -186,17 +185,17 @@ async fn acknowledged_operation_left_out_of_two_reports_is_requeued() -> Result<
 
     // Named again in between: the count starts over.
     f.scheduler
-        .worker_running_operations_reported(&f.worker_id, vec![f.operation_id.clone()])
+        .worker_running_operations_reported(&f.worker_id, 0, vec![f.operation_id.clone()])
         .await?;
     f.scheduler
-        .worker_running_operations_reported(&f.worker_id, vec![])
+        .worker_running_operations_reported(&f.worker_id, 0, vec![])
         .await?;
     assert_eq!(f.state_manager.errors(), vec![]);
 
     // Left out twice in a row: the result is lost; released and requeued
     // through the error path.
     f.scheduler
-        .worker_running_operations_reported(&f.worker_id, vec![])
+        .worker_running_operations_reported(&f.worker_id, 0, vec![])
         .await?;
     assert_eq!(
         f.state_manager.errors(),
@@ -216,7 +215,7 @@ async fn acknowledged_operation_left_out_of_two_reports_is_requeued() -> Result<
 
     // Gone from this worker: later reports have nothing to count.
     f.scheduler
-        .worker_running_operations_reported(&f.worker_id, vec![])
+        .worker_running_operations_reported(&f.worker_id, 0, vec![])
         .await?;
     assert_eq!(f.state_manager.errors().len(), 1);
     Ok(())
@@ -227,7 +226,7 @@ async fn unacknowledged_operation_is_never_counted() -> Result<(), Error> {
     let f = dispatched().await?;
     for _ in 0..4 {
         f.scheduler
-            .worker_running_operations_reported(&f.worker_id, vec![])
+            .worker_running_operations_reported(&f.worker_id, 0, vec![])
             .await?;
     }
     assert_eq!(f.state_manager.errors(), vec![]);
@@ -253,9 +252,49 @@ async fn operation_told_to_die_is_never_counted() -> Result<(), Error> {
     f.scheduler.kill_revoked_operations().await?;
     for _ in 0..4 {
         f.scheduler
-            .worker_running_operations_reported(&f.worker_id, vec![])
+            .worker_running_operations_reported(&f.worker_id, 0, vec![])
             .await?;
     }
     assert_eq!(f.state_manager.errors(), vec![]);
+    Ok(())
+}
+
+/// The worker reconnected and was given the operation on its new
+/// connection. Its earlier connection still delivers keepalives it queued
+/// before the loss, which cannot name it: they are not counted, however
+/// many arrive. The connection it is on still counts.
+#[nativelink_test]
+async fn reports_from_an_earlier_connection_are_not_counted() -> Result<(), Error> {
+    let f = dispatched_on(2).await?;
+    f.scheduler
+        .worker_dispatch_accepted(&f.worker_id, &f.operation_id)
+        .await?;
+    for _ in 0..3 {
+        f.scheduler
+            .worker_running_operations_reported(&f.worker_id, 1, vec![])
+            .await?;
+    }
+    assert_eq!(f.state_manager.errors(), vec![]);
+    assert!(
+        f.scheduler
+            .running_action_info(&f.worker_id, &f.operation_id)
+            .await
+            .is_some(),
+        "the worker still runs it"
+    );
+
+    for _ in 0..2 {
+        f.scheduler
+            .worker_running_operations_reported(&f.worker_id, 2, vec![])
+            .await?;
+    }
+    assert_eq!(
+        f.state_manager.errors(),
+        vec![(
+            f.operation_id.clone(),
+            f.worker_id.clone(),
+            Code::Unavailable
+        )]
+    );
     Ok(())
 }

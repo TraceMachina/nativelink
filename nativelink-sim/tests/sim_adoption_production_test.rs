@@ -279,6 +279,101 @@ fn a_long_silent_partition_runs_nothing_twice_at_once() -> Result<(), Error> {
     Ok(())
 }
 
+/// A partition with no reset, as a cut network makes: the worker's two
+/// actions finish behind it, and it gives the connection up. The partition
+/// heals and the worker reconnects and is adopted, but its old connection
+/// still holds the keepalives the worker queued on it, naming only those
+/// two. They reach the scheduler after the worker was given two more on the
+/// new connection, and must not requeue what it runs.
+#[test]
+fn keepalives_from_before_a_reconnect_requeue_nothing() -> Result<(), Error> {
+    let scenario = Scenario::new("prod-retransmit-after-adoption", 82)
+        .workers(1, production())
+        .at(0, Step::execute("c1", Action::new(1).run_ms(12_000)))
+        .at(0, Step::execute("c2", Action::new(2).run_ms(12_000)))
+        .at(CUT_AT_MS, link(Link::Partitioned))
+        .at(20_000, link(Link::Retransmits))
+        .at(25_000, Step::execute("c3", Action::new(3).run_ms(30_000)))
+        .at(25_000, Step::execute("c4", Action::new(4).run_ms(30_000)))
+        .at(27_000, Step::add_workers(1, production()))
+        .at(30_000, link(Link::Up))
+        .settle(Duration::from_mins(3));
+    for report in run(&scenario, &["w0"])? {
+        let backend = report.backend;
+        for action in ["a1", "a2", "a3", "a4"] {
+            assert_eq!(
+                dispatches(&report, action),
+                1,
+                "{backend:?} {action}\n{}",
+                report.tail(60)
+            );
+            assert_eq!(executions(&report, action), 1, "{backend:?} {action}");
+        }
+        assert!(ran_twice_at_once(&report).is_empty(), "{backend:?}");
+        assert!(all_exited_zero(&report), "{backend:?}");
+    }
+    Ok(())
+}
+
+/// The worker is told to stop as the network is cut: its drain is held on
+/// the connection, and so is its decline of a dispatch that reaches it once
+/// the scheduler's side heals. It is restarted in place, reconnects, and is
+/// given that action again. When the old connection's messages arrive they
+/// must neither requeue what the worker runs nor drain it: the action runs
+/// once more only, and the next one is still sent to the worker.
+#[test]
+fn a_drain_and_decline_from_before_a_restart_change_nothing() -> Result<(), Error> {
+    let scenario = Scenario::new("prod-retransmit-drain-decline", 83)
+        .workers(1, WorkerSpec::default().max_inflight(3))
+        .at(0, Step::execute("c1", Action::new(1).run_ms(60_000)))
+        .at(CUT_AT_MS, link(Link::Partitioned))
+        .at(6_000, Step::StopWorker { worker: 0 })
+        .at(7_000, Step::execute("c2", Action::new(2).run_ms(30_000)))
+        .at(12_000, link(Link::Retransmits))
+        .at(
+            13_000,
+            Step::RestartWorker {
+                worker: 0,
+                half_open: true,
+            },
+        )
+        .at(20_000, link(Link::Up))
+        .at(25_000, Step::execute("c3", Action::new(3).run_ms(5_000)))
+        .settle(Duration::from_mins(3));
+    for backend in [Backend::Memory, Backend::FakeRedis] {
+        let report = scenario.run_on(backend)?;
+        // The old process's decline reaches the trace when it is delivered,
+        // under the worker's name: the invariants would read it as the
+        // restarted process declining the dispatch it then ran.
+        let records: Vec<Record> = report
+            .records
+            .iter()
+            .filter(|r| !(r.at_ms >= 20_000 && matches!(&r.event, Event::Decline { .. })))
+            .cloned()
+            .collect();
+        let violations = check(&as_kept(&records, &["w0"]), &report.facts);
+        assert!(
+            violations.is_empty(),
+            "{backend:?}: {violations:?}\n{}",
+            report.tail(80)
+        );
+        let declines =
+            report.count(|e| matches!(e, Event::Decline { action, .. } if action == "a2"));
+        assert_eq!(declines, 1, "{backend:?}\n{}", report.tail(80));
+        assert_eq!(
+            dispatches(&report, "a2"),
+            2,
+            "{backend:?}\n{}",
+            report.tail(80)
+        );
+        assert_eq!(executions(&report, "a2"), 1, "{backend:?}");
+        assert_eq!(executions(&report, "a3"), 1, "{backend:?}");
+        assert!(ran_twice_at_once(&report).is_empty(), "{backend:?}");
+        assert!(all_exited_zero(&report), "{backend:?}\n{}", report.tail(80));
+    }
+    Ok(())
+}
+
 /// After the cut the worker meets a scheduler that does not adopt: it stops
 /// what it kept and carries on; the scheduler it left requeues that at the
 /// end of the hold.

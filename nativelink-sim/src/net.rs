@@ -74,6 +74,12 @@ pub enum Link {
     /// the production worker's HTTP/2 keepalive does; when the link is
     /// back a connection the scheduler ended meanwhile closes.
     Partitioned,
+    /// The partition is over for new connections and for what the scheduler
+    /// sends, but one open across it still holds what the worker sent on it,
+    /// as TCP does until the worker's retransmit timer fires. The next change
+    /// of link delivers that to the scheduler, whatever either end did
+    /// meanwhile, and closes it.
+    Retransmits,
     /// The scheduler on the far side is older: it names the worker itself
     /// and reads no report of what the worker kept.
     OlderScheduler,
@@ -87,8 +93,11 @@ pub enum Link {
 /// given up 20 s later.
 pub const TRANSPORT_GIVES_UP: core::time::Duration = core::time::Duration::from_secs(50);
 
-const fn holds(link: Link) -> bool {
+/// Whether `link` holds what a connection carries; `across` is the worker's
+/// side of one opened before the link began retransmitting.
+const fn holds(link: Link, across: bool) -> bool {
     matches!(link, Link::Silent | Link::Partitioned)
+        || (across && matches!(link, Link::Retransmits))
 }
 
 #[derive(Debug)]
@@ -409,6 +418,7 @@ impl ActionSource for Net {
 struct OutboxState {
     tx: Option<mpsc::UnboundedSender<Result<UpdateForScheduler, Status>>>,
     held: Vec<SchedulerUpdate>,
+    across: bool,
 }
 
 type Outbox = Arc<Mutex<OutboxState>>;
@@ -480,7 +490,7 @@ impl InProcessWorkerClient {
         let tx = {
             let mut outbox = self.outbox.lock();
             let tx = outbox.tx.clone().ok_or_else(disconnected)?;
-            if holds(self.net.link(&self.worker)) {
+            if holds(self.net.link(&self.worker), outbox.across) {
                 outbox.held.push(update);
                 return Ok(());
             }
@@ -536,6 +546,7 @@ impl WorkerApiClientTrait for InProcessWorkerClient {
             worker: self.worker.clone(),
             running,
         });
+        let across = self.net.link(&self.worker) != Link::Retransmits;
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(Ok(UpdateForScheduler {
             update: Some(SchedulerUpdate::ConnectWorkerRequest(request)),
@@ -544,6 +555,7 @@ impl WorkerApiClientTrait for InProcessWorkerClient {
         *self.outbox.lock() = OutboxState {
             tx: Some(tx.clone()),
             held: Vec::new(),
+            across,
         };
 
         let mut from_server = server
@@ -571,13 +583,19 @@ impl WorkerApiClientTrait for InProcessWorkerClient {
             let mut held_down: Vec<UpdateForWorker> = Vec::new();
             // The scheduler ended the stream while the link was partitioned.
             let mut server_ended = false;
+            let mut retransmitting = false;
             let mut gives_up_at = (net.link(&worker) == Link::Partitioned)
                 .then(|| tokio::time::Instant::now() + TRANSPORT_GIVES_UP);
             loop {
                 tokio::select! {
                     update = from_server.next(), if !server_ended => {
+                        let link = net.link(&worker);
+                        // Until the change of link is seen, a connection
+                        // open across it is still partitioned.
+                        let partitioned = link == Link::Partitioned
+                            || (across && !retransmitting && link == Link::Retransmits);
                         let Some(Ok(update)) = update else {
-                            if net.link(&worker) == Link::Partitioned {
+                            if partitioned || retransmitting {
                                 server_ended = true;
                                 continue;
                             }
@@ -590,11 +608,13 @@ impl WorkerApiClientTrait for InProcessWorkerClient {
                             net.set_link(&worker, Link::Up);
                             break;
                         }
-                        if holds(net.link(&worker)) {
+                        if partitioned || holds(link, false) {
                             held_down.push(update);
                             continue;
                         }
-                        if !deliver_down(update).await {
+                        // A worker gone from the old connection leaves what
+                        // it sent there to be delivered.
+                        if !deliver_down(update).await && !retransmitting {
                             break;
                         }
                     }
@@ -609,6 +629,24 @@ impl WorkerApiClientTrait for InProcessWorkerClient {
                             break;
                         }
                         let link = *links.borrow_and_update();
+                        if retransmitting {
+                            let held_up = core::mem::take(&mut outbox.lock().held);
+                            for update in held_up {
+                                if deliver_up(&net, &worker, &tx, update).is_err() {
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                        if across && link == Link::Retransmits {
+                            retransmitting = true;
+                            for update in held_down.drain(..) {
+                                if !deliver_down(update).await {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
                         if link == Link::Partitioned {
                             gives_up_at.get_or_insert_with(|| {
                                 tokio::time::Instant::now() + TRANSPORT_GIVES_UP

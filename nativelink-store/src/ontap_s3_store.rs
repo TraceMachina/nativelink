@@ -26,6 +26,7 @@ use aws_config::default_provider::credentials::DefaultCredentialsChain;
 use aws_config::provider_config::ProviderConfig;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::Region;
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::create_multipart_upload::CreateMultipartUploadOutput;
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
@@ -663,22 +664,26 @@ where
         let end_read_byte = length
             .map_or(Some(None), |length| Some(offset.checked_add(length - 1)))
             .err_tip(|| "Integer overflow protection triggered")?;
+        // A store above may have sent the first bytes already; a retry skips
+        // only what this read sent.
+        let sent_before = writer.get_bytes_written();
 
         self.retrier
             .retry(unfold(writer, move |writer| async move {
                 // Held through the body, as on S3.
                 let _download = self.pools.download().await;
                 let _request = self.pools.request().await;
+                let range = format!(
+                    "bytes={}-{}",
+                    offset + writer.get_bytes_written() - sent_before,
+                    end_read_byte.map_or_else(String::new, |v| v.to_string())
+                );
                 let result = self
                     .s3_client
                     .get_object()
                     .bucket(&self.bucket)
                     .key(s3_path)
-                    .range(format!(
-                        "bytes={}-{}",
-                        offset + writer.get_bytes_written(),
-                        end_read_byte.map_or_else(String::new, |v| v.to_string())
-                    ))
+                    .range(&range)
                     .send()
                     .await;
 
@@ -746,6 +751,23 @@ where
                             ),
                             writer,
                         )),
+                        // The object ends before the range starts: a copy
+                        // shorter than the read, which no retry lengthens.
+                        other if other.code() == Some("InvalidRange") => {
+                            event!(
+                                Level::WARN,
+                                key = %s3_path,
+                                range,
+                                "ONTAP S3 object is shorter than the range read; treating it as missing"
+                            );
+                            Some((
+                                RetryResult::Err(
+                                    Error::from_std_err(Code::NotFound, &other)
+                                        .append("ONTAP S3 object is shorter than the range read"),
+                                ),
+                                writer,
+                            ))
+                        }
                         other => Some((
                             RetryResult::Retry(
                                 Error::from_std_err(Code::Unavailable, &other)

@@ -5638,7 +5638,7 @@ async fn one_keepalive(in_flight: usize, report: bool) -> Result<(u64, usize), E
         .await?;
     if report {
         scheduler
-            .worker_running_operations_reported(&worker_id, running)
+            .worker_running_operations_reported(&worker_id, 0, running)
             .await?;
     }
     until_redis_is_quiet(&fake_redis).await;

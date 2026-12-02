@@ -1460,6 +1460,26 @@ impl StoreDriver for FastSlowStore {
             false
         } else {
             match bounded(cache, self.fast_store.has(key.borrow())).await {
+                // A cache copy of another length than its digest is a write
+                // cut short: none of it is served, the whole read comes from
+                // the slow store and the fill writes the copy again.
+                Ok(Some(size))
+                    if cache
+                        && !unverified
+                        && Self::digest_size_bytes(&key).is_some_and(|n| n != size) =>
+                {
+                    self.cache_answered();
+                    warn!(%key, size, "Dropping a cache copy that is not its digest's length");
+                    if let Err(err) = bounded(
+                        true,
+                        self.fast_store.as_store_driver_pin().remove(key.borrow()),
+                    )
+                    .await
+                    {
+                        self.cache_failed("remove", &err);
+                    }
+                    false
+                }
                 Ok(size) => {
                     self.cache_answered();
                     size.is_some()

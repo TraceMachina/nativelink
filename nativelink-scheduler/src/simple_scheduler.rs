@@ -2240,12 +2240,13 @@ impl WorkerScheduler for SimpleScheduler {
     async fn worker_dispatch_declined(
         &self,
         worker_id: &WorkerId,
+        connection: u64,
         operation_id: &OperationId,
         reason: String,
         needs_kb: Option<u64>,
     ) -> Result<(), Error> {
         self.worker_scheduler
-            .worker_dispatch_declined(worker_id, operation_id, reason, needs_kb)
+            .worker_dispatch_declined(worker_id, connection, operation_id, reason, needs_kb)
             .await
     }
 
@@ -2285,10 +2286,11 @@ impl WorkerScheduler for SimpleScheduler {
     async fn worker_running_operations_reported(
         &self,
         worker_id: &WorkerId,
+        connection: u64,
         operation_ids: Vec<OperationId>,
     ) -> Result<(), Error> {
         self.worker_scheduler
-            .worker_running_operations_reported(worker_id, operation_ids)
+            .worker_running_operations_reported(worker_id, connection, operation_ids)
             .await
     }
 
@@ -2320,6 +2322,17 @@ impl WorkerScheduler for SimpleScheduler {
 
     async fn remove_worker(&self, worker_id: &WorkerId) -> Result<(), Error> {
         self.worker_scheduler.remove_worker(worker_id).await
+    }
+
+    async fn worker_going_away(
+        &self,
+        worker_id: &WorkerId,
+        connection: u64,
+        drain: bool,
+    ) -> Result<(), Error> {
+        self.worker_scheduler
+            .worker_going_away(worker_id, connection, drain)
+            .await
     }
 
     async fn worker_result_settled(

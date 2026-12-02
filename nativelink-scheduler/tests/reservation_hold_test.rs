@@ -977,6 +977,7 @@ async fn a_declined_dispatch_keeps_the_hold() -> Result<(), Error> {
     scheduler
         .worker_dispatch_declined(
             &worker_id(held_worker),
+            0,
             &OperationId::from(sent[0].0.as_str()),
             "load".to_string(),
             Some(LARGE_KB),
@@ -1035,6 +1036,7 @@ async fn a_worker_that_declined_idle_is_passed_over() -> Result<(), Error> {
     scheduler
         .worker_dispatch_declined(
             &worker_id("c"),
+            0,
             &OperationId::from(sent[0].0.as_str()),
             "load".to_string(),
             Some(LARGE_KB),
@@ -1066,6 +1068,7 @@ async fn a_worker_that_declined_idle_is_passed_over() -> Result<(), Error> {
     scheduler
         .worker_dispatch_declined(
             &worker_id(&held_worker),
+            0,
             &OperationId::from(sent[0].0.as_str()),
             "load".to_string(),
             Some(LARGE_KB),

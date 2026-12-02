@@ -31,6 +31,7 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 };
 use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
 use nativelink_scheduler::historical_resource_scheduler::HistoricalResourceScheduler;
+use nativelink_scheduler::resource_sketch::{CPU_FLOOR, SketchKey};
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
@@ -1173,5 +1174,112 @@ async fn a_disk_kill_raises_disk() -> Result<(), Error> {
         let (_, reserved) = next_sized_dispatch(&mut rx).await;
         assert_eq!(reserved, [1000, 2000, 9000], "{shape:?}");
     }
+    Ok(())
+}
+
+/// A memory kill ends the attempt in the fill that got it killed, a core
+/// busy for a second or so, so its CPU over that span is not the action's:
+/// the sketch sizes CPU from the attempts that ran to the end. The figures
+/// are a 3,400 MiB fill killed at 2,000,000 KiB, then run whole for 40 s.
+#[nativelink_test]
+async fn a_memory_killed_attempt_does_not_size_cpu() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let task_change_notify = Arc::new(Notify::new());
+    let spec = SimpleSpec {
+        supported_platform_properties: Some(HashMap::from([(
+            "memory_kb".to_string(),
+            PropertyType::Minimum,
+        )])),
+        memory_escalation: Some(policy(vec![], 0)),
+        ..SimpleSpec::default()
+    };
+    let sketch = Arc::new(HistoricalResourceScheduler::sketch_from_spec(
+        &HistoricalResourceSpec {
+            learn_from_workers: true,
+            shape: ReservationShape::Dimension,
+            cold_start: Some(ColdStartSpec {
+                cpu_count: 1000,
+                memory_kb: 2_000_000,
+                disk_kb: 0,
+            }),
+            ..serde_json::from_str(r#"{ "scheduler": { "simple": {} } }"#).unwrap()
+        },
+    ));
+    let (scheduler, worker_scheduler) = SimpleScheduler::new_with_now_fn(
+        &spec,
+        memory_awaited_action_db_factory(0, &task_change_notify, MockInstantWrapped::default),
+        || async move {},
+        task_change_notify,
+        MockInstantWrapped::default,
+        None,
+        Some(sketch.clone()),
+    );
+    let mut rx = add_worker(&scheduler, 5_242_880).await?;
+    let _listener = add_action(&scheduler, 13, 2_000_000).await?;
+    let worker_id = WorkerId(WORKER.to_string());
+    let (first, _) = next_dispatch(&mut rx).await;
+    let first = OperationId::from(first.operation_id.as_str());
+    worker_scheduler
+        .record_action_resource_usage(
+            &worker_id,
+            &first,
+            ActionResourceUsage {
+                peak_memory_kb: 3_391_553,
+                cpu_time_ms: 1379,
+                wall_time_ms: 1379,
+                sampled: true,
+                outcome: ResourceOutcome::KilledMemory.into(),
+                enforced: true,
+                reserved: Some(Reservation {
+                    memory_kb: 2_000_000,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+    worker_scheduler
+        .update_action(
+            &worker_id,
+            &first,
+            UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(ActionResult {
+                exit_code: 9,
+                error: Some(make_err!(
+                    Code::FailedPrecondition,
+                    "Action exceeded its memory reservation"
+                )),
+                ..ActionResult::default()
+            })),
+        )
+        .await?;
+    let (second, memory_kb) = next_dispatch(&mut rx).await;
+    assert!(memory_kb > 3_391_553, "requeued larger: {memory_kb}");
+    worker_scheduler
+        .record_action_resource_usage(
+            &worker_id,
+            &OperationId::from(second.operation_id.as_str()),
+            ActionResourceUsage {
+                peak_memory_kb: 3_481_600,
+                cpu_time_ms: 1500,
+                wall_time_ms: 40_054,
+                sampled: true,
+                outcome: ResourceOutcome::Completed.into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let command = make_base_action_info(UNIX_EPOCH, DigestInfo::new([13; 32], 512))
+        .command_digest
+        .to_string();
+    let entry = sketch
+        .lookup(&SketchKey::for_attempt(None, None, &command), NOW_TIME)
+        .expect("the kill and the whole run are recorded");
+    assert_eq!(entry.samples, 2);
+    let shaped = sketch.shape(&entry);
+    assert_eq!(
+        shaped.cpu_count, CPU_FLOOR,
+        "37 m over its whole run, not the core its fill took"
+    );
+    assert!(shaped.memory_kb > 3_481_600, "memory from both attempts");
     Ok(())
 }

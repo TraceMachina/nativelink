@@ -3172,6 +3172,57 @@ async fn a_shutdown_while_disconnected_stops_what_was_kept() -> Result<(), Error
     Ok(())
 }
 
+/// The scheduler ends its stream while the worker drains an action. The
+/// drain goes on, with no new connection, and the worker's loop lets its
+/// runtime go rather than poll the ended stream again. On a thread of its
+/// own: a loop that spins holds that thread, and the wait turns it into a
+/// failure instead of a hung test.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a loop that spins must hold a thread the test can give up on"
+)]
+#[test]
+fn a_stream_that_ends_while_draining_leaves_the_loop_waiting() {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let drained = runtime.block_on(async {
+            let test_context = keeping_worker().await;
+            let (_, tx) = accept(&test_context, adopting).await?;
+            let _running = dispatch(&test_context, &tx, "running").await?;
+            test_context
+                .shutdown_tx
+                .send(nativelink_util::shutdown_guard::ShutdownGuard::default())
+                .map_err(|_| make_input_err!("The worker is not listening for shutdown"))?;
+            for _ in 0..10_000 {
+                if test_context.client.going_away_count.load(Ordering::Relaxed) > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                test_context.client.going_away_drain.load(Ordering::Relaxed),
+                "the worker did not start draining"
+            );
+            drop(tx);
+            settle().await;
+            assert!(
+                !test_context.client.has_unread_call().await,
+                "the drain did not go on"
+            );
+            Ok::<_, Error>(())
+        });
+        drop(done_tx.send(drained.map_err(|err| format!("{err:?}"))));
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the draining worker's loop never let its runtime go")
+        .unwrap();
+}
+
 /// A scheduler that sends keepalives says how long the worker may hear
 /// nothing: past that, a silent (half open) connection is taken for lost
 /// and the worker reconnects, keeping its actions. Anything heard resets

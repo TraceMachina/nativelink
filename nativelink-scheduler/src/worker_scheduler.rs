@@ -72,10 +72,12 @@ pub trait WorkerScheduler: Sync + Send + Unpin + RootMetricsComponent + 'static 
 
     /// The worker will not run the dispatched operation; `reason` is the
     /// worker's word for why, `needs_kb` what it said the action wanted
-    /// when the reason was load.
+    /// when the reason was load. One that came on a connection the worker
+    /// has since replaced is ignored.
     async fn worker_dispatch_declined(
         &self,
         worker_id: &WorkerId,
+        connection: u64,
         operation_id: &OperationId,
         reason: String,
         needs_kb: Option<u64>,
@@ -121,9 +123,13 @@ pub trait WorkerScheduler: Sync + Send + Unpin + RootMetricsComponent + 'static 
     /// acknowledged operation the worker leaves out of two reports in a row
     /// finished without its result reaching the scheduler; it is released
     /// and requeued. Ignored unless the scheduler tracks what it dispatched.
+    /// `connection` is the connection the keepalive came on; a report from
+    /// one the worker has since replaced was written before what it now runs
+    /// and is ignored.
     async fn worker_running_operations_reported(
         &self,
         _worker_id: &WorkerId,
+        _connection: u64,
         _operation_ids: Vec<OperationId>,
     ) -> Result<(), Error> {
         Ok(())
@@ -159,6 +165,16 @@ pub trait WorkerScheduler: Sync + Send + Unpin + RootMetricsComponent + 'static 
 
     /// Removes worker from pool and reschedule any tasks that might be running on it.
     async fn remove_worker(&self, worker_id: &WorkerId) -> Result<(), Error>;
+
+    /// The worker said on `connection` that it is going away: it is drained
+    /// when `drain`, removed otherwise. Said on a connection the worker has
+    /// since replaced, it is ignored.
+    async fn worker_going_away(
+        &self,
+        worker_id: &WorkerId,
+        connection: u64,
+        drain: bool,
+    ) -> Result<(), Error>;
 
     /// The worker's stream ended without a `GoingAway`: it crashed, was
     /// OOM-killed or lost its connection. Its actions requeue as a

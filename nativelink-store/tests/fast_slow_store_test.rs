@@ -3659,6 +3659,29 @@ async fn a_cache_tier_failing_mid_read_resumes_only_a_verified_read() -> Result<
     Ok(())
 }
 
+/// A cache copy shorter than its digest (a write cut short) is not read: the
+/// whole read comes from the slow tier, and the cache gets the blob again.
+#[nativelink_test]
+async fn a_short_cache_copy_is_replaced_and_read_whole_from_the_slow_tier() -> Result<(), Error> {
+    let stores = cache_over_memory(true, StoreDirection::default(), None);
+    let digest = cached_digest();
+    stores
+        .cache
+        .update_oneshot(digest, CACHED[..CACHED.len() / 2].into())
+        .await?;
+    stores.slow.update_oneshot(digest, CACHED.into()).await?;
+    assert_eq!(
+        stores.fast_slow.get_part_unchunked(digest, 0, None).await?,
+        CACHED
+    );
+    assert_eq!(
+        stores.cache.has(digest).await?,
+        Some(CACHED.len() as u64),
+        "the cache holds the whole blob again"
+    );
+    Ok(())
+}
+
 /// Under a slow tier that takes no writes, the cache tier is asked first;
 /// when it fails, the slow tier answers.
 #[nativelink_test]

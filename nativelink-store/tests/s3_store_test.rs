@@ -661,6 +661,97 @@ async fn get_part_is_zero_digest() -> Result<(), Error> {
     Ok(())
 }
 
+type MockS3Store = S3Store<fn() -> MockInstantWrapped>;
+
+fn get_part_store(mock_client: &StaticReplayClient) -> Result<Arc<MockS3Store>, Error> {
+    let test_config = Builder::new()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::from_static(REGION))
+        .http_client(mock_client.clone())
+        .build();
+    S3Store::new_with_client_and_jitter(
+        &ExperimentalAwsSpec {
+            bucket: BUCKET_NAME.to_string(),
+            common: CommonObjectSpec {
+                retry: nativelink_config::stores::Retry {
+                    max_retries: 6,
+                    delay: 0.,
+                    jitter: 0.,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        aws_sdk_s3::Client::from_conf(test_config),
+        Arc::new(move |_delay| Duration::from_secs(0)),
+        NOW_FN,
+    )
+}
+
+/// A store above that already sent the first bytes (a cache tier that ended
+/// short) resumes at `offset`; the range starts there, not past it.
+#[nativelink_test]
+async fn get_part_range_starts_at_offset_with_bytes_already_sent() -> Result<(), Error> {
+    const BLOB: &[u8] = b"0123456789abcdef0123456789abcdef";
+    const SENT: usize = 16;
+    let mock_client = StaticReplayClient::new(vec![ReplayEvent::new(
+        http::Request::builder()
+            .uri(format!(
+                "https://{BUCKET_NAME}.s3.{REGION}.amazonaws.com/{VALID_HASH1}-{}?x-id=GetObject",
+                BLOB.len()
+            ))
+            .header("range", format!("bytes={SENT}-"))
+            .body(SdkBody::empty())
+            .unwrap(),
+        http::Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .body(SdkBody::from(&BLOB[SENT..]))
+            .unwrap(),
+    )]);
+    let store = get_part_store(&mock_client)?;
+    let digest = DigestInfo::try_new(VALID_HASH1, BLOB.len() as u64)?;
+    let (mut writer, mut reader) = make_buf_channel_pair();
+    writer.send(Bytes::from_static(&BLOB[..SENT])).await?;
+    let (read, data) = join!(
+        store
+            .as_store_driver_pin()
+            .get_part(digest.into(), &mut writer, SENT as u64, None),
+        reader.consume(None)
+    );
+    read?;
+    assert_eq!(data?, BLOB);
+    mock_client.assert_requests_match(&[]);
+    Ok(())
+}
+
+/// S3 refusing the range means its copy is shorter than the read: a missing
+/// copy, answered once and not retried.
+#[nativelink_test]
+async fn get_part_invalid_range_is_not_found_and_not_retried() -> Result<(), Error> {
+    let invalid_range = || {
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .body(SdkBody::from(
+                    "<Error><Code>InvalidRange</Code><Message>The requested range is not satisfiable</Message></Error>",
+                ))
+                .unwrap(),
+        )
+    };
+    let mock_client = StaticReplayClient::new((0..7).map(|_| invalid_range()).collect());
+    let store = get_part_store(&mock_client)?;
+    let digest = DigestInfo::try_new(VALID_HASH1, 32)?;
+    let err = store
+        .get_part_unchunked(digest, 16, None)
+        .await
+        .expect_err("S3 refused the range");
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
+    assert_eq!(mock_client.actual_requests().count(), 1);
+    Ok(())
+}
+
 #[nativelink_test]
 async fn has_with_results_on_zero_digests() -> Result<(), Error> {
     let digest = DigestInfo::new(Sha256::new().finalize().into(), 0);
