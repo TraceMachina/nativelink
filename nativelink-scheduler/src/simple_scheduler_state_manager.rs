@@ -42,12 +42,13 @@ use nativelink_util::operation_state_manager::{
 };
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::PlatformProperties;
+use nativelink_util::store_trait::ListingCompleteness;
 use opentelemetry::KeyValue;
 use tracing::{debug, info, trace, warn};
 
 use super::awaited_action_db::{
-    AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, CLIENT_KEEPALIVE_DURATION,
-    PeerScheduler, SortedAwaitedActionState,
+    ActionListingOptions, AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber,
+    CLIENT_KEEPALIVE_DURATION, PeerScheduler, SortedAwaitedActionState,
 };
 use crate::worker_registry::{ORPHANED_ACTION_TIMEOUT, SharedWorkerRegistry, WorkerLiveness};
 
@@ -332,6 +333,9 @@ where
     NowFn: Fn() -> I + Clone + Send + Unpin + Sync + 'static,
 {
     awaited_action_sub: U,
+    /// A matching listing's immutable snapshot. The version used to assign
+    /// must be the one whose properties were offered to the worker.
+    listed: Option<AwaitedAction>,
     simple_scheduler_state_manager: Weak<SimpleSchedulerStateManager<T, I, NowFn>>,
     no_event_action_timeout: Duration,
     now_fn: NowFn,
@@ -351,9 +355,17 @@ where
     ) -> Self {
         Self {
             awaited_action_sub,
+            listed: None,
             simple_scheduler_state_manager,
             no_event_action_timeout,
             now_fn,
+        }
+    }
+
+    async fn borrow(&self) -> Result<AwaitedAction, Error> {
+        match &self.listed {
+            Some(listed) => Ok(listed.clone()),
+            None => self.awaited_action_sub.borrow().await,
         }
     }
 }
@@ -368,7 +380,6 @@ where
 {
     async fn as_state(&self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error> {
         let awaited_action = self
-            .awaited_action_sub
             .borrow()
             .await
             .err_tip(|| "In MatchingEngineActionStateResult::as_state")?;
@@ -380,7 +391,6 @@ where
 
     async fn client_last_seen(&self) -> Result<Option<SystemTime>, Error> {
         let awaited_action = self
-            .awaited_action_sub
             .borrow()
             .await
             .err_tip(|| "In MatchingEngineActionStateResult::client_last_seen")?;
@@ -389,15 +399,54 @@ where
 
     async fn dispatch_facts(&self) -> Result<DispatchFacts, Error> {
         let awaited_action = self
-            .awaited_action_sub
             .borrow()
             .await
             .err_tip(|| "In MatchingEngineActionStateResult::dispatch_facts")?;
         Ok(DispatchFacts {
+            operation_id: Some(awaited_action.operation_id().clone()),
             avoid_worker_ids: awaited_action.avoid_worker_ids().to_vec(),
             avoid_node_names: awaited_action.avoid_node_names().to_vec(),
             queued_since: Some(awaited_action.state().last_transition_timestamp),
         })
+    }
+
+    async fn try_assign_to(&self, worker_id: &WorkerId) -> Result<bool, Error> {
+        let Some(mut action) = self.listed.clone() else {
+            return Ok(false);
+        };
+        if !matches!(action.state().stage, ActionStage::Queued) {
+            return Err(make_err!(
+                Code::Aborted,
+                "Listed action is no longer queued"
+            ));
+        }
+        let manager = self
+            .simple_scheduler_state_manager
+            .upgrade()
+            .err_tip(|| "State manager gone while assigning a listed action")?;
+        let now = (self.now_fn)().now();
+        action.set_worker_id(Some(worker_id.clone()), now);
+        action.worker_set_state(
+            Arc::new(ActionState {
+                stage: ActionStage::Executing,
+                client_operation_id: action.operation_id().clone(),
+                action_digest: action.action_info().digest(),
+                last_transition_timestamp: now,
+            }),
+            now,
+        );
+        // Makes a single CAS attempt with no transient store-error backoff
+        // retry (unlike `update_operation`). A version conflict means the
+        // listed properties may have changed (for example after escalation),
+        // so rematch on the next pass rather than retrying with stale
+        // properties; a transient store error frees the dispatch slot so the
+        // next matching pass retries without stalling the 32-way budget.
+        manager
+            .action_db
+            .update_awaited_action(action.clone())
+            .await?;
+        record_execution_metrics(&action, false);
+        Ok(true)
     }
 
     async fn changed(&mut self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error> {
@@ -481,7 +530,6 @@ where
 
     async fn as_action_info(&self) -> Result<(Arc<ActionInfo>, Option<OriginMetadata>), Error> {
         let awaited_action = self
-            .awaited_action_sub
             .borrow()
             .await
             .err_tip(|| "In MatchingEngineActionStateResult::as_action_info")?;
@@ -718,13 +766,16 @@ where
         lost_grace: Duration,
     ) -> Result<ExecutingSweepReport, Error> {
         let now = (self.now_fn)().now();
-        let stream = self
+        let (stream, _) = self
             .action_db
-            .get_range_of_actions(
+            .get_range_of_actions_tracked(
                 SortedAwaitedActionState::Executing,
                 Bound::Unbounded,
                 Bound::Unbounded,
                 true,
+                ActionListingOptions {
+                    include_client_keepalives: false,
+                },
             )
             .await
             .err_tip(|| "In sweep_executing_actions")?;
@@ -734,7 +785,7 @@ where
         let mut still_lost = HashMap::new();
         while let Some(subscriber) = stream.next().await {
             let awaited_action = match subscriber {
-                Ok(subscriber) => subscriber.borrow().await,
+                Ok(subscriber) => subscriber.borrow_without_keepalive().await,
                 Err(err) => Err(err),
             };
             let awaited_action = match awaited_action {
@@ -936,12 +987,19 @@ where
             // abandoned actions becomes permanent. Anything else, such as
             // the listing's next page failing to load, is a failed sweep:
             // the entries it did not reach are still there.
-            let awaited_action = match subscriber {
-                Ok(subscriber) => subscriber.borrow().await,
-                Err(err) => Err(err),
-            };
-            let awaited_action = match awaited_action {
-                Ok(awaited_action) => awaited_action,
+            let (subscriber, awaited_action) = match subscriber {
+                Ok(subscriber) => match subscriber.borrow().await {
+                    Ok(awaited_action) => (subscriber, awaited_action),
+                    Err(err) if is_lost_record(&err) => {
+                        warn!(
+                            ?err,
+                            "Queued operation listed but its record cannot be read; skipping"
+                        );
+                        record_awaited_action_orphan("sweep");
+                        continue;
+                    }
+                    Err(err) => return Err(err).err_tip(|| "In sweep_abandoned_queued_actions"),
+                },
                 Err(err) if is_lost_record(&err) => {
                     warn!(
                         ?err,
@@ -965,7 +1023,37 @@ where
                 continue;
             }
 
-            let mut state = awaited_action.state().as_ref().clone();
+            // Re-read the action and its separate keepalive key directly from
+            // the database before retiring it, so a row whose keepalive was
+            // skipped or refreshed after the listing batch is never retired as
+            // abandoned.
+            let fresh = match subscriber.refresh().await {
+                Ok(action) => action,
+                Err(err) if is_lost_record(&err) => {
+                    warn!(
+                        ?err,
+                        "Queued operation disappeared while refreshing before retirement; skipping"
+                    );
+                    record_awaited_action_orphan("sweep");
+                    continue;
+                }
+                Err(err) => {
+                    warn!(
+                        operation_id = %awaited_action.operation_id(),
+                        ?err,
+                        "Could not refresh queued operation before retirement; skipping for this sweep"
+                    );
+                    continue;
+                }
+            };
+            let check_now = (self.now_fn)().now();
+            if !matches!(fresh.state().stage, ActionStage::Queued)
+                || fresh.last_client_keepalive_timestamp() + self.client_action_timeout >= check_now
+            {
+                continue;
+            }
+
+            let mut state = fresh.state().as_ref().clone();
             state.stage = ActionStage::Completed(ActionResult {
                 error: Some(make_err!(
                     Code::DeadlineExceeded,
@@ -974,10 +1062,10 @@ where
                 )),
                 ..ActionResult::default()
             });
-            state.last_transition_timestamp = now;
+            state.last_transition_timestamp = check_now;
 
-            let mut new_awaited_action = awaited_action;
-            new_awaited_action.worker_set_state(Arc::new(state), now);
+            let mut new_awaited_action = fresh;
+            new_awaited_action.worker_set_state(Arc::new(state), check_now);
             // A conflict means something else is already changing this
             // action, which is the outcome this sweep wants anyway. Leave it
             // for the next pass rather than fighting for it.
@@ -1216,102 +1304,157 @@ where
 
     async fn apply_filter_predicate(
         &self,
-        awaited_action: &AwaitedAction,
+        mut awaited_action: AwaitedAction,
         subscriber: &T::Subscriber,
         filter: &OperationFilter,
-    ) -> bool {
+        completeness: Option<&ListingCompleteness>,
+    ) -> Result<Option<AwaitedAction>, Error> {
         // Note: The caller must filter `client_operation_id`.
 
-        let mut maybe_reloaded_awaited_action: Option<AwaitedAction> = None;
         let now = (self.now_fn)().now();
 
         // Check if client has timed out
         if awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout < now
             && self.may_judge_elapsed(now)
         {
-            // This may change if the version is out of date.
+            // This may change if the version is out of date or a separate
+            // keepalive key was refreshed after this row was listed.
             let mut timed_out = true;
             if !awaited_action.state().stage.is_finished() {
-                let mut state = awaited_action.state().as_ref().clone();
-                warn!(operation_id = ?awaited_action.operation_id(), timeout_secs = self.client_action_timeout.as_secs_f32(), "Operation timed out having no more clients listening");
-                state.stage = ActionStage::Completed(ActionResult {
-                    error: Some(make_err!(
-                        Code::DeadlineExceeded,
-                        "Operation timed out {} seconds of having no more clients listening",
-                        self.client_action_timeout.as_secs_f32(),
-                    )),
-                    ..ActionResult::default()
-                });
-                state.last_transition_timestamp = now;
-                let state = Arc::new(state);
-                // We may be competing with an client timestamp update, so try
-                // this a few times.
-                for attempt in 1..=MAX_UPDATE_RETRIES {
-                    let mut new_awaited_action = match &maybe_reloaded_awaited_action {
-                        None => awaited_action.clone(),
-                        Some(reloaded_awaited_action) => reloaded_awaited_action.clone(),
-                    };
-                    new_awaited_action.worker_set_state(state.clone(), (self.now_fn)().now());
-                    let err = match self
-                        .action_db
-                        .update_awaited_action(new_awaited_action)
-                        .await
-                    {
-                        Ok(()) => break,
-                        Err(err) => err,
-                    };
-                    // Reload from the database if the action was outdated.
-                    let maybe_awaited_action =
-                        if attempt == MAX_UPDATE_RETRIES || err.code != Code::Aborted {
-                            None
-                        } else {
-                            subscriber.borrow().await.ok()
-                        };
-                    if let Some(reloaded_awaited_action) = maybe_awaited_action {
-                        maybe_reloaded_awaited_action = Some(reloaded_awaited_action);
-                    } else {
-                        warn!(
-                            "Failed to update action to timed out state after client keepalive timeout. This is ok if multiple schedulers tried to set the state at the same time: {err}",
-                        );
-                        break;
+                // Re-read the action and its separate keepalive key directly
+                // from the database before retiring it: a listed row that
+                // skipped the keepalive lookup when fresh (or whose client
+                // refreshed just after the batch read) must not be failed as
+                // abandoned. During a listing pass, a transient read error
+                // skips this row and marks the listing incomplete (so hold
+                // cleanup verifies unseen holds directly) instead of failing
+                // the whole pass.
+                let fresh = match subscriber.refresh().await {
+                    Ok(action) => action,
+                    Err(err) if is_lost_record(&err) => {
+                        if let Some(completeness) = completeness {
+                            completeness.mark_incomplete();
+                        }
+                        return Ok(None);
                     }
-                    // Re-check the predicate after reload.
-                    if maybe_reloaded_awaited_action
-                        .as_ref()
-                        .is_some_and(|awaited_action| {
-                            awaited_action.last_client_keepalive_timestamp()
-                                + self.client_action_timeout
-                                >= (self.now_fn)().now()
-                        })
-                    {
-                        timed_out = false;
-                        break;
-                    } else if maybe_reloaded_awaited_action
-                        .as_ref()
-                        .is_some_and(|awaited_action| awaited_action.state().stage.is_finished())
-                    {
-                        break;
+                    Err(err) => {
+                        if let Some(completeness) = completeness {
+                            completeness.mark_incomplete();
+                            warn!(
+                                operation_id = %awaited_action.operation_id(),
+                                ?err,
+                                "Could not refresh action before client timeout check; skipping for this pass"
+                            );
+                            return Ok(None);
+                        }
+                        return Err(err).err_tip(|| {
+                            format!(
+                                "Refreshing action {} before client timeout check",
+                                awaited_action.operation_id()
+                            )
+                        });
+                    }
+                };
+                if fresh.state().stage.is_finished() {
+                    return Ok(None);
+                }
+                awaited_action = fresh;
+                if awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout
+                    >= (self.now_fn)().now()
+                {
+                    timed_out = false;
+                } else {
+                    let mut state = awaited_action.state().as_ref().clone();
+                    warn!(operation_id = ?awaited_action.operation_id(), timeout_secs = self.client_action_timeout.as_secs_f32(), "Operation timed out having no more clients listening");
+                    state.stage = ActionStage::Completed(ActionResult {
+                        error: Some(make_err!(
+                            Code::DeadlineExceeded,
+                            "Operation timed out {} seconds of having no more clients listening",
+                            self.client_action_timeout.as_secs_f32(),
+                        )),
+                        ..ActionResult::default()
+                    });
+                    state.last_transition_timestamp = now;
+                    let state = Arc::new(state);
+                    // We may be competing with a client timestamp update, so try
+                    // this a few times.
+                    for attempt in 1..=MAX_UPDATE_RETRIES {
+                        let mut new_awaited_action = awaited_action.clone();
+                        new_awaited_action.worker_set_state(state.clone(), (self.now_fn)().now());
+                        let err = match self
+                            .action_db
+                            .update_awaited_action(new_awaited_action)
+                            .await
+                        {
+                            Ok(()) => break,
+                            Err(err) => err,
+                        };
+                        // Reload fresh from the database if the action was outdated.
+                        if attempt == MAX_UPDATE_RETRIES || err.code != Code::Aborted {
+                            if let Some(completeness) = completeness {
+                                completeness.mark_incomplete();
+                            }
+                            warn!(
+                                operation_id = %awaited_action.operation_id(),
+                                ?err,
+                                "Failed to update action to timed out state after client keepalive timeout"
+                            );
+                            break;
+                        }
+                        match subscriber.refresh().await {
+                            Ok(reloaded_awaited_action) => {
+                                awaited_action = reloaded_awaited_action;
+                            }
+                            Err(refresh_err) if is_lost_record(&refresh_err) => {
+                                if let Some(completeness) = completeness {
+                                    completeness.mark_incomplete();
+                                }
+                                break;
+                            }
+                            Err(refresh_err) => {
+                                if let Some(completeness) = completeness {
+                                    completeness.mark_incomplete();
+                                    warn!(
+                                        operation_id = %awaited_action.operation_id(),
+                                        ?refresh_err,
+                                        "Could not refresh action after client timeout conflict; skipping for this pass"
+                                    );
+                                    return Ok(None);
+                                }
+                                return Err(refresh_err).err_tip(|| {
+                                    format!(
+                                        "Refreshing action {} after client timeout conflict",
+                                        awaited_action.operation_id()
+                                    )
+                                });
+                            }
+                        }
+                        // Re-check the predicate after reload.
+                        if awaited_action.last_client_keepalive_timestamp()
+                            + self.client_action_timeout
+                            >= (self.now_fn)().now()
+                        {
+                            timed_out = false;
+                            break;
+                        } else if awaited_action.state().stage.is_finished() {
+                            break;
+                        }
                     }
                 }
             }
             if timed_out {
-                return false;
+                return Ok(None);
             }
         }
-        // If the action was reloaded, then use that for the rest of the checks
-        // instead of the input parameter.
-        let awaited_action = maybe_reloaded_awaited_action
-            .as_ref()
-            .unwrap_or(awaited_action);
 
         if let Some(operation_id) = &filter.operation_id
             && operation_id != awaited_action.operation_id()
         {
-            return false;
+            return Ok(None);
         }
 
         if filter.worker_id.is_some() && filter.worker_id.as_ref() != awaited_action.worker_id() {
-            return false;
+            return Ok(None);
         }
 
         {
@@ -1319,18 +1462,18 @@ where
                 match &awaited_action.action_info().unique_qualifier {
                     ActionUniqueQualifier::Cacheable(unique_key) => {
                         if filter_unique_key != unique_key {
-                            return false;
+                            return Ok(None);
                         }
                     }
                     ActionUniqueQualifier::Uncacheable(_) => {
-                        return false;
+                        return Ok(None);
                     }
                 }
             }
             if let Some(action_digest) = filter.action_digest
                 && action_digest != awaited_action.action_info().digest()
             {
-                return false;
+                return Ok(None);
             }
         }
 
@@ -1339,13 +1482,13 @@ where
             if let Some(worker_update_before) = filter.worker_update_before
                 && worker_update_before < last_worker_update_timestamp
             {
-                return false;
+                return Ok(None);
             }
             if let Some(completed_before) = filter.completed_before
                 && awaited_action.state().stage.is_finished()
                 && completed_before < last_worker_update_timestamp
             {
-                return false;
+                return Ok(None);
             }
             if filter.stages != OperationStageFlags::Any {
                 let stage_flag = match awaited_action.state().stage {
@@ -1358,12 +1501,12 @@ where
                     }
                 };
                 if !filter.stages.intersects(stage_flag) {
-                    return false;
+                    return Ok(None);
                 }
             }
         }
 
-        true
+        Ok(Some(awaited_action))
     }
 
     /// Let the scheduler know that an operation has timed out from
@@ -1388,7 +1531,7 @@ where
             })?;
 
         let awaited_action = awaited_action_subscriber
-            .borrow()
+            .borrow_without_keepalive()
             .await
             .err_tip(|| "In SimpleSchedulerStateManager::timeout_operation_id")?;
 
@@ -1483,10 +1626,20 @@ where
                 return Ok(());
             };
 
-            let mut awaited_action = awaited_action_subscriber
-                .borrow()
-                .await
-                .err_tip(|| "In SimpleSchedulerStateManager::update_operation")?;
+            let skip_keepalive_read = matches!(
+                &update,
+                UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(result))
+                    if result.error.as_ref().is_none_or(|err| err.code != Code::DeadlineExceeded)
+            ) || matches!(
+                &update,
+                UpdateOperationType::UpdateWithActionStage(ActionStage::CompletedFromCache(_))
+            );
+            let mut awaited_action = if skip_keepalive_read {
+                awaited_action_subscriber.borrow_without_keepalive().await
+            } else {
+                awaited_action_subscriber.borrow().await
+            }
+            .err_tip(|| "In SimpleSchedulerStateManager::update_operation")?;
 
             // Make sure the worker id matches the awaited action worker id.
             // This might happen if the worker sending the update is not the
@@ -1882,13 +2035,13 @@ where
             .err_tip(|| "In SimpleSchedulerStateManager::add_operation")
     }
 
-    async fn inner_filter_operations<'a, F>(
+    async fn inner_filter_operations_tracked<'a, F>(
         &'a self,
         filter: OperationFilter,
         to_action_state_result: F,
-    ) -> Result<ActionStateResultStream<'a>, Error>
+    ) -> Result<(ActionStateResultStream<'a>, ListingCompleteness), Error>
     where
-        F: Fn(T::Subscriber) -> Box<dyn ActionStateResult> + Send + Sync + 'a,
+        F: Fn(T::Subscriber, AwaitedAction) -> Box<dyn ActionStateResult> + Send + Sync + 'a,
     {
         const fn sorted_awaited_action_state_for_flags(
             stage: OperationStageFlags,
@@ -1909,21 +2062,25 @@ where
                 .await
                 .err_tip(|| "In SimpleSchedulerStateManager::filter_operations")?;
             let Some(subscriber) = maybe_subscriber else {
-                return Ok(Box::pin(stream::empty()));
+                return Ok((Box::pin(stream::empty()), ListingCompleteness::new()));
             };
             let awaited_action = subscriber
                 .borrow()
                 .await
                 .err_tip(|| "In SimpleSchedulerStateManager::filter_operations")?;
-            if !self
-                .apply_filter_predicate(&awaited_action, &subscriber, &filter)
+            let Some(awaited_action) = self
+                .apply_filter_predicate(awaited_action, &subscriber, &filter, None)
                 .await
-            {
-                return Ok(Box::pin(stream::empty()));
-            }
-            return Ok(Box::pin(stream::once(async move {
-                to_action_state_result(subscriber)
-            })));
+                .err_tip(|| "In SimpleSchedulerStateManager::filter_operations")?
+            else {
+                return Ok((Box::pin(stream::empty()), ListingCompleteness::new()));
+            };
+            return Ok((
+                Box::pin(stream::once(async move {
+                    to_action_state_result(subscriber, awaited_action)
+                })),
+                ListingCompleteness::new(),
+            ));
         }
         if let Some(client_operation_id) = &filter.client_operation_id {
             let maybe_subscriber = self
@@ -1932,42 +2089,61 @@ where
                 .await
                 .err_tip(|| "In SimpleSchedulerStateManager::filter_operations")?;
             let Some(subscriber) = maybe_subscriber else {
-                return Ok(Box::pin(stream::empty()));
+                return Ok((Box::pin(stream::empty()), ListingCompleteness::new()));
             };
             let awaited_action = self
                 .refresh_client_keepalive(&subscriber)
                 .await
                 .err_tip(|| "In SimpleSchedulerStateManager::filter_operations")?;
-            if !self
-                .apply_filter_predicate(&awaited_action, &subscriber, &filter)
+            let Some(awaited_action) = self
+                .apply_filter_predicate(awaited_action, &subscriber, &filter, None)
                 .await
-            {
-                return Ok(Box::pin(stream::empty()));
-            }
-            return Ok(Box::pin(stream::once(async move {
-                to_action_state_result(subscriber)
-            })));
+                .err_tip(|| "In SimpleSchedulerStateManager::filter_operations")?
+            else {
+                return Ok((Box::pin(stream::empty()), ListingCompleteness::new()));
+            };
+            return Ok((
+                Box::pin(stream::once(async move {
+                    to_action_state_result(subscriber, awaited_action)
+                })),
+                ListingCompleteness::new(),
+            ));
         }
 
         let Some(sorted_awaited_action_state) =
             sorted_awaited_action_state_for_flags(filter.stages)
         else {
-            let mut all_items: Vec<_> = self
+            let order_by_priority_direction = filter.order_by_priority_direction;
+            let (raw_stream, completeness) = self
                 .action_db
-                .get_all_awaited_actions()
+                .get_all_awaited_actions_tracked()
                 .await
-                .err_tip(|| "In SimpleSchedulerStateManager::filter_operations")?
-                .filter_map(|listed| async move { listed_or_lost(listed) })
-                .try_filter_map(|awaited_action_subscriber| async move {
-                    borrow_listed(awaited_action_subscriber).await
+                .err_tip(|| "In SimpleSchedulerStateManager::filter_operations")?;
+            let listed_completeness = completeness.clone();
+            let borrow_completeness = completeness.clone();
+            let predicate_completeness = completeness.clone();
+            let mut all_items: Vec<_> = raw_stream
+                .filter_map(move |listed| {
+                    let completeness = listed_completeness.clone();
+                    async move { listed_or_lost(listed, &completeness) }
                 })
-                .try_filter_map(|(subscriber, awaited_action)| {
+                .try_filter_map(move |awaited_action_subscriber| {
+                    let completeness = borrow_completeness.clone();
+                    async move { borrow_listed(awaited_action_subscriber, &completeness).await }
+                })
+                .try_filter_map(move |(subscriber, awaited_action)| {
                     let filter = filter.clone();
+                    let completeness = predicate_completeness.clone();
                     async move {
                         Ok(self
-                            .apply_filter_predicate(&awaited_action, &subscriber, &filter)
-                            .await
-                            .then_some((subscriber, awaited_action.sort_key())))
+                            .apply_filter_predicate(
+                                awaited_action,
+                                &subscriber,
+                                &filter,
+                                Some(&completeness),
+                            )
+                            .await?
+                            .map(|awaited_action| (subscriber, awaited_action)))
                     }
                 })
                 .try_collect()
@@ -1975,52 +2151,72 @@ where
                 .err_tip(|| "In SimpleSchedulerStateManager::filter_operations")?;
 
             #[allow(clippy::unnecessary_sort_by)]
-            match filter.order_by_priority_direction {
-                Some(OrderDirection::Asc) => all_items.sort_unstable_by(|(_, a), (_, b)| a.cmp(b)),
-                Some(OrderDirection::Desc) => all_items.sort_unstable_by(|(_, a), (_, b)| b.cmp(a)),
+            match order_by_priority_direction {
+                Some(OrderDirection::Asc) => all_items.sort_unstable_by_key(|(_, a)| a.sort_key()),
+                Some(OrderDirection::Desc) => {
+                    all_items.sort_unstable_by_key(|(_, a)| core::cmp::Reverse(a.sort_key()));
+                }
                 None => {}
             }
-            return Ok(Box::pin(stream::iter(
-                all_items
-                    .into_iter()
-                    .map(move |(subscriber, _)| to_action_state_result(subscriber)),
-            )));
+            return Ok((
+                Box::pin(stream::iter(all_items.into_iter().map(
+                    move |(subscriber, action)| to_action_state_result(subscriber, action),
+                ))),
+                completeness,
+            ));
         };
 
         let desc = matches!(
             filter.order_by_priority_direction,
             Some(OrderDirection::Desc)
         );
-        let stream = self
+        let (raw_stream, completeness) = self
             .action_db
-            .get_range_of_actions(
+            .get_range_of_actions_tracked(
                 sorted_awaited_action_state,
                 Bound::Unbounded,
                 Bound::Unbounded,
                 desc,
+                ActionListingOptions::default(),
             )
             .await
-            .err_tip(|| "In SimpleSchedulerStateManager::filter_operations")?
-            .filter_map(|listed| async move { listed_or_lost(listed) })
-            .try_filter_map(|awaited_action_subscriber| async move {
-                borrow_listed(awaited_action_subscriber).await
+            .err_tip(|| "In SimpleSchedulerStateManager::filter_operations")?;
+        let listed_completeness = completeness.clone();
+        let borrow_completeness = completeness.clone();
+        let predicate_completeness = completeness.clone();
+        let stream = raw_stream
+            .filter_map(move |listed| {
+                let completeness = listed_completeness.clone();
+                async move { listed_or_lost(listed, &completeness) }
+            })
+            .try_filter_map(move |awaited_action_subscriber| {
+                let completeness = borrow_completeness.clone();
+                async move { borrow_listed(awaited_action_subscriber, &completeness).await }
             })
             .try_filter_map(move |(subscriber, awaited_action)| {
                 let filter = filter.clone();
+                let completeness = predicate_completeness.clone();
                 async move {
                     Ok(self
-                        .apply_filter_predicate(&awaited_action, &subscriber, &filter)
-                        .await
-                        .then_some(subscriber))
+                        .apply_filter_predicate(
+                            awaited_action,
+                            &subscriber,
+                            &filter,
+                            Some(&completeness),
+                        )
+                        .await?
+                        .map(|awaited_action| (subscriber, awaited_action)))
                 }
             })
             .map(move |result| -> Box<dyn ActionStateResult> {
                 result.map_or_else(
                     |e| -> Box<dyn ActionStateResult> { Box::new(ErrorActionStateResult(e)) },
-                    |v| -> Box<dyn ActionStateResult> { to_action_state_result(v) },
+                    |(subscriber, action)| -> Box<dyn ActionStateResult> {
+                        to_action_state_result(subscriber, action)
+                    },
                 )
             });
-        Ok(Box::pin(stream))
+        Ok((Box::pin(stream), completeness))
     }
 }
 
@@ -2029,9 +2225,13 @@ where
 /// listing reports as an error item before any subscriber exists. Skipped
 /// and counted like a record that fails to read below. Anything else is the
 /// store failing and stays an error for the reader.
-fn listed_or_lost<S>(listed: Result<S, Error>) -> Option<Result<S, Error>> {
+fn listed_or_lost<S>(
+    listed: Result<S, Error>,
+    completeness: &ListingCompleteness,
+) -> Option<Result<S, Error>> {
     match listed {
         Err(err) if is_lost_record(&err) => {
+            completeness.mark_incomplete();
             warn!(
                 ?err,
                 "Operation listed but its row cannot be read; skipping it in the listing"
@@ -2051,10 +2251,12 @@ fn listed_or_lost<S>(listed: Result<S, Error>) -> Option<Result<S, Error>> {
 /// and is passed on. The sweep and the matcher skip the same way.
 async fn borrow_listed<S: AwaitedActionSubscriber>(
     subscriber: S,
+    completeness: &ListingCompleteness,
 ) -> Result<Option<(S, AwaitedAction)>, Error> {
     match subscriber.borrow().await {
         Ok(awaited_action) => Ok(Some((subscriber, awaited_action))),
         Err(err) if is_lost_record(&err) => {
+            completeness.mark_incomplete();
             warn!(
                 ?err,
                 "Operation listed but its record cannot be read; skipping it in the listing"
@@ -2095,7 +2297,7 @@ where
         &'a self,
         filter: OperationFilter,
     ) -> Result<ActionStateResultStream<'a>, Error> {
-        self.inner_filter_operations(filter, move |rx| {
+        self.inner_filter_operations_tracked(filter, move |rx, _| {
             Box::new(ClientActionStateResult::new(
                 rx,
                 self.weak_self.clone(),
@@ -2104,6 +2306,7 @@ where
             ))
         })
         .await
+        .map(|(stream, _)| stream)
     }
 }
 
@@ -2148,7 +2351,7 @@ where
         else {
             return Ok(false);
         };
-        let awaited_action = match subscriber.borrow().await {
+        let awaited_action = match subscriber.borrow_without_keepalive().await {
             Ok(awaited_action) => awaited_action,
             // Store-backed dbs hand out a subscriber for any id and only
             // discover the operation is gone on read.
@@ -2176,13 +2379,24 @@ where
         &'a self,
         filter: OperationFilter,
     ) -> Result<ActionStateResultStream<'a>, Error> {
-        self.inner_filter_operations(filter, |rx| {
-            Box::new(MatchingEngineActionStateResult::new(
+        self.filter_operations_tracked(filter)
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    async fn filter_operations_tracked<'a>(
+        &'a self,
+        filter: OperationFilter,
+    ) -> Result<(ActionStateResultStream<'a>, ListingCompleteness), Error> {
+        self.inner_filter_operations_tracked(filter, |rx, action| {
+            let mut result = MatchingEngineActionStateResult::new(
                 rx,
                 self.weak_self.clone(),
                 self.no_event_action_timeout,
                 self.now_fn.clone(),
-            ))
+            );
+            result.listed = Some(action);
+            Box::new(result)
         })
         .await
     }
@@ -2209,5 +2423,26 @@ where
         err: Error,
     ) -> Result<bool, Error> {
         self.inner_fail_queued_operation(operation_id, err).await
+    }
+
+    async fn is_operation_queued(&self, operation_id: &OperationId) -> Result<bool, Error> {
+        let Some(subscriber) = self
+            .action_db
+            .get_by_operation_id(operation_id)
+            .await
+            .err_tip(|| "In SimpleSchedulerStateManager::is_operation_queued")?
+        else {
+            return Ok(false);
+        };
+        let awaited_action = match subscriber.borrow_without_keepalive().await {
+            Ok(awaited_action) => awaited_action,
+            // Store-backed dbs hand out a subscriber for any id and only
+            // discover the operation is gone on read.
+            Err(err) if err.code == Code::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(err).err_tip(|| "In SimpleSchedulerStateManager::is_operation_queued");
+            }
+        };
+        Ok(matches!(awaited_action.state().stage, ActionStage::Queued))
     }
 }
