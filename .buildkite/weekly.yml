@@ -1,0 +1,49 @@
+---
+# nativelink-ci-nightly's weekly schedule on main. External checks that can
+# fail for reasons a pull request can't fix, so they don't run on pull requests.
+notify:
+  - slack: "#nightly-alerts"
+    if: build.state == "failed"
+
+steps:
+  # lychee comes from the dev shell. The generated config reference is skipped:
+  # its links are the generator's output, and they'd dominate the report.
+  - label: ":link: External links"
+    key: external-links
+    command: >-
+      nix develop --impure --command lychee
+      --no-progress
+      --max-concurrency 8
+      --accept 200,206,429
+      --exclude-path web/apps/docs/content/docs/reference/nativelink-config
+      'web/apps/docs/content/docs/**/*.mdx'
+    timeout_in_minutes: 30
+    retry: &retry
+      automatic:
+        # The agent was lost, stopped or refused the job, or the job couldn't start.
+        # A timeout or cancel has signal_reason cancel, so it isn't retried.
+        - exit_status: -1
+          signal_reason: none
+          limit: 2
+        - exit_status: "*"
+          signal_reason: agent_stop
+          limit: 2
+        - exit_status: "*"
+          signal_reason: agent_refused
+          limit: 2
+        - exit_status: "*"
+          signal_reason: process_run_error
+          limit: 2
+        - exit_status: "*"
+          signal_reason: stack_error
+          limit: 2
+
+  # Every URL, image and tag the quickstarts use resolves for the latest
+  # release. GitHub still runs it when a release is published.
+  - label: ":link: Quickstarts resolve against the latest release"
+    key: release-refs-resolve
+    command: >-
+      nix shell --no-write-lock-file --inputs-from . nixpkgs#nodejs_22 --command
+      node web/apps/docs/scripts/check-release-refs.mjs --resolve --wait 0
+    timeout_in_minutes: 15
+    retry: *retry

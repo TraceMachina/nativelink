@@ -1,5 +1,5 @@
 ---
-# nativelink-nightly: a daily pipeline schedule on main, trusted lane only.
+# nativelink-ci-nightly's daily schedule on main, trusted lane only.
 # Runs what GitHub runs only on its nightly schedule.
 notify:
   - slack: "#nightly-alerts"
