@@ -5180,6 +5180,8 @@ exit 0
         inner: Store,
         fail_on: Mutex<DigestInfo>,
         failures: u64,
+        /// When set, reads are refused until then rather than by count.
+        until: Option<tokio::time::Instant>,
         code: Code,
         reads: AtomicU64,
     }
@@ -5196,6 +5198,25 @@ exit 0
                 inner: Store::new(inner),
                 fail_on: Mutex::new(fail_on),
                 failures,
+                until: None,
+                code,
+                reads: AtomicU64::new(0),
+            })
+        }
+
+        /// Refuses every read of `fail_on` until `until`, an outage of the
+        /// store rather than a number of failures.
+        fn until(
+            inner: Arc<MemoryStore>,
+            fail_on: DigestInfo,
+            until: tokio::time::Instant,
+            code: Code,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Store::new(inner),
+                fail_on: Mutex::new(fail_on),
+                failures: u64::MAX,
+                until: Some(until),
                 code,
                 reads: AtomicU64::new(0),
             })
@@ -5260,7 +5281,11 @@ exit 0
         ) -> Result<(), Error> {
             if key == StoreKey::Digest(*self.fail_on.lock().unwrap()) {
                 let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
-                if read <= self.failures {
+                if read <= self.failures
+                    && self
+                        .until
+                        .is_none_or(|until| tokio::time::Instant::now() < until)
+                {
                     return Err(make_err!(self.code, "flaky store refused read {read}"));
                 }
             }
@@ -5700,6 +5725,93 @@ exit 0
             "retried at least once: {}",
             store.reads()
         );
+        Ok(())
+    }
+
+    /// What a store outage refuses to read.
+    #[cfg(target_family = "unix")]
+    #[derive(Clone, Copy, Debug)]
+    enum Refused {
+        Action,
+        Command,
+        Input,
+    }
+
+    /// A store that answers every read of one blob with a transient code
+    /// for a while is waited out on this worker, so the scheduler sees no
+    /// extra attempt, as long as the outage ends a longest retry pause
+    /// before `max_download_timeout`. An outage that lasts until then fails
+    /// the action with the store-unreachable tip, which the scheduler
+    /// charges to the store rather than to the action's own retries.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test(start_paused = true)]
+    async fn a_store_outage_is_waited_out_unless_it_outlasts_the_download_timeout()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(2);
+        // The longest pause between two reads.
+        const LONGEST_PAUSE: Duration = Duration::from_secs(30);
+        let command_digest = serialize_and_upload_message(
+            &Command {
+                arguments: vec!["sh".to_string(), "-c".to_string(), "echo hi".to_string()],
+                ..Default::default()
+            },
+            MemoryStore::new(&MemorySpec::default()).as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        for refused in [Refused::Action, Refused::Command, Refused::Input] {
+            for code in [Code::Unavailable, Code::ResourceExhausted] {
+                for outage in [
+                    Duration::from_secs(1),
+                    // A longest pause and a second short of the timeout.
+                    Duration::from_secs(89),
+                    Duration::from_secs(119),
+                    DOWNLOAD_TIMEOUT,
+                    DOWNLOAD_TIMEOUT + Duration::from_secs(1),
+                ] {
+                    let case = format!("{refused:?}, {code:?}, outage {outage:?}");
+                    let ends = tokio::time::Instant::now() + outage;
+                    let (running_actions_manager, action_digest, store) =
+                        fetch_setup(DOWNLOAD_TIMEOUT, |inner, digest| {
+                            FlakyStore::until(inner, digest, ends, code)
+                        })
+                        .await?;
+                    match refused {
+                        Refused::Action => store.retarget(action_digest),
+                        Refused::Command => store.retarget(command_digest),
+                        Refused::Input => {}
+                    }
+                    let result = async {
+                        let action = running_actions_manager
+                            .create_and_add_action(
+                                "test-worker".to_string(),
+                                start_execute_for(
+                                    action_digest,
+                                    &OperationId::default().to_string(),
+                                ),
+                            )
+                            .await?;
+                        let action = action.prepare_action().await?;
+                        action.cleanup().await
+                    }
+                    .await;
+                    assert!(store.reads() >= 1, "{case}: the store was read");
+                    if outage + LONGEST_PAUSE < DOWNLOAD_TIMEOUT {
+                        result.map_err(|err| err.append(case.clone()))?;
+                    } else if let Err(err) = result {
+                        assert!(
+                            err.to_string().contains(STORE_UNREACHABLE_ERROR_TIP),
+                            "{case}: {err}"
+                        );
+                    } else {
+                        assert!(
+                            outage < DOWNLOAD_TIMEOUT,
+                            "{case}: an outage this long cannot be waited out"
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

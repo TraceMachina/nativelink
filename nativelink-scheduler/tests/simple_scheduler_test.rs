@@ -5779,6 +5779,116 @@ async fn a_refused_change_notice_loses_neither_the_dispatch_nor_the_result() -> 
     Ok(())
 }
 
+/// What happens to the change notice of a completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Notice {
+    Delivered,
+    RefusedOnce,
+    AlwaysRefused,
+}
+
+/// A client already waiting for news when its action completes gets the
+/// result whether or not the change notice reaches it: without the notice,
+/// on its next poll. The memory backend has no notice to lose and is the
+/// control.
+#[nativelink_test]
+async fn a_client_waiting_when_its_action_completes_gets_the_result_without_the_notice()
+-> Result<(), Error> {
+    for backend in Backend::ALL {
+        for notice in [
+            Notice::Delivered,
+            Notice::RefusedOnce,
+            Notice::AlwaysRefused,
+        ] {
+            if backend == Backend::Memory && notice != Notice::Delivered {
+                continue;
+            }
+            let case = format!("{backend:?}, {notice:?}");
+            MockClock::set_time(Duration::from_secs(NOW_TIME));
+            let BackendScheduler {
+                scheduler,
+                fake_redis,
+                ..
+            } = scheduler_on(backend, &SimpleSpec::default()).await?;
+            let worker_id = WorkerId("worker_id".to_string());
+            let (tx, mut rx_from_worker) = mpsc::channel(16);
+            scheduler
+                .add_worker(Worker::new(
+                    worker_id.clone(),
+                    PlatformProperties::default(),
+                    tx,
+                    NOW_TIME,
+                    1,
+                ))
+                .await?;
+            tokio::task::yield_now().await;
+            verify_initial_connection_message(worker_id.clone(), &mut rx_from_worker).await;
+            let mut listener = setup_action(
+                &scheduler,
+                DigestInfo::new([1u8; 32], 512),
+                HashMap::new(),
+                make_system_time(1),
+            )
+            .await?;
+            let update = tokio::time::timeout(Duration::from_secs(10), rx_from_worker.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the action was never sent to the worker"))
+                .expect("the worker's stream stays open");
+            let (operation_id, _) = start_execute_digest(update);
+
+            let executing = async {
+                loop {
+                    let (state, _) = listener.changed().await?;
+                    if matches!(state.stage, ActionStage::Executing) {
+                        return Ok::<_, Error>(());
+                    }
+                }
+            };
+            on_the_mock_clock(executing, Duration::from_mins(1))
+                .await
+                .unwrap_or_else(|| panic!("{case}: the client never saw the action executing"))?;
+            let completed = async {
+                loop {
+                    let (state, _) = listener.changed().await?;
+                    if matches!(state.stage, ActionStage::Completed(_)) {
+                        return Ok::<_, Error>(());
+                    }
+                }
+            };
+            tokio::pin!(completed);
+            // The client is waiting before the completion lands.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut completed)
+                    .await
+                    .is_err(),
+                "{case}: news before the completion"
+            );
+            if let Some(fake_redis) = &fake_redis {
+                let times = match notice {
+                    Notice::Delivered => Some(0),
+                    Notice::RefusedOnce => Some(1),
+                    Notice::AlwaysRefused => None,
+                };
+                fake_redis.fail_commands("PUBLISH", None, Fault::Error("refused".into()), times);
+            }
+            scheduler
+                .update_action(
+                    &worker_id,
+                    &OperationId::from(operation_id),
+                    UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(
+                        completed_result(&worker_id),
+                    )),
+                )
+                .await?;
+            on_the_mock_clock(completed, Duration::from_mins(1))
+                .await
+                .unwrap_or_else(|| panic!("{case}: the waiting client never read the result"))
+                .err_tip(|| format!("{case}: the waiting client"))?;
+        }
+    }
+    Ok(())
+}
+
 /// How the record an Execute client listens on goes bad on Redis.
 #[derive(Clone, Copy, Debug)]
 enum RecordFault {

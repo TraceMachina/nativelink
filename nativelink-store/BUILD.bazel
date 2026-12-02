@@ -217,6 +217,7 @@ rust_test_suite(
         "@crates//:hmac",
         "@crates//:http",
         "@crates//:http-body",
+        "@crates//:http-body-util",
         "@crates//:jiff",
         "@crates//:libc",
         "@crates//:memory-stats",

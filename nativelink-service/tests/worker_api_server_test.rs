@@ -1910,3 +1910,82 @@ async fn a_worker_that_does_not_name_itself_is_not_sent_acknowledgements()
     assert_eq!(next_message(&mut stream).await, None);
     Ok(())
 }
+
+/// What became of a worker that tried to connect: registered and holding
+/// its stream, or refused.
+type Connected = Result<(WorkerId, ConnectWorkerStream, mpsc::Sender<Update>), Error>;
+
+/// A scheduler that is shutting down takes no new worker. A worker that
+/// connects while or after it shuts down is either refused as unavailable,
+/// so it looks for a scheduler that is staying, or was in time to be
+/// registered and is then told to disconnect with the rest; none is left
+/// registered with a scheduler that will send it nothing.
+#[nativelink_test]
+async fn a_worker_connecting_as_the_scheduler_shuts_down_is_refused_or_disconnected()
+-> Result<(), Box<dyn core::error::Error>> {
+    use nativelink_util::shutdown_guard::ShutdownGuard;
+
+    async fn settled(scheduler: &ApiWorkerScheduler, connected: Connected, case: &str) {
+        match connected {
+            Ok((worker_id, mut stream, _tx)) => {
+                assert_eq!(
+                    next_message(&mut stream).await,
+                    Some(update_for_worker::Update::Disconnect(())),
+                    "{case}: a worker registered in time is told to disconnect"
+                );
+                assert!(
+                    !scheduler.contains_worker_for_test(&worker_id).await,
+                    "{case}: no worker stays registered"
+                );
+            }
+            Err(err) => assert_eq!(
+                err.code,
+                nativelink_error::Code::Unavailable,
+                "{case}: {err:?}"
+            ),
+        }
+    }
+
+    for registered in [0, 1, 8] {
+        for racing in [1, 2, 64] {
+            for connect_first in [true, false] {
+                let case = format!(
+                    "{registered} registered, {racing} connecting, connect polled first {connect_first}"
+                );
+                let (scheduler, schedulers, config) = plain_scheduler(BASE_WORKER_TIMEOUT_S);
+                let server = WorkerApiServer::new_with_now_fn(
+                    &config,
+                    &schedulers,
+                    Box::new(static_now_fn),
+                    [1u8; 6],
+                )?;
+                let mut before = Vec::new();
+                for _ in 0..registered {
+                    before.push(connect_with_prefix(&server, "before").await);
+                }
+
+                let connects = futures::future::join_all(
+                    (0..racing).map(|_| connect_with_prefix(&server, "racing")),
+                );
+                let shutdown = scheduler.shutdown(ShutdownGuard::default());
+                let raced = if connect_first {
+                    join!(connects, shutdown).0
+                } else {
+                    join!(shutdown, connects).1
+                };
+
+                for connected in before.into_iter().chain(raced) {
+                    settled(&scheduler, connected, &case).await;
+                }
+                // Once shutdown has returned there is no race left.
+                let late = connect_with_prefix(&server, "late").await;
+                assert_eq!(
+                    late.err().map(|err| err.code),
+                    Some(nativelink_error::Code::Unavailable),
+                    "{case}: a connect after shutdown"
+                );
+            }
+        }
+    }
+    Ok(())
+}

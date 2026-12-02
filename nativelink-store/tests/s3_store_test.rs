@@ -1342,3 +1342,137 @@ async fn exact_size_upload_past_the_minimum_part_size_plans_the_same_parts() -> 
     assert_eq!(methods, vec!["POST", "PUT", "PUT", "PUT", "DELETE"]);
     Ok(())
 }
+
+/// How the first scripted response body of an S3 read goes wrong.
+#[derive(Clone, Copy, Debug)]
+enum BodyFault {
+    /// It fails after this many bytes.
+    ErrorAfter(usize),
+    /// It ends cleanly after this many bytes, short of its length.
+    CloseAfter(usize),
+}
+
+/// A 200 response for `data` whose body sends `sent` bytes of it and then
+/// fails or, with `fails` false, ends.
+fn s3_body(data: &Bytes, sent: usize, fails: bool) -> http::Response<SdkBody> {
+    let mut frames: Vec<Result<Frame<Bytes>, std::io::Error>> = Vec::new();
+    if sent > 0 {
+        frames.push(Ok(Frame::data(data.slice(..sent))));
+    }
+    if fails {
+        frames.push(Err(std::io::Error::other("connection reset")));
+    }
+    http::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_LENGTH, data.len().to_string())
+        .body(SdkBody::from_body_1_x(http_body_util::StreamBody::new(
+            futures::stream::iter(frames),
+        )))
+        .unwrap()
+}
+
+/// A read whose response body fails or ends early is retried from the byte
+/// it stopped at, as many times as the store retries, and returns the
+/// object's exact bytes; one fault more and it fails with a retryable code,
+/// having passed on only a prefix.
+#[nativelink_test]
+async fn get_part_resumes_after_a_body_that_fails_or_ends_early() -> Result<(), Error> {
+    const RETRIES: usize = 3;
+    for size in [1, 5 * 1024 * 1024, 5 * 1024 * 1024 + 1] {
+        let data: Bytes = (0..size).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let mut faults = vec![BodyFault::ErrorAfter(0)];
+        for n in [1, size / 2, size - 1] {
+            if n > 0 && n < size {
+                faults.push(BodyFault::ErrorAfter(n));
+                faults.push(BodyFault::CloseAfter(n));
+            }
+        }
+        for fault in faults {
+            for injected in [RETRIES - 1, RETRIES, RETRIES + 1] {
+                let case = format!("size {size}, {fault:?} x{injected}");
+                let (first_sent, first_fails) = match fault {
+                    BodyFault::ErrorAfter(n) => (n, true),
+                    BodyFault::CloseAfter(n) => (n, false),
+                };
+                // The first response stops after `first_sent` bytes; the
+                // later faulty ones fail before their first byte.
+                let rest = data.slice(first_sent..);
+                let request = || http::Request::builder().body(SdkBody::empty()).unwrap();
+                let mut events = vec![ReplayEvent::new(
+                    request(),
+                    s3_body(&data, first_sent, first_fails),
+                )];
+                for _ in 1..injected {
+                    events.push(ReplayEvent::new(request(), s3_body(&rest, 0, true)));
+                }
+                events.push(ReplayEvent::new(
+                    request(),
+                    s3_body(&rest, rest.len(), false),
+                ));
+                let mock_client = StaticReplayClient::new(events);
+                let test_config = Builder::new()
+                    .behavior_version(BehaviorVersion::latest())
+                    .region(Region::from_static(REGION))
+                    .http_client(mock_client.clone())
+                    .build();
+                let store = S3Store::new_with_client_and_jitter(
+                    &ExperimentalAwsSpec {
+                        bucket: BUCKET_NAME.to_string(),
+                        common: CommonObjectSpec {
+                            retry: nativelink_config::stores::Retry {
+                                max_retries: RETRIES,
+                                delay: 0.,
+                                jitter: 0.,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    aws_sdk_s3::Client::from_conf(test_config),
+                    Arc::new(move |_delay| Duration::from_secs(0)),
+                    MockInstantWrapped::default,
+                )?;
+                let digest = DigestInfo::try_new(VALID_HASH1, size as u64)?;
+                let (tx, mut rx) = make_buf_channel_pair();
+                let received = async {
+                    let mut received = Vec::new();
+                    while let Ok(chunk) = rx.recv().await {
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        received.extend_from_slice(&chunk);
+                    }
+                    received
+                };
+                let (result, received) = join!(store.get_part(digest, tx, 0, None), received);
+                let ranges: Vec<String> = mock_client
+                    .actual_requests()
+                    .map(|request| {
+                        request
+                            .headers()
+                            .get("range")
+                            .unwrap_or_default()
+                            .to_string()
+                    })
+                    .collect();
+                for (attempt, range) in ranges.iter().enumerate() {
+                    let from = if attempt == 0 { 0 } else { first_sent };
+                    assert_eq!(range, &format!("bytes={from}-"), "{case}: {ranges:?}");
+                }
+                if injected <= RETRIES {
+                    result.map_err(|err| err.append(case.clone()))?;
+                    assert!(received == data, "{case}: the bytes differ");
+                } else {
+                    let err = result.expect_err(&case);
+                    assert!(
+                        matches!(err.code, Code::Aborted | Code::Unavailable),
+                        "{case}: {err:?}"
+                    );
+                    assert!(data.starts_with(&received), "{case}: not a prefix");
+                }
+            }
+        }
+    }
+    Ok(())
+}

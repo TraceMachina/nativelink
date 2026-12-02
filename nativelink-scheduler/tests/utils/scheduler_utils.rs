@@ -255,12 +255,11 @@ pub(crate) fn update_eq(
     }
 }
 
-/// The two awaited-action backends a scheduler can run on. Until the journal
-/// replaces the store backend (SCHEDULER-PLAN M5), every scheduler case runs
-/// on both, so the two cannot disagree without a test failing.
+/// The two awaited-action backends a scheduler can run on. A scheduler case
+/// runs on both, so the two cannot disagree without a test failing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Backend {
-    /// `MemoryAwaitedActionDb`, the backend the journal will keep.
+    /// `MemoryAwaitedActionDb`.
     Memory,
     /// `StoreAwaitedActionDb` over a Redis store talking to the fake Redis.
     FakeRedis,
@@ -498,6 +497,230 @@ pub(crate) async fn gated_scheduler_on(
                     gate,
                     listing_gate,
                 },
+                || async move {},
+                task_change_notify.clone(),
+                MockInstantWrapped::default,
+                None,
+            );
+            (scheduler, worker_scheduler, Some(fake_redis))
+        }
+    };
+    Ok(BackendScheduler {
+        backend,
+        scheduler,
+        worker_scheduler,
+        task_change_notify,
+        fake_redis,
+    })
+}
+
+/// A write to an `AwaitedActionDb`, named by the stage it moves the record
+/// to: an assignment makes it executing, a requeue queued, a result finished.
+/// Any write of a queued record counts as a requeue, a client keepalive
+/// written to the record included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Write {
+    Queued,
+    Executing,
+    Finished,
+}
+
+impl Write {
+    fn of(action: &AwaitedAction) -> Self {
+        use nativelink_util::action_messages::ActionStage;
+        match action.state().stage {
+            ActionStage::Executing => Self::Executing,
+            ActionStage::Completed(_) | ActionStage::CompletedFromCache(_) => Self::Finished,
+            _ => Self::Queued,
+        }
+    }
+}
+
+/// What a test asks of a `ScriptedDb`, and what that db has been asked to
+/// write. Faults are by count and code, so a case can stand either side of
+/// a retry budget.
+#[derive(Default)]
+pub(crate) struct DbScript {
+    write_faults: parking_lot::Mutex<Vec<(Write, Error)>>,
+    queued_listing_faults: parking_lot::Mutex<Vec<Error>>,
+    park: parking_lot::Mutex<Option<(Write, Arc<Semaphore>)>>,
+    parked: Notify,
+    writes: parking_lot::Mutex<Vec<AwaitedAction>>,
+}
+
+impl DbScript {
+    /// Refuses the next writes of this kind, one for each error, in order.
+    pub(crate) fn fail_writes(&self, write: Write, errors: impl IntoIterator<Item = Error>) {
+        self.write_faults
+            .lock()
+            .extend(errors.into_iter().map(|err| (write, err)));
+    }
+
+    /// Refuses the next reads of the queue, one for each error, in order.
+    pub(crate) fn fail_queued_listings(&self, errors: impl IntoIterator<Item = Error>) {
+        self.queued_listing_faults.lock().extend(errors);
+    }
+
+    /// Holds the next write of this kind, once the backend has taken it,
+    /// until the returned gate is given a permit. `parked` resolves when it
+    /// is held.
+    pub(crate) fn park_next(&self, write: Write) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        *self.park.lock() = Some((write, gate.clone()));
+        gate
+    }
+
+    pub(crate) async fn parked(&self) {
+        self.parked.notified().await;
+    }
+
+    /// Every write asked of the db so far, refused ones included.
+    pub(crate) fn writes(&self, write: Write) -> Vec<AwaitedAction> {
+        self.writes
+            .lock()
+            .iter()
+            .filter(|action| Write::of(action) == write)
+            .cloned()
+            .collect()
+    }
+}
+
+/// A real `AwaitedActionDb` that fails, holds and records calls as its
+/// `DbScript` says. A fault is raised here and the call never reaches the
+/// backend, so it stands for a write the store did not take, not for one
+/// the store took and then reported as failed.
+#[derive(MetricsComponent)]
+pub(crate) struct ScriptedDb<A: AwaitedActionDb> {
+    inner: A,
+    script: Arc<DbScript>,
+}
+
+impl<A: AwaitedActionDb> AwaitedActionDb for ScriptedDb<A> {
+    type Subscriber = A::Subscriber;
+
+    async fn get_awaited_action_by_id(
+        &self,
+        client_operation_id: &OperationId,
+    ) -> Result<Option<Self::Subscriber>, Error> {
+        self.inner
+            .get_awaited_action_by_id(client_operation_id)
+            .await
+    }
+
+    async fn get_all_awaited_actions(
+        &self,
+    ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+        self.inner.get_all_awaited_actions().await
+    }
+
+    async fn get_by_operation_id(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<Self::Subscriber>, Error> {
+        self.inner.get_by_operation_id(operation_id).await
+    }
+
+    async fn get_range_of_actions(
+        &self,
+        state: SortedAwaitedActionState,
+        start: Bound<SortedAwaitedAction>,
+        end: Bound<SortedAwaitedAction>,
+        desc: bool,
+    ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+        if matches!(state, SortedAwaitedActionState::Queued) {
+            let mut faults = self.script.queued_listing_faults.lock();
+            if !faults.is_empty() {
+                return Err(faults.remove(0));
+            }
+        }
+        self.inner
+            .get_range_of_actions(state, start, end, desc)
+            .await
+    }
+
+    async fn update_awaited_action(&self, new_awaited_action: AwaitedAction) -> Result<(), Error> {
+        let write = Write::of(&new_awaited_action);
+        self.script.writes.lock().push(new_awaited_action.clone());
+        let fault = {
+            let mut faults = self.script.write_faults.lock();
+            faults
+                .iter()
+                .position(|(faulted, _)| *faulted == write)
+                .map(|at| faults.remove(at).1)
+        };
+        if let Some(err) = fault {
+            return Err(err);
+        }
+        self.inner.update_awaited_action(new_awaited_action).await?;
+        // Taken once the backend has the write, so a write the backend
+        // refuses leaves the hold for the next one.
+        let gate = {
+            let mut park = self.script.park.lock();
+            if matches!(&*park, Some((parked, _)) if *parked == write) {
+                park.take().map(|(_, gate)| gate)
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            self.script.parked.notify_one();
+            gate.acquire().await.expect("gate closed").forget();
+        }
+        Ok(())
+    }
+
+    async fn add_action(
+        &self,
+        client_operation_id: OperationId,
+        action_info: Arc<ActionInfo>,
+        no_event_action_timeout: Duration,
+    ) -> Result<Self::Subscriber, Error> {
+        self.inner
+            .add_action(client_operation_id, action_info, no_event_action_timeout)
+            .await
+    }
+}
+
+/// `scheduler_on` with the backend behind a `ScriptedDb` that follows
+/// `script`.
+pub(crate) async fn scripted_scheduler_on(
+    backend: Backend,
+    spec: &SimpleSpec,
+    script: Arc<DbScript>,
+) -> Result<BackendScheduler, Error> {
+    let task_change_notify = Arc::new(Notify::new());
+    let (scheduler, worker_scheduler, fake_redis) = match backend {
+        Backend::Memory => {
+            let inner = memory_awaited_action_db_factory(
+                spec.retain_completed_for_s,
+                &task_change_notify,
+                MockInstantWrapped::default,
+            );
+            let (scheduler, worker_scheduler) = SimpleScheduler::new_with_callback(
+                spec,
+                ScriptedDb { inner, script },
+                || async move {},
+                task_change_notify.clone(),
+                MockInstantWrapped::default,
+                None,
+            );
+            (scheduler, worker_scheduler, None)
+        }
+        Backend::FakeRedis => {
+            let (store, fake_redis) = fake_redis_store().await?;
+            let inner = StoreAwaitedActionDb::new(
+                store,
+                task_change_notify.clone(),
+                MockInstantWrapped::default,
+                OperationId::default,
+                retain_completed_for_s(spec.retain_completed_for_s),
+                client_action_timeout_s(spec.client_action_timeout_s),
+                false,
+            )
+            .await?;
+            let (scheduler, worker_scheduler) = SimpleScheduler::new_with_callback(
+                spec,
+                ScriptedDb { inner, script },
                 || async move {},
                 task_change_notify.clone(),
                 MockInstantWrapped::default,

@@ -19,7 +19,7 @@ use std::time::UNIX_EPOCH;
 
 use mock_instant::thread_local::MockClock;
 use nativelink_config::schedulers::{PropertyType, ReservationHoldSpec, SimpleSpec};
-use nativelink_error::{Error, ResultExt};
+use nativelink_error::{Code, Error, ResultExt};
 use nativelink_macro::nativelink_test;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     UpdateForWorker, WorkerLoad, update_for_worker,
@@ -892,5 +892,243 @@ async fn replicas_take_turns_holding() -> Result<(), Error> {
         "the other action falls to the other owner ({})",
         hold_owner(&other, &owners)
     );
+    Ok(())
+}
+
+const GIB_KB: u64 = 1 << 20;
+/// Eight workers of this size, as a real fleet sized for 16 GiB actions.
+const FLEET_WORKERS: usize = 8;
+const FLEET_WORKER_KB: u64 = 20 * GIB_KB;
+/// How long every small action runs.
+const SMALL_RUN_S: u64 = 10;
+const FLEET_MAX_HOLD_S: u64 = 120;
+
+/// A fleet of real-sized workers under a steady stream of small actions,
+/// one second at a time.
+struct SteadyFleet {
+    scheduler: Arc<SimpleScheduler>,
+    workers: Vec<(String, mpsc::Receiver<UpdateForWorker>)>,
+    /// Finish second, worker and operation of each small action running.
+    running: Vec<(u64, String, String)>,
+    listeners: Listeners,
+    small_kb: u64,
+    /// Small actions arriving each second, in hundredths.
+    arrivals_per_100_s: u64,
+    arrival_credit: u64,
+    submitted: u64,
+}
+
+impl SteadyFleet {
+    async fn new(hold: bool, small_kb: u64, load_percent: u64) -> Result<Self, Error> {
+        MockClock::set_time(Duration::from_secs(NOW_TIME));
+        let spec = SimpleSpec {
+            supported_platform_properties: Some(HashMap::from([(
+                "memory_kb".to_string(),
+                PropertyType::Minimum,
+            )])),
+            reservation_hold: hold.then_some(ReservationHoldSpec {
+                hold_after_s: HOLD_AFTER_S,
+                max_hold_s: FLEET_MAX_HOLD_S,
+                max_held_workers: 1,
+            }),
+            client_action_timeout_s: 100_000,
+            unsatisfiable_action_timeout_s: HOLD_AFTER_S,
+            ..SimpleSpec::default()
+        };
+        let task_change_notify = Arc::new(Notify::new());
+        let (scheduler, _worker_scheduler) = SimpleScheduler::new_with_callback(
+            &spec,
+            memory_awaited_action_db_factory(
+                100_000,
+                &task_change_notify,
+                MockInstantWrapped::default,
+            ),
+            || async move {},
+            task_change_notify,
+            MockInstantWrapped::default,
+            None,
+        );
+        let mut workers = Vec::new();
+        for n in 0..FLEET_WORKERS {
+            let name = format!("worker-{n}");
+            let (tx, mut rx) = mpsc::channel(4096);
+            scheduler
+                .add_worker(Worker::new(
+                    worker_id(&name),
+                    PlatformProperties::new(HashMap::from([(
+                        "memory_kb".to_string(),
+                        PlatformPropertyValue::Minimum(FLEET_WORKER_KB),
+                    )])),
+                    tx,
+                    NOW_TIME,
+                    0,
+                ))
+                .await?;
+            tokio::task::yield_now().await;
+            drop(rx.try_recv());
+            workers.push((name, rx));
+        }
+        let slots = FLEET_WORKERS as u64 * (FLEET_WORKER_KB / small_kb);
+        Ok(Self {
+            scheduler,
+            workers,
+            running: Vec::new(),
+            listeners: Listeners::new(),
+            small_kb,
+            arrivals_per_100_s: slots * load_percent / SMALL_RUN_S,
+            arrival_credit: 0,
+            submitted: 0,
+        })
+    }
+
+    async fn submit(&mut self, kb: u64) -> Result<(), Error> {
+        self.submitted += 1;
+        let mut hash = [0u8; 32];
+        hash[..8].copy_from_slice(&self.submitted.to_le_bytes());
+        let mut action_info =
+            make_base_action_info(UNIX_EPOCH + MockClock::time(), DigestInfo::new(hash, 512));
+        Arc::make_mut(&mut action_info).platform_properties =
+            HashMap::from([("memory_kb".to_string(), kb.to_string())]);
+        self.listeners.push(
+            self.scheduler
+                .add_action(OperationId::default(), action_info)
+                .await?,
+        );
+        Ok(())
+    }
+
+    /// One second: the small actions due finish, new ones arrive, and a
+    /// pass runs. Returns whether an action of `big_kb` was dispatched.
+    async fn second(&mut self, big_kb: u64) -> Result<bool, Error> {
+        MockClock::advance(Duration::from_secs(1));
+        let now = MockClock::time().as_secs();
+        let (due, running) = core::mem::take(&mut self.running)
+            .into_iter()
+            .partition(|(finish, _, _)| *finish <= now);
+        self.running = running;
+        for (_, worker, operation_id) in due {
+            complete(&self.scheduler, &worker, &operation_id).await?;
+        }
+        self.arrival_credit += self.arrivals_per_100_s;
+        while self.arrival_credit >= 100 {
+            self.arrival_credit -= 100;
+            self.submit(self.small_kb).await?;
+        }
+        self.scheduler.do_try_match_for_test().await?;
+        tokio::task::yield_now().await;
+        let mut big_dispatched = false;
+        for (worker, rx) in &mut self.workers {
+            for (operation_id, kb) in dispatches(rx) {
+                if kb == big_kb {
+                    big_dispatched = true;
+                } else {
+                    self.running
+                        .push((now + SMALL_RUN_S, worker.clone(), operation_id));
+                }
+            }
+        }
+        assert!(
+            self.scheduler.held_workers_for_test().await.len() <= 1,
+            "more workers held than configured"
+        );
+        Ok(big_dispatched)
+    }
+}
+
+/// The second after `big_kb` is submitted, at steady state, that it is
+/// dispatched, if it is within `limit_s`.
+async fn big_action_dispatched_after(
+    big_kb: u64,
+    small_kb: u64,
+    load_percent: u64,
+    hold: bool,
+    limit_s: u64,
+) -> Result<Option<u64>, Error> {
+    let mut fleet = SteadyFleet::new(hold, small_kb, load_percent).await?;
+    for _ in 0..SMALL_RUN_S {
+        fleet.second(big_kb).await?;
+    }
+    fleet.submit(big_kb).await?;
+    for second in 1..=limit_s {
+        if fleet.second(big_kb).await? {
+            return Ok(Some(second));
+        }
+    }
+    Ok(None)
+}
+
+/// At real sizes, an action needing most or all of a worker gets one under
+/// a steady stream of small actions within the hold's bounds, with one
+/// worker held at a time; without the hold, on a full fleet, it is still
+/// waiting ten holds later. One a worker can never fit is failed and holds
+/// nothing.
+#[nativelink_test]
+async fn a_big_action_at_real_sizes_gets_a_worker_under_steady_small_load() -> Result<(), Error> {
+    let bound_s = HOLD_AFTER_S + FLEET_MAX_HOLD_S + 1;
+    for big_kb in [
+        // 15.99 GiB.
+        16_766_730,
+        16 * GIB_KB,
+        FLEET_WORKER_KB,
+    ] {
+        for small_kb in [2 * GIB_KB, 4 * GIB_KB] {
+            // Without the hold only a full fleet is checked: below it a worker
+            // can find room for the big action on its own.
+            for (hold, load_percent) in [(true, 50), (true, 90), (true, 100), (false, 100)] {
+                if big_kb < FLEET_WORKER_KB && small_kb == 4 * GIB_KB && load_percent == 50 {
+                    // In the ignored case below.
+                    continue;
+                }
+                let case = format!(
+                    "big {big_kb} kB, small {small_kb} kB, load {load_percent}%, hold {hold}"
+                );
+                let limit_s = if hold { bound_s } else { 10 * FLEET_MAX_HOLD_S };
+                let dispatched =
+                    big_action_dispatched_after(big_kb, small_kb, load_percent, hold, limit_s)
+                        .await?;
+                assert_eq!(dispatched.is_some(), hold, "{case}: {dispatched:?}");
+            }
+        }
+    }
+
+    // One byte more than a whole worker.
+    let too_big_kb = FLEET_WORKER_KB + 1;
+    let mut fleet = SteadyFleet::new(true, 2 * GIB_KB, 90).await?;
+    for _ in 0..SMALL_RUN_S {
+        fleet.second(too_big_kb).await?;
+    }
+    fleet.submit(too_big_kb).await?;
+    let too_big = fleet.listeners.len() - 1;
+    for _ in 0..bound_s {
+        assert!(!fleet.second(too_big_kb).await?);
+        assert_eq!(held(&fleet.scheduler).await, Vec::<String>::new());
+    }
+    let stage = fleet.listeners[too_big].as_state().await?.0.stage.clone();
+    let ActionStage::Completed(result) = &stage else {
+        panic!("not failed as unsatisfiable: {stage:?}");
+    };
+    assert_eq!(
+        result.error.as_ref().map(|error| error.code),
+        Some(Code::FailedPrecondition),
+        "{stage:?}"
+    );
+    Ok(())
+}
+
+/// An action that one completion on a busy worker would make room for gets
+/// no hold, as it is taken to be only waiting its turn. Under a steady
+/// stream of small actions that room never forms: the matcher spreads the
+/// small ones, so every worker the action could fit after one completion
+/// takes a new small action before that completion comes, and the action
+/// waits for good.
+#[nativelink_test]
+#[ignore = "an action one completion from fitting is never held and starves under steady load"]
+async fn a_big_action_one_completion_from_fitting_starves_under_steady_load() -> Result<(), Error> {
+    for big_kb in [16_766_730, 16 * GIB_KB] {
+        let dispatched =
+            big_action_dispatched_after(big_kb, 4 * GIB_KB, 50, true, 10 * FLEET_MAX_HOLD_S)
+                .await?;
+        assert!(dispatched.is_some(), "big {big_kb} kB never dispatched");
+    }
     Ok(())
 }

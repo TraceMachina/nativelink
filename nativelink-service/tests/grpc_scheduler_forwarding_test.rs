@@ -18,6 +18,7 @@
 //! resolves again on `WaitExecution`.
 
 use core::pin::Pin;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -557,6 +558,15 @@ impl Execution for ScriptedUpstream {
 /// a reset can drop it.
 async fn serve_scripted_upstream(upstream: ScriptedUpstream) -> Result<u16, Error> {
     let connections = upstream.connections.clone();
+    serve_execution(upstream, connections).await
+}
+
+/// Serves an upstream Execution service on a port of its own, adding each
+/// connection's task to `connections`.
+async fn serve_execution(
+    upstream: impl Execution,
+    connections: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+) -> Result<u16, Error> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let router = tonic::service::Routes::new(UpstreamExecutionServer::new(upstream))
@@ -701,6 +711,199 @@ async fn grpc_scheduler_ends_the_client_stream_however_the_upstream_ends() -> Re
                     Some(Code::Unavailable),
                     "{case}: the client must be told to retry"
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An upstream that refuses its first calls as unavailable, as one that is
+/// restarting does, then answers with an operation queued and completed.
+struct RefusingUpstream {
+    refusals_left: AtomicUsize,
+    action_digest: DigestInfo,
+}
+
+impl RefusingUpstream {
+    fn answer(&self) -> Result<Response<OperationStream>, Status> {
+        let refused = self
+            .refusals_left
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            });
+        if refused.is_ok() {
+            return Err(Status::unavailable("the upstream is restarting"));
+        }
+        let operation = |stage| {
+            ActionState {
+                client_operation_id: OperationId::from(UPSTREAM_OPERATION_ID),
+                stage,
+                action_digest: self.action_digest,
+                last_transition_timestamp: SystemTime::now(),
+            }
+            .as_operation(OperationId::from(UPSTREAM_OPERATION_ID))
+        };
+        Ok(Response::new(Box::pin(stream::iter(
+            [
+                operation(ActionStage::Queued),
+                operation(ActionStage::Completed(ActionResult::default())),
+            ]
+            .map(Ok),
+        ))))
+    }
+}
+
+#[tonic::async_trait]
+impl Execution for RefusingUpstream {
+    type ExecuteStream = OperationStream;
+    type WaitExecutionStream = OperationStream;
+
+    async fn execute(
+        &self,
+        _request: Request<ExecuteRequest>,
+    ) -> Result<Response<Self::ExecuteStream>, Status> {
+        self.answer()
+    }
+
+    async fn wait_execution(
+        &self,
+        _request: Request<WaitExecutionRequest>,
+    ) -> Result<Response<Self::WaitExecutionStream>, Status> {
+        self.answer()
+    }
+}
+
+/// An upstream scheduler that refuses a call is asked again, up to the
+/// configured retries, and the client never hears of it. Past them the
+/// client is told something it acts on: an Execute fails as unavailable,
+/// which it retries, and a `WaitExecution` finds no operation, which sends
+/// it back to Execute.
+#[nativelink_test]
+async fn grpc_scheduler_asks_an_upstream_that_refused_again_within_its_retries() -> Result<(), Error>
+{
+    const RETRIES: usize = 3;
+    let store_manager = Arc::new(StoreManager::new());
+    store_manager.add_store(
+        "main_cas",
+        store_factory(
+            &StoreSpec::Memory(MemorySpec::default()),
+            &store_manager,
+            None,
+        )
+        .await?,
+    )?;
+    let cas_store = store_manager.get_store("main_cas").unwrap();
+    let command_digest = serialize_and_upload_message(
+        &Command::default(),
+        cas_store.as_pin(),
+        &mut DigestHasherFunc::Sha256.hasher(),
+    )
+    .await?;
+    let action_digest = serialize_and_upload_message(
+        &Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(command_digest.into()),
+            ..Default::default()
+        },
+        cas_store.as_pin(),
+        &mut DigestHasherFunc::Sha256.hasher(),
+    )
+    .await?;
+
+    for wait_execution in [false, true] {
+        // One client meets every refusal; sixteen at once share them.
+        for (refusals, clients) in [
+            (0, 1),
+            (RETRIES - 1, 1),
+            (RETRIES, 1),
+            (RETRIES, 16),
+            (RETRIES + 1, 1),
+        ] {
+            let case =
+                format!("wait_execution {wait_execution}, {refusals} refusals, {clients} clients");
+            let port = serve_execution(
+                RefusingUpstream {
+                    refusals_left: AtomicUsize::new(refusals),
+                    action_digest,
+                },
+                Arc::default(),
+            )
+            .await?;
+            let scheduler = Arc::new(GrpcScheduler::new_with_jitter(
+                &GrpcSpec {
+                    endpoint: GrpcEndpoint {
+                        address: format!("http://127.0.0.1:{port}"),
+                        tls_config: None,
+                        concurrency_limit: None,
+                        connect_timeout_s: 0,
+                        tcp_keepalive_s: 0,
+                        http2_keepalive_interval_s: 0,
+                        http2_keepalive_timeout_s: 0,
+                    },
+                    // No wait between attempts.
+                    retry: Retry {
+                        max_retries: RETRIES,
+                        delay: 0.0,
+                        ..Retry::default()
+                    },
+                    max_concurrent_requests: 0,
+                    connections_per_endpoint: 0,
+                    forward_headers: vec![],
+                },
+                Arc::new(|delay| delay),
+            )?);
+            let front = make_execution_server(&store_manager, scheduler)?;
+
+            let one_client = || async {
+                let mut operations = if wait_execution {
+                    front
+                        .wait_execution(Request::new(WaitExecutionRequest {
+                            name: format!(
+                                "{INSTANCE_NAME}/{INSTANCE_NAME}/{UPSTREAM_OPERATION_ID}"
+                            ),
+                        }))
+                        .await?
+                        .into_inner()
+                        .boxed()
+                } else {
+                    front
+                        .execute(Request::new(ExecuteRequest {
+                            instance_name: INSTANCE_NAME.to_string(),
+                            digest_function: digest_function::Value::Sha256.into(),
+                            action_digest: Some(action_digest.into()),
+                            ..Default::default()
+                        }))
+                        .await?
+                        .into_inner()
+                        .boxed()
+                };
+                let mut done = false;
+                while let Some(operation) = operations.next().await {
+                    done = operation?.done;
+                }
+                Ok::<_, Status>(done)
+            };
+            let outcomes = tokio::time::timeout(
+                Duration::from_secs(30),
+                future::join_all((0..clients).map(|_| one_client())),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: a client was left waiting"));
+            for outcome in outcomes {
+                if refusals <= RETRIES {
+                    assert_eq!(outcome.map_err(|status| status.code()), Ok(true), "{case}");
+                } else {
+                    let expected = if wait_execution {
+                        Code::NotFound
+                    } else {
+                        Code::Unavailable
+                    };
+                    assert_eq!(
+                        outcome.map_err(|status| status.code()),
+                        Err(expected),
+                        "{case}"
+                    );
+                }
             }
         }
     }

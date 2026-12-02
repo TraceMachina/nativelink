@@ -1139,3 +1139,178 @@ async fn incomplete_upload_never_publishes_gcs_object() -> Result<(), Error> {
     }
     Ok(())
 }
+
+/// Passes every call to the mock, but refuses the upload of the chunk that
+/// covers `fault_at` with `Unavailable` the first `faults` times, and
+/// records every attempt at that chunk.
+#[derive(Debug)]
+struct FlakyChunkOps {
+    inner: Arc<MockGcsOperations>,
+    fault_at: u64,
+    faults_left: std::sync::atomic::AtomicUsize,
+    attempts: std::sync::Mutex<Vec<(u64, u64, Bytes)>>,
+}
+
+impl GcsOperations for FlakyChunkOps {
+    async fn read_object_metadata(
+        &self,
+        object: &ObjectPath,
+    ) -> Result<Option<nativelink_store::gcs_client::types::GcsObject>, Error> {
+        self.inner.read_object_metadata(object).await
+    }
+
+    async fn read_object_content(
+        &self,
+        object_path: &ObjectPath,
+        start: u64,
+        end: Option<u64>,
+    ) -> Result<Box<dyn futures::Stream<Item = Result<Bytes, Error>> + Send + Unpin>, Error> {
+        self.inner
+            .read_object_content(object_path, start, end)
+            .await
+    }
+
+    async fn write_object(&self, object_path: &ObjectPath, content: Vec<u8>) -> Result<(), Error> {
+        self.inner.write_object(object_path, content).await
+    }
+
+    async fn start_resumable_write(&self, object_path: &ObjectPath) -> Result<String, Error> {
+        self.inner.start_resumable_write(object_path).await
+    }
+
+    async fn upload_chunk(
+        &self,
+        upload_url: &str,
+        object_path: &ObjectPath,
+        data: Bytes,
+        offset: u64,
+        end_offset: u64,
+        total_size: Option<u64>,
+    ) -> Result<(), Error> {
+        if (offset..end_offset).contains(&self.fault_at) {
+            self.attempts
+                .lock()
+                .unwrap()
+                .push((offset, end_offset, data.clone()));
+            if self
+                .faults_left
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(make_err!(Code::Unavailable, "503 on the chunk"));
+            }
+        }
+        self.inner
+            .upload_chunk(
+                upload_url,
+                object_path,
+                data,
+                offset,
+                end_offset,
+                total_size,
+            )
+            .await
+    }
+
+    async fn upload_from_reader(
+        &self,
+        object_path: &ObjectPath,
+        reader: &mut nativelink_util::buf_channel::DropCloserReadHalf,
+        upload_id: &str,
+        max_size: u64,
+    ) -> Result<(), Error> {
+        self.inner
+            .upload_from_reader(object_path, reader, upload_id, max_size)
+            .await
+    }
+
+    async fn object_exists(&self, object_path: &ObjectPath) -> Result<bool, Error> {
+        self.inner.object_exists(object_path).await
+    }
+
+    async fn probe(&self, object_path: &ObjectPath) -> Result<(), Error> {
+        self.inner.probe(object_path).await
+    }
+}
+
+/// A resumable upload whose chunk is refused with a 503, as many times as
+/// the store retries, completes with the exact bytes, each retry sending
+/// the same chunk at the same offset; one refusal more and it fails with a
+/// retryable code and no object is finished.
+#[nativelink_test]
+async fn a_resumable_upload_survives_a_503_on_any_chunk() -> Result<(), Error> {
+    const RETRIES: usize = 3;
+    const MIB: usize = 1024 * 1024;
+    for size in [13 * MIB - 1, 13 * MIB] {
+        let data: Bytes = (0..size).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        for fault_at in [0, 13 * MIB, size - 1] {
+            if fault_at >= size {
+                continue;
+            }
+            for faults in [1, RETRIES, RETRIES + 1] {
+                let case = format!("size {size}, fault at {fault_at}, {faults} faults");
+                let mock_ops = Arc::new(MockGcsOperations::new());
+                let ops = Arc::new(FlakyChunkOps {
+                    inner: mock_ops.clone(),
+                    fault_at: fault_at as u64,
+                    faults_left: faults.into(),
+                    attempts: std::sync::Mutex::default(),
+                });
+                let store = GcsStore::new_with_ops(
+                    &ExperimentalGcsSpec {
+                        bucket: BUCKET_NAME.to_string(),
+                        common: CommonObjectSpec {
+                            key_prefix: Some(KEY_PREFIX.to_string()),
+                            retry: Retry {
+                                max_retries: RETRIES,
+                                delay: 0.0,
+                                jitter: 0.0,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    ops.clone(),
+                    MockInstantWrapped::default,
+                )?;
+                let digest = DigestInfo::try_new(VALID_HASH1, size as u64)?;
+                let store_key = to_store_key(digest);
+                let result = store.update_oneshot(store_key.clone(), data.clone()).await;
+                let attempts = ops.attempts.lock().unwrap().clone();
+                assert_eq!(
+                    attempts.len(),
+                    (faults + 1).min(RETRIES + 1),
+                    "{case}: attempts at the chunk"
+                );
+                for (offset, end, bytes) in &attempts {
+                    assert_eq!(
+                        (*offset, *end, bytes),
+                        (attempts[0].0, attempts[0].1, &attempts[0].2),
+                        "{case}: a retry sends the same chunk"
+                    );
+                }
+                let stored = mock_ops
+                    .read_object_metadata(&create_object_path(&store_key))
+                    .await?
+                    .map(|object| object.size);
+                if faults <= RETRIES {
+                    result.map_err(|err| err.append(case.clone()))?;
+                    let read = store.get_part_unchunked(store_key, 0, None).await?;
+                    assert!(read == data, "{case}: the stored bytes differ");
+                } else {
+                    let err = result.expect_err(&case);
+                    assert_eq!(err.code, Code::Unavailable, "{case}: {err:?}");
+                    assert_ne!(
+                        stored,
+                        Some(i64::try_from(size).unwrap()),
+                        "{case}: an object was finished"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

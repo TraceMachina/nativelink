@@ -652,3 +652,66 @@ async fn a_late_acknowledgement_is_answered_with_a_kill() -> Result<(), Error> {
     assert_eq!(next_kill(&mut rx).await, first.operation_id);
     Ok(())
 }
+
+/// The acknowledgement and the keepalive that runs the sweep can arrive
+/// either way round, right on the timeout. Whichever comes first decides,
+/// and decides once: an acknowledged dispatch runs to its result where it
+/// is; one taken back is stopped there and sent again once.
+#[nativelink_test]
+async fn an_acknowledgement_on_the_timeout_resolves_one_way() -> Result<(), Error> {
+    for timeout_s in [1, 5] {
+        for offset_s in [timeout_s - 1, timeout_s, timeout_s + 1] {
+            for accept_first in [true, false] {
+                let case = format!(
+                    "timeout {timeout_s} s, {offset_s} s after the dispatch, acknowledgement first {accept_first}"
+                );
+                let (scheduler, worker_scheduler) = make_scheduler(1, timeout_s);
+                let mut rx = add_worker(&scheduler).await?;
+                let mut listener = add_action(&scheduler, 6).await?;
+                let first = next_dispatch(&mut rx).await;
+                let operation_id = OperationId::from(first.operation_id.as_str());
+                let at = NOW_TIME + offset_s;
+
+                if accept_first {
+                    worker_scheduler
+                        .worker_dispatch_accepted(&worker_id(), &operation_id)
+                        .await?;
+                    keepalive(worker_scheduler.as_ref(), at, None).await?;
+                } else {
+                    keepalive(worker_scheduler.as_ref(), at, None).await?;
+                    worker_scheduler
+                        .worker_dispatch_accepted(&worker_id(), &operation_id)
+                        .await?;
+                }
+
+                // A dispatch is taken back once its timeout has passed in
+                // full, and not a second before.
+                if !accept_first && offset_s >= timeout_s {
+                    assert_eq!(next_kill(&mut rx).await, first.operation_id, "{case}");
+                    // The worker was paused with the requeue; its next
+                    // keepalive brings the operation back.
+                    keepalive(worker_scheduler.as_ref(), at + 1, None).await?;
+                    let second = next_dispatch(&mut rx).await;
+                    assert_eq!(second.operation_id, first.operation_id, "{case}");
+                    worker_scheduler
+                        .worker_dispatch_accepted(&worker_id(), &operation_id)
+                        .await?;
+                }
+                keepalive(worker_scheduler.as_ref(), at + 2, None).await?;
+                assert!(
+                    rx.try_recv().is_err(),
+                    "{case}: nothing more is sent to the worker"
+                );
+
+                complete(worker_scheduler.as_ref(), &first.operation_id).await?;
+                let result = wait_for_completion(&mut listener).await;
+                assert!(result.error.is_none(), "{case}: {:?}", result.error);
+                let workers = worker_scheduler.worker_snapshot().await;
+                assert_eq!(workers.len(), 1, "{case}");
+                assert_eq!(workers[0].running_actions, 0, "{case}");
+                assert!(!workers[0].is_paused, "{case}");
+            }
+        }
+    }
+    Ok(())
+}

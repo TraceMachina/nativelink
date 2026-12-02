@@ -82,6 +82,7 @@ rust_test_suite(
         "tests/push_server_test.rs",
         "tests/wire_compression_test.rs",
         "tests/worker_api_server_test.rs",
+        "tests/worker_resource_usage_event_test.rs",
     ],
     compile_data = glob(["tests/data/**"]) + [
         "//nativelink-util:tests/data/SekienAkashita.jpg",

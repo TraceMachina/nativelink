@@ -1105,3 +1105,84 @@ async fn queued_actions_are_stamped_from_the_injected_clock() -> Result<(), Erro
     assert_eq!(info.insert_timestamp, stamp);
     Ok(())
 }
+
+/// The name `Execute` hands a client is the name it waits by once its stream
+/// has broken. Whatever the case of its letters, `WaitExecution` asks the
+/// scheduler for the id the scheduler gave that client, whether the id is a
+/// UUID, as a scheduler here hands out, or another scheduler's own name, as
+/// a forwarding scheduler does.
+#[nativelink_test]
+async fn wait_execution_by_the_name_execute_returned_asks_for_the_same_operation()
+-> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = make_store_manager().await?;
+    let cas_store = store_manager.get_store("main_cas").unwrap();
+    let command_digest = serialize_and_upload_message(
+        &Command::default(),
+        cas_store.as_pin(),
+        &mut DigestHasherFunc::Sha256.hasher(),
+    )
+    .await?;
+    let action_digest = upload_action(
+        &cas_store,
+        &Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(command_digest.into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    for client_operation_id in [OperationId::default(), OperationId::from("main/op-1")] {
+        let (server, scheduler) = make_execution_server(&store_manager)?;
+        let state = Arc::new(ActionState {
+            client_operation_id: client_operation_id.clone(),
+            stage: ActionStage::Queued,
+            action_digest,
+            last_transition_timestamp: SystemTime::UNIX_EPOCH,
+        });
+        let (response, _) = tokio::join!(
+            server.execute(Request::new(make_execute_request(action_digest))),
+            scheduler.expect_add_action(Ok(Box::new(MockActionStateResult {
+                states: vec![state.clone()],
+            }))),
+        );
+        let name = response?
+            .into_inner()
+            .next()
+            .await
+            .expect("Execute answers with the operation")?
+            .name;
+        assert_eq!(name, format!("{INSTANCE_NAME}/{client_operation_id}"));
+
+        let mut names = vec![name];
+        if matches!(client_operation_id, OperationId::Uuid(_)) {
+            // A UUID reads the same in either case.
+            names.push(format!(
+                "{INSTANCE_NAME}/{}",
+                client_operation_id.to_string().to_uppercase()
+            ));
+        }
+        for name in names {
+            let found: ActionStateResultStream = Box::pin(stream::once({
+                let state = state.clone();
+                async move {
+                    let result: Box<dyn ActionStateResult> = Box::new(MockActionStateResult {
+                        states: vec![state],
+                    });
+                    result
+                }
+            }));
+            let (waited, filter) = tokio::join!(
+                server.wait_execution(Request::new(WaitExecutionRequest { name: name.clone() })),
+                scheduler.expect_filter_operations(Ok(found)),
+            );
+            assert_eq!(
+                filter.client_operation_id,
+                Some(client_operation_id.clone()),
+                "waiting by {name}"
+            );
+            assert!(waited.is_ok(), "waiting by {name}: {:?}", waited.err());
+        }
+    }
+    Ok(())
+}

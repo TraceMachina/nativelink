@@ -267,7 +267,7 @@ async fn make_fake_bytestream_server() -> (FakeStreamServer, u16) {
     spawn_bytestream_server(FakeStreamServer::new()).await
 }
 
-async fn spawn_bytestream_server(fake_stream_server: FakeStreamServer) -> (FakeStreamServer, u16) {
+async fn spawn_bytestream_server<S: ByteStream + Clone>(fake_stream_server: S) -> (S, u16) {
     let server = ByteStreamServer::new(fake_stream_server.clone());
     let listener = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1142,5 +1142,205 @@ async fn incomplete_oneshot_cas_upload_never_sends_remote_write() -> Result<(), 
         );
     }
     assert!(server.write_requests.lock().await.is_empty());
+    Ok(())
+}
+
+/// Where a scripted read fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadFault {
+    /// The call itself is refused.
+    AtCall,
+    /// The stream opens and its first message is an error.
+    FirstMessage,
+    /// The stream fails after this many bytes of the call's range.
+    After(usize),
+    /// Every byte is sent, then the stream fails instead of ending.
+    BeforeEnd,
+}
+
+/// The bytes a scripted server sends in one message.
+const READ_CHUNK: usize = 1024;
+
+/// A `ByteStream` server that serves one blob and fails the first reads as
+/// scripted, recording each call's offset, limit and the bytes it sent.
+#[derive(Clone)]
+struct ScriptedReadServer {
+    blob: Bytes,
+    fault: ReadFault,
+    faults_left: Arc<std::sync::Mutex<usize>>,
+    calls: Arc<std::sync::Mutex<Vec<(i64, i64, usize)>>>,
+}
+
+#[tonic::async_trait]
+impl ByteStream for ScriptedReadServer {
+    type ReadStream = ReadStream;
+
+    async fn read(
+        &self,
+        grpc_request: Request<ReadRequest>,
+    ) -> Result<Response<Self::ReadStream>, Status> {
+        let request = grpc_request.into_inner();
+        let start = usize::try_from(request.read_offset)
+            .unwrap()
+            .min(self.blob.len());
+        let end = match usize::try_from(request.read_limit).unwrap() {
+            0 => self.blob.len(),
+            limit => (start + limit).min(self.blob.len()),
+        };
+        let range = self.blob.slice(start..end);
+        let fault = {
+            let mut left = self.faults_left.lock().unwrap();
+            (*left > 0).then(|| {
+                *left -= 1;
+                self.fault
+            })
+        };
+        let sent = match fault {
+            None | Some(ReadFault::BeforeEnd) => range.len(),
+            Some(ReadFault::AtCall | ReadFault::FirstMessage) => 0,
+            Some(ReadFault::After(n)) => n.min(range.len()),
+        };
+        self.calls
+            .lock()
+            .unwrap()
+            .push((request.read_offset, request.read_limit, sent));
+        if fault == Some(ReadFault::AtCall) {
+            return Err(Status::unavailable("refused the call"));
+        }
+        let mut messages: Vec<Result<ReadResponse, Status>> = range[..sent]
+            .chunks(READ_CHUNK)
+            .map(|chunk| {
+                Ok(ReadResponse {
+                    data: Bytes::copy_from_slice(chunk),
+                })
+            })
+            .collect();
+        if fault.is_some() {
+            messages.push(Err(Status::unavailable("dropped the stream")));
+        }
+        Ok(Response::new(Box::pin(stream::iter(messages))))
+    }
+
+    async fn write(
+        &self,
+        _grpc_request: Request<Streaming<WriteRequest>>,
+    ) -> Result<Response<WriteResponse>, Status> {
+        Err(Status::unimplemented("reads only"))
+    }
+
+    async fn query_write_status(
+        &self,
+        _grpc_request: Request<QueryWriteStatusRequest>,
+    ) -> Result<Response<QueryWriteStatusResponse>, Status> {
+        Err(Status::unimplemented("reads only"))
+    }
+}
+
+/// A read through the gRPC store that the upstream fails at any step, as
+/// many times as the store retries, still returns exactly the bytes asked
+/// for, each retry resuming where the last stopped. One fault more and it
+/// fails with a retryable code, having passed on only a prefix of them.
+#[nativelink_test]
+async fn read_resumes_after_transient_faults_at_every_step() -> Result<(), Error> {
+    const RETRIES: usize = 3;
+    for size in [
+        0,
+        1,
+        READ_CHUNK - 1,
+        READ_CHUNK,
+        READ_CHUNK + 1,
+        4 * 1024 * 1024 + 1,
+    ] {
+        let blob: Bytes = (0..size).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let mut faults = vec![
+            ReadFault::AtCall,
+            ReadFault::FirstMessage,
+            ReadFault::BeforeEnd,
+        ];
+        for n in [1, READ_CHUNK, size.saturating_sub(1)] {
+            if n > 0 && n < size && !faults.contains(&ReadFault::After(n)) {
+                faults.push(ReadFault::After(n));
+            }
+        }
+        // The whole blob, and all of it but its first and last byte.
+        let mut ranges = vec![(0, None)];
+        if size >= 3 {
+            ranges.push((1, Some(size - 2)));
+        }
+        for fault in faults {
+            for injected in [RETRIES - 1, RETRIES, RETRIES + 1] {
+                for (offset, length) in ranges.iter().copied() {
+                    let case = format!(
+                        "size {size}, {fault:?} x{injected}, offset {offset}, length {length:?}"
+                    );
+                    let server = ScriptedReadServer {
+                        blob: blob.clone(),
+                        fault,
+                        faults_left: Arc::new(std::sync::Mutex::new(injected)),
+                        calls: Arc::default(),
+                    };
+                    let calls = server.calls.clone();
+                    let (_, port) = spawn_bytestream_server(server).await;
+                    let mut spec = test_spec(format!("http://127.0.0.1:{port}"), false);
+                    spec.retry = Retry {
+                        max_retries: RETRIES,
+                        delay: 0.0,
+                        jitter: 0.0,
+                        ..Retry::default()
+                    };
+                    let store = GrpcStore::new(&spec)?;
+                    let digest = DigestInfo::try_new(VALID_HASH, size as u64)?;
+                    let (tx, mut rx) = make_buf_channel_pair();
+                    let read = store.get_part(
+                        digest,
+                        tx,
+                        offset as u64,
+                        length.map(|length| length as u64),
+                    );
+                    let received = async {
+                        let mut received = Vec::new();
+                        while let Ok(chunk) = rx.recv().await {
+                            if chunk.is_empty() {
+                                break;
+                            }
+                            received.extend_from_slice(&chunk);
+                        }
+                        received
+                    };
+                    let (result, received) = futures::join!(read, received);
+                    let wanted = &blob[offset..length.map_or(size, |length| offset + length)];
+                    let calls = calls.lock().unwrap().clone();
+                    if size == 0 {
+                        result?;
+                        assert!(calls.is_empty(), "{case}: an empty blob is not read");
+                        continue;
+                    }
+                    for pair in calls.windows(2) {
+                        let (offset, _, sent) = pair[0];
+                        assert_eq!(
+                            pair[1].0,
+                            offset + i64::try_from(sent).unwrap(),
+                            "{case}: a retry resumes after what was sent: {calls:?}"
+                        );
+                    }
+                    // A read with a length that has all its bytes needs no
+                    // further call, whatever fails after them.
+                    let all_sent_first = length.is_some()
+                        && calls.first().is_some_and(|call| call.2 == wanted.len());
+                    if injected <= RETRIES || all_sent_first {
+                        result.map_err(|err| err.append(case.clone()))?;
+                        assert!(received == wanted, "{case}: the bytes differ");
+                    } else {
+                        let err = result.expect_err(&case);
+                        assert_eq!(err.code, tonic::Code::Unavailable, "{case}: {err:?}");
+                        assert!(
+                            wanted.starts_with(&received),
+                            "{case}: passed on something other than a prefix"
+                        );
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
