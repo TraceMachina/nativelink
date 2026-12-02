@@ -23,7 +23,8 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use nativelink_error::Error;
 use nativelink_util::action_messages::WorkerId;
-use nativelink_util::background_spawn;
+use nativelink_util::spawn;
+use nativelink_util::task::JoinHandleDropGuard;
 use parking_lot::Mutex;
 use tracing::{debug, trace, warn};
 
@@ -113,6 +114,10 @@ pub struct WorkerRegistry {
     /// them is an older replica that does not renew leases.
     peers_renew_leases: AtomicBool,
     lease_state: Arc<Mutex<LeaseState>>,
+    /// In-flight lease renewal task. Dropped with the registry so scheduler
+    /// shutdown aborts it instead of leaving a store handle running in the
+    /// background.
+    renewal_task: Mutex<Option<JoinHandleDropGuard<()>>>,
 }
 
 impl Default for WorkerRegistry {
@@ -129,6 +134,7 @@ impl WorkerRegistry {
             leases: OnceLock::new(),
             peers_renew_leases: AtomicBool::new(false),
             lease_state: Arc::new(Mutex::new(LeaseState::default())),
+            renewal_task: Mutex::new(None),
         }
     }
 
@@ -329,7 +335,7 @@ impl WorkerRegistry {
         self.lease_state.lock().renewing = true;
         let lease_state = self.lease_state.clone();
         let scheduler_id = scheduler_id.to_string();
-        background_spawn!("worker_lease_renewal", async move {
+        let task = spawn!("worker_lease_renewal", async move {
             let result = leases.renew(&scheduler_id, &alive, now, timeout).await;
             let mut state = lease_state.lock();
             state.renewing = false;
@@ -344,6 +350,7 @@ impl WorkerRegistry {
                 state.last_renewal = None;
             }
         });
+        *self.renewal_task.lock() = Some(task);
     }
 
     pub async fn is_worker_alive(
