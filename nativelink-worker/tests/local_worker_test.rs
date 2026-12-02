@@ -41,8 +41,9 @@ use nativelink_proto::build::bazel::remote::execution::v2::Platform;
 use nativelink_proto::build::bazel::remote::execution::v2::platform::Property;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_worker::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    ConnectWorkerRequest, ConnectionResult, ExecuteResult, KillOperationRequest, OperationMemory,
-    StartExecute, UpdateForWorker, execute_declined, execute_result,
+    ConnectWorkerRequest, ConnectionResult, ExecuteResult, ExecuteResultAccepted,
+    KillOperationRequest, OperationMemory, RunningOperations, StartExecute, UpdateForWorker,
+    execute_declined, execute_result,
 };
 use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_store::filesystem_store::FilesystemStore;
@@ -65,7 +66,8 @@ use prost::Message;
 use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
 use utils::local_worker_test_utils::{
-    TestContext, setup_grpc_stream, setup_local_worker, setup_local_worker_with_config,
+    TestContext, setup_grpc_stream, setup_local_worker, setup_local_worker_customized,
+    setup_local_worker_with_config,
 };
 use utils::mock_running_actions_manager::MockRunningAction;
 
@@ -123,7 +125,8 @@ async fn platform_properties_smoke_test() -> Result<(), Error> {
             ],
             max_inflight_tasks: host_cores(),
             admits_when_idle: memory_is_limited(),
-            worker_id: String::new(),
+            worker_id: connect_worker_request.worker_id.clone(),
+            running_operations: Some(RunningOperations::default()),
         }
     );
 
@@ -146,6 +149,8 @@ async fn reconnect_on_server_disconnect_test() -> Result<(), Error> {
             ConnectWorkerRequest {
                 max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
+                worker_id: props.worker_id.clone(),
+                running_operations: Some(RunningOperations::default()),
                 ..Default::default()
             }
         );
@@ -166,6 +171,8 @@ async fn reconnect_on_server_disconnect_test() -> Result<(), Error> {
             ConnectWorkerRequest {
                 max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
+                worker_id: props.worker_id.clone(),
+                running_operations: Some(RunningOperations::default()),
                 ..Default::default()
             }
         );
@@ -190,6 +197,8 @@ async fn kill_all_called_on_disconnect() -> Result<(), Error> {
             ConnectWorkerRequest {
                 max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
+                worker_id: props.worker_id.clone(),
+                running_operations: Some(RunningOperations::default()),
                 ..Default::default()
             }
         );
@@ -205,6 +214,9 @@ async fn kill_all_called_on_disconnect() -> Result<(), Error> {
                         worker_id: "foobar".to_string(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        adopts: false,
+                        adoption_window_s: 0,
+                        silence_timeout_s: 0,
                     })),
                 })
                 .unwrap(),
@@ -245,6 +257,9 @@ async fn reconnects_when_action_stuck_in_transit_on_disconnect() -> Result<(), E
                     worker_id: expected_worker_id.clone(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    adopts: false,
+                    adoption_window_s: 0,
+                    silence_timeout_s: 0,
                 })),
             })
             .unwrap(),
@@ -304,6 +319,8 @@ async fn reconnects_when_action_stuck_in_transit_on_disconnect() -> Result<(), E
         ConnectWorkerRequest {
             max_inflight_tasks: host_cores(),
             admits_when_idle: memory_is_limited(),
+            worker_id: props.worker_id.clone(),
+            running_operations: Some(RunningOperations::default()),
             ..Default::default()
         }
     );
@@ -327,6 +344,8 @@ async fn blake3_digest_function_registered_properly() -> Result<(), Error> {
             ConnectWorkerRequest {
                 max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
+                worker_id: props.worker_id.clone(),
+                running_operations: Some(RunningOperations::default()),
                 ..Default::default()
             }
         );
@@ -344,6 +363,9 @@ async fn blake3_digest_function_registered_properly() -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        adopts: false,
+                        adoption_window_s: 0,
+                        silence_timeout_s: 0,
                     })),
                 })
                 .unwrap(),
@@ -452,6 +474,8 @@ async fn start_action_lifecycle_test(single_use: bool) -> Result<(), Error> {
             ConnectWorkerRequest {
                 max_inflight_tasks: if single_use { 1 } else { host_cores() },
                 admits_when_idle: memory_is_limited(),
+                worker_id: props.worker_id.clone(),
+                running_operations: Some(RunningOperations::default()),
                 ..Default::default()
             }
         );
@@ -469,6 +493,9 @@ async fn start_action_lifecycle_test(single_use: bool) -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        adopts: false,
+                        adoption_window_s: 0,
+                        silence_timeout_s: 0,
                     })),
                 })
                 .unwrap(),
@@ -791,6 +818,8 @@ async fn experimental_precondition_script_fails() -> Result<(), Error> {
             ConnectWorkerRequest {
                 max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
+                worker_id: props.worker_id.clone(),
+                running_operations: Some(RunningOperations::default()),
                 ..Default::default()
             }
         );
@@ -808,6 +837,9 @@ async fn experimental_precondition_script_fails() -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        adopts: false,
+                        adoption_window_s: 0,
+                        silence_timeout_s: 0,
                     })),
                 })
                 .unwrap(),
@@ -889,6 +921,8 @@ async fn kill_action_request_kills_action() -> Result<(), Error> {
             ConnectWorkerRequest {
                 max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
+                worker_id: props.worker_id.clone(),
+                running_operations: Some(RunningOperations::default()),
                 ..Default::default()
             }
         );
@@ -906,6 +940,9 @@ async fn kill_action_request_kills_action() -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        adopts: false,
+                        adoption_window_s: 0,
+                        silence_timeout_s: 0,
                     })),
                 })
                 .unwrap(),
@@ -997,6 +1034,8 @@ async fn cas_not_found_returns_failed_precondition_test() -> Result<(), Error> {
             ConnectWorkerRequest {
                 max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
+                worker_id: props.worker_id.clone(),
+                running_operations: Some(RunningOperations::default()),
                 ..Default::default()
             }
         );
@@ -1013,6 +1052,9 @@ async fn cas_not_found_returns_failed_precondition_test() -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        adopts: false,
+                        adoption_window_s: 0,
+                        silence_timeout_s: 0,
                     })),
                 })
                 .unwrap(),
@@ -1129,6 +1171,8 @@ async fn non_cas_not_found_returns_internal_error_test() -> Result<(), Error> {
             ConnectWorkerRequest {
                 max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
+                worker_id: props.worker_id.clone(),
+                running_operations: Some(RunningOperations::default()),
                 ..Default::default()
             }
         );
@@ -1145,6 +1189,9 @@ async fn non_cas_not_found_returns_internal_error_test() -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        adopts: false,
+                        adoption_window_s: 0,
+                        silence_timeout_s: 0,
                     })),
                 })
                 .unwrap(),
@@ -1268,6 +1315,8 @@ async fn keep_alive_fail_logs() -> Result<(), Error> {
         ConnectWorkerRequest {
             max_inflight_tasks: host_cores(),
             admits_when_idle: memory_is_limited(),
+            worker_id: props.worker_id.clone(),
+            running_operations: Some(RunningOperations::default()),
             ..Default::default()
         }
     );
@@ -1281,6 +1330,9 @@ async fn keep_alive_fail_logs() -> Result<(), Error> {
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    adopts: false,
+                    adoption_window_s: 0,
+                    silence_timeout_s: 0,
                 })),
             })
             .unwrap(),
@@ -1334,6 +1386,9 @@ async fn keepalive_reports_running_peaks() -> Result<(), Error> {
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    adopts: false,
+                    adoption_window_s: 0,
+                    silence_timeout_s: 0,
                 })),
             })
             .unwrap(),
@@ -1393,6 +1448,9 @@ async fn connected_worker(
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    adopts: false,
+                    adoption_window_s: 0,
+                    silence_timeout_s: 0,
                 })),
             })
             .unwrap(),
@@ -1546,6 +1604,9 @@ async fn a_hung_keepalive_waits_for_the_scheduler_to_close_the_stream() -> Resul
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    adopts: false,
+                    adoption_window_s: 0,
+                    silence_timeout_s: 0,
                 })),
             })
             .unwrap(),
@@ -1629,6 +1690,9 @@ async fn a_hung_acknowledgement_does_not_block_the_loop() -> Result<(), Error> {
                     worker_id: worker_id.clone(),
                     dispatch_ack: true,
                     memory_property: String::new(),
+                    adopts: false,
+                    adoption_window_s: 0,
+                    silence_timeout_s: 0,
                 })),
             })
             .unwrap(),
@@ -1731,6 +1795,9 @@ async fn a_failed_acknowledgement_leaves_a_single_use_worker_unspent() -> Result
             worker_id: worker_id.clone(),
             dispatch_ack: true,
             memory_property: String::new(),
+            adopts: false,
+            adoption_window_s: 0,
+            silence_timeout_s: 0,
         })),
     };
     let tx_stream = test_context.maybe_tx_stream.take().unwrap();
@@ -1853,6 +1920,8 @@ async fn disconnect_with_action_in_transit(single_use: bool) -> Result<(), Error
             ConnectWorkerRequest {
                 max_inflight_tasks: if single_use { 1 } else { host_cores() },
                 admits_when_idle: memory_is_limited(),
+                worker_id: props.worker_id.clone(),
+                running_operations: Some(RunningOperations::default()),
                 ..Default::default()
             }
         );
@@ -1870,6 +1939,9 @@ async fn disconnect_with_action_in_transit(single_use: bool) -> Result<(), Error
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        adopts: false,
+                        adoption_window_s: 0,
+                        silence_timeout_s: 0,
                     })),
                 })
                 .unwrap(),
@@ -1945,6 +2017,8 @@ async fn disconnect_with_action_in_transit(single_use: bool) -> Result<(), Error
             ConnectWorkerRequest {
                 max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
+                worker_id: props.worker_id.clone(),
+                running_operations: Some(RunningOperations::default()),
                 ..Default::default()
             }
         );
@@ -1988,6 +2062,9 @@ async fn a_worker_at_capacity_declines_the_next_dispatch() -> Result<(), Error> 
                     worker_id: worker_id.clone(),
                     dispatch_ack: true,
                     memory_property: String::new(),
+                    adopts: false,
+                    adoption_window_s: 0,
+                    silence_timeout_s: 0,
                 })),
             })
             .unwrap(),
@@ -2070,6 +2147,9 @@ async fn connect_memory_worker(config: LocalWorkerConfig) -> Result<TestContext,
                 worker_id: "foobar".to_string(),
                 dispatch_ack: true,
                 memory_property: "memory_kb".to_string(),
+                adopts: false,
+                adoption_window_s: 0,
+                silence_timeout_s: 0,
             })),
         },
     )
@@ -2240,6 +2320,9 @@ async fn registration_flag_follows_the_scheduler_connection() -> Result<(), Erro
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    adopts: false,
+                    adoption_window_s: 0,
+                    silence_timeout_s: 0,
                 })),
             })
             .unwrap(),
@@ -2357,5 +2440,1078 @@ async fn startup_scheduler_connect_failure_logs_a_warning() -> Result<(), Error>
             None => Err("no startup connect failure was logged".to_string()),
         }
     });
+    Ok(())
+}
+
+// A worker that keeps its actions across a lost connection, against a mock
+// scheduler that adopts it (or not).
+
+const ADOPTION_WINDOW_S: u64 = 60;
+
+type SchedulerEnd = tokio::sync::mpsc::Sender<Frame<bytes::Bytes>>;
+
+async fn tell(tx: &SchedulerEnd, update: Update) -> Result<(), Error> {
+    tx.send(Frame::data(
+        encode_stream_proto(&UpdateForWorker {
+            update: Some(update),
+        })
+        .unwrap(),
+    ))
+    .await
+    .map_err(|e| make_input_err!("Could not send : {:?}", e))
+}
+
+/// The scheduler's answer to a registration from `worker_id`: it takes the
+/// worker's own name, so it acknowledges results, and adopts when told.
+fn answer(worker_id: &str, adopts: bool) -> ConnectionResult {
+    ConnectionResult {
+        worker_id: worker_id.to_string(),
+        dispatch_ack: false,
+        memory_property: String::new(),
+        adopts,
+        adoption_window_s: if adopts { ADOPTION_WINDOW_S } else { 0 },
+        silence_timeout_s: 0,
+    }
+}
+
+/// Answers the registration the worker already sent with `answer` made
+/// from it. Returns the scheduler's end of the new connection.
+async fn answer_with(
+    test_context: &TestContext,
+    request: &ConnectWorkerRequest,
+    answer: impl FnOnce(&ConnectWorkerRequest) -> ConnectionResult,
+) -> Result<SchedulerEnd, Error> {
+    let (tx, response) = setup_grpc_stream();
+    test_context.client.answer_connect_worker(Ok(response));
+    tell(&tx, Update::ConnectionResult(answer(request))).await?;
+    Ok(tx)
+}
+
+/// Plays the scheduler for the worker's next connection.
+async fn accept(
+    test_context: &TestContext,
+    answer: impl FnOnce(&ConnectWorkerRequest) -> ConnectionResult,
+) -> Result<(ConnectWorkerRequest, SchedulerEnd), Error> {
+    let request = test_context.client.take_connect_worker().await;
+    let tx = answer_with(test_context, &request, answer).await?;
+    Ok((request, tx))
+}
+
+fn adopting(request: &ConnectWorkerRequest) -> ConnectionResult {
+    answer(&request.worker_id, true)
+}
+
+fn not_adopting(request: &ConnectWorkerRequest) -> ConnectionResult {
+    answer(&request.worker_id, false)
+}
+
+fn reported(operation_ids: &[&str]) -> RunningOperations {
+    RunningOperations {
+        operation_ids: operation_ids.iter().map(ToString::to_string).collect(),
+        memory: Vec::new(),
+    }
+}
+
+fn start_action(operation_id: &str) -> Update {
+    let action_info = ActionInfo {
+        command_digest: DigestInfo::new([1u8; 32], 10),
+        input_root_digest: DigestInfo::new([2u8; 32], 10),
+        timeout: Duration::from_secs(1),
+        platform_properties: HashMap::new(),
+        priority: 0,
+        load_timestamp: SystemTime::UNIX_EPOCH,
+        insert_timestamp: SystemTime::UNIX_EPOCH,
+        unique_qualifier: ActionUniqueQualifier::Uncacheable(ActionUniqueKey {
+            execution_scope: None,
+            instance_name: INSTANCE_NAME.to_string(),
+            digest_function: DigestHasherFunc::Sha256,
+            digest: DigestInfo::new([3u8; 32], 10),
+        }),
+    };
+    Update::StartAction(StartExecute {
+        execute_request: Some((&action_info).into()),
+        operation_id: operation_id.to_string(),
+        platform: Some(Platform::default()),
+        ..Default::default()
+    })
+}
+
+fn accepted(operation_id: &str) -> Update {
+    Update::ExecuteResultAccepted(ExecuteResultAccepted {
+        operation_id: operation_id.to_string(),
+    })
+}
+
+/// Dispatches `operation_id` on `tx` and has the worker start it.
+async fn dispatch(
+    test_context: &TestContext,
+    tx: &SchedulerEnd,
+    operation_id: &str,
+) -> Result<Arc<MockRunningAction>, Error> {
+    tell(tx, start_action(operation_id)).await?;
+    let action = Arc::new(MockRunningAction::new());
+    test_context
+        .actions_manager
+        .expect_create_and_add_action(Ok(action.clone()))
+        .await;
+    Ok(action)
+}
+
+/// Runs a started action to a result the worker then holds.
+async fn finish(test_context: &TestContext, action: &Arc<MockRunningAction>) -> Result<(), Error> {
+    action
+        .simple_expect_get_finished_result(Ok(ActionResult::default()))
+        .await?;
+    test_context
+        .actions_manager
+        .expect_cache_action_result()
+        .await;
+    Ok(())
+}
+
+/// A worker whose keepalives all succeed.
+async fn keeping_worker() -> TestContext {
+    let test_context = setup_local_worker(HashMap::new()).await;
+    test_context
+        .client
+        .keep_alives_succeed
+        .store(true, Ordering::Release);
+    test_context
+}
+
+/// The worker's task still owned the `index`th action handed out when
+/// `kill_all` ran: the kill reached its process before the task ended.
+fn owned_at_kill(test_context: &TestContext, index: usize) -> bool {
+    test_context
+        .actions_manager
+        .owners_at_last_kill_all()
+        .get(index)
+        .is_some_and(|owners| *owners >= 2)
+}
+
+/// Lets every task that can run, run.
+async fn settle() {
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A scheduler that adopts finds what the worker ran across a lost
+/// connection still running: the worker reconnects under the same name,
+/// reports it, stops nothing, and delivers its result on the new connection.
+#[nativelink_test]
+async fn a_lost_connection_keeps_actions_for_a_scheduler_that_adopts() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (first, tx) = accept(&test_context, adopting).await?;
+    assert!(!first.worker_id.is_empty(), "the worker names itself");
+    assert_eq!(first.running_operations, Some(reported(&[])));
+    let action = dispatch(&test_context, &tx, "kept").await?;
+
+    drop(tx);
+    let (again, tx) = accept(&test_context, adopting).await?;
+    assert_eq!(again.worker_id, first.worker_id);
+    assert_eq!(again.running_operations, Some(reported(&["kept"])));
+    settle().await;
+    assert_eq!(test_context.actions_manager.kill_all_calls().await, 0);
+
+    finish(&test_context, &action).await?;
+    let result = test_context.client.expect_execution_response(Ok(())).await;
+    assert_eq!(result.operation_id, "kept");
+    tell(&tx, accepted("kept")).await?;
+    Ok(())
+}
+
+/// A result produced while the worker had no connection, here one whose
+/// upload was under way when the connection was lost, is held and sent on
+/// the next connection, and sent again on the one after until the
+/// scheduler acknowledges it. Until then the worker reports it as held.
+#[nativelink_test]
+async fn a_result_is_held_across_losses_until_acknowledged() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (_, tx) = accept(&test_context, adopting).await?;
+    let action = dispatch(&test_context, &tx, "uploading").await?;
+    action.expect_prepare_action(Ok(())).await?;
+    action.expect_execute(Ok(())).await?;
+
+    // Lost in the middle of the upload; the upload goes on.
+    drop(tx);
+    let request = test_context.client.take_connect_worker().await;
+    assert_eq!(request.running_operations, Some(reported(&["uploading"])));
+    action.upload_results(Ok(())).await?;
+    action
+        .get_finished_result(Ok(ActionResult::default()))
+        .await?;
+    action.cleanup(Ok(())).await?;
+    test_context
+        .actions_manager
+        .expect_cache_action_result()
+        .await;
+    let tx = answer_with(&test_context, &request, adopting).await?;
+    let sent = test_context.client.expect_execution_response(Ok(())).await;
+    assert_eq!(sent.operation_id, "uploading");
+    settle().await;
+
+    // Sent, never acknowledged, and the connection is lost again.
+    drop(tx);
+    let (again, tx) = accept(&test_context, adopting).await?;
+    assert_eq!(again.running_operations, Some(reported(&["uploading"])));
+    let resent = test_context.client.expect_execution_response(Ok(())).await;
+    assert_eq!(resent, sent);
+    tell(&tx, accepted("uploading")).await?;
+    settle().await;
+
+    drop(tx);
+    let (after, _tx) = accept(&test_context, adopting).await?;
+    assert_eq!(after.running_operations, Some(reported(&[])));
+    Ok(())
+}
+
+/// On one connection, a result the scheduler has not acknowledged by the
+/// keepalive after the next is sent again (a scheduler that lost a write
+/// race does not acknowledge it), and once acknowledged it is not.
+#[nativelink_test(start_paused = true)]
+async fn an_unacknowledged_result_is_resent_on_the_same_connection() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (_, tx) = accept(&test_context, adopting).await?;
+    let action = dispatch(&test_context, &tx, "done").await?;
+    finish(&test_context, &action).await?;
+    let sent = test_context.client.expect_execution_response(Ok(())).await;
+    // Paused time runs to the resend.
+    let resent = test_context.client.expect_execution_response(Ok(())).await;
+    assert_eq!(resent, sent);
+    tell(&tx, accepted("done")).await?;
+    settle().await;
+    tokio::time::advance(Duration::from_mins(1_000)).await;
+    settle().await;
+    assert!(
+        !test_context.client.has_unread_call().await,
+        "an acknowledged result was sent again"
+    );
+    Ok(())
+}
+
+/// A result the scheduler never acknowledges is sent again less and less
+/// often, and after the last resend dropped and counted: it neither loads
+/// the scheduler for ever nor stays held.
+#[nativelink_test(start_paused = true)]
+async fn an_unacknowledged_result_is_resent_with_backoff_then_dropped() -> Result<(), Error> {
+    // A keepalive, and so a resend tick, every 5 s.
+    let test_context = setup_local_worker_with_config(LocalWorkerConfig {
+        worker_api_endpoint: EndpointConfig {
+            timeout: Some(10.),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    test_context
+        .client
+        .keep_alives_succeed
+        .store(true, Ordering::Release);
+    let (_, tx) = accept(&test_context, adopting).await?;
+    let action = dispatch(&test_context, &tx, "ignored").await?;
+    finish(&test_context, &action).await?;
+    let mut sent_at = Vec::new();
+    for _ in 0..20 {
+        let Ok(sent) = tokio::time::timeout(
+            Duration::from_mins(10),
+            test_context.client.expect_execution_response(Ok(())),
+        )
+        .await
+        else {
+            break;
+        };
+        assert_eq!(sent.operation_id, "ignored");
+        sent_at.push(tokio::time::Instant::now());
+    }
+    // The first send and eight resends.
+    assert_eq!(sent_at.len(), 9);
+    let gaps: Vec<Duration> = sent_at.windows(2).map(|w| w[1] - w[0]).collect();
+    // The first tick after a send only waits for the acknowledgement.
+    assert!(gaps[0] > Duration::from_secs(5), "{gaps:?}");
+    assert!(gaps.windows(2).all(|g| g[1] >= g[0]), "{gaps:?}");
+    assert!(gaps[gaps.len() - 1] > gaps[1], "{gaps:?}");
+    assert_eq!(test_context.metrics.results_dropped(), 1);
+    drop(tx);
+    let (again, _tx) = accept(&test_context, adopting).await?;
+    assert_eq!(again.running_operations, Some(reported(&[])));
+    Ok(())
+}
+
+/// A short keepalive reaches the resend limit early, and a reconnect starts
+/// its count again: a result is still dropped no sooner than five minutes
+/// after it first went out, counted from then across connections.
+#[nativelink_test(start_paused = true)]
+async fn an_unacknowledged_result_is_kept_five_minutes_across_connections() -> Result<(), Error> {
+    // A keepalive, and so a resend tick, every half second.
+    let test_context = setup_local_worker_with_config(LocalWorkerConfig {
+        worker_api_endpoint: EndpointConfig {
+            timeout: Some(1.),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    test_context
+        .client
+        .keep_alives_succeed
+        .store(true, Ordering::Release);
+    let (_, tx) = accept(&test_context, adopting).await?;
+    let action = dispatch(&test_context, &tx, "ignored").await?;
+    finish(&test_context, &action).await?;
+    test_context.client.expect_execution_response(Ok(())).await;
+    let first_sent = tokio::time::Instant::now();
+    // Sent again and again on this connection, for four minutes.
+    while first_sent.elapsed() < Duration::from_mins(4) {
+        tokio::time::timeout(
+            Duration::from_mins(2),
+            test_context.client.expect_execution_response(Ok(())),
+        )
+        .await
+        .map_err(|_| make_input_err!("Dropped before five minutes"))?;
+    }
+    assert_eq!(test_context.metrics.results_dropped(), 0);
+    settle().await;
+    drop(tx);
+    let (again, tx) = accept(&test_context, adopting).await?;
+    assert_eq!(again.running_operations, Some(reported(&["ignored"])));
+    let mut last_sent = tokio::time::Instant::now();
+    while first_sent.elapsed() < Duration::from_mins(20)
+        && tokio::time::timeout(
+            Duration::from_mins(2),
+            test_context.client.expect_execution_response(Ok(())),
+        )
+        .await
+        .is_ok()
+    {
+        last_sent = tokio::time::Instant::now();
+    }
+    assert_eq!(test_context.metrics.results_dropped(), 1);
+    // Dropped once the second connection's resends ran out, five minutes
+    // from the first send, not five minutes from the reconnect.
+    assert!(last_sent - first_sent >= Duration::from_mins(4));
+    assert!(last_sent - first_sent < Duration::from_mins(8));
+    drop(tx);
+    Ok(())
+}
+
+/// A scheduler that names the worker itself (an older one) acknowledges
+/// nothing: each result is sent once, as before.
+#[nativelink_test(start_paused = true)]
+async fn a_scheduler_that_names_the_worker_gets_each_result_once() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (_, tx) = accept(&test_context, |_| answer("named-by-the-scheduler", false)).await?;
+    let action = dispatch(&test_context, &tx, "done").await?;
+    finish(&test_context, &action).await?;
+    test_context.client.expect_execution_response(Ok(())).await;
+    tokio::time::advance(Duration::from_mins(1_000)).await;
+    settle().await;
+    assert!(!test_context.client.has_unread_call().await);
+    Ok(())
+}
+
+/// With no adopting connection by the end of the window the scheduler
+/// named, the worker stops what it kept and drops the results it could not
+/// deliver, counting them; it then goes on as a fresh worker.
+#[nativelink_test(start_paused = true)]
+async fn no_adoption_within_the_window_stops_what_was_kept() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (_, tx) = accept(&test_context, adopting).await?;
+    let running = dispatch(&test_context, &tx, "running").await?;
+    let done = dispatch(&test_context, &tx, "done").await?;
+    finish(&test_context, &done).await?;
+    test_context.client.expect_execution_response(Ok(())).await;
+    // The worker takes the answer before the connection goes.
+    settle().await;
+
+    drop(tx);
+    let unanswered = test_context.client.take_connect_worker().await;
+    assert_eq!(
+        unanswered.running_operations,
+        Some(reported(&["done", "running"]))
+    );
+    // Nothing answers; paused time runs to the end of the window.
+    test_context.actions_manager.expect_kill_all().await;
+    assert!(owned_at_kill(&test_context, 0), "ended before the kill");
+    assert!(logs_contain("results_dropped=1"));
+    assert_eq!(test_context.metrics.results_dropped(), 1);
+    drop(running);
+
+    // The late answer meets the next attempt, which reports nothing.
+    test_context
+        .client
+        .answer_connect_worker(Err(tonic::Status::unavailable("too late")));
+    let fresh = test_context.client.take_connect_worker().await;
+    assert_eq!(fresh.running_operations, Some(reported(&[])));
+    Ok(())
+}
+
+/// The window starts when the worker notices a loss, and an adopting
+/// connection ends it: lost again inside the first window, the worker
+/// keeps its actions for a whole window from the second loss.
+#[nativelink_test(start_paused = true)]
+async fn a_second_loss_inside_the_window_starts_a_new_window() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (_, tx) = accept(&test_context, adopting).await?;
+    let action = dispatch(&test_context, &tx, "kept").await?;
+
+    drop(tx);
+    let request = test_context.client.take_connect_worker().await;
+    tokio::time::advance(Duration::from_secs(50)).await;
+    let tx = answer_with(&test_context, &request, adopting).await?;
+    settle().await;
+
+    // Lost again 50 s into the first window, and away for 20 s more: past
+    // the first window's end, inside the second's.
+    drop(tx);
+    let request = test_context.client.take_connect_worker().await;
+    assert_eq!(request.running_operations, Some(reported(&["kept"])));
+    tokio::time::advance(Duration::from_secs(20)).await;
+    settle().await;
+    assert_eq!(test_context.actions_manager.kill_all_calls().await, 0);
+
+    let _tx = answer_with(&test_context, &request, adopting).await?;
+    finish(&test_context, &action).await?;
+    let result = test_context.client.expect_execution_response(Ok(())).await;
+    assert_eq!(result.operation_id, "kept");
+    Ok(())
+}
+
+/// At the very end of the window an answer that arrives in the same
+/// instant is too late: the window wins, and a result held until then is
+/// dropped, not delivered.
+#[nativelink_test(start_paused = true)]
+async fn at_the_window_end_the_window_wins() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (_, tx) = accept(&test_context, adopting).await?;
+    let action = dispatch(&test_context, &tx, "last").await?;
+    drop(tx);
+    let request = test_context.client.take_connect_worker().await;
+    // The result lands while the worker is away.
+    finish(&test_context, &action).await?;
+    settle().await;
+    tokio::time::advance(Duration::from_secs(ADOPTION_WINDOW_S)).await;
+    // The answer and the window's end, together.
+    let tx = answer_with(&test_context, &request, adopting).await?;
+    test_context.actions_manager.expect_kill_all().await;
+    assert!(logs_contain("results_dropped=1"));
+    assert_eq!(test_context.metrics.results_dropped(), 1);
+    // That answer reaches the next attempt, which holds nothing.
+    let fresh = test_context.client.take_connect_worker().await;
+    assert_eq!(fresh.running_operations, Some(reported(&[])));
+    drop(tx);
+    Ok(())
+}
+
+/// A scheduler that answers a worker that kept actions without adopting
+/// it (an older one, or one that declines) does not know them: the worker
+/// stops what it kept and goes on as a fresh worker.
+#[nativelink_test]
+async fn a_scheduler_that_does_not_adopt_has_what_was_kept_stopped() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (_, tx) = accept(&test_context, adopting).await?;
+    let _kept = dispatch(&test_context, &tx, "kept").await?;
+    drop(tx);
+    let (request, tx) = accept(&test_context, not_adopting).await?;
+    assert_eq!(request.running_operations, Some(reported(&["kept"])));
+    test_context.actions_manager.expect_kill_all().await;
+    assert!(owned_at_kill(&test_context, 0), "ended before the kill");
+    // Fresh: it takes and runs new work.
+    let action = dispatch(&test_context, &tx, "fresh").await?;
+    finish(&test_context, &action).await?;
+    let result = test_context.client.expect_execution_response(Ok(())).await;
+    assert_eq!(result.operation_id, "fresh");
+    Ok(())
+}
+
+/// Without adoption the connection's loss is today's: the worker stops
+/// what it runs and its next registration reports nothing.
+#[nativelink_test]
+async fn without_adoption_a_lost_connection_stops_the_actions() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (_, tx) = accept(&test_context, not_adopting).await?;
+    let _action = dispatch(&test_context, &tx, "lost").await?;
+    drop(tx);
+    test_context.actions_manager.expect_kill_all().await;
+    assert!(owned_at_kill(&test_context, 0), "ended before the kill");
+    let (request, _tx) = accept(&test_context, not_adopting).await?;
+    assert_eq!(request.running_operations, Some(reported(&[])));
+    Ok(())
+}
+
+/// After an adoption the scheduler may still want an operation stopped
+/// (it was requeued meanwhile): a running one is killed and answered with
+/// its error result as any kill is, and a held result it no longer wants
+/// is dropped rather than sent again.
+#[nativelink_test]
+async fn a_kill_after_adoption_is_answered_as_any_kill() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (_, tx) = accept(&test_context, adopting).await?;
+    let running = dispatch(&test_context, &tx, "running").await?;
+    let done = dispatch(&test_context, &tx, "done").await?;
+    finish(&test_context, &done).await?;
+    test_context.client.expect_execution_response(Ok(())).await;
+    // The worker takes the answer before the connection goes.
+    settle().await;
+
+    drop(tx);
+    let (_, tx) = accept(&test_context, adopting).await?;
+    // The held result goes out again first.
+    test_context.client.expect_execution_response(Ok(())).await;
+    for operation_id in ["running", "done"] {
+        tell(
+            &tx,
+            Update::KillOperationRequest(KillOperationRequest {
+                operation_id: operation_id.to_string(),
+            }),
+        )
+        .await?;
+        assert_eq!(
+            test_context.actions_manager.expect_kill_operation().await,
+            OperationId::from(operation_id)
+        );
+    }
+    running
+        .expect_prepare_action(Err(make_err!(Code::Aborted, "killed")))
+        .await?;
+    running.cleanup(Ok(())).await?;
+    let killed = test_context.client.expect_execution_response(Ok(())).await;
+    assert_eq!(killed.operation_id, "running");
+    assert!(matches!(
+        killed.result,
+        Some(execute_result::Result::InternalError(_))
+    ));
+    tell(&tx, accepted("running")).await?;
+    settle().await;
+
+    drop(tx);
+    let (after, _tx) = accept(&test_context, adopting).await?;
+    assert_eq!(after.running_operations, Some(reported(&[])));
+    Ok(())
+}
+
+/// An adopting answer to a worker that holds nothing is an ordinary
+/// connection: nothing is stopped and work goes on.
+#[nativelink_test]
+async fn an_adopting_answer_with_nothing_held_goes_on_as_usual() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (_, tx) = accept(&test_context, adopting).await?;
+    drop(tx);
+    let (request, tx) = accept(&test_context, adopting).await?;
+    assert_eq!(request.running_operations, Some(reported(&[])));
+    let action = dispatch(&test_context, &tx, "next").await?;
+    finish(&test_context, &action).await?;
+    test_context.client.expect_execution_response(Ok(())).await;
+    assert_eq!(test_context.actions_manager.kill_all_calls().await, 0);
+    Ok(())
+}
+
+/// A worker process restarted in place, given its predecessor's id (from
+/// the id file), reconnects under it reporting nothing: its predecessor's
+/// actions died with it, so the scheduler requeues them at once. A process
+/// without that id is a new worker.
+#[nativelink_test]
+async fn a_restarted_worker_process_names_itself_as_its_predecessor_did() -> Result<(), Error> {
+    let config = || LocalWorkerConfig {
+        name: "pod-1".to_string(),
+        ..Default::default()
+    };
+    let before = setup_local_worker_with_config(config()).await;
+    let (first, _tx) = accept(&before, adopting).await?;
+    assert!(first.worker_id.starts_with("pod-1"));
+    let predecessor = first.worker_id.clone();
+    let restarted =
+        setup_local_worker_customized(config(), |worker| worker.with_worker_id(predecessor)).await;
+    let (second, _tx) = accept(&restarted, adopting).await?;
+    assert_eq!(second.worker_id, first.worker_id);
+    assert_eq!(second.running_operations, Some(reported(&[])));
+    let fresh = setup_local_worker_with_config(config()).await;
+    let (third, _tx) = accept(&fresh, adopting).await?;
+    assert_ne!(third.worker_id, first.worker_id);
+    Ok(())
+}
+
+/// Kept actions take their slots on the next connection: a worker of one
+/// slot still running a kept action declines a new one.
+#[nativelink_test]
+async fn kept_actions_take_their_slots_after_adoption() -> Result<(), Error> {
+    let test_context = setup_local_worker_with_config(LocalWorkerConfig {
+        max_inflight_tasks: 1,
+        worker_api_endpoint: EndpointConfig {
+            timeout: Some(10_000.),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let acknowledging = |request: &ConnectWorkerRequest| ConnectionResult {
+        dispatch_ack: true,
+        ..adopting(request)
+    };
+    let (_, tx) = accept(&test_context, acknowledging).await?;
+    tell(&tx, start_action("kept")).await?;
+    test_context.client.expect_execute_accepted(Ok(())).await;
+    let kept = Arc::new(MockRunningAction::new());
+    test_context
+        .actions_manager
+        .expect_create_and_add_action(Ok(kept.clone()))
+        .await;
+
+    drop(tx);
+    let (_, tx) = accept(&test_context, acknowledging).await?;
+    tell(&tx, start_action("one-too-many")).await?;
+    let declined = test_context.client.expect_execute_declined(Ok(())).await;
+    assert_eq!(declined.operation_id, "one-too-many");
+    assert_eq!(declined.reason, execute_declined::Reason::AtCapacity as i32);
+    Ok(())
+}
+
+/// A shutdown that comes while the worker is away stops what it kept and
+/// ends the worker; with nothing kept a shutdown waits for a connection to
+/// drain on, as before.
+#[nativelink_test]
+async fn a_shutdown_while_disconnected_stops_what_was_kept() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (_, tx) = accept(&test_context, adopting).await?;
+    let _kept = dispatch(&test_context, &tx, "kept").await?;
+    drop(tx);
+    let _unanswered = test_context.client.take_connect_worker().await;
+    test_context
+        .shutdown_tx
+        .send(nativelink_util::shutdown_guard::ShutdownGuard::default())
+        .map_err(|_| make_input_err!("The worker is not listening for shutdown"))?;
+    test_context.actions_manager.expect_kill_all().await;
+    assert!(owned_at_kill(&test_context, 0), "ended before the kill");
+    tokio::time::timeout(Duration::from_secs(10), test_context.finish())
+        .await
+        .map_err(|_| make_input_err!("The worker did not stop"))??;
+    Ok(())
+}
+
+/// A scheduler that sends keepalives says how long the worker may hear
+/// nothing: past that, a silent (half open) connection is taken for lost
+/// and the worker reconnects, keeping its actions. Anything heard resets
+/// the clock.
+#[nativelink_test(start_paused = true)]
+async fn silence_from_the_scheduler_is_a_lost_connection() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let heartbeating = |request: &ConnectWorkerRequest| ConnectionResult {
+        silence_timeout_s: 30,
+        ..adopting(request)
+    };
+    let (_, tx) = accept(&test_context, heartbeating).await?;
+    let _kept = dispatch(&test_context, &tx, "kept").await?;
+    tokio::time::advance(Duration::from_secs(20)).await;
+    tell(&tx, Update::KeepAlive(())).await?;
+    settle().await;
+    tokio::time::advance(Duration::from_secs(20)).await;
+    settle().await;
+    assert!(
+        !test_context.client.has_unread_call().await,
+        "the worker gave up 20 s after the last thing it heard"
+    );
+
+    // Silence from here on, with the stream still open.
+    let request = tokio::time::timeout(
+        Duration::from_mins(2),
+        test_context.client.take_connect_worker(),
+    )
+    .await
+    .map_err(|_| make_input_err!("A silent connection was never given up"))?;
+    assert_eq!(request.running_operations, Some(reported(&["kept"])));
+    assert_eq!(test_context.actions_manager.kill_all_calls().await, 0);
+    drop(tx);
+    Ok(())
+}
+
+/// While it keeps actions for a scheduler to adopt, the worker retries at
+/// most every 5 s, so it gets back inside the window; otherwise its delay
+/// grows to 30 s as before.
+#[nativelink_test]
+async fn a_worker_that_keeps_actions_retries_within_five_seconds() -> Result<(), Error> {
+    use utils::local_worker_test_utils::MockWorkerApiClient;
+    use utils::mock_running_actions_manager::MockRunningActionsManager;
+
+    let client = MockWorkerApiClient::new();
+    let manager = Arc::new(MockRunningActionsManager::new());
+    let connects = Arc::new(core::sync::atomic::AtomicU32::new(0));
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let worker = {
+        let client = client.clone();
+        let connects = connects.clone();
+        let delays = delays.clone();
+        nativelink_worker::local_worker::LocalWorker::new_with_connection_factory_and_actions_manager(
+            Arc::new(LocalWorkerConfig {
+                worker_api_endpoint: EndpointConfig {
+                    timeout: Some(10_000.),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            manager.clone(),
+            // The first connection works; every later one fails.
+            Box::new(move || {
+                let first = connects.fetch_add(1, Ordering::AcqRel) == 0;
+                let client = client.clone();
+                Box::pin(async move {
+                    if first {
+                        Ok(client)
+                    } else {
+                        Err(make_err!(Code::Unavailable, "no scheduler"))
+                    }
+                })
+            }),
+            Box::new(move |delay| {
+                delays.lock().unwrap().push(delay);
+                Box::pin(tokio::task::yield_now())
+            }),
+        )
+        .with_jitter_fn(Box::new(|| 999))
+        .with_observed_capacity(None)
+    };
+    let (shutdown, _) = tokio::sync::broadcast::channel(1);
+    let _run = nativelink_util::spawn!("kept_retry_worker", worker.run(shutdown.subscribe()));
+
+    let request = client.take_connect_worker().await;
+    let (tx, response) = setup_grpc_stream();
+    client.answer_connect_worker(Ok(response));
+    tell(&tx, Update::ConnectionResult(adopting(&request))).await?;
+    tell(&tx, start_action("kept")).await?;
+    manager
+        .expect_create_and_add_action(Ok(Arc::new(MockRunningAction::new())))
+        .await;
+    drop(tx);
+
+    // Enough attempts for the uncapped delay to pass 5 s.
+    while delays.lock().unwrap().len() < 8 {
+        tokio::task::yield_now().await;
+    }
+    let delays = delays.lock().unwrap().clone();
+    assert!(
+        delays.iter().all(|delay| *delay <= Duration::from_secs(5)),
+        "{delays:?}"
+    );
+    Ok(())
+}
+
+/// A scheduler that removes the worker (`Disconnect`) has requeued what it
+/// holds: the worker stops it and forgets its results, adoption or not.
+#[nativelink_test]
+async fn a_disconnect_from_the_scheduler_stops_what_is_held() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (_, tx) = accept(&test_context, adopting).await?;
+    let kept = dispatch(&test_context, &tx, "requeued").await?;
+    tell(&tx, Update::Disconnect(())).await?;
+    test_context.actions_manager.expect_kill_all().await;
+    assert!(owned_at_kill(&test_context, 0), "ended before the kill");
+    settle().await;
+    assert_eq!(Arc::strong_count(&kept), 1, "its task outlived the kill");
+    drop(tx);
+    let (request, _tx) = accept(&test_context, adopting).await?;
+    assert_eq!(request.running_operations, Some(reported(&[])));
+    Ok(())
+}
+
+/// A dispatch whose acknowledgement is still on its way when a `Disconnect`
+/// comes was requeued with the rest: it never starts.
+#[nativelink_test(start_paused = true)]
+async fn a_dispatch_given_up_before_its_acknowledgement_never_starts() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let acknowledging = |request: &ConnectWorkerRequest| ConnectionResult {
+        dispatch_ack: true,
+        ..adopting(request)
+    };
+    let (_, tx) = accept(&test_context, acknowledging).await?;
+    tell(&tx, start_action("late")).await?;
+    settle().await;
+    tell(&tx, Update::Disconnect(())).await?;
+    test_context.actions_manager.expect_kill_all().await;
+    // The acknowledgement goes out only now.
+    test_context.client.expect_execute_accepted(Ok(())).await;
+    let started = tokio::time::timeout(
+        Duration::from_mins(1),
+        test_context
+            .actions_manager
+            .expect_create_and_add_action(Ok(Arc::new(MockRunningAction::new()))),
+    )
+    .await;
+    assert!(started.is_err(), "the given-up dispatch started");
+    drop(tx);
+    let (request, _tx) = accept(&test_context, acknowledging).await?;
+    assert_eq!(request.running_operations, Some(reported(&[])));
+    Ok(())
+}
+
+/// A dispatch still being created when a `Disconnect` gives it up registers
+/// after the kill has looked: it stops there, cleaned up and never run,
+/// rather than run while the kill waits for the rest to drain.
+#[nativelink_test(start_paused = true)]
+async fn a_dispatch_created_while_the_kill_drains_stops_before_it_runs() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (_, tx) = accept(&test_context, adopting).await?;
+    test_context
+        .actions_manager
+        .kill_all_holds
+        .store(true, Ordering::Release);
+    tell(&tx, start_action("late")).await?;
+    settle().await;
+    tell(&tx, Update::Disconnect(())).await?;
+    // The kill has looked and drains.
+    test_context.actions_manager.expect_kill_all().await;
+    // Only now is the action created.
+    let late = Arc::new(MockRunningAction::new());
+    test_context
+        .actions_manager
+        .expect_create_and_add_action(Ok(late.clone()))
+        .await;
+    late.cleanup(Ok(())).await?;
+    test_context.actions_manager.kill_all_release.notify_one();
+    drop(tx);
+    let (request, _tx) = accept(&test_context, adopting).await?;
+    assert_eq!(request.running_operations, Some(reported(&[])));
+    Ok(())
+}
+
+/// A dropped worker (its process ends) ends its actions' tasks: nothing an
+/// action's task holds keeps what the worker holds, and so the task, alive.
+#[nativelink_test]
+async fn a_dropped_worker_ends_its_actions() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (_, tx) = accept(&test_context, adopting).await?;
+    let action = dispatch(&test_context, &tx, "running").await?;
+    settle().await;
+    assert!(Arc::strong_count(&action) >= 2, "its task owns it");
+    drop(test_context);
+    settle().await;
+    assert_eq!(
+        Arc::strong_count(&action),
+        1,
+        "the action's task outlived its worker"
+    );
+    drop(tx);
+    Ok(())
+}
+
+/// A `Disconnect` the stream's close follows at once still stops what the
+/// worker held, however the worker's loop takes the two.
+#[nativelink_test(start_paused = true)]
+async fn a_disconnect_and_a_close_together_still_stop_what_is_held() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    for round in 0..20 {
+        let (_, tx) = accept(&test_context, adopting).await?;
+        let _requeued = dispatch(&test_context, &tx, &format!("requeued-{round}")).await?;
+        tell(&tx, Update::Disconnect(())).await?;
+        drop(tx);
+        tokio::time::timeout(
+            Duration::from_mins(1),
+            test_context.actions_manager.expect_kill_all(),
+        )
+        .await
+        .map_err(|_| make_input_err!("round {round}: nothing was stopped"))?;
+    }
+    Ok(())
+}
+
+/// A scheduler's adoption window past ten minutes is taken as ten minutes,
+/// so a huge one neither holds the worker's slots for ever nor overflows
+/// its deadline.
+#[nativelink_test(start_paused = true)]
+async fn an_adoption_window_past_the_cap_is_taken_at_the_cap() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let endless = |request: &ConnectWorkerRequest| ConnectionResult {
+        adoption_window_s: u64::MAX,
+        ..adopting(request)
+    };
+    let (_, tx) = accept(&test_context, endless).await?;
+    let _kept = dispatch(&test_context, &tx, "kept").await?;
+    drop(tx);
+    let _unanswered = test_context.client.take_connect_worker().await;
+    tokio::time::advance(Duration::from_mins(9)).await;
+    settle().await;
+    assert_eq!(test_context.actions_manager.kill_all_calls().await, 0);
+    tokio::time::timeout(
+        Duration::from_mins(2),
+        test_context.actions_manager.expect_kill_all(),
+    )
+    .await
+    .map_err(|_| make_input_err!("Nothing was stopped at the capped window's end"))?;
+    Ok(())
+}
+
+/// A scheduler's silence timeout past ten minutes is taken as ten minutes.
+#[nativelink_test(start_paused = true)]
+async fn a_silence_timeout_past_the_cap_is_taken_at_the_cap() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let endless = |request: &ConnectWorkerRequest| ConnectionResult {
+        silence_timeout_s: u64::MAX,
+        ..adopting(request)
+    };
+    let (_, tx) = accept(&test_context, endless).await?;
+    let heard_at = tokio::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_mins(11),
+        test_context.client.take_connect_worker(),
+    )
+    .await
+    .map_err(|_| make_input_err!("The capped silence never gave the connection up"))?;
+    assert!(heard_at.elapsed() >= Duration::from_mins(10));
+    drop(tx);
+    Ok(())
+}
+
+/// A worker name that makes an id a scheduler refuses (spaces, or over 256
+/// bytes) leaves the naming to the scheduler, as before, rather than never
+/// registering.
+#[nativelink_test]
+async fn a_name_a_scheduler_would_refuse_leaves_the_naming_to_it() -> Result<(), Error> {
+    for name in ["pod 1".to_string(), "p".repeat(300)] {
+        let test_context = setup_local_worker_with_config(LocalWorkerConfig {
+            name: name.clone(),
+            ..Default::default()
+        })
+        .await;
+        let (request, _tx) =
+            accept(&test_context, |_| answer("named-by-the-scheduler", false)).await?;
+        assert_eq!(request.worker_id, "", "{name}");
+        assert_eq!(request.worker_id_prefix, name);
+    }
+    assert!(logs_contain("this worker lets the scheduler name it"));
+    Ok(())
+}
+
+/// An operation dispatched again while it runs here is answered by the run
+/// under way: accepted, not started a second time, and reported once.
+#[nativelink_test(start_paused = true)]
+async fn a_second_dispatch_of_a_running_operation_starts_nothing() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let acknowledging = |request: &ConnectWorkerRequest| ConnectionResult {
+        dispatch_ack: true,
+        ..adopting(request)
+    };
+    let (_, tx) = accept(&test_context, acknowledging).await?;
+    tell(&tx, start_action("twice")).await?;
+    test_context.client.expect_execute_accepted(Ok(())).await;
+    let action = Arc::new(MockRunningAction::new());
+    test_context
+        .actions_manager
+        .expect_create_and_add_action(Ok(action.clone()))
+        .await;
+
+    tell(&tx, start_action("twice")).await?;
+    let again = test_context.client.expect_execute_accepted(Ok(())).await;
+    assert_eq!(again.operation_id, "twice");
+    let started = tokio::time::timeout(
+        Duration::from_mins(1),
+        test_context
+            .actions_manager
+            .expect_create_and_add_action(Ok(Arc::new(MockRunningAction::new()))),
+    )
+    .await;
+    assert!(started.is_err(), "a second copy started");
+    drop(tx);
+    let (request, _tx) = accept(&test_context, acknowledging).await?;
+    assert_eq!(request.running_operations, Some(reported(&["twice"])));
+    Ok(())
+}
+
+/// A scheduler that does not lead (a standby behind the same Service)
+/// refuses the registration with the not-leader marker: the worker connects
+/// again at once, eight times in a row before one backoff step, and
+/// registers with the leader when it reaches it. A refusal without the
+/// marker backs off as before.
+#[nativelink_test]
+async fn a_not_leader_refusal_is_retried_at_once_on_a_new_connection() -> Result<(), Error> {
+    use utils::local_worker_test_utils::MockWorkerApiClient;
+    use utils::mock_running_actions_manager::MockRunningActionsManager;
+
+    let client = MockWorkerApiClient::new();
+    let manager = Arc::new(MockRunningActionsManager::new());
+    let connections = Arc::new(core::sync::atomic::AtomicU32::new(0));
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let worker = {
+        let client = client.clone();
+        let connections = connections.clone();
+        let delays = delays.clone();
+        nativelink_worker::local_worker::LocalWorker::new_with_connection_factory_and_actions_manager(
+            Arc::new(LocalWorkerConfig::default()),
+            manager,
+            Box::new(move || {
+                connections.fetch_add(1, Ordering::AcqRel);
+                let client = client.clone();
+                Box::pin(async move { Ok(client) })
+            }),
+            Box::new(move |delay| {
+                delays.lock().unwrap().push(delay);
+                Box::pin(tokio::task::yield_now())
+            }),
+        )
+        .with_observed_capacity(None)
+    };
+    let registration = worker.registration();
+    let (shutdown, _) = tokio::sync::broadcast::channel(1);
+    let _run = nativelink_util::spawn!("not_leader_worker", worker.run(shutdown.subscribe()));
+
+    let not_leader = || {
+        let mut status = tonic::Status::unavailable("not the scheduler leader");
+        status
+            .metadata_mut()
+            .insert("nativelink-not-leader", "1".parse().unwrap());
+        status
+    };
+    for _ in 0..10 {
+        drop(client.take_connect_worker().await);
+        client.answer_connect_worker(Err(not_leader()));
+    }
+    let request = client.take_connect_worker().await;
+    let (tx, response) = setup_grpc_stream();
+    client.answer_connect_worker(Ok(response));
+    tell(&tx, Update::ConnectionResult(adopting(&request))).await?;
+    while !registration.is_registered() {
+        tokio::task::yield_now().await;
+    }
+    // Eight at once, one backoff step, two more at once.
+    assert_eq!(delays.lock().unwrap().len(), 1);
+    assert_eq!(connections.load(Ordering::Acquire), 11);
+
+    drop(tx);
+    drop(client.take_connect_worker().await);
+    client.answer_connect_worker(Err(tonic::Status::unavailable("down")));
+    drop(client.take_connect_worker().await);
+    assert_eq!(delays.lock().unwrap().len(), 3, "a plain refusal backs off");
+    // The words alone, without the metadata key, are a plain refusal too.
+    client.answer_connect_worker(Err(tonic::Status::unavailable("not the scheduler leader")));
+    drop(client.take_connect_worker().await);
+    assert_eq!(
+        delays.lock().unwrap().len(),
+        4,
+        "told by its words, not its key"
+    );
+    Ok(())
+}
+
+/// A connection whose scheduler never sends its `ConnectionResult` is given
+/// up after the endpoint timeout, and the worker connects again.
+#[nativelink_test(start_paused = true)]
+async fn a_registration_without_an_answer_is_given_up_after_the_endpoint_timeout()
+-> Result<(), Error> {
+    let test_context = setup_local_worker_with_config(LocalWorkerConfig {
+        worker_api_endpoint: EndpointConfig {
+            timeout: Some(10.),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let _request = test_context.client.take_connect_worker().await;
+    let (_tx, response) = setup_grpc_stream();
+    test_context.client.answer_connect_worker(Ok(response));
+    let asked_at = tokio::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_mins(5),
+        test_context.client.take_connect_worker(),
+    )
+    .await
+    .map_err(|_| make_input_err!("The unanswered registration was never given up"))?;
+    assert!(asked_at.elapsed() >= Duration::from_secs(10));
     Ok(())
 }

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use core::pin::Pin;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -239,6 +240,25 @@ pub trait WorkerStateManager: Sync + Send + MetricsComponent {
         operation_id: &OperationId,
         worker_id: &WorkerId,
     ) -> Result<bool, Error>;
+
+    /// The action of an operation that is executing on this worker, and
+    /// who asked for it, for a worker that reconnects still running it.
+    /// `None` under the conditions `is_executing_on_worker` is false, and
+    /// from an implementation that does not keep the action.
+    async fn executing_action(
+        &self,
+        _operation_id: &OperationId,
+        _worker_id: &WorkerId,
+    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>)>, Error> {
+        Ok(None)
+    }
+
+    /// The operations executing on each worker, from one listing of every
+    /// executing operation. Empty from an implementation that cannot list
+    /// them.
+    async fn executing_by_worker(&self) -> Result<HashMap<WorkerId, Vec<OperationId>>, Error> {
+        Ok(HashMap::new())
+    }
 }
 
 #[async_trait]

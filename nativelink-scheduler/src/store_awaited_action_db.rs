@@ -597,6 +597,10 @@ struct FleetCapabilities {
 struct WorkerLease {
     scheduler_id: String,
     renewed_at_s: u64,
+    /// The replica adopts what a worker that reconnects to it still runs;
+    /// false in a lease written by an older one.
+    #[serde(default)]
+    adopts: bool,
 }
 
 struct WorkerLeaseKey<'a>(&'a WorkerId);
@@ -631,6 +635,7 @@ impl SchedulerStoreDataProvider for UpdateWorkerLease<'_> {
         serde_json::to_string(&WorkerLease {
             scheduler_id: self.scheduler_id.to_string(),
             renewed_at_s: self.renewed_at_s,
+            adopts: true,
         })
         .map(Bytes::from)
         .map_err(|e| {
@@ -692,6 +697,18 @@ impl<S: SchedulerStore + 'static> WorkerLeases for StoreWorkerLeases<S> {
             .await
             .map(|lease| lease.map(|lease| UNIX_EPOCH + Duration::from_secs(lease.renewed_at_s)))
             .err_tip(|| "In StoreWorkerLeases::renewed_at")
+    }
+
+    async fn adopted_by(&self, worker_id: &WorkerId) -> Result<Option<String>, Error> {
+        self.store
+            .get_and_decode(WorkerLeaseKey(worker_id))
+            .await
+            .map(|lease| {
+                lease
+                    .filter(|lease| lease.adopts)
+                    .map(|lease| lease.scheduler_id)
+            })
+            .err_tip(|| "In StoreWorkerLeases::adopted_by")
     }
 }
 

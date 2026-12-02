@@ -14,19 +14,20 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
-use async_lock::RwLock;
+use async_lock::{Mutex as AsyncMutex, RwLock};
 use async_trait::async_trait;
 use jiff::Timestamp;
 use nativelink_error::Error;
 use nativelink_util::action_messages::WorkerId;
-use nativelink_util::spawn;
-use nativelink_util::task::JoinHandleDropGuard;
+use nativelink_util::background_spawn;
 use parking_lot::Mutex;
 use tracing::{debug, trace, warn};
+
+use crate::worker::ADOPTION_WINDOW;
 
 /// Ceiling for an action whose worker no instance here recognises. Long on
 /// purpose: heartbeats never reach the shared state, so a healthy hour-long
@@ -82,6 +83,12 @@ pub trait WorkerLeases: Send + Sync + core::fmt::Debug {
     /// When the lease on `worker_id` was last renewed, if a replica holds
     /// one.
     async fn renewed_at(&self, worker_id: &WorkerId) -> Result<Option<SystemTime>, Error>;
+
+    /// The replica holding the lease on `worker_id`, when it is one that
+    /// adopts what a reconnecting worker still runs.
+    async fn adopted_by(&self, _worker_id: &WorkerId) -> Result<Option<String>, Error> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -95,7 +102,6 @@ struct LeaseRead {
 #[derive(Debug, Default)]
 struct LeaseState {
     last_renewal: Option<SystemTime>,
-    renewing: bool,
     /// Recent reads of peers' worker leases.
     reads: HashMap<WorkerId, LeaseRead>,
 }
@@ -106,7 +112,13 @@ struct LeaseState {
 /// view of every worker in the deployment.
 #[derive(Debug)]
 pub struct WorkerRegistry {
-    workers: RwLock<HashMap<WorkerId, SystemTime>>,
+    workers: Arc<RwLock<HashMap<WorkerId, SystemTime>>>,
+    /// Workers whose connection was lost and that may reconnect, and until
+    /// when each counts as alive here without being heard from.
+    detached: Mutex<HashMap<WorkerId, SystemTime>>,
+    /// Workers connected here that keep their actions when their connection
+    /// is lost; see `keeper_lease`.
+    keepers: Arc<Mutex<HashSet<WorkerId>>>,
     /// Set when the scheduler's state is shared with other replicas.
     leases: OnceLock<Arc<dyn WorkerLeases>>,
     /// Every live peer replica renews leases, so a missing lease means a
@@ -114,10 +126,20 @@ pub struct WorkerRegistry {
     /// them is an older replica that does not renew leases.
     peers_renew_leases: AtomicBool,
     lease_state: Arc<Mutex<LeaseState>>,
-    /// In-flight lease renewal task. Dropped with the registry so scheduler
-    /// shutdown aborts it instead of leaving a store handle running in the
-    /// background.
-    renewal_task: Mutex<Option<JoinHandleDropGuard<()>>>,
+    /// Held across a renewal and a hand-over, so one finishes before the
+    /// next starts: a renewal still in flight must not land on a lease
+    /// after its hand-over and cut the window short.
+    lease_writes: Arc<AsyncMutex<()>>,
+}
+
+/// The date and lifetime of the lease of a worker that keeps its actions.
+/// After its replica dies it runs on until the window it was told has
+/// passed since it took its connection for lost, so its lease lasts the
+/// window beyond a worker timeout: a peer requeues nothing before the
+/// worker has given it up. It is dated the window ahead, so a reader's
+/// check of its age allows it that long too.
+fn keeper_lease(now: SystemTime, timeout: Duration) -> (SystemTime, Duration) {
+    (now + ADOPTION_WINDOW, timeout + ADOPTION_WINDOW)
 }
 
 impl Default for WorkerRegistry {
@@ -130,11 +152,13 @@ impl WorkerRegistry {
     /// Creates a new worker registry.
     pub fn new() -> Self {
         Self {
-            workers: RwLock::new(HashMap::new()),
+            workers: Arc::new(RwLock::new(HashMap::new())),
+            detached: Mutex::new(HashMap::new()),
+            keepers: Arc::new(Mutex::new(HashSet::new())),
             leases: OnceLock::new(),
             peers_renew_leases: AtomicBool::new(false),
             lease_state: Arc::new(Mutex::new(LeaseState::default())),
-            renewal_task: Mutex::new(None),
+            lease_writes: Arc::new(AsyncMutex::new(())),
         }
     }
 
@@ -166,13 +190,89 @@ impl WorkerRegistry {
     pub async fn register_worker(&self, worker_id: &WorkerId, now: SystemTime) {
         let mut workers = self.workers.write().await;
         workers.insert(worker_id.clone(), now);
+        self.detached.lock().remove(worker_id);
         debug!(?worker_id, "FLOW: Worker registered in registry");
+    }
+
+    /// The worker connected here keeps its actions when its connection is
+    /// lost; its lease lasts accordingly.
+    pub fn keeps_actions(&self, worker_id: &WorkerId) {
+        self.keepers.lock().insert(worker_id.clone());
     }
 
     pub async fn remove_worker(&self, worker_id: &WorkerId) {
         let mut workers = self.workers.write().await;
         workers.remove(worker_id);
+        self.detached.lock().remove(worker_id);
+        self.keepers.lock().remove(worker_id);
         debug!(?worker_id, "FLOW: Worker removed from registry");
+    }
+
+    /// The worker's connection was lost and it may reconnect: it counts as
+    /// alive here until `until`, so what it runs is not timed out, and its
+    /// lease is no longer renewed (see `hand_over_leases`).
+    pub async fn detach_worker(&self, worker_id: &WorkerId, until: SystemTime) {
+        let mut workers = self.workers.write().await;
+        workers.remove(worker_id);
+        self.keepers.lock().remove(worker_id);
+        self.detached.lock().insert(worker_id.clone(), until);
+        debug!(?worker_id, "FLOW: Worker detached in registry");
+    }
+
+    /// Gives the leases of `worker_ids` one last write that lasts `ttl` with
+    /// no renewal: for workers whose connection was lost, or whose replica
+    /// is shutting down, and that have until `until` to reconnect to any
+    /// replica. The replica that takes one renews its lease from then on.
+    /// The lease is dated `until`, not now, so a reader's check of its age
+    /// allows it the whole of that time. Nothing to do without shared
+    /// leases.
+    pub async fn hand_over_leases(
+        &self,
+        scheduler_id: &str,
+        worker_ids: &[WorkerId],
+        until: SystemTime,
+        ttl: Duration,
+    ) -> Result<(), Error> {
+        let Some(leases) = self.leases.get() else {
+            return Ok(());
+        };
+        if worker_ids.is_empty() {
+            return Ok(());
+        }
+        let _writing = self.lease_writes.lock().await;
+        leases.renew(scheduler_id, worker_ids, until, ttl).await
+    }
+
+    /// Writes the lease of a worker that keeps its actions and just
+    /// connected here, without waiting for the next renewal: the replica it
+    /// was connected to before reads the lease to learn that the worker
+    /// moved. See `keeper_lease`.
+    pub async fn take_lease(
+        &self,
+        scheduler_id: &str,
+        worker_id: &WorkerId,
+        now: SystemTime,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        let Some(leases) = self.leases.get() else {
+            return Ok(());
+        };
+        let (dated, ttl) = keeper_lease(now, timeout);
+        // A hand-over after this one, should the connection drop at once,
+        // must land last.
+        let _writing = self.lease_writes.lock().await;
+        leases
+            .renew(scheduler_id, core::slice::from_ref(worker_id), dated, ttl)
+            .await
+    }
+
+    /// The replica holding the lease on `worker_id`, when it adopts what a
+    /// reconnecting worker still runs; `None` without shared leases.
+    pub async fn adopted_by(&self, worker_id: &WorkerId) -> Result<Option<String>, Error> {
+        match self.leases.get() {
+            Some(leases) => leases.adopted_by(worker_id).await,
+            None => Ok(None),
+        }
     }
 
     /// Liveness as far as THIS instance can tell. Callers acting on "dead"
@@ -183,6 +283,14 @@ impl WorkerRegistry {
         timeout: Duration,
         now: SystemTime,
     ) -> WorkerLiveness {
+        if self
+            .detached
+            .lock()
+            .get(worker_id)
+            .is_some_and(|until| *until > now)
+        {
+            return WorkerLiveness::Alive;
+        }
         let workers = self.workers.read().await;
 
         let Some(last_seen) = workers.get(worker_id) else {
@@ -307,50 +415,85 @@ impl WorkerRegistry {
         };
         {
             let mut state = self.lease_state.lock();
-            if state.renewing
-                || state.last_renewal.is_some_and(|last| {
-                    now.duration_since(last)
-                        .is_ok_and(|since| since < timeout / 3)
-                })
-            {
+            if state.last_renewal.is_some_and(|last| {
+                now.duration_since(last)
+                    .is_ok_and(|since| since < timeout / 3)
+            }) {
                 return;
             }
             state.last_renewal = Some(now);
         }
-        let alive: Vec<WorkerId> = self
-            .workers
-            .read()
-            .await
-            .iter()
-            .filter(|(_, last_seen)| {
-                last_seen
-                    .checked_add(timeout)
-                    .is_none_or(|deadline| deadline > now)
-            })
-            .map(|(worker_id, _)| worker_id.clone())
-            .collect();
-        if alive.is_empty() {
-            return;
-        }
-        self.lease_state.lock().renewing = true;
+        let lease_writes = self.lease_writes.clone();
+        let workers = self.workers.clone();
+        let keepers = self.keepers.clone();
         let lease_state = self.lease_state.clone();
         let scheduler_id = scheduler_id.to_string();
-        let task = spawn!("worker_lease_renewal", async move {
-            let result = leases.renew(&scheduler_id, &alive, now, timeout).await;
-            let mut state = lease_state.lock();
-            state.renewing = false;
+        background_spawn!("worker_lease_renewal", async move {
+            // Waits out the lease writes of connecting workers rather than
+            // skip, or a burst of them would let the others' leases lapse.
+            // The workers are read once it is held, so a hand-over before
+            // this renewal leaves its worker out, and one after waits for it.
+            let _writing = lease_writes.lock_arc().await;
+            let (keeping, alive): (Vec<WorkerId>, Vec<WorkerId>) = {
+                let workers = workers.read().await;
+                let keepers = keepers.lock();
+                workers
+                    .iter()
+                    .filter(|(_, last_seen)| {
+                        last_seen
+                            .checked_add(timeout)
+                            .is_none_or(|deadline| deadline > now)
+                    })
+                    .map(|(worker_id, _)| worker_id.clone())
+                    .partition(|worker_id| keepers.contains(worker_id))
+            };
+            let (dated, keeping_ttl) = keeper_lease(now, timeout);
+            let kept = if keeping.is_empty() {
+                Ok(())
+            } else {
+                leases
+                    .renew(&scheduler_id, &keeping, dated, keeping_ttl)
+                    .await
+            };
+            let result = if kept.is_err() || alive.is_empty() {
+                kept
+            } else {
+                leases.renew(&scheduler_id, &alive, now, timeout).await
+            };
             if let Err(err) = result {
                 warn!(
                     ?err,
-                    workers = alive.len(),
+                    workers = alive.len() + keeping.len(),
                     "Could not renew worker leases; peers cannot tell whether these workers are alive"
                 );
                 // Tried again on the next call rather than a third of the
                 // timeout later.
-                state.last_renewal = None;
+                lease_state.lock().last_renewal = None;
             }
         });
-        *self.renewal_task.lock() = Some(task);
+    }
+
+    /// Whether what the worker runs is its hold's to settle: it is held
+    /// until a time still to come, or it keeps its actions and has been
+    /// silent here for `timeout`, at which its hold begins.
+    pub async fn is_held(&self, worker_id: &WorkerId, timeout: Duration, now: SystemTime) -> bool {
+        if self
+            .detached
+            .lock()
+            .get(worker_id)
+            .is_some_and(|until| *until > now)
+        {
+            return true;
+        }
+        if !self.keepers.lock().contains(worker_id) {
+            return false;
+        }
+        self.workers
+            .read()
+            .await
+            .get(worker_id)
+            .and_then(|last_seen| last_seen.checked_add(timeout))
+            .is_some_and(|deadline| deadline <= now)
     }
 
     pub async fn is_worker_alive(

@@ -32,7 +32,7 @@ use nativelink_proto::build::bazel::remote::execution::v2::{
 use nativelink_proto::build::bazel::remote::execution::v2::platform::Property;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_scheduler::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    execute_declined, execute_result, update_for_worker, ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteResultAccepted, GoingAwayRequest, KeepAliveRequest, OperationMemory, RunningOperations, UpdateForScheduler, WorkerLoad
+    execute_declined, execute_result, update_for_worker, ConnectionResult, ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteResultAccepted, GoingAwayRequest, KeepAliveRequest, KillOperationRequest, OperationMemory, RunningOperations, UpdateForScheduler, WorkerLoad
 };
 use nativelink_proto::google::rpc::Status as ProtoStatus;
 use nativelink_scheduler::api_worker_scheduler::ApiWorkerScheduler;
@@ -74,6 +74,8 @@ struct MockWorkerStateManager {
     tx_resp: mpsc::UnboundedSender<WorkerStateManagerReturns>,
     /// Operations the state manager no longer has executing on any worker.
     revoked: Mutex<HashSet<OperationId>>,
+    /// Operations a reconnecting worker is told are still its own.
+    executing: Mutex<HashMap<OperationId, Arc<ActionInfo>>>,
 }
 
 impl MockWorkerStateManager {
@@ -86,7 +88,16 @@ impl MockWorkerStateManager {
             rx_resp: Arc::new(AsyncMutex::new(rx_resp)),
             tx_resp,
             revoked: Mutex::new(HashSet::new()),
+            executing: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// From now on the operation is executing on whichever worker asks.
+    pub(crate) fn executing(&self, operation_id: &OperationId, action: Arc<ActionInfo>) {
+        self.executing
+            .lock()
+            .unwrap()
+            .insert(operation_id.clone(), action);
     }
 
     /// From now on the operation is not executing on any worker.
@@ -140,6 +151,20 @@ impl WorkerStateManager for MockWorkerStateManager {
         _worker_id: &WorkerId,
     ) -> Result<bool, Error> {
         Ok(!self.revoked.lock().unwrap().contains(operation_id))
+    }
+
+    async fn executing_action(
+        &self,
+        operation_id: &OperationId,
+        _worker_id: &WorkerId,
+    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>)>, Error> {
+        Ok(self
+            .executing
+            .lock()
+            .unwrap()
+            .get(operation_id)
+            .cloned()
+            .map(|action| (action, None)))
     }
 }
 
@@ -1554,6 +1579,15 @@ async fn connect_as(
     server: &WorkerApiServer,
     request: ConnectWorkerRequest,
 ) -> Result<(WorkerId, ConnectWorkerStream, mpsc::Sender<Update>), Error> {
+    let (result, stream, tx) = connect_and_read_result(server, request).await?;
+    Ok((result.worker_id.into(), stream, tx))
+}
+
+/// `connect_as`, returning everything the scheduler told the worker first.
+async fn connect_and_read_result(
+    server: &WorkerApiServer,
+    request: ConnectWorkerRequest,
+) -> Result<(ConnectionResult, ConnectWorkerStream, mpsc::Sender<Update>), Error> {
     let (tx, rx) = mpsc::channel(1);
     tx.send(Update::ConnectWorkerRequest(request))
         .await
@@ -1584,7 +1618,7 @@ async fn connect_as(
             "Expected ConnectionResult, got {first:?}"
         ));
     };
-    Ok((result.worker_id.into(), stream, tx))
+    Ok((result, stream, tx))
 }
 
 #[nativelink_test]
@@ -1624,6 +1658,46 @@ async fn spawned_timers_evict_on_the_injected_clock() -> Result<(), Box<dyn core
     WorkerApiServer::spawn_timers(&config, &schedulers, &Arc::new(late));
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     assert!(!scheduler.contains_worker_for_test(&worker_id).await);
+    Ok(())
+}
+
+/// With the timers running, a worker that names itself is sent a keepalive
+/// at least every third of the worker timeout, on a timer of its own.
+#[nativelink_test(start_paused = true)]
+async fn spawned_timers_send_a_named_worker_keepalives() -> Result<(), Box<dyn core::error::Error>>
+{
+    let (_scheduler, schedulers, config) = plain_scheduler(BASE_WORKER_TIMEOUT_S);
+    let server =
+        WorkerApiServer::new_with_now_fn(&config, &schedulers, Box::new(static_now_fn), [1u8; 6])?;
+    let named = ConnectWorkerRequest {
+        worker_id_prefix: "pool-".to_string(),
+        worker_id: "pool-0193a1f2".to_string(),
+        ..Default::default()
+    };
+    let (_worker_id, mut stream, _tx) = connect_as(&server, named).await?;
+    let start = tokio::time::Instant::now();
+    let now: NowFn = Box::new(move || Ok(Duration::from_secs(BASE_NOW_S) + start.elapsed()));
+    WorkerApiServer::spawn_timers(&config, &schedulers, &Arc::new(now));
+
+    let every = Duration::from_secs(BASE_WORKER_TIMEOUT_S / 3);
+    let mut heard_at = vec![Duration::ZERO];
+    while heard_at.len() < 3 {
+        let update = stream
+            .next()
+            .await
+            .err_tip(|| "The stream ended")?
+            .err_tip(|| "Expected success")?
+            .update;
+        if matches!(update, Some(update_for_worker::Update::KeepAlive(()))) {
+            heard_at.push(start.elapsed());
+        }
+    }
+    for pair in heard_at.windows(2) {
+        assert!(
+            pair[1].saturating_sub(pair[0]) <= every + Duration::from_secs(1),
+            "{heard_at:?}"
+        );
+    }
     Ok(())
 }
 
@@ -1987,5 +2061,126 @@ async fn a_worker_connecting_as_the_scheduler_shuts_down_is_refused_or_disconnec
             }
         }
     }
+    Ok(())
+}
+
+/// A worker that names itself and reports what it runs, as it connects
+/// still running `running`.
+fn keeper_request(running: &[&OperationId]) -> ConnectWorkerRequest {
+    ConnectWorkerRequest {
+        worker_id: "pool-0193a1f2".to_string(),
+        running_operations: Some(RunningOperations {
+            operation_ids: running.iter().map(ToString::to_string).collect(),
+            memory: Vec::new(),
+        }),
+        ..Default::default()
+    }
+}
+
+/// The scheduler says it adopts only to a worker it can adopt: one that
+/// keeps its id and reports what it runs. Any other is told nothing new,
+/// and its operations requeue with its connection as before.
+#[nativelink_test]
+async fn only_a_worker_that_names_itself_and_reports_is_told_it_is_adopted()
+-> Result<(), Box<dyn core::error::Error>> {
+    let (_scheduler, _state_manager, server) = answered_server()?;
+
+    let (told, _stream, _tx) = connect_and_read_result(&server, keeper_request(&[])).await?;
+    assert!(told.adopts);
+    assert_eq!(told.adoption_window_s, 60);
+
+    let named_only = ConnectWorkerRequest {
+        worker_id: "pool-0193a1f3".to_string(),
+        ..Default::default()
+    };
+    let (told, _stream, _tx) = connect_and_read_result(&server, named_only).await?;
+    assert!(
+        !told.adopts,
+        "a worker that reports nothing stops its actions"
+    );
+    assert_eq!(told.adoption_window_s, 0);
+
+    let reports_only = ConnectWorkerRequest {
+        worker_id: String::new(),
+        ..keeper_request(&[])
+    };
+    let (told, _stream, _tx) = connect_and_read_result(&server, reports_only).await?;
+    assert!(
+        !told.adopts,
+        "a worker given a new id cannot be given back its work"
+    );
+    assert_eq!(told.adoption_window_s, 0);
+    Ok(())
+}
+
+/// The worker's stream is cut while it runs an action, and it reconnects
+/// still running it. Nothing is requeued in between; on the new connection
+/// it is told to stop nothing and sent nothing again, and the result it
+/// then sends is applied and acknowledged.
+#[nativelink_test]
+async fn a_cut_stream_reconnects_and_the_operation_it_kept_completes()
+-> Result<(), Box<dyn core::error::Error>> {
+    let (scheduler, state_manager, server) = answered_server()?;
+    let (worker_id, mut stream, tx) = connect_as(&server, keeper_request(&[])).await?;
+    let operation_id = run_on(&scheduler, &worker_id, &mut stream, 1).await?;
+    state_manager.executing(&operation_id, uncacheable_action(1));
+
+    drop(tx);
+    // A requeue waits here on the state manager's answer with the scheduler
+    // held, so it shows as the worker never leaving the pool.
+    let left_the_pool = tokio::time::timeout(Duration::from_secs(10), async {
+        while scheduler.contains_worker_for_test(&worker_id).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        left_the_pool.is_ok(),
+        "the lost connection requeued what the worker runs"
+    );
+
+    let (told, mut stream, tx) =
+        connect_and_read_result(&server, keeper_request(&[&operation_id])).await?;
+    assert!(told.adopts);
+    assert_eq!(next_message(&mut stream).await, None);
+
+    // The first update the state manager sees is the result: had the lost
+    // connection requeued the operation, that update would come first.
+    let (sent, (updated, updated_by, update)) = join!(
+        tx.send(result_for(&operation_id)),
+        state_manager.expect_update_operation(Ok(())),
+    );
+    sent?;
+    assert_eq!((updated, updated_by), (operation_id.clone(), worker_id));
+    assert!(
+        matches!(update, UpdateOperationType::UpdateWithActionStage(_)),
+        "{update:?}"
+    );
+    assert_eq!(
+        next_message(&mut stream).await,
+        Some(accepted(&operation_id))
+    );
+    Ok(())
+}
+
+/// A worker that reconnects running an operation that is no longer its own
+/// (requeued past the window, or unknown to a scheduler that lost its
+/// state) is told to stop it.
+#[nativelink_test]
+async fn a_reconnecting_worker_is_told_to_stop_what_is_no_longer_its_own()
+-> Result<(), Box<dyn core::error::Error>> {
+    let (_scheduler, _state_manager, server) = answered_server()?;
+    let stale = OperationId::from("requeued-while-away".to_string());
+    let (told, mut stream, _tx) =
+        connect_and_read_result(&server, keeper_request(&[&stale])).await?;
+    assert!(told.adopts);
+    assert_eq!(
+        next_message(&mut stream).await,
+        Some(update_for_worker::Update::KillOperationRequest(
+            KillOperationRequest {
+                operation_id: stale.to_string(),
+            }
+        ))
+    );
     Ok(())
 }

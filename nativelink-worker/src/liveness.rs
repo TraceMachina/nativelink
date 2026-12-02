@@ -35,6 +35,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
+use futures::{Stream, StreamExt};
 use nativelink_error::{Code, Error, make_err};
 use nativelink_util::task::JoinHandleDropGuard;
 use opentelemetry::context::{Context, FutureExt};
@@ -262,6 +263,31 @@ impl LivenessRuntime {
     }
 }
 
+/// The stream's next message, or an error once `silence` has passed since
+/// `heard_at` without one. A message already waiting wins over a silence
+/// that ran out while the worker was not looking (its runtime was held).
+pub(crate) async fn next_unless_silent<S: Stream + Unpin>(
+    stream: &mut S,
+    heard_at: Instant,
+    silence: Option<Duration>,
+) -> Result<Option<S::Item>, Error> {
+    let Some((silence, at)) =
+        silence.and_then(|silence| Some((silence, heard_at.checked_add(silence)?)))
+    else {
+        return Ok(stream.next().await);
+    };
+    // The timeout polls the stream before its deadline.
+    tokio::time::timeout_at(at, stream.next())
+        .await
+        .map_err(|_| {
+            make_err!(
+                Code::Unavailable,
+                "Heard nothing from the scheduler for {} s; taking the connection for lost",
+                silence.as_secs()
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use nativelink_macro::nativelink_test;
@@ -269,6 +295,28 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    /// A message already waiting is the answer even when the silence ran
+    /// out meanwhile, however often the race is run.
+    #[nativelink_test(start_paused = true)]
+    async fn a_waiting_message_wins_over_an_expired_silence() -> Result<(), Error> {
+        for _ in 0..20 {
+            let heard_at = Instant::now();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            let mut waiting = futures::stream::iter([1]);
+            let next =
+                next_unless_silent(&mut waiting, heard_at, Some(Duration::from_secs(30))).await?;
+            assert_eq!(next, Some(1));
+        }
+        let mut silent = futures::stream::pending::<u8>();
+        let heard_at = Instant::now();
+        assert!(
+            next_unless_silent(&mut silent, heard_at, Some(Duration::from_secs(30)))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     struct Marker(u32);

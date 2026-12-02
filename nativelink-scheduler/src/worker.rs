@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use core::hash::{Hash, Hasher};
+use core::time::Duration;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,6 +32,11 @@ use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
 
 pub type WorkerTimestamp = u64;
+
+/// How long a worker that keeps its actions across a lost connection has to
+/// reconnect before they are requeued. The worker is sent the same number
+/// and stops its actions itself once it has passed.
+pub const ADOPTION_WINDOW: Duration = Duration::from_mins(1);
 
 /// Represents the action info and the platform properties of the action.
 /// These platform properties have the type of the properties as well as
@@ -185,6 +191,13 @@ pub struct Worker {
     /// Who chose the worker's id, which tells what the worker understands.
     pub id_chosen_by: WorkerIdChosenBy,
 
+    /// From a worker that keeps its actions running when its connection is
+    /// lost: the operations it still held when it connected (running, or
+    /// finished with a result not yet settled), emptied once the scheduler
+    /// has taken them. `None` for a worker that stops its actions with its
+    /// connection, whose loss requeues them at once.
+    pub running_on_connect: Option<Vec<OperationId>>,
+
     /// The smallest reservation this worker declined for load while it held
     /// nothing else, from a worker that does not admit when idle (an older
     /// one, or one with no cgroup limit). It is not offered that much or
@@ -294,6 +307,7 @@ impl Worker {
             admits_when_idle: false,
             connection: 0,
             id_chosen_by: WorkerIdChosenBy::Scheduler,
+            running_on_connect: None,
             idle_declined_kb: None,
             is_draining: false,
             recent_outcomes: VecDeque::new(),
@@ -321,9 +335,12 @@ impl Worker {
     /// placement on; the worker declines for load against the same one, so
     /// the two sides cannot disagree. None means the worker never declines
     /// for load.
+    /// `silence_timeout_s` is sent to a worker that named itself, which the
+    /// scheduler sends keepalives.
     pub fn send_initial_connection_result(
         &mut self,
         memory_property: Option<&str>,
+        silence_timeout_s: u64,
     ) -> Result<(), Error> {
         send_msg_to_worker(
             &self.tx,
@@ -331,6 +348,17 @@ impl Worker {
                 worker_id: self.id.clone().into(),
                 dispatch_ack: true,
                 memory_property: memory_property.unwrap_or_default().to_string(),
+                adopts: self.keeps_actions(),
+                adoption_window_s: if self.keeps_actions() {
+                    ADOPTION_WINDOW.as_secs()
+                } else {
+                    0
+                },
+                silence_timeout_s: if self.id_chosen_by == WorkerIdChosenBy::Worker {
+                    silence_timeout_s
+                } else {
+                    0
+                },
             }),
         )
         .err_tip(|| format!("Failed to send ConnectionResult to worker : {}", self.id))
@@ -497,6 +525,14 @@ impl Worker {
                 // Send first: a channel that will not take the message
                 // leaves the ledger untouched, and the caller requeues.
                 send_msg_to_worker(tx, update_for_worker::Update::StartAction(start_execute))?;
+                // Dispatched here again while on the ledger, as a requeue on
+                // another replica crossing an adoption here can do: the run
+                // keeps its entry and the reservation charged for it, and
+                // the latest word to the worker is to run it.
+                if let Some(pending) = running_action_infos.get_mut(&operation_id) {
+                    pending.kill_requested_at = None;
+                    return Ok(());
+                }
                 reduce_platform_properties(
                     worker_platform_properties,
                     &action_info.platform_properties,
@@ -517,6 +553,37 @@ impl Worker {
                 Ok(())
             })
             .await
+    }
+
+    /// Whether the worker keeps its actions running when its connection is
+    /// lost, and reports them when it reconnects.
+    pub const fn keeps_actions(&self) -> bool {
+        self.running_on_connect.is_some()
+    }
+
+    /// Takes over an operation the worker was already running when it
+    /// connected, charging its reservation. Hands the operation back, with
+    /// nothing charged, when the worker's ledger has no room for it.
+    pub(crate) fn adopt_action(
+        &mut self,
+        operation_id: OperationId,
+        pending: PendingActionInfoData,
+    ) -> Result<(), Box<PendingActionInfoData>> {
+        // On the ledger already: charged, so it fits; the adoption's word
+        // on the run is taken, the reservation charged is kept.
+        if let Some(existing) = self.running_action_infos.get_mut(&operation_id) {
+            existing.accepted = pending.accepted;
+            existing.missed_reports = pending.missed_reports;
+            existing.kill_requested_at = pending.kill_requested_at;
+            return Ok(());
+        }
+        let properties = &pending.action_info.platform_properties;
+        if !properties.is_satisfied_by(&self.platform_properties, false) {
+            return Err(Box::new(pending));
+        }
+        reduce_platform_properties(&mut self.platform_properties, properties);
+        self.running_action_infos.insert(operation_id, pending);
+        Ok(())
     }
 
     /// Releases everything the action reserved. This is the only place the
@@ -595,4 +662,107 @@ struct Metrics {
     kill_operation: CounterWithTime,
     #[metric(help = "Keepalives not sent because the worker's channel was full.")]
     keep_alives_dropped: CounterWithTime,
+}
+
+#[cfg(test)]
+mod tests {
+    use nativelink_macro::nativelink_test;
+    use nativelink_util::action_messages::{ActionUniqueKey, ActionUniqueQualifier};
+    use nativelink_util::common::DigestInfo;
+    use nativelink_util::digest_hasher::DigestHasherFunc;
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    const MEMORY: &str = "memory_kb";
+
+    fn memory(kb: u64) -> PlatformProperties {
+        PlatformProperties::new(HashMap::from([(
+            MEMORY.to_string(),
+            PlatformPropertyValue::Minimum(kb),
+        )]))
+    }
+
+    fn free_kb(worker: &Worker) -> Option<&PlatformPropertyValue> {
+        worker.platform_properties.properties.get(MEMORY)
+    }
+
+    fn needing(kb: u64) -> ActionInfoWithProps {
+        ActionInfoWithProps {
+            inner: Arc::new(ActionInfo {
+                command_digest: DigestInfo::new([0; 32], 0),
+                input_root_digest: DigestInfo::new([0; 32], 0),
+                timeout: Duration::MAX,
+                platform_properties: HashMap::new(),
+                priority: 0,
+                load_timestamp: UNIX_EPOCH,
+                insert_timestamp: UNIX_EPOCH,
+                unique_qualifier: ActionUniqueQualifier::Cacheable(ActionUniqueKey {
+                    execution_scope: None,
+                    instance_name: String::new(),
+                    digest_function: DigestHasherFunc::Sha256,
+                    digest: DigestInfo::new([1; 32], 1),
+                }),
+            }),
+            platform_properties: memory(kb),
+            origin_metadata: OriginMetadata::default(),
+            scheduler_start_execute_event_id: None,
+        }
+    }
+
+    fn dispatch(operation_id: &OperationId, kb: u64) -> WorkerUpdate {
+        WorkerUpdate::RunAction(Box::new((operation_id.clone(), needing(kb), 1)))
+    }
+
+    /// The same operation dispatched to the worker twice is charged once,
+    /// and its completion gives back all it took. A kill asked of the run
+    /// before the second dispatch no longer stands.
+    #[nativelink_test]
+    async fn a_second_dispatch_of_an_operation_on_the_ledger_charges_once() -> Result<(), Error> {
+        let (tx, _rx) = mpsc::channel(8);
+        let mut worker = Worker::new(WorkerId("worker".to_string()), memory(1_000), tx, 0, 0);
+        let operation_id = OperationId::from("operation");
+        worker.notify_update(dispatch(&operation_id, 400)).await?;
+        worker
+            .notify_update(WorkerUpdate::KillOperation(operation_id.clone()))
+            .await?;
+        worker.notify_update(dispatch(&operation_id, 400)).await?;
+        assert_eq!(free_kb(&worker), Some(&PlatformPropertyValue::Minimum(600)));
+        assert!(!worker.is_kill_requested(&operation_id));
+        worker.complete_action(&operation_id)?;
+        assert_eq!(
+            free_kb(&worker),
+            Some(&PlatformPropertyValue::Minimum(1_000))
+        );
+        Ok(())
+    }
+
+    /// The same operation adopted twice is charged once, even with no room
+    /// left beside it, and its completion gives back all it took.
+    #[nativelink_test]
+    async fn a_second_adoption_of_an_operation_on_the_ledger_charges_once() -> Result<(), Error> {
+        let (tx, _rx) = mpsc::channel(8);
+        let mut worker = Worker::new(WorkerId("worker".to_string()), memory(400), tx, 0, 0);
+        let operation_id = OperationId::from("operation");
+        for _ in 0..2 {
+            let adopted = worker.adopt_action(
+                operation_id.clone(),
+                PendingActionInfoData {
+                    action_info: needing(400),
+                    kill_requested_at: None,
+                    dispatched_at: 1,
+                    accepted: true,
+                    last_usage: None,
+                    missed_reports: 0,
+                    reported_peak_memory_kb: 0,
+                    overdue_cause: None,
+                },
+            );
+            assert!(adopted.is_ok(), "an operation it runs was handed back");
+        }
+        assert_eq!(free_kb(&worker), Some(&PlatformPropertyValue::Minimum(0)));
+        worker.complete_action(&operation_id)?;
+        assert_eq!(free_kb(&worker), Some(&PlatformPropertyValue::Minimum(400)));
+        Ok(())
+    }
 }

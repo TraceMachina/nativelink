@@ -123,8 +123,9 @@ pub fn check(records: &[Record], facts: &Facts) -> Vec<Violation> {
     let end_ms = records.last().map_or(0, |r| r.at_ms);
     let mut out = Vec::new();
     check_i1(records, &mut out);
-    check_i2(records, facts, &mut out);
-    check_i3(records, quiet, &mut out);
+    let kept = as_kept(records);
+    check_i2(&kept, facts, &mut out);
+    check_i3(&kept, quiet, &mut out);
     check_i4(records, quiet, &mut out);
     if facts.ordered {
         check_i5(records, &mut out);
@@ -225,6 +226,47 @@ fn check_i1(records: &[Record], out: &mut Vec<Violation>) {
     }
 }
 
+/// The trace as the dispatch invariants read a worker that keeps its
+/// actions across a lost connection: the connection's end ends nothing it
+/// runs, and what it stops itself (all it kept, when no scheduler adopts it
+/// in time) is a kill.
+fn as_kept(records: &[Record]) -> Vec<Record> {
+    let mut out = Vec::with_capacity(records.len());
+    for record in records {
+        match &record.event {
+            Event::WorkerDisconnected { .. } => {}
+            Event::ExecEnd {
+                worker,
+                action,
+                killed: true,
+                ..
+            } => {
+                out.push(record.clone());
+                out.push(Record {
+                    at_ms: record.at_ms,
+                    event: Event::Kill {
+                        worker: worker.clone(),
+                        action: action.clone(),
+                    },
+                });
+            }
+            // Giving up all it kept ends what it held, finished or not, as
+            // its lost connection did for a worker that kept nothing.
+            Event::KillAll { worker } => {
+                out.push(record.clone());
+                out.push(Record {
+                    at_ms: record.at_ms,
+                    event: Event::WorkerDisconnected {
+                        worker: worker.clone(),
+                    },
+                });
+            }
+            _ => out.push(record.clone()),
+        }
+    }
+    out
+}
+
 fn dispatch_key(facts: &Facts, action: &str, key: &str) -> String {
     if facts.cacheable.get(action).copied().unwrap_or(true) {
         action.to_string()
@@ -313,9 +355,14 @@ enum DispatchState {
 
 fn check_i3(records: &[Record], quiet: bool, out: &mut Vec<Violation>) {
     let mut open: HashMap<(&str, &str), (DispatchState, u64)> = HashMap::new();
+    // Dispatches a worker has answered with a result. A worker that names
+    // itself sends a result again until the scheduler acknowledges it, so
+    // a repeat is that resend, not a second result.
+    let mut answered: HashSet<(&str, &str)> = HashSet::new();
     for r in records {
         match &r.event {
             Event::Dispatch { worker, action, .. } => {
+                answered.remove(&(worker.as_str(), action.as_str()));
                 open.insert((worker, action), (DispatchState::Sent, r.at_ms));
             }
             Event::Accept { worker, action } => {
@@ -340,8 +387,12 @@ fn check_i3(records: &[Record], quiet: bool, out: &mut Vec<Violation>) {
             Event::Result { worker, action, .. } => {
                 // A result answers the dispatch too: an accept the network
                 // lost is the ack timeout's business, not this one's.
-                match open.remove(&(worker.as_str(), action.as_str())) {
-                    Some(_) => {}
+                let key = (worker.as_str(), action.as_str());
+                match open.remove(&key) {
+                    Some(_) => {
+                        answered.insert(key);
+                    }
+                    None if answered.contains(&key) => {}
                     None => out.push(Violation {
                         invariant: Invariant::I3,
                         at_ms: r.at_ms,

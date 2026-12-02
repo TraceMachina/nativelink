@@ -71,7 +71,7 @@ use pretty_assertions::assert_eq;
 use tokio::sync::{Notify, mpsc};
 use utils::scheduler_utils::{
     Backend, BackendScheduler, GatedQueueDb, INSTANCE_NAME, gated_scheduler_on,
-    make_base_action_info, scheduler_on, update_eq,
+    make_base_action_info, on_the_mock_clock, scheduler_on, update_eq,
 };
 
 mod utils {
@@ -5839,29 +5839,6 @@ async fn lost_assignment_skips_only_its_shape_until_the_next_pass() -> Result<()
 #[nativelink_test]
 async fn lost_parked_assignment_skips_its_shape_until_the_next_pass() -> Result<(), Error> {
     check_lost_assignment_skips_shape(true).await
-}
-
-/// Drives `future` while the mock clock moves forward in 100 ms steps, for
-/// at most `mock_limit` of mock time; `None` if it has not finished by then.
-/// Each step also gives it up to 10 ms of real time, for the work the mock
-/// clock does not move, such as a round trip to the fake Redis: one yield a
-/// step would run a minute of mock time in about a millisecond, and a slow
-/// machine could run out of steps before the reply came.
-async fn on_the_mock_clock<F: Future>(future: F, mock_limit: Duration) -> Option<F::Output> {
-    const STEP: Duration = Duration::from_millis(100);
-    const REAL_TIME_A_STEP: Duration = Duration::from_millis(10);
-    tokio::pin!(future);
-    let mut waited = Duration::ZERO;
-    loop {
-        if let Ok(output) = tokio::time::timeout(REAL_TIME_A_STEP, &mut future).await {
-            return Some(output);
-        }
-        if waited >= mock_limit {
-            return None;
-        }
-        MockClock::advance(STEP);
-        waited += STEP;
-    }
 }
 
 /// A change notice goes out after the write it announces has landed, so a

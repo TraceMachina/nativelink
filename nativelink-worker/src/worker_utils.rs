@@ -113,5 +113,6 @@ pub async fn make_connect_worker_request<S: BuildHasher>(
         admits_when_idle,
         // The scheduler names the worker on each connection.
         worker_id: String::new(),
+        running_operations: None,
     })
 }

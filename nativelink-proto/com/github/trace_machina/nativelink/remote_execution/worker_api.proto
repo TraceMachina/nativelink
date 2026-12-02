@@ -139,7 +139,20 @@ message ConnectWorkerRequest {
     /// worker) and the scheduler names the worker from `worker_id_prefix`.
     string worker_id = 5;
 
-    reserved 6; // NextId.
+    /// The operations the worker still holds from an earlier connection
+    /// under the same `worker_id`: those it runs, and those it finished
+    /// whose result it has yet to hear is settled. A worker that sets it,
+    /// even empty, keeps its actions running when it loses its connection;
+    /// the scheduler then holds them for it for
+    /// `ConnectionResult.adoption_window_s` rather than requeuing them at
+    /// once. On reconnect it goes on with the ones listed here that are
+    /// still the worker's, sends a `KillOperationRequest` for any other
+    /// listed, and requeues what the worker held and no longer lists.
+    /// Absent from a worker that stops its actions with its connection, and
+    /// ignored without a `worker_id`.
+    RunningOperations running_operations = 6;
+
+    reserved 7; // NextId.
 }
 
 /// The result of an ExecutionRequest.
@@ -345,7 +358,28 @@ message ConnectionResult {
     /// declines for load.
     string memory_property = 3;
 
-    reserved 4; // NextId.
+    /// The scheduler holds this worker's operations when its connection is
+    /// lost and, when it reconnects under the same id, keeps the ones it
+    /// reports in `ConnectWorkerRequest.running_operations`. Set only for a
+    /// worker that sent that field with a `worker_id`. A worker keeps its
+    /// actions across a lost connection only when this is set: an older
+    /// scheduler requeues them the moment the connection ends.
+    bool adopts = 4;
+
+    /// How long, in seconds, a worker that lost its connection has to
+    /// reconnect. Once it has passed with no adopting connection, the
+    /// worker stops what it kept; the scheduler allows a worker timeout
+    /// more before it requeues the operations. Zero unless `adopts`.
+    uint64 adoption_window_s = 5;
+
+    /// How long, in seconds, the worker may hear nothing on this
+    /// connection, not even a keepalive, before it treats the connection
+    /// as lost. Set by a scheduler that sends the worker a keepalive more
+    /// often than that. Zero (an older scheduler, which sends none) leaves
+    /// a dead connection to HTTP/2 keepalive alone.
+    uint64 silence_timeout_s = 6;
+
+    reserved 7; // NextId.
 }
 
 /// The worker took the action it was sent and is about to run it. Until

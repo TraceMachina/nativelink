@@ -1203,6 +1203,18 @@ where
 
         let now = (self.now_fn)().now();
 
+        // A worker that keeps its actions has them held once it goes silent:
+        // the hold's end queues them again and a reconnect takes them back.
+        // Timing one out here as well would run a copy beside the held one.
+        if let (Some(worker_registry), Some(worker_id)) =
+            (&self.worker_registry, awaited_action.worker_id())
+            && worker_registry
+                .is_held(worker_id, self.no_event_action_timeout, now)
+                .await
+        {
+            return None;
+        }
+
         // Honor the per-action `Action.timeout` from the RBE protocol as a
         // backend wall-clock deadline, in every liveness case below. The
         // worker enforces the same timeout, but its clock starts when the
@@ -2452,28 +2464,81 @@ where
         operation_id: &OperationId,
         worker_id: &WorkerId,
     ) -> Result<bool, Error> {
+        self.executing_action(operation_id, worker_id)
+            .await
+            .map(|action| action.is_some())
+    }
+
+    async fn executing_action(
+        &self,
+        operation_id: &OperationId,
+        worker_id: &WorkerId,
+    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>)>, Error> {
         let Some(subscriber) = self
             .action_db
             .get_by_operation_id(operation_id)
             .await
-            .err_tip(|| "In SimpleSchedulerStateManager::is_executing_on_worker")?
+            .err_tip(|| "In SimpleSchedulerStateManager::executing_action")?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let awaited_action = match subscriber.borrow().await {
             Ok(awaited_action) => awaited_action,
             // Store-backed dbs hand out a subscriber for any id and only
             // discover the operation is gone on read.
-            Err(err) if err.code == Code::NotFound => return Ok(false),
+            Err(err) if err.code == Code::NotFound => return Ok(None),
             Err(err) => {
-                return Err(err)
-                    .err_tip(|| "In SimpleSchedulerStateManager::is_executing_on_worker");
+                return Err(err).err_tip(|| "In SimpleSchedulerStateManager::executing_action");
             }
         };
         Ok(
-            matches!(awaited_action.state().stage, ActionStage::Executing)
-                && awaited_action.worker_id() == Some(worker_id),
+            (matches!(awaited_action.state().stage, ActionStage::Executing)
+                && awaited_action.worker_id() == Some(worker_id))
+            .then(|| {
+                (
+                    awaited_action.action_info().clone(),
+                    awaited_action.maybe_origin_metadata().cloned(),
+                )
+            }),
         )
+    }
+
+    async fn executing_by_worker(&self) -> Result<HashMap<WorkerId, Vec<OperationId>>, Error> {
+        let stream = self
+            .action_db
+            .get_range_of_actions(
+                SortedAwaitedActionState::Executing,
+                Bound::Unbounded,
+                Bound::Unbounded,
+                true,
+            )
+            .await
+            .err_tip(|| "In SimpleSchedulerStateManager::executing_by_worker")?;
+        tokio::pin!(stream);
+        let mut by_worker: HashMap<WorkerId, Vec<OperationId>> = HashMap::new();
+        while let Some(subscriber) = stream.next().await {
+            let awaited_action = match subscriber {
+                Ok(subscriber) => subscriber.borrow().await,
+                Err(err) => Err(err),
+            };
+            let awaited_action = match awaited_action {
+                Ok(awaited_action) => awaited_action,
+                Err(err) if is_lost_record(&err) => continue,
+                Err(err) => {
+                    return Err(err)
+                        .err_tip(|| "In SimpleSchedulerStateManager::executing_by_worker");
+                }
+            };
+            if let (ActionStage::Executing, Some(worker_id)) =
+                (&awaited_action.state().stage, awaited_action.worker_id())
+            {
+                by_worker
+                    .entry(worker_id.clone())
+                    .or_default()
+                    .push(awaited_action.operation_id().clone());
+            }
+        }
+        Ok(by_worker)
     }
 }
 

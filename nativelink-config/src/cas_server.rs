@@ -518,6 +518,13 @@ pub struct WorkerApiConfig {
     /// warm the action cache, which can be preferable for deployments
     /// with long or expensive actions whose clients merely retry.
     ///
+    /// With several scheduler replicas on one store, a worker that
+    /// reconnects to another replica just as the replica it left stops
+    /// waiting for it can go on running an operation that replica has
+    /// requeued, while another worker runs it too. The sweep stops that
+    /// copy within one of its intervals; with the sweep disabled, both run
+    /// to completion.
+    ///
     /// Default: false (the sweep runs)
     #[serde(default)]
     pub disable_kill_revoked_operations: bool,
@@ -1528,8 +1535,11 @@ pub struct Buck2FileCaptureConfig {
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub struct LocalWorkerConfig {
     /// Name of the worker. This is give a more friendly name to a worker for logging
-    /// and metric publishing. This is also the prefix of the worker id
-    /// (i.e. "{name}{uuidv6}").
+    /// and metric publishing. This is also the prefix of the id the worker
+    /// names itself by, "{name}{random uuid}", kept in a file beside
+    /// `work_directory` so a process restarted in place keeps it. A name
+    /// that makes an id a scheduler refuses (over 256 bytes, or with spaces
+    /// or control characters) leaves the naming to the scheduler.
     /// Default: {Index position in the workers list}
     #[serde(default, deserialize_with = "convert_string_with_shellexpand")]
     pub name: String,

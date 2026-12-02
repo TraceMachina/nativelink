@@ -54,6 +54,9 @@ pub trait WorkerScheduler: Sync + Send + Unpin + RootMetricsComponent + 'static 
     fn get_platform_property_manager(&self) -> &PlatformPropertyManager;
 
     /// Adds a worker to the scheduler and begin using it to execute actions (when able).
+    /// A worker that reports what it kept running (`Worker::running_on_connect`)
+    /// goes on with the operations still executing on it and is told to
+    /// stop the rest; what it held before and no longer reports is requeued.
     async fn add_worker(&self, worker: Worker) -> Result<(), Error>;
 
     /// The worker took the dispatched operation.
@@ -156,18 +159,29 @@ pub trait WorkerScheduler: Sync + Send + Unpin + RootMetricsComponent + 'static 
     /// The worker's stream ended without a `GoingAway`: it crashed, was
     /// OOM-killed or lost its connection. Its actions requeue as a
     /// disconnect, so the retry cap names the worker rather than the job.
+    /// A worker that keeps its actions running (`Worker::keeps_actions`) is
+    /// held instead: its operations stay executing for it to reconnect
+    /// with, and requeue only if it has not after `ADOPTION_WINDOW`.
     /// `connection` is the entry's `Worker::connection`; when the worker has
     /// since reconnected under the same id, the entry is the new
     /// connection's and is left alone.
     async fn worker_disconnected(&self, worker_id: &WorkerId, connection: u64)
     -> Result<(), Error>;
 
-    /// Evict all workers from the scheduler, setting their actions back to queued.
+    /// Evict all workers from the scheduler, setting their actions back to
+    /// queued. Where the state is shared with other replicas, a worker that
+    /// keeps its actions running leaves with them still executing, for the
+    /// replica it reconnects to.
     async fn shutdown(&self, shutdown_guard: ShutdownGuard);
 
     /// Removes timed out workers from the pool. This is called periodically by an
     /// external source.
     async fn remove_timedout_workers(&self, now_timestamp: WorkerTimestamp) -> Result<(), Error>;
+
+    /// Sends the workers that take a silent connection for lost their
+    /// keepalives when due. Called every second by an external source, on
+    /// its own timer: the sweep above can wait on the store.
+    async fn send_keepalives(&self, _now_timestamp: WorkerTimestamp) {}
 
     /// Sets if the worker is draining or not.
     async fn set_drain_worker(&self, worker_id: &WorkerId, is_draining: bool) -> Result<(), Error>;

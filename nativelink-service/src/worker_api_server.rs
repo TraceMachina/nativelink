@@ -115,6 +115,23 @@ impl WorkerApiServer {
             // eventually see the Arc went away and return.
             let weak_scheduler = Arc::downgrade(scheduler);
             let now_fn = now_fn.clone();
+            // Its own task, so a sweep that waits on the store holds up no
+            // keepalive.
+            let keepalive_scheduler = weak_scheduler.clone();
+            let keepalive_now_fn = now_fn.clone();
+            background_spawn!("worker_api_keepalives", async move {
+                let mut ticker = interval(Duration::from_secs(1));
+                loop {
+                    ticker.tick().await;
+                    let Some(scheduler) = keepalive_scheduler.upgrade() else {
+                        return;
+                    };
+                    match keepalive_now_fn() {
+                        Ok(now) => scheduler.send_keepalives(now.as_secs()).await,
+                        Err(err) => error!(?err, "Failed to read the time for send_keepalives"),
+                    }
+                }
+            });
             background_spawn!("worker_api_server", async move {
                 let mut timeout_ticker = interval(Duration::from_secs(1));
                 let mut kill_ticker = interval(Duration::from_secs(kill_revoked_interval_s));
@@ -275,6 +292,18 @@ impl WorkerApiServer {
             } else {
                 WorkerIdChosenBy::Scheduler
             };
+            // Only a worker that keeps its id can be given back what it
+            // kept running.
+            if named {
+                worker.running_on_connect =
+                    connect_worker_request.running_operations.map(|running| {
+                        running
+                            .operation_ids
+                            .into_iter()
+                            .map(OperationId::from)
+                            .collect()
+                    });
+            }
             self.scheduler
                 .add_worker(worker)
                 .await

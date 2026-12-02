@@ -20,6 +20,7 @@ use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,16 +50,15 @@ use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::store_trait::Store;
-use nativelink_util::{background_spawn, spawn, spawn_blocking, tls_utils};
-use opentelemetry::context::Context;
-use parking_lot::Mutex;
-use tokio::sync::{broadcast, mpsc};
+use nativelink_util::{background_spawn, spawn_blocking, tls_utils};
+use opentelemetry::context::{Context, FutureExt as _};
+use tokio::sync::broadcast;
 use tokio::{process, time};
-use tokio_stream::wrappers::UnboundedReceiverStream;
-use tonic::{Streaming, async_trait};
-use tracing::{Level, debug, error, event, info, info_span, instrument, trace, warn};
+use tonic::{Status, Streaming, async_trait};
+use tracing::{Instrument, Level, debug, error, event, info, info_span, instrument, trace, warn};
 
 use crate::capacity::FreeMemory;
+use crate::held::Held;
 use crate::liveness::{FreeMemoryFn, LivenessRuntime};
 use crate::running_actions_manager::{
     DEFAULT_INPUT_DOWNLOADS, DEFAULT_MAX_CAPTURED_OUTPUT_BYTES, ExecutionConfiguration,
@@ -101,6 +101,14 @@ impl Drop for ActionsInTransitGuard {
 /// scheduler together does not redial together.
 const CONNECTION_RETRY_DELAY_S: f32 = 0.5;
 const CONNECTION_RETRY_MAX_DELAY_S: f32 = 30.0;
+/// The most a worker that keeps actions for a scheduler to adopt waits
+/// between attempts, so it reconnects well inside the adoption window.
+const KEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
+/// The longest adoption window, and silence, a scheduler's answer is taken
+/// at: a larger figure is a scheduler's mistake, not a reason to hold slots
+/// for hours or overflow a deadline.
+const MAX_ADOPTION_WINDOW: Duration = Duration::from_mins(10);
+const MAX_SILENCE_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// Delay before the `attempt`th consecutive reconnect (0 = first retry),
 /// between half and one and a half times the exponential figure. `jitter`
@@ -110,6 +118,57 @@ fn reconnect_delay(attempt: u32, jitter: u32) -> Duration {
     let base = (CONNECTION_RETRY_DELAY_S * 2f32.powi(exponent)).min(CONNECTION_RETRY_MAX_DELAY_S);
     let jitter = 0.5 + (jitter % 1_000) as f32 / 1_000.0;
     Duration::from_secs_f32(base * jitter)
+}
+
+/// The metadata a scheduler that does not lead (a standby) answers with.
+const NOT_LEADER_KEY: &str = "nativelink-not-leader";
+/// What the worker adds to an error that carried it, for the reconnect.
+const NOT_LEADER_TIP: &str = "The scheduler does not lead; trying another connection";
+/// How many times in a row a not-leader answer is retried at once before
+/// a backoff step: behind a Service the next connection may reach the
+/// leader.
+const NOT_LEADER_RETRIES: u32 = 8;
+
+/// `status` as an error, marked when it is a not-leader answer: that is
+/// told by its metadata key alone.
+fn from_status(status: Status, tip: &'static str) -> Error {
+    let not_leader = status.metadata().get(NOT_LEADER_KEY).is_some();
+    let err = Error::from(status).append(tip);
+    if not_leader {
+        err.append(NOT_LEADER_TIP)
+    } else {
+        err
+    }
+}
+
+fn is_not_leader(err: &Error) -> bool {
+    err.messages.iter().any(|message| message == NOT_LEADER_TIP)
+}
+
+/// How often an unacknowledged result is sent again on one connection, and
+/// the most keepalive ticks between two sends. It is dropped only once it
+/// has also gone unacknowledged for `RESEND_MIN_AGE` since it first went
+/// out.
+const RESEND_LIMIT: u32 = 8;
+const RESEND_MAX_WAIT_TICKS: u32 = 32;
+const RESEND_MIN_AGE: Duration = Duration::from_mins(5);
+
+/// One carried result's resends on its connection: the ticks left before
+/// the next, and how many went out.
+#[derive(Debug, Default)]
+struct Resends {
+    wait: u32,
+    sent: u32,
+}
+
+/// Gives up everything `held` holds: forgets it, so a result that still
+/// comes is dropped; stops the actions' processes while their tasks still
+/// own them, so the kill reaches each process group; then ends the tasks.
+async fn give_up<U: RunningActionsManager>(held: &Held, manager: &U) -> (usize, usize) {
+    let given_up = held.forget();
+    manager.kill_all().await;
+    held.abort();
+    given_up
 }
 
 /// The reconnect jitter's default source: the wall clock's nanoseconds.
@@ -191,6 +250,43 @@ struct FinishedActionResult {
     do_not_cache: bool,
 }
 
+/// The slot an operation takes from its dispatch. It is given back with the
+/// action's result, or with none if the action never ran to one: its
+/// acknowledgement failed, the connection carrying it was lost before it
+/// started, or its task ended early.
+struct Slot {
+    held: Weak<Held>,
+    operation_id: String,
+    finished: bool,
+}
+
+impl Slot {
+    fn new(held: &Arc<Held>, operation_id: &str) -> Self {
+        Self {
+            held: Arc::downgrade(held),
+            operation_id: operation_id.to_string(),
+            finished: false,
+        }
+    }
+
+    fn finish(mut self, result: Option<ExecuteResult>) {
+        self.finished = true;
+        if let Some(held) = self.held.upgrade() {
+            held.finished(&self.operation_id, result);
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if !self.finished
+            && let Some(held) = self.held.upgrade()
+        {
+            held.finished(&self.operation_id, None);
+        }
+    }
+}
+
 struct LocalWorkerImpl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> {
     config: &'a LocalWorkerConfig,
     // According to the tonic documentation it is a cheap operation to clone this.
@@ -202,15 +298,46 @@ struct LocalWorkerImpl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsM
     // always be zero if there are no actions running and no actions being waited
     // on by the scheduler.
     actions_in_transit: Arc<AtomicU64>,
-    accepted_action: Arc<AtomicBool>,
     /// The scheduler said it understands `ExecuteAccepted` and
     /// `ExecuteDeclined`. Without it the worker runs whatever it is sent,
     /// as every earlier release did.
     dispatch_ack: bool,
+    /// The scheduler acknowledges each result (it took the worker's own
+    /// name): a result is held until it does. Otherwise it is settled once
+    /// sent, as every earlier release did.
+    acknowledges: bool,
+    /// Hearing nothing for this long, the connection is taken for lost.
+    silence_timeout: Option<Duration>,
     memory: MemoryAdmission,
+    /// What the worker holds across connections.
+    held: Arc<Held>,
     /// Where the keepalive runs, apart from the actions.
     liveness: LivenessRuntime,
     metrics: Arc<Metrics>,
+}
+
+/// How a wait while disconnected ended.
+enum Away<T> {
+    Done(T),
+    /// The adoption window ended first, and what was kept is stopped.
+    WindowEnded,
+    /// A shutdown came first, and what was kept is stopped.
+    ShutDown,
+}
+
+/// What a scheduler answered a registration with.
+struct Registered {
+    /// The id it knows the worker by.
+    worker_id: String,
+    dispatch_ack: bool,
+    acknowledges: bool,
+    /// How long it holds what the worker runs when the connection is lost,
+    /// when it adopts the worker; `None` when it requeues at once.
+    adoption_window: Option<Duration>,
+    /// How long the worker may hear nothing before it takes the connection
+    /// for lost; `None` from a scheduler that sends no keepalive.
+    silence_timeout: Option<Duration>,
+    memory: MemoryAdmission,
 }
 
 /// What local admission needs: the limit on actions in flight, and what it
@@ -359,16 +486,11 @@ pub async fn preconditions_met<H: BuildHasher + Sync>(
 }
 
 impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorkerImpl<'a, T, U> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the connection's constructor: one argument per thing it is given"
-    )]
     fn new(
         config: &'a LocalWorkerConfig,
         grpc_client: T,
-        worker_id: String,
-        dispatch_ack: bool,
-        memory: MemoryAdmission,
+        registered: Registered,
+        held: Arc<Held>,
         liveness: LivenessRuntime,
         running_actions_manager: Arc<U>,
         metrics: Arc<Metrics>,
@@ -376,9 +498,12 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         Self {
             config,
             grpc_client,
-            worker_id,
-            dispatch_ack,
-            memory,
+            worker_id: registered.worker_id,
+            dispatch_ack: registered.dispatch_ack,
+            acknowledges: registered.acknowledges,
+            silence_timeout: registered.silence_timeout,
+            memory: registered.memory,
+            held,
             liveness,
             running_actions_manager,
             // Number of actions that have been received in `Update::StartAction`, but
@@ -386,7 +511,6 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
             // always be zero if there are no actions running and no actions being waited
             // on by the scheduler.
             actions_in_transit: Arc::new(AtomicU64::new(0)),
-            accepted_action: Arc::new(AtomicBool::new(false)),
             metrics,
         }
     }
@@ -467,14 +591,13 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
 
     /// Starts a background spawn/thread that will send a message to the server every `timeout / 2`.
     /// Each keepalive carries `running_operations`, what this worker holds
-    /// from dispatch to published result, so the scheduler can tell an
+    /// from dispatch to settled result, so the scheduler can tell an
     /// operation still running here from one whose result it never saw.
-    async fn start_keep_alive(
-        &self,
-        running_operations: Arc<Mutex<HashSet<String>>>,
-    ) -> Result<(), Error> {
+    async fn start_keep_alive(&self) -> Result<(), Error> {
         // According to tonic's documentation this call should be cheap and is the same stream.
         let mut grpc_client = self.grpc_client.clone();
+        let held = self.held.clone();
+        let going_away_deadline = self.going_away_deadline();
         let running_actions_manager = self.running_actions_manager.clone();
         let free_memory = self.memory.free.clone();
         let timeout = self
@@ -504,13 +627,30 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
             interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
             // Skip the first interval as it happens immediately and we don't need a keep alive until timeout/2 has passed
             interval.tick().await;
+            let mut gave_up = false;
             loop {
                 interval.tick().await;
                 // A worker whose runtime is stuck reads no dispatch and
-                // finishes nothing; it stops saying it is alive.
+                // finishes nothing; it stops saying it is alive. It also
+                // keeps nothing across the loss that follows, and says it is
+                // leaving, so the scheduler requeues what it holds at once
+                // rather than hold it for an adoption window.
                 if stall.stuck(time::Instant::now()) {
+                    if !gave_up {
+                        gave_up = true;
+                        held.forfeit();
+                        if let Err(err) =
+                            send_going_away(&mut grpc_client, false, going_away_deadline).await
+                        {
+                            warn!(
+                                ?err,
+                                "Could not tell the scheduler this stuck worker is leaving"
+                            );
+                        }
+                    }
                     continue;
                 }
+                gave_up = false;
                 // What the worker has to spare rides on the keepalive, so a
                 // scheduler with `live_memory_veto` can skip a worker whose
                 // actions declared less than they use. The figure is the
@@ -518,7 +658,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                 let load = free_memory
                     .get()
                     .map(|free_memory_kb| WorkerLoad { free_memory_kb });
-                let operation_ids = running_operations.lock().iter().cloned().collect();
+                let operation_ids = held.report();
                 // Each running action's sampled peak, so a scheduler that
                 // loses this worker can tell which action outgrew its
                 // reservation (RFC-0018).
@@ -549,6 +689,106 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
             .map_err(|e| make_err!(Code::Internal, "KeepAlive task ended: {e:?}"))?
     }
 
+    /// How often the keepalive goes out, and unsettled results are resent.
+    fn keepalive_period(&self) -> Duration {
+        crate::liveness::keepalive_period(Duration::from_secs_f32(
+            self.config
+                .worker_api_endpoint
+                .timeout
+                .unwrap_or(DEFAULT_ENDPOINT_TIMEOUT_S),
+        ))
+    }
+
+    /// Sends a held result. A scheduler that does not acknowledge results
+    /// has it once it is sent; one that does settles it with
+    /// `ExecuteResultAccepted`.
+    fn send_result(&self, result: ExecuteResult) -> BoxFuture<'static, Result<(), Error>> {
+        let mut grpc_client = self.grpc_client.clone();
+        let held = self.held.clone();
+        let acknowledges = self.acknowledges;
+        self.scheduler_send("ExecutionResponse", async move {
+            let operation_id = result.operation_id.clone();
+            grpc_client.execution_response(result).await?;
+            if acknowledges {
+                held.sent(&operation_id);
+            } else {
+                held.settled(&operation_id);
+            }
+            Ok(())
+        })
+    }
+
+    /// Sends the held results this connection has not carried yet.
+    fn send_results(
+        &self,
+        futures: &FuturesUnordered<BoxFuture<'_, Result<(), Error>>>,
+        carried: &mut HashSet<String>,
+    ) {
+        let results = self.held.results();
+        carried.retain(|operation_id| results.iter().any(|r| &r.operation_id == operation_id));
+        for result in results {
+            if carried.insert(result.operation_id.clone()) {
+                futures.push(self.send_result(result));
+            }
+        }
+    }
+
+    /// Sends again each result this connection carried that is still
+    /// unsettled: a scheduler that did not apply it (it lost a write race)
+    /// does not acknowledge it, and waits for it again. One sent since the
+    /// last tick may only be waiting for its acknowledgement and is left
+    /// until the next; after that the wait doubles with each resend, and a
+    /// result the scheduler has not settled after `RESEND_LIMIT` of them, and
+    /// `RESEND_MIN_AGE` after it first went out, is dropped, counted, so it
+    /// neither loads the scheduler for ever nor keeps a single-use worker
+    /// alive.
+    fn resend_overdue(
+        &self,
+        futures: &FuturesUnordered<BoxFuture<'_, Result<(), Error>>>,
+        carried: &HashSet<String>,
+        overdue: &mut HashMap<String, Resends>,
+    ) {
+        if !self.acknowledges {
+            return;
+        }
+        let results = self.held.results();
+        overdue.retain(|operation_id, _| results.iter().any(|r| &r.operation_id == operation_id));
+        for result in results {
+            if !carried.contains(&result.operation_id) {
+                continue;
+            }
+            let Some(resends) = overdue.get_mut(&result.operation_id) else {
+                overdue.insert(result.operation_id.clone(), Resends::default());
+                continue;
+            };
+            if resends.wait > 0 {
+                resends.wait -= 1;
+                continue;
+            }
+            // Past the limit, and long enough since it first went out on any
+            // connection, so a short keepalive or a reconnect does not cut it.
+            if resends.sent >= RESEND_LIMIT
+                && self
+                    .held
+                    .first_sent(&result.operation_id)
+                    .is_some_and(|at| at.elapsed() >= RESEND_MIN_AGE)
+            {
+                overdue.remove(&result.operation_id);
+                self.held.settled(&result.operation_id);
+                self.metrics.results_dropped.inc();
+                warn!(
+                    operation_id = %result.operation_id,
+                    resends = RESEND_LIMIT,
+                    "Dropping a result the scheduler never acknowledged"
+                );
+                continue;
+            }
+            resends.sent = (resends.sent + 1).min(RESEND_LIMIT);
+            resends.wait = (1 << resends.sent).min(RESEND_MAX_WAIT_TICKS) - 1;
+            futures.push(self.send_result(result));
+        }
+    }
+
     async fn run(
         &self,
         update_for_worker_stream: Streaming<UpdateForWorker>,
@@ -567,30 +807,29 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         // giving mutable access to stuff in this struct.
         // NOTE: If you ever return from this function it will disconnect from the scheduler.
         let mut futures = FuturesUnordered::new();
-        // What this worker is running, from the dispatch until the result is
-        // published, reported on every keepalive.
-        let running_operations = Arc::new(Mutex::new(HashSet::new()));
-        futures.push(self.start_keep_alive(running_operations.clone()).boxed());
-
-        let (add_future_channel, add_future_rx) = mpsc::unbounded_channel();
-        let mut add_future_rx = UnboundedReceiverStream::new(add_future_rx).fuse();
+        futures.push(self.start_keep_alive().boxed());
 
         let mut update_for_worker_stream = update_for_worker_stream.fuse();
-        // A notify which is triggered every time actions_in_flight is subtracted.
-        let actions_notify = Arc::new(tokio::sync::Notify::new());
-        // A counter of actions that are in-flight, this is similar to actions_in_transit but
-        // includes the AC upload and notification to the scheduler.
-        let actions_in_flight = Arc::new(AtomicU64::new(0));
         // Set to true when shutting down, this stops any new StartAction.
         let mut shutting_down = false;
+        // The held results this connection has sent, and those of them still
+        // unsettled at the last resend tick.
+        let mut carried = HashSet::new();
+        let mut overdue = HashMap::new();
+        let mut held_changes = self.held.subscribe();
+        let resend_every = self.keepalive_period();
+        let mut resend = time::interval_at(time::Instant::now() + resend_every, resend_every);
+        // What an earlier connection left unsettled goes out first.
+        self.send_results(&futures, &mut carried);
+        // A scheduler that sends keepalives is silent only when the
+        // connection is dead underneath, half open, which nothing else here
+        // would notice for as long as HTTP/2 keepalive takes.
+        let mut heard_at = time::Instant::now();
 
         loop {
-            if self.config.single_use
-                && self.accepted_action.load(Ordering::Acquire)
-                && actions_in_flight.load(Ordering::Acquire) == 0
-            {
-                // The action, CAS/AC uploads, cleanup, and execution_response
-                // acknowledgment have all completed. This container is spent.
+            if self.config.single_use && self.held.spent() && self.held.holds_nothing() {
+                // The action, CAS/AC uploads, cleanup, and its result, sent
+                // and settled, have all completed. This container is spent.
                 // Bounded: a stalled connection must not keep a spent
                 // container from exiting.
                 let mut grpc_client = self.grpc_client.clone();
@@ -602,10 +841,12 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                 return Ok(());
             }
             select! {
-                maybe_update = update_for_worker_stream.next() => if !shutting_down || maybe_update.is_some() {
+                maybe_update = crate::liveness::next_unless_silent(&mut update_for_worker_stream, heard_at, self.silence_timeout).fuse() => if !shutting_down || !matches!(maybe_update, Ok(None)) {
+                    let maybe_update = maybe_update?;
+                    heard_at = time::Instant::now();
                     match maybe_update
                         .err_tip(|| "UpdateForWorker stream closed early")?
-                        .err_tip(|| "Got error in UpdateForWorker stream")?
+                        .map_err(|status| from_status(status, "Got error in UpdateForWorker stream"))?
                         .update
                         .err_tip(|| "Expected update to exist in UpdateForWorker")?
                     {
@@ -614,17 +855,24 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 "Got ConnectionResult in LocalWorker::run which should never happen"
                             ));
                         }
-                        // TODO(palfrey) We should possibly do something with this notification.
+                        // Removed from the pool: the scheduler has requeued
+                        // what this worker holds, so it stops and forgets it.
                         Update::Disconnect(()) => {
                             self.metrics.disconnects_received.inc();
+                            // Here, not among `futures`: the stream's close
+                            // that follows would drop it unrun.
+                            let (actions, results) = give_up(&self.held, &*self.running_actions_manager).await;
+                            warn!(actions, results, "Removed by the scheduler; stopped what this worker held");
                         }
                         Update::KeepAlive(()) => {
                             self.metrics.keep_alives_received.inc();
                         }
-                        // This worker does not name itself, so the scheduler
-                        // does not send this; it has nothing to forget.
-                        Update::ExecuteResultAccepted(_) => {}
+                        Update::ExecuteResultAccepted(accepted) => {
+                            self.held.settled(&accepted.operation_id);
+                        }
                         Update::KillOperationRequest(kill_operation_request) => {
+                            // A result already produced for it is not wanted.
+                            self.held.settled(&kill_operation_request.operation_id);
                             let operation_id = OperationId::from(kill_operation_request.operation_id);
                             if let Err(err) = self.running_actions_manager.kill_operation(&operation_id).await {
                                 error!(
@@ -636,8 +884,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                         }
                         Update::StartAction(start_execute) => {
                             // Don't accept any new requests if we're shutting down.
-                            if shutting_down || (self.config.single_use
-                                && self.accepted_action.load(Ordering::Acquire)) {
+                            if shutting_down || (self.config.single_use && self.held.spent()) {
                                 if self.dispatch_ack {
                                     futures.push(self.decline(start_execute.operation_id, Refusal::ShuttingDown));
                                 } else if let Some(instance_name) = start_execute.execute_request.map(|request| request.instance_name) {
@@ -652,6 +899,22 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                 resource_usage: None,
                                             }
                                         ).await
+                                    }));
+                                }
+                                continue;
+                            }
+                            // Dispatched again while it runs here (the
+                            // scheduler requeued it meanwhile): the run under
+                            // way answers it. A second copy would take no
+                            // slot and its result would replace the first's;
+                            // a decline would have it run elsewhere too.
+                            if self.held.is_running(&start_execute.operation_id) {
+                                warn!(operation_id = %start_execute.operation_id, "Dispatched an operation this worker already runs; the run under way answers it");
+                                if self.dispatch_ack {
+                                    let mut grpc_client = self.grpc_client.clone();
+                                    let operation_id = start_execute.operation_id;
+                                    futures.push(self.scheduler_send("ExecuteAccepted", async move {
+                                        grpc_client.execute_accepted(ExecuteAccepted { operation_id }).await
                                     }));
                                 }
                                 continue;
@@ -675,7 +938,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             let acknowledgement = if self.dispatch_ack {
                                 if let Some(refusal) = self.admission(
                                     &start_execute,
-                                    actions_in_flight.load(Ordering::Acquire),
+                                    self.held.in_flight(),
                                 ) {
                                     futures.push(self.decline(start_execute.operation_id, refusal));
                                     continue;
@@ -694,7 +957,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             // action once it is acknowledged. A decline above
                             // must not spend it, or every dispatch it turns
                             // away costs a pod.
-                            let spent_mark = self.config.single_use.then(|| self.accepted_action.clone());
+                            let spends = self.config.single_use;
 
                             self.metrics.start_actions_received.inc();
 
@@ -742,6 +1005,10 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                     operation_id: operation_id.clone(),
                                 };
                                 let single_use = self.config.single_use;
+                                // Weak: the task lives in what the worker holds,
+                                // and a strong count would keep both alive.
+                                let held = Arc::downgrade(&self.held);
+                                let held_operation_id = operation_id.clone();
                                 self.metrics.clone().wrap(move |metrics| async move {
                                     metrics.preconditions.wrap(preconditions_met(precondition_script_cfg, &extra_envs, precondition_timeout))
                                     .and_then(|()| running_actions_manager.create_and_add_action(worker_id, start_execute))
@@ -751,7 +1018,14 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                         drop(actions_in_transit_guard);
                                         r
                                     })
-                                    .and_then(|action| {
+                                    .and_then(|action| async move {
+                                        // Given up while it was being created:
+                                        // a kill that ran before it registered
+                                        // missed it, so it stops here.
+                                        if !held.upgrade().is_some_and(|held| held.is_running(&held_operation_id)) {
+                                            action.cleanup().await?;
+                                            return Err(make_err!(Code::Aborted, "Given up before it started"));
+                                        }
                                         debug!(
                                             operation_id = %action.get_operation_id(),
                                             "Received request to run action"
@@ -786,19 +1060,21 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                 }
                                                 result
                                             })
+                                            .await
                                     }).await
                                 })
                             };
 
-                            let make_publish_future = {
-                                let mut grpc_client = self.grpc_client.clone();
-
+                            let make_result = {
                                 let running_actions_manager = self.running_actions_manager.clone();
                                 let worker_id = self.worker_id.clone();
+                                let operation_id = operation_id.clone();
                                 move |res: Result<FinishedActionResult, Error>| async move {
-                                    let instance_name = maybe_instance_name
-                                        .err_tip(|| "`instance_name` could not be resolved; this is likely an internal error in local_worker.")?;
-                                    match res {
+                                    let Some(instance_name) = maybe_instance_name else {
+                                        error!(%operation_id, "`instance_name` could not be resolved; this is likely an internal error in local_worker");
+                                        return None;
+                                    };
+                                    let (result, resource_usage) = match res {
                                         Ok(FinishedActionResult { mut action_result, resource_usage, do_not_cache }) => {
                                             // Save in the action cache before notifying the scheduler that we've completed.
                                             if let Some(digest_info) = action_digest.clone().and_then(|action_digest| action_digest.try_into().ok()) &&
@@ -816,16 +1092,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                 resource_usage
                                             });
                                             let action_stage = ActionStage::Completed(action_result);
-                                            grpc_client.execution_response(
-                                                ExecuteResult{
-                                                    instance_name,
-                                                    operation_id,
-                                                    result: Some(execute_result::Result::ExecuteResponse(action_stage.into())),
-                                                    resource_usage,
-                                                }
-                                            )
-                                            .await
-                                            .err_tip(|| "Error while calling execution_response")?;
+                                            (execute_result::Result::ExecuteResponse(action_stage.into()), resource_usage)
                                         },
                                         Err(e) => {
                                             // The manager tags a NotFound on anything the client
@@ -870,104 +1137,74 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                     ..ActionResult::default()
                                                 };
                                                 let action_stage = ActionStage::Completed(action_result);
-                                                grpc_client.execution_response(ExecuteResult{
-                                                    instance_name,
-                                                    operation_id,
-                                                    result: Some(execute_result::Result::ExecuteResponse(action_stage.into())),
-                                                    resource_usage: None,
-                                                }).await.err_tip(|| "Error calling execution_response with missing inputs")?;
+                                                (execute_result::Result::ExecuteResponse(action_stage.into()), None)
                                             } else {
-                                                grpc_client.execution_response(ExecuteResult{
-                                                    instance_name,
-                                                    operation_id,
-                                                    result: Some(execute_result::Result::InternalError(e.into())),
-                                                    resource_usage: None,
-                                                }).await.err_tip(|| "Error calling execution_response with error")?;
+                                                (execute_result::Result::InternalError(e.into()), None)
                                             }
                                         },
-                                    }
-                                    Ok(())
+                                    };
+                                    Some(ExecuteResult {
+                                        instance_name,
+                                        operation_id,
+                                        result: Some(result),
+                                        resource_usage,
+                                    })
                                 }
                             };
 
-                            let add_future_channel = add_future_channel.clone();
-
-                            // Boxed so the launch closure captures one
-                            // erased type, not the whole action future, and
-                            // the compiler's Send check does not overflow.
-                            let start_action_fut: BoxFuture<'static, Result<FinishedActionResult, Error>> =
-                                start_action_fut.boxed();
-                            let launch = {
+                            // The action belongs to the worker, not to this
+                            // connection: its task outlives a lost connection
+                            // and leaves its result with what the worker holds,
+                            // for whichever connection carries it.
+                            let slot = Slot::new(&self.held, &tracked_operation_id);
+                            let action_task = {
+                                // Boxed so the task is one erased type, not the
+                                // whole action future, and the compiler's Send
+                                // check does not overflow.
+                                let start_action_fut: BoxFuture<'static, Result<FinishedActionResult, Error>> =
+                                    start_action_fut.boxed();
                                 let span = info_span!(
                                     "worker_start_action_ctx",
                                     operation_id = operation_id_to_log,
                                     digest_function = %digest_hasher.to_string(),
                                 );
-                                move || {
-                                    span.in_scope(|| {
-                                        let _guard = Context::current_with_value(digest_hasher)
-                                            .attach();
-                                        spawn!("worker_start_action", start_action_fut)
-                                    })
-                                }
-                            };
-
-                            let actions_in_flight = actions_in_flight.clone();
-                            let actions_notify = actions_notify.clone();
-                            let actions_in_flight_fail = actions_in_flight.clone();
-                            let actions_notify_fail = actions_notify.clone();
-                            let running_operations_done = running_operations.clone();
-                            let running_operations_fail = running_operations.clone();
-                            let tracked_done = tracked_operation_id.clone();
-                            let tracked_fail = tracked_operation_id.clone();
-                            // Counted from the dispatch, so the next one is
-                            // admitted against this slot while the
-                            // acknowledgement is still on its way.
-                            actions_in_flight.fetch_add(1, Ordering::Release);
-                            running_operations.lock().insert(tracked_operation_id);
-
-                            futures.push(
+                                let context = Context::current_with_value(digest_hasher);
                                 async move {
-                                    if let Some(acknowledgement) = acknowledgement {
-                                        acknowledgement.await?;
-                                    }
-                                    if let Some(accepted_action) = spent_mark {
-                                        accepted_action.store(true, Ordering::Release);
-                                    }
-                                    launch().await.err_tip(|| "Failed to launch spawn")
-                                }
-                                .map(move |res| {
-                                    let res = res?;
+                                    let slot = slot;
+                                    let res = start_action_fut.await;
                                     if let Err(err) = &res {
                                         error!(?err, "Error executing action");
                                     }
-                                    add_future_channel
-                                        .send(make_publish_future(res).then(move |res| {
-                                            running_operations_done.lock().remove(&tracked_done);
-                                            actions_in_flight.fetch_sub(1, Ordering::Release);
-                                            actions_notify.notify_one();
-                                            core::future::ready(res)
-                                        }).boxed())
-                                        .map_err(|err|
-                                            Error::from_std_err(Code::Internal, &err).append("LocalWorker could not send future")
-                                            )?;
+                                    let result = make_result(res).await;
+                                    slot.finish(result);
+                                }
+                                .instrument(span)
+                                .with_context(context)
+                            };
+                            self.held.dispatched(&tracked_operation_id);
+                            let held = self.held.clone();
+                            futures.push(
+                                async move {
+                                    if let Some(acknowledgement) = acknowledgement {
+                                        // Unsent, the action never starts and
+                                        // its slot is handed back.
+                                        acknowledgement.await?;
+                                    }
+                                    if held.spawn_if_running(&tracked_operation_id, action_task) && spends {
+                                        held.spend();
+                                    }
                                     Ok(())
-                                })
-                                .or_else(move |err| {
-                                    // If the make_publish_future is not run we still need to notify.
-                                    running_operations_fail.lock().remove(&tracked_fail);
-                                    actions_in_flight_fail.fetch_sub(1, Ordering::Release);
-                                    actions_notify_fail.notify_one();
-                                    core::future::ready(Err(err))
-                                })
+                                }
                                 .boxed()
                             );
                         }
                     }
                 },
-                res = add_future_rx.next() => {
-                    let fut = res.err_tip(|| "New future stream receives should never be closed")?;
-                    futures.push(fut);
+                _ = held_changes.changed().fuse() => {
+                    self.send_results(&futures, &mut carried);
+                },
+                _ = resend.tick().fuse() => {
+                    self.resend_overdue(&futures, &carried, &mut overdue);
                 },
                 res = futures.next() => res.err_tip(|| "Keep-alive should always pending. Likely unable to send data to scheduler")??,
                 complete_msg = shutdown_rx.recv().fuse() => {
@@ -975,8 +1212,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                     let mut grpc_client = self.grpc_client.clone();
                     let shutdown_guard = complete_msg.map_err(|e|
                         Error::from_std_err(Code::Internal, &e).append("Failed to receive shutdown message"))?;
-                    let actions_in_flight = actions_in_flight.clone();
-                    let actions_notify = actions_notify.clone();
+                    let held = self.held.clone();
                     // The GoingAway below is bounded: a stalled
                     // connection must not hold the pod past its grace
                     // period. One that fails or misses is logged and the
@@ -996,16 +1232,20 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                         // closes.
                         let going_away_result =
                             send_going_away(&mut grpc_client, true, going_away_deadline).await;
-                        // Wait for in-flight operations to be fully completed,
-                        // for as long as one action is allowed to run.
+                        // Wait for in-flight operations to be fully completed
+                        // and their results settled, for as long as one
+                        // action is allowed to run.
                         let wait = async {
-                            while actions_in_flight.load(Ordering::Acquire) > 0 {
-                                actions_notify.notified().await;
+                            let mut changes = held.subscribe();
+                            while !held.holds_nothing() {
+                                if changes.changed().await.is_err() {
+                                    break;
+                                }
                             }
                         };
                         if time::timeout(drain_deadline, wait).await.is_err() {
                             error!(
-                                actions_in_flight = actions_in_flight.load(Ordering::Acquire),
+                                actions_in_flight = held.in_flight(),
                                 "Drain deadline passed with actions still in flight; shutting down anyway"
                             );
                         }
@@ -1228,6 +1468,13 @@ pub struct LocalWorker<T: WorkerApiClientTrait + 'static, U: RunningActionsManag
     liveness: Option<LivenessRuntime>,
     metrics: Arc<Metrics>,
     registration: Arc<WorkerRegistration>,
+    /// Chosen once per process and sent on every connection, so a scheduler
+    /// can tell a reconnect from a new worker.
+    worker_id: String,
+    /// Locks the file the id is kept in for as long as the worker lives.
+    worker_id_lock: Option<std::fs::File>,
+    /// What the worker holds across connections.
+    held: Arc<Held>,
 }
 
 /// Whether the worker currently holds a registration with its scheduler.
@@ -1451,7 +1698,7 @@ pub async fn new_local_worker(
         // image, has nothing for actions to collide on, so the default is
         // off there instead of failing to start.
         let isolate_tmp = config.isolate_tmp.unwrap_or_else(|| {
-            let has_tmp = std::path::Path::new("/tmp").is_dir();
+            let has_tmp = Path::new("/tmp").is_dir();
             if mount_namespace_on && !has_tmp {
                 warn!("/tmp does not exist on this worker, so actions will not get a private /tmp");
             }
@@ -1628,7 +1875,9 @@ pub async fn new_local_worker(
             }
         }));
     }
-    let local_worker = LocalWorker::new_with_connection_factory_and_actions_manager(
+    let (worker_id, worker_id_lock) =
+        crate::worker_id::kept_beside(Path::new(&config.work_directory), &config.name);
+    let mut local_worker = LocalWorker::new_with_connection_factory_and_actions_manager(
         config.clone(),
         running_actions_manager,
         Box::new(move || {
@@ -1637,7 +1886,9 @@ pub async fn new_local_worker(
         }),
         Box::new(move |d| Box::pin(time::sleep(d))),
     )
-    .with_liveness_runtime(LivenessRuntime::dedicated()?);
+    .with_liveness_runtime(LivenessRuntime::dedicated()?)
+    .with_worker_id(worker_id);
+    local_worker.worker_id_lock = worker_id_lock;
     Ok(local_worker)
 }
 
@@ -1702,6 +1953,9 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
         free_memory.set(crate::capacity::free_memory_kb());
         Self {
             cgroup: CgroupFacts::read(&config),
+            worker_id: crate::worker_id::sendable(crate::worker_id::fresh(&config.name)),
+            worker_id_lock: None,
+            held: Arc::default(),
             config,
             running_actions_manager,
             connection_factory,
@@ -1713,6 +1967,19 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             metrics,
             registration,
         }
+    }
+
+    /// The id this worker gives itself on every connection.
+    pub fn worker_id(&self) -> &str {
+        &self.worker_id
+    }
+
+    /// Names the worker `worker_id` in place of a fresh id, as a process
+    /// restarted in place does.
+    #[must_use]
+    pub fn with_worker_id(mut self, worker_id: String) -> Self {
+        self.worker_id = crate::worker_id::sendable(worker_id);
+        self
     }
 
     /// Runs the keepalive and the scheduler connection on `liveness`
@@ -1777,6 +2044,10 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
         self.registration.clone()
     }
 
+    pub fn metrics(&self) -> Arc<Metrics> {
+        self.metrics.clone()
+    }
+
     /// The manager that runs this worker's actions.
     pub const fn running_actions_manager(&self) -> &Arc<U> {
         &self.running_actions_manager
@@ -1801,7 +2072,7 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
     async fn register_worker(
         &self,
         client: &mut T,
-    ) -> Result<(String, bool, MemoryAdmission, Streaming<UpdateForWorker>), Error> {
+    ) -> Result<(Registered, Streaming<UpdateForWorker>), Error> {
         let mut extra_envs: HashMap<String, String> = HashMap::new();
         if let Some(ref additional_environment) = self.config.additional_environment {
             for (name, source) in additional_environment {
@@ -1853,43 +2124,116 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             );
         }
         let max_inflight_tasks = connect_worker_request.max_inflight_tasks;
+        // The worker's own name, and what it still holds from an earlier
+        // connection. Reporting, even nothing, asks the scheduler to adopt
+        // what the worker holds when a connection is lost.
+        connect_worker_request.worker_id.clone_from(&self.worker_id);
+        connect_worker_request.running_operations = Some(RunningOperations {
+            operation_ids: self.held.report(),
+            memory: Vec::new(),
+        });
         let mut update_for_worker_stream = client
             .connect_worker(connect_worker_request)
             .await
-            .err_tip(|| "Could not call connect_worker() in worker")?
+            .map_err(|status| from_status(status, "Could not call connect_worker() in worker"))?
             .into_inner();
 
-        let first_msg_update = update_for_worker_stream
-            .next()
+        // Bounded: a connection that never answers is given up for another.
+        let answer_within = Duration::from_secs_f32(
+            self.config
+                .worker_api_endpoint
+                .timeout
+                .unwrap_or(DEFAULT_ENDPOINT_TIMEOUT_S),
+        );
+        let first_msg_update = time::timeout(answer_within, update_for_worker_stream.next())
             .await
+            .map_err(|_| {
+                make_err!(
+                    Code::DeadlineExceeded,
+                    "No ConnectionResult within {} s",
+                    answer_within.as_secs_f32()
+                )
+            })?
             .err_tip(|| "Got EOF expected UpdateForWorker")?
-            .err_tip(|| "Got error when receiving UpdateForWorker")?
+            .map_err(|status| from_status(status, "Got error when receiving UpdateForWorker"))?
             .update;
 
-        let (worker_id, dispatch_ack, memory_property) = match first_msg_update {
-            Some(Update::ConnectionResult(connection_result)) => (
-                connection_result.worker_id,
-                connection_result.dispatch_ack,
-                connection_result.memory_property,
-            ),
-            other => {
-                return Err(make_input_err!(
-                    "Expected first response from scheduler to be a ConnectionResult got : {:?}",
-                    other
-                ));
-            }
+        let Some(Update::ConnectionResult(answer)) = first_msg_update else {
+            return Err(make_input_err!(
+                "Expected first response from scheduler to be a ConnectionResult got : {:?}",
+                first_msg_update
+            ));
         };
         Ok((
-            worker_id,
-            dispatch_ack,
-            MemoryAdmission {
-                max_inflight_tasks,
-                property: memory_property,
-                admits_when_idle,
-                free: self.free_memory.clone(),
+            Registered {
+                // A scheduler that took the worker's own name acknowledges
+                // its results; an older one names it itself, and does not.
+                acknowledges: answer.worker_id == self.worker_id,
+                adoption_window: answer.adopts.then(|| {
+                    Duration::from_secs(answer.adoption_window_s).min(MAX_ADOPTION_WINDOW)
+                }),
+                silence_timeout: (answer.silence_timeout_s > 0).then(|| {
+                    Duration::from_secs(answer.silence_timeout_s).min(MAX_SILENCE_TIMEOUT)
+                }),
+                worker_id: answer.worker_id,
+                dispatch_ack: answer.dispatch_ack,
+                memory: MemoryAdmission {
+                    max_inflight_tasks,
+                    property: answer.memory_property,
+                    admits_when_idle,
+                    free: self.free_memory.clone(),
+                },
             },
             update_for_worker_stream,
         ))
+    }
+
+    /// Stops what the worker kept for a scheduler that will not adopt it,
+    /// and drops the results it could not deliver.
+    async fn stop_kept(&self, why: &'static str) {
+        let (actions, results) = give_up(&self.held, &*self.running_actions_manager).await;
+        for _ in 0..results {
+            self.metrics.results_dropped.inc();
+        }
+        warn!(
+            actions,
+            results_dropped = results,
+            why,
+            "Stopping what this worker kept"
+        );
+    }
+
+    /// Waits for `work` while the worker keeps what it holds for a scheduler
+    /// to adopt: the end of the adoption window stops what it kept, and so
+    /// does a shutdown, which also ends the worker. Without anything kept
+    /// it is `work` alone.
+    async fn while_kept<F: Future>(
+        &self,
+        work: F,
+        kept_until: &mut Option<time::Instant>,
+        shutdown_rx: &mut broadcast::Receiver<ShutdownGuard>,
+    ) -> Away<F::Output> {
+        let Some(until) = *kept_until else {
+            return Away::Done(work.await);
+        };
+        // At the window's end an answer arriving in the same instant is too
+        // late: the scheduler may requeue from then on.
+        tokio::select! {
+            biased;
+            () = time::sleep_until(until) => {
+                *kept_until = None;
+                self.stop_kept("no scheduler adopted this worker within its adoption window")
+                    .await;
+                Away::WindowEnded
+            }
+            shutdown_guard = shutdown_rx.recv() => {
+                *kept_until = None;
+                self.stop_kept("shutting down while disconnected").await;
+                drop(shutdown_guard);
+                Away::ShutDown
+            }
+            done = work => Away::Done(done),
+        }
     }
 
     #[instrument(skip(self), level = Level::INFO)]
@@ -1920,120 +2264,192 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
         let sleep_fn_pin = Pin::new(&sleep_fn);
         let attempts = AtomicU32::new(0);
         let attempts_ref = &attempts;
+        let not_leader_retries = AtomicU32::new(0);
+        let not_leader_retries_ref = &not_leader_retries;
         let jitter_fn = &self.jitter_fn;
         let registration = &self.registration;
-        let error_handler = Box::pin(move |err, failure: &'static str| async move {
-            let attempt = attempts_ref.fetch_add(1, Ordering::AcqRel);
-            let delay = reconnect_delay(attempt, jitter_fn());
-            // A worker that comes up before its scheduler is reachable is
-            // normal (e.g. pods starting together in Kubernetes), so those
-            // startup misses are warnings. Once the worker has registered,
-            // losing the scheduler is an error.
-            if registration.ever_registered.load(Ordering::Acquire) {
-                error!(
-                    ?err,
-                    attempt,
-                    delay_ms = delay.as_millis(),
-                    failure,
-                    "Scheduler connection attempt failed, retrying"
-                );
-            } else {
-                warn!(
-                    ?err,
-                    attempt,
-                    delay_ms = delay.as_millis(),
-                    failure,
-                    "Scheduler connection attempt failed, retrying"
-                );
-            }
-            (sleep_fn_pin)(delay).await;
-        });
+        let error_handler = Box::pin(
+            move |err: Error, failure: &'static str, kept: bool| async move {
+                if is_not_leader(&err)
+                    && not_leader_retries_ref.fetch_add(1, Ordering::AcqRel) < NOT_LEADER_RETRIES
+                {
+                    info!(
+                        ?err,
+                        failure, "The scheduler does not lead; connecting again at once"
+                    );
+                    return;
+                }
+                not_leader_retries_ref.store(0, Ordering::Release);
+                let attempt = attempts_ref.fetch_add(1, Ordering::AcqRel);
+                let delay = reconnect_delay(attempt, jitter_fn());
+                let delay = if kept {
+                    delay.min(KEPT_RETRY_MAX_DELAY)
+                } else {
+                    delay
+                };
+                // A worker that comes up before its scheduler is reachable is
+                // normal (e.g. pods starting together in Kubernetes), so those
+                // startup misses are warnings. Once the worker has registered,
+                // losing the scheduler is an error.
+                if registration.ever_registered.load(Ordering::Acquire) {
+                    error!(
+                        ?err,
+                        attempt,
+                        delay_ms = delay.as_millis(),
+                        failure,
+                        "Scheduler connection attempt failed, retrying"
+                    );
+                } else {
+                    warn!(
+                        ?err,
+                        attempt,
+                        delay_ms = delay.as_millis(),
+                        failure,
+                        "Scheduler connection attempt failed, retrying"
+                    );
+                }
+                (sleep_fn_pin)(delay).await;
+            },
+        );
 
+        // Set while the worker keeps what it holds across a lost connection:
+        // until when a scheduler may still adopt it.
+        let mut kept_until: Option<time::Instant> = None;
         loop {
             // First connect to our endpoint, on the liveness runtime, so
             // the tasks that drive the connection run where the keepalive
             // does and a keepalive reaches the socket without this runtime.
-            let mut client = match liveness.run("connect", (self.connection_factory)()).await {
-                Ok(client) => client,
-                Err(e) => {
-                    (error_handler)(e, "connect").await;
+            // Then register our worker with the scheduler.
+            let attempt = async {
+                let mut client = liveness
+                    .run("connect", (self.connection_factory)())
+                    .await
+                    .map_err(|e| (e, "connect"))?;
+                debug!("Connected to endpoint");
+                let (registered, update_for_worker_stream) = self
+                    .register_worker(&mut client)
+                    .await
+                    .map_err(|e| (e, "register"))?;
+                Ok::<_, (Error, &'static str)>((client, registered, update_for_worker_stream))
+            };
+            let attempt = match self
+                .while_kept(attempt, &mut kept_until, &mut shutdown_rx)
+                .await
+            {
+                Away::Done(attempt) => attempt,
+                Away::WindowEnded => continue,
+                Away::ShutDown => return Ok(()),
+            };
+            let (client, registered, update_for_worker_stream) = match attempt {
+                Ok(connected) => connected,
+                Err((err, failure)) => {
+                    let backoff = (error_handler)(err, failure, kept_until.is_some());
+                    if matches!(
+                        self.while_kept(backoff, &mut kept_until, &mut shutdown_rx)
+                            .await,
+                        Away::ShutDown
+                    ) {
+                        return Ok(());
+                    }
                     continue; // Try to connect again.
                 }
             };
-
-            debug!("Connected to endpoint");
-
-            // Next register our worker with the scheduler.
-            let (inner, update_for_worker_stream) = match self.register_worker(&mut client).await {
-                Err(e) => {
-                    (error_handler)(e, "register").await;
-                    continue; // Try to connect again.
-                }
-                Ok((worker_id, dispatch_ack, memory, update_for_worker_stream)) => (
-                    LocalWorkerImpl::new(
-                        &self.config,
-                        client,
-                        worker_id,
-                        dispatch_ack,
-                        memory,
-                        liveness.clone(),
-                        self.running_actions_manager.clone(),
-                        self.metrics.clone(),
-                    ),
-                    update_for_worker_stream,
-                ),
-            };
+            // A scheduler that does not adopt does not know, or will not
+            // take, what the worker kept: it is stopped, and the worker goes
+            // on as a fresh one.
+            if kept_until.take().is_some() && registered.adoption_window.is_none() {
+                self.stop_kept("the scheduler does not adopt what this worker kept")
+                    .await;
+            }
+            let adoption_window = registered.adoption_window;
+            let inner = LocalWorkerImpl::new(
+                &self.config,
+                client,
+                registered,
+                self.held.clone(),
+                liveness.clone(),
+                self.running_actions_manager.clone(),
+                self.metrics.clone(),
+            );
             info!(
                 worker_id = %inner.worker_id,
+                adopts = adoption_window.is_some(),
                 "Worker registered with scheduler"
             );
             attempts.store(0, Ordering::Release);
+            not_leader_retries.store(0, Ordering::Release);
             self.registration.set_registered(true);
 
             // Now listen for connections and run all other services.
             let run_result = inner.run(update_for_worker_stream, &mut shutdown_rx).await;
             self.registration.set_registered(false);
             if let Err(err) = run_result {
-                // Give in-transit actions a chance to settle before we kill
-                // them, so their results still reach the scheduler.
-                const ITERATIONS: usize = 1_000;
+                // A scheduler that adopts holds what this worker runs for the
+                // window it named: the actions run on and their results wait
+                // for the next connection. A worker whose runtime stopped
+                // keeps nothing; it told the scheduler it was leaving.
+                if let Some(window) = adoption_window
+                    && !self.held.take_forfeit()
+                {
+                    let now = time::Instant::now();
+                    // Past the clock's range the window has ended.
+                    kept_until = Some(now.checked_add(window).unwrap_or(now));
+                    warn!(
+                        ?err,
+                        window_s = window.as_secs(),
+                        holds = self.held.report().len(),
+                        "Lost the scheduler connection; keeping what this worker holds for a scheduler to adopt"
+                    );
+                } else {
+                    // Give in-transit actions a chance to settle before we kill
+                    // them, so their results still reach the scheduler.
+                    const ITERATIONS: usize = 1_000;
 
-                let sleep_duration = ACTIONS_IN_TRANSIT_TIMEOUT_S / ITERATIONS as f32;
-                let mut drained = false;
-                for _ in 0..ITERATIONS {
-                    if inner.actions_in_transit.load(Ordering::Acquire) == 0 {
-                        drained = true;
-                        break;
+                    let sleep_duration = ACTIONS_IN_TRANSIT_TIMEOUT_S / ITERATIONS as f32;
+                    let mut drained = false;
+                    for _ in 0..ITERATIONS {
+                        if inner.actions_in_transit.load(Ordering::Acquire) == 0 {
+                            drained = true;
+                            break;
+                        }
+                        (sleep_fn_pin)(Duration::from_secs_f32(sleep_duration)).await;
                     }
-                    (sleep_fn_pin)(Duration::from_secs_f32(sleep_duration)).await;
-                }
-                if !drained {
-                    // Deliberately not fatal. Returning here propagates out of
-                    // the worker's main loop and aborts the process, so a
-                    // scheduler blip that happened to catch an action in
-                    // transit took the whole worker down — and every action it
-                    // held then had to run again elsewhere. At fleet scale that
-                    // is a restart storm. kill_all() below discards these
-                    // actions anyway, so the wait is a courtesy and overrunning
-                    // it costs nothing beyond the actions we were already
-                    // giving up on.
-                    error!(
-                        actions_in_transit = inner.actions_in_transit.load(Ordering::Acquire),
-                        "Actions in transit did not reach zero before we disconnected from the scheduler"
-                    );
-                }
+                    if !drained {
+                        // Deliberately not fatal. Returning here propagates out of
+                        // the worker's main loop and aborts the process, so a
+                        // scheduler blip that happened to catch an action in
+                        // transit took the whole worker down, and every action it
+                        // held then had to run again elsewhere. At fleet scale that
+                        // is a restart storm. kill_all() below discards these
+                        // actions anyway, so the wait is a courtesy and overrunning
+                        // it costs nothing beyond the actions we were already
+                        // giving up on.
+                        error!(
+                            actions_in_transit = inner.actions_in_transit.load(Ordering::Acquire),
+                            "Actions in transit did not reach zero before we disconnected from the scheduler"
+                        );
+                    }
 
-                // Kill off any existing actions because if we re-connect, we'll
-                // get some more and it might resource lock us.
-                self.running_actions_manager.kill_all().await;
+                    // Kill off any existing actions because if we re-connect, we'll
+                    // get some more and it might resource lock us. The scheduler
+                    // requeues them, so their results are not wanted either.
+                    give_up(&self.held, &*self.running_actions_manager).await;
 
-                if self.config.single_use && inner.accepted_action.load(Ordering::Acquire) {
-                    return Err(
-                        err.append("Single-use worker disconnected after accepting its action")
-                    );
+                    if self.config.single_use && self.held.spent() {
+                        return Err(
+                            err.append("Single-use worker disconnected after accepting its action")
+                        );
+                    }
                 }
                 error!(?err, "Worker disconnected from scheduler, reconnecting");
-                (error_handler)(err, "disconnect").await; // Try to connect again.
+                let backoff = (error_handler)(err, "disconnect", kept_until.is_some());
+                if matches!(
+                    self.while_kept(backoff, &mut kept_until, &mut shutdown_rx)
+                        .await,
+                    Away::ShutDown
+                ) {
+                    return Ok(());
+                }
             } else if self.config.single_use {
                 return Ok(());
             }
@@ -2057,6 +2473,10 @@ pub struct Metrics {
     #[metric(help = "Total number of keep-alives received from the scheduler.")]
     keep_alives_received: CounterWithTime,
     #[metric(
+        help = "Results dropped undelivered: no scheduler adopted the worker within its adoption window, it shut down while disconnected, or the scheduler never acknowledged a result sent again and again."
+    )]
+    results_dropped: CounterWithTime,
+    #[metric(
         help = "Stats about the calls to check if an action satisfies the config supplied script."
     )]
     preconditions: AsyncCounterWrapper,
@@ -2071,12 +2491,20 @@ pub struct Metrics {
 impl RootMetricsComponent for Metrics {}
 
 impl Metrics {
+    /// Results the worker gave up on undelivered.
+    pub fn results_dropped(&self) -> u64 {
+        self.results_dropped.counter.load(Ordering::Acquire)
+    }
+}
+
+impl Metrics {
     fn new(running_actions_manager_metrics: Weak<RunningActionManagerMetrics>) -> Self {
         Self {
             start_actions_received: CounterWithTime::default(),
             disconnects_received: CounterWithTime::default(),
             actions_declined: CounterWithTime::default(),
             keep_alives_received: CounterWithTime::default(),
+            results_dropped: CounterWithTime::default(),
             preconditions: AsyncCounterWrapper::default(),
             running_actions_manager_metrics,
         }

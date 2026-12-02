@@ -272,6 +272,53 @@ async fn still_times_out_our_own_dead_worker() -> Result<(), Error> {
     Ok(())
 }
 
+/// A worker that keeps its actions and stopped heartbeating is due a hold,
+/// which begins at its timeout: what it runs is the hold's to settle, not
+/// timed out here beside it.
+#[nativelink_test]
+async fn leaves_a_silent_worker_that_keeps_its_actions_to_its_hold() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let worker_id = WorkerId::from(String::from("keeps-its-actions"));
+    let action = executing_action(&worker_id, make_system_time(0));
+
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register_worker(&worker_id, make_system_time(0))
+        .await;
+    registry.keeps_actions(&worker_id);
+    let state_mgr = state_manager(registry);
+
+    MockClock::advance(WORKER_TIMEOUT + Duration::from_mins(1));
+    assert!(
+        !state_mgr.should_timeout_operation(&action).await,
+        "a silent worker's held action was timed out"
+    );
+    Ok(())
+}
+
+/// A held worker's action is not timed out even past the executing
+/// ceiling while the hold lasts.
+#[nativelink_test]
+async fn leaves_a_held_workers_action_to_its_hold_past_the_ceiling() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let worker_id = WorkerId::from(String::from("held"));
+    let action = executing_action(&worker_id, make_system_time(0));
+
+    let elapsed = MAX_EXECUTING + Duration::from_mins(1);
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .detach_worker(&worker_id, make_system_time(elapsed.as_secs() + 60))
+        .await;
+    let state_mgr = state_manager(registry);
+
+    MockClock::advance(elapsed);
+    assert!(
+        !state_mgr.should_timeout_operation(&action).await,
+        "a held worker's action was timed out"
+    );
+    Ok(())
+}
+
 /// A registered, heartbeating worker is bounded only by the executing ceiling.
 #[nativelink_test]
 async fn does_not_time_out_a_live_worker_mid_action() -> Result<(), Error> {

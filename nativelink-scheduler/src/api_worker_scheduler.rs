@@ -18,7 +18,7 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,7 +37,8 @@ use nativelink_proto::com::github::trace_machina::nativelink::events::{
     Event, OriginEvent, ResponseEvent, event, response_event,
 };
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    ActionAttemptEnded, ActionResourceUsage, AttemptEndReason, ResourceOutcome, WorkerLoad,
+    ActionAttemptEnded, ActionResourceUsage, AttemptEndReason, ResourceOutcome, UpdateForWorker,
+    WorkerLoad, update_for_worker,
 };
 use nativelink_util::action_messages::{
     ActionStage, ActionUniqueQualifier, MISSING_INPUT_ERROR_TIP, OperationId,
@@ -55,6 +56,7 @@ use nativelink_util::operation_state_manager::{
 use nativelink_util::origin_event::{get_node_id, publish_origin_event};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use nativelink_util::shutdown_guard::ShutdownGuard;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc};
 use tonic::async_trait;
 use tracing::{debug, error, info, trace, warn};
@@ -234,6 +236,95 @@ fn publish_attempt_ended(
     publish_origin_event(tx, origin_event);
 }
 
+/// An operation a lost worker was running, and the update that sends it
+/// back to the queue.
+struct LostOperation {
+    operation_id: OperationId,
+    pending: PendingActionInfoData,
+    update: UpdateOperationType,
+}
+
+/// Sends a lost worker's operations back to the queue, with `detail` as
+/// the reason on each attempt's end.
+async fn requeue_lost_operations(
+    worker_state_manager: &dyn WorkerStateManager,
+    attempt_events: Option<&mpsc::Sender<OriginEvent>>,
+    worker_id: &WorkerId,
+    lost: Vec<LostOperation>,
+    detail: &str,
+) -> Result<(), Error> {
+    let mut result = Ok(());
+    for LostOperation {
+        operation_id,
+        pending,
+        update,
+    } in lost
+    {
+        // The worker can still hold an operation the executing sweep
+        // already timed out or that finished; that attempt was
+        // reported where it ended.
+        if matches!(
+            worker_state_manager
+                .is_executing_on_worker(&operation_id, worker_id)
+                .await,
+            Ok(false)
+        ) {
+            continue;
+        }
+        let update_res = worker_state_manager
+            .update_operation(&operation_id, worker_id, update)
+            .await;
+        // One stopped past the executing ceiling ended as a timeout;
+        // its worker's removal for leaving the kill unanswered only
+        // let it go back to the queue. Any other operation the
+        // worker was told to kill was given up on already.
+        let ended = match (pending.overdue_cause, pending.kill_requested_at) {
+            (Some(cause), Some(_)) => Some((AttemptEndReason::Timeout, cause)),
+            (_, None) => Some((AttemptEndReason::WorkerLost, detail.to_string())),
+            (None, Some(_)) => None,
+        };
+        if let (Ok(()), Some((reason, detail))) = (&update_res, ended) {
+            publish_attempt_ended(
+                attempt_events,
+                &pending.action_info,
+                worker_id,
+                &operation_id,
+                reason,
+                detail,
+            );
+        }
+        result = result.merge(update_res);
+    }
+    result
+}
+
+/// A worker that keeps its actions running and lost its connection: out of
+/// the pool, its operations still executing, until it reconnects under the
+/// same id or `until` passes.
+#[derive(Debug)]
+struct Detached {
+    worker: Worker,
+    /// When its operations are requeued, on the clock the timeout sweep is
+    /// given.
+    until: WorkerTimestamp,
+    /// The fleet's ceiling with this worker still in it, which a requeue
+    /// of its operations escalates against.
+    fleet: Option<(u64, Option<u64>)>,
+    /// Its lease has been handed over for the hold; until then each sweep
+    /// tries again.
+    lease_written: bool,
+}
+
+/// How many store reads check a reconnecting worker's operations at once.
+const MAX_CONCURRENT_ADOPTION_CHECKS: usize = 32;
+
+/// How long one listing of the executing operations answers reconnecting
+/// workers: a scheduler restart has every worker reconnect at once, and
+/// each would otherwise list them all.
+const EXECUTING_LISTING_MAX_AGE_S: u64 = 5;
+
+type ExecutingByWorker = HashMap<WorkerId, Vec<OperationId>>;
+
 /// How many refused results `LostResults` keeps; past it the oldest goes, and
 /// its requeue is not reported.
 const MAX_LOST_RESULTS: usize = 4096;
@@ -406,8 +497,8 @@ use crate::platform_property_manager::PlatformPropertyManager;
 use crate::resource_sketch::{Observation, ResourceSketch, SketchKey};
 use crate::simple_scheduler_state_manager::OnWorker;
 use crate::worker::{
-    ActionInfoWithProps, PendingActionInfoData, TripwireState, Worker, WorkerIdChosenBy,
-    WorkerTimestamp, WorkerUpdate,
+    ADOPTION_WINDOW, ActionInfoWithProps, PendingActionInfoData, TripwireState, Worker,
+    WorkerIdChosenBy, WorkerTimestamp, WorkerUpdate,
 };
 use crate::worker_capability_index::WorkerCapabilityIndex;
 use crate::worker_registry::SharedWorkerRegistry;
@@ -688,6 +779,20 @@ struct ApiWorkerSchedulerImpl {
     /// Worker registry for tracking worker liveness.
     worker_registry: SharedWorkerRegistry,
 
+    /// Workers that lost their connection and may reconnect with what they
+    /// run; see `Detached`.
+    detached: HashMap<WorkerId, Detached>,
+    /// How long a detached worker has, from when it was last heard from:
+    /// the window it was told, and two worker timeouts. A worker notices a
+    /// silent connection a worker timeout after it last heard from here,
+    /// and it last heard from here at most one keepalive of its own after
+    /// this scheduler last heard from it, which is under a worker timeout;
+    /// so it stops what it kept before its operations are requeued.
+    detach_for_s: u64,
+    /// The silence a named worker is told to take for a lost connection;
+    /// see `ApiWorkerScheduler::send_keepalives`.
+    silence_timeout_s: u64,
+
     /// Whether the worker scheduler is shutting down.
     shutting_down: bool,
 
@@ -937,7 +1042,10 @@ impl ApiWorkerSchedulerImpl {
         // the multi-threaded runtime works.
         let worker = self.workers.peek_mut(&worker_id).unwrap();
         let res = worker
-            .send_initial_connection_result(self.live_memory_veto.as_deref())
+            .send_initial_connection_result(
+                self.live_memory_veto.as_deref(),
+                self.silence_timeout_s,
+            )
             .err_tip(|| "Failed to send initial connection result to worker");
         if let Err(err) = &res {
             error!(
@@ -2389,12 +2497,9 @@ impl ApiWorkerSchedulerImpl {
                     "Worker command failed, removing worker",
                 );
 
-                // A slightly nasty way of figuring out that the worker disconnected
-                // from send_msg_to_worker without introducing complexity to the
-                // code path from here to there.
-                let is_disconnect = notify_worker_result.code == Code::Internal
-                    && notify_worker_result.messages.len() == 1
-                    && notify_worker_result.messages[0] == "Worker Disconnected";
+                // The send found the worker's connection gone before its
+                // end was seen: the same loss as that end, and handled as it.
+                let is_disconnect = worker.tx.is_closed();
 
                 let err = make_err!(
                     Code::Internal,
@@ -2688,7 +2793,160 @@ impl ApiWorkerSchedulerImpl {
         Ok(())
     }
 
+    /// What a lost worker was running, as the updates that requeue it. With
+    /// `fleet`, the loss may have been an action's memory, and each is given
+    /// the escalation the state manager may apply.
+    fn lost_operations(
+        &self,
+        worker_id: &WorkerId,
+        running: impl IntoIterator<Item = (OperationId, PendingActionInfoData)>,
+        fleet: Option<(u64, Option<u64>)>,
+    ) -> Vec<LostOperation> {
+        let mut lost: Vec<LostOperation> = running
+            .into_iter()
+            .map(|(operation_id, pending)| LostOperation {
+                update: UpdateOperationType::UpdateWithDisconnect(
+                    fleet.and_then(|fleet| self.loss_escalation(worker_id, &pending, fleet)),
+                ),
+                operation_id,
+                pending,
+            })
+            .collect();
+        // Requeued in a stable order, not the ledger's hash order.
+        lost.sort_by(|a, b| a.operation_id.cmp(&b.operation_id));
+        lost
+    }
+
+    /// Takes a worker that keeps its actions running out of the pool
+    /// without requeuing them, for it to reconnect with. False, with
+    /// nothing done, for a worker that does not keep them or is not here.
+    fn detach_worker(&mut self, worker_id: &WorkerId, reason: WorkerDisconnectReason) -> bool {
+        if !self
+            .workers
+            .peek(worker_id)
+            .is_some_and(Worker::keeps_actions)
+        {
+            return false;
+        }
+        let fleet = self
+            .memory_escalation
+            .as_ref()
+            .map(|policy| self.fleet_largest_worker(&policy.property, &policy.cpu_property));
+        let Some(mut worker) = self.remove_worker(worker_id) else {
+            return false;
+        };
+        // Its stream ends, if the loss has not ended it already, so a worker
+        // that is only silent learns it is on its own.
+        worker.tx = mpsc::channel(1).0;
+        let until = worker
+            .last_update_timestamp
+            .saturating_add(self.detach_for_s);
+        info!(
+            ?worker_id,
+            running_actions = worker.running_action_infos.len(),
+            until,
+            "Worker lost its connection; holding its operations for it to reconnect"
+        );
+        record_worker_disconnected(reason, worker.is_draining, worker.is_paused);
+        self.detached.insert(
+            worker_id.clone(),
+            Detached {
+                worker,
+                until,
+                fleet,
+                lease_written: false,
+            },
+        );
+        true
+    }
+
+    /// Gives a worker that just connected the operations it says it still
+    /// runs and `adoptable` confirmed are its own: from `earlier`, its
+    /// entry before the connection was lost, or rebuilt when another
+    /// replica dispatched them. An operation it reports that is not its own
+    /// any more it is told to stop. Returns what `earlier` held that the
+    /// worker no longer runs, to requeue.
+    fn adopt(
+        &mut self,
+        worker_id: &WorkerId,
+        earlier: Option<Detached>,
+        reported: &[OperationId],
+        adoptable: Vec<(OperationId, ActionInfoWithProps)>,
+    ) -> Vec<LostOperation> {
+        let (mut left, fleet, earlier_draining) = match earlier {
+            Some(detached) => (
+                detached.worker.running_action_infos,
+                detached.fleet,
+                detached.worker.is_draining,
+            ),
+            None => (HashMap::new(), None, false),
+        };
+        let Some(worker) = self.workers.peek_mut(worker_id) else {
+            return self.lost_operations(worker_id, left, fleet.filter(|_| !earlier_draining));
+        };
+        let mut adopted = HashSet::new();
+        for (operation_id, action_info) in adoptable {
+            // Reported twice, it would be charged twice.
+            if adopted.contains(&operation_id) {
+                continue;
+            }
+            let mut pending = left.remove(&operation_id).unwrap_or(PendingActionInfoData {
+                action_info,
+                kill_requested_at: None,
+                dispatched_at: worker.last_update_timestamp,
+                accepted: true,
+                last_usage: None,
+                missed_reports: 0,
+                reported_peak_memory_kb: 0,
+                overdue_cause: None,
+            });
+            // The worker runs it, whatever became of its acknowledgement, and
+            // the store has it on the worker, whatever kill this replica
+            // asked for before.
+            pending.accepted = true;
+            pending.missed_reports = 0;
+            pending.kill_requested_at = None;
+            match worker.adopt_action(operation_id.clone(), pending) {
+                Ok(()) => {
+                    adopted.insert(operation_id);
+                }
+                Err(pending) => {
+                    warn!(
+                        ?worker_id,
+                        %operation_id,
+                        "Reconnected worker has no room on its ledger for an operation it runs; requeuing it"
+                    );
+                    left.insert(operation_id, *pending);
+                }
+            }
+        }
+        for operation_id in reported {
+            if adopted.contains(operation_id) {
+                continue;
+            }
+            info!(
+                ?worker_id,
+                %operation_id,
+                "Reconnected worker runs an operation that is no longer its own; telling it to stop"
+            );
+            if let Err(err) = worker.kill_unknown_operation(operation_id) {
+                warn!(?worker_id, %operation_id, ?err, "Could not tell the worker to stop the operation");
+            }
+        }
+        info!(
+            ?worker_id,
+            adopted = adopted.len(),
+            reported = reported.len(),
+            no_longer_running = left.len(),
+            "Worker reconnected with the operations it kept"
+        );
+        self.capacity_changed();
+        self.lost_operations(worker_id, left, fleet.filter(|_| !earlier_draining))
+    }
+
     /// Evicts the worker from the pool and puts items back into the queue if anything was being executed on it.
+    /// A worker that keeps its actions running and only lost its connection
+    /// is detached instead: nothing is requeued while it may reconnect.
     async fn immediate_evict_worker(
         &mut self,
         worker_id: &WorkerId,
@@ -2696,6 +2954,15 @@ impl ApiWorkerSchedulerImpl {
         is_disconnect: bool,
         reason: WorkerDisconnectReason,
     ) -> Result<(), Error> {
+        // A timeout is held too: the worker was told it has the window,
+        // and a silent one may still be running what it holds.
+        if matches!(
+            reason,
+            WorkerDisconnectReason::Disconnected | WorkerDisconnectReason::Timeout
+        ) && self.detach_worker(worker_id, reason)
+        {
+            return Ok(());
+        }
         let mut result = Ok(());
         // The fleet's ceiling with the lost worker still in it: the pool
         // that lost it brings up its like, and an action escalated past
@@ -2733,48 +3000,19 @@ impl ApiWorkerSchedulerImpl {
                     | WorkerDisconnectReason::Timeout
                     | WorkerDisconnectReason::Error
             ) && !worker.is_draining;
-            for (operation_id, pending) in worker.running_action_infos.drain() {
-                let update = UpdateOperationType::UpdateWithDisconnect(
-                    fleet
-                        .filter(|_| memory_plausible)
-                        .and_then(|fleet| self.loss_escalation(worker_id, &pending, fleet)),
-                );
-                // The worker can still hold an operation the executing sweep
-                // already timed out or that finished; that attempt was
-                // reported where it ended.
-                if matches!(
-                    self.worker_state_manager
-                        .is_executing_on_worker(&operation_id, worker_id)
-                        .await,
-                    Ok(false)
-                ) {
-                    continue;
-                }
-                let update_res = self
-                    .worker_state_manager
-                    .update_operation(&operation_id, worker_id, update)
-                    .await;
-                // One stopped past the executing ceiling ended as a timeout;
-                // its worker's removal for leaving the kill unanswered only
-                // let it go back to the queue. Any other operation the
-                // worker was told to kill was given up on already.
-                let ended = match (pending.overdue_cause, pending.kill_requested_at) {
-                    (Some(cause), Some(_)) => Some((AttemptEndReason::Timeout, cause)),
-                    (_, None) => Some((AttemptEndReason::WorkerLost, err.message_string())),
-                    (None, Some(_)) => None,
-                };
-                if let (Ok(()), Some((reason, detail))) = (&update_res, ended) {
-                    publish_attempt_ended(
-                        self.attempt_events.as_ref(),
-                        &pending.action_info,
-                        worker_id,
-                        &operation_id,
-                        reason,
-                        detail,
-                    );
-                }
-                result = result.merge(update_res);
-            }
+            let lost = self.lost_operations(
+                worker_id,
+                worker.running_action_infos.drain(),
+                fleet.filter(|_| memory_plausible),
+            );
+            result = requeue_lost_operations(
+                self.worker_state_manager.as_ref(),
+                self.attempt_events.as_ref(),
+                worker_id,
+                lost,
+                &err.message_string(),
+            )
+            .await;
         }
         // Note: Calling this many time is very cheap, it'll only trigger `do_try_match` once.
         // TODO(palfrey) This should be moved to inside the Workers struct.
@@ -2827,6 +3065,21 @@ pub struct ApiWorkerScheduler {
 
     /// Woken when a worker joins or leaves this scheduler.
     local_fleet_change_notify: Arc<Notify>,
+
+    /// The last listing of what the store has executing on each worker,
+    /// and when it was taken; see `requeue_unreported`.
+    executing_listing: Mutex<Option<(WorkerTimestamp, Arc<ExecutingByWorker>)>>,
+
+    /// See `send_keepalives`.
+    keepalives: parking_lot::Mutex<Keepalives>,
+}
+
+/// The connections of the workers that named themselves, which keepalives
+/// reach without the scheduler lock, and when they were last sent one.
+#[derive(Debug, Default)]
+struct Keepalives {
+    sent_at: WorkerTimestamp,
+    to: HashMap<WorkerId, mpsc::WeakSender<UpdateForWorker>>,
 }
 
 impl ApiWorkerScheduler {
@@ -2991,6 +3244,11 @@ impl ApiWorkerScheduler {
                 worker_change_notify,
                 capacity_generation: capacity_generation.clone(),
                 worker_registry: worker_registry.clone(),
+                detached: HashMap::new(),
+                detach_for_s: worker_timeout_s
+                    .saturating_mul(2)
+                    .saturating_add(ADOPTION_WINDOW.as_secs()),
+                silence_timeout_s: worker_timeout_s,
                 shutting_down: false,
                 capability_index: WorkerCapabilityIndex::new(),
                 fleet_generation: 0,
@@ -3018,6 +3276,8 @@ impl ApiWorkerScheduler {
             local_fleet_change_notify,
             capacity_generation,
             scheduler_id,
+            executing_listing: Mutex::new(None),
+            keepalives: parking_lot::Mutex::default(),
         })
     }
 
@@ -3063,6 +3323,309 @@ impl ApiWorkerScheduler {
         inner
             .worker_notify_run_action(worker_id, operation_id, action_info, dispatched_at)
             .await
+    }
+
+    /// Which of the operations a reconnecting worker says it still runs are
+    /// executing on it, each with its action, and when the worker's hold
+    /// here ended as the reads began, if it was held. A store that cannot be
+    /// read is an error, not an answer: the worker connects again rather
+    /// than be told to stop work that may still be its own.
+    async fn adoptable_operations(
+        &self,
+        worker_id: &WorkerId,
+        reported: &[OperationId],
+    ) -> Result<
+        (
+            Vec<(OperationId, ActionInfoWithProps)>,
+            Option<WorkerTimestamp>,
+        ),
+        Error,
+    > {
+        let (worker_state_manager, held_until) = {
+            let inner = self.inner.lock().await;
+            let held_until = inner
+                .detached
+                .get(worker_id)
+                .filter(|_| !reported.is_empty())
+                .map(|detached| detached.until);
+            (inner.worker_state_manager.clone(), held_until)
+        };
+        // Owned, so the checks are not tied to the borrow of `reported`.
+        let checks = reported.iter().cloned().map(|operation_id| {
+            let worker_state_manager = worker_state_manager.clone();
+            let platform_property_manager = self.platform_property_manager.clone();
+            let worker_id = worker_id.clone();
+            async move {
+                let Some((action_info, origin_metadata)) = worker_state_manager
+                    .executing_action(&operation_id, &worker_id)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let platform_properties = platform_property_manager
+                    .make_platform_properties(action_info.platform_properties.clone())?;
+                Ok(Some((
+                    operation_id,
+                    ActionInfoWithProps {
+                        inner: action_info,
+                        platform_properties,
+                        origin_metadata: origin_metadata.unwrap_or_default(),
+                        scheduler_start_execute_event_id: None,
+                    },
+                )))
+            }
+        });
+        let checked: Vec<Result<Option<(OperationId, ActionInfoWithProps)>, Error>> =
+            futures::stream::iter(checks.collect::<Vec<_>>())
+                .buffer_unordered(MAX_CONCURRENT_ADOPTION_CHECKS)
+                .collect()
+                .await;
+        let mut adoptable = Vec::with_capacity(checked.len());
+        for found in checked {
+            adoptable.extend(found?);
+        }
+        Ok((adoptable, held_until))
+    }
+
+    /// Requeues what the store has executing on `worker_id`, reconnecting
+    /// with `reported`, that it neither reports nor is held here for. Such
+    /// an operation was dispatched over a connection the worker had to
+    /// another replica: its process restarted in place and lost it, or the
+    /// dispatch never reached it. Read only for a worker whose lease shows
+    /// another connection had it, and before it joins the pool, so nothing
+    /// requeued here can have been sent to it since.
+    async fn requeue_unreported(
+        &self,
+        worker_id: &WorkerId,
+        reported: &[OperationId],
+        now: WorkerTimestamp,
+    ) -> Result<(), Error> {
+        if self.worker_registry.adopted_by(worker_id).await?.is_none() {
+            return Ok(());
+        }
+        // What this replica holds goes through its own hold, which keeps
+        // its loss evidence.
+        let (worker_state_manager, attempt_events, accounted) = {
+            let inner = self.inner.lock().await;
+            let mut accounted: HashSet<OperationId> = reported.iter().cloned().collect();
+            if let Some(worker) = inner.workers.peek(worker_id) {
+                accounted.extend(worker.running_action_infos.keys().cloned());
+            }
+            if let Some(detached) = inner.detached.get(worker_id) {
+                accounted.extend(detached.worker.running_action_infos.keys().cloned());
+            }
+            (
+                inner.worker_state_manager.clone(),
+                inner.attempt_events.clone(),
+                accounted,
+            )
+        };
+        let listing = {
+            let mut listing = self.executing_listing.lock().await;
+            match &*listing {
+                Some((taken_at, by_worker))
+                    if now.saturating_sub(*taken_at) < EXECUTING_LISTING_MAX_AGE_S =>
+                {
+                    by_worker.clone()
+                }
+                _ => {
+                    let by_worker = Arc::new(worker_state_manager.executing_by_worker().await?);
+                    *listing = Some((now, by_worker.clone()));
+                    by_worker
+                }
+            }
+        };
+        let mut lost = Vec::new();
+        for operation_id in listing.get(worker_id).into_iter().flatten() {
+            if accounted.contains(operation_id) {
+                continue;
+            }
+            // The listing can be a few seconds old.
+            let Some((action_info, origin_metadata)) = worker_state_manager
+                .executing_action(operation_id, worker_id)
+                .await?
+            else {
+                continue;
+            };
+            let platform_properties = self
+                .platform_property_manager
+                .make_platform_properties(action_info.platform_properties.clone())?;
+            lost.push(LostOperation {
+                operation_id: operation_id.clone(),
+                pending: PendingActionInfoData {
+                    action_info: ActionInfoWithProps {
+                        inner: action_info,
+                        platform_properties,
+                        origin_metadata: origin_metadata.unwrap_or_default(),
+                        scheduler_start_execute_event_id: None,
+                    },
+                    kill_requested_at: None,
+                    dispatched_at: now,
+                    accepted: true,
+                    last_usage: None,
+                    missed_reports: 0,
+                    reported_peak_memory_kb: 0,
+                    overdue_cause: None,
+                },
+                update: UpdateOperationType::UpdateWithDisconnect(None),
+            });
+        }
+        if !lost.is_empty() {
+            info!(
+                ?worker_id,
+                requeued = lost.len(),
+                "Reconnected worker does not run what another connection was given; requeuing it"
+            );
+        }
+        requeue_lost_operations(
+            worker_state_manager.as_ref(),
+            attempt_events.as_ref(),
+            worker_id,
+            lost,
+            "The worker reconnected without this operation",
+        )
+        .await
+    }
+
+    /// Writes the lease of each held worker whose lease has not landed yet,
+    /// or of `only`, for what is left of its hold at `now_timestamp`, or for
+    /// the whole hold without one. Without it a peer takes the worker for
+    /// dead a worker timeout after its last renewal and requeues what it
+    /// runs; a write that fails is tried again each sweep.
+    async fn hand_over_held_leases(
+        &self,
+        now_timestamp: Option<WorkerTimestamp>,
+        only: Option<&WorkerId>,
+    ) {
+        // One write for the workers whose hold ends the same second.
+        let (by_until, detach_for_s) = {
+            let inner = self.inner.lock().await;
+            let mut by_until: BTreeMap<WorkerTimestamp, Vec<WorkerId>> = BTreeMap::new();
+            for (worker_id, detached) in &inner.detached {
+                if !detached.lease_written && only.is_none_or(|only| only == worker_id) {
+                    by_until
+                        .entry(detached.until)
+                        .or_default()
+                        .push(worker_id.clone());
+                }
+            }
+            (by_until, inner.detach_for_s)
+        };
+        for (until, worker_ids) in by_until {
+            let left = now_timestamp.map_or(detach_for_s, |now| until.saturating_sub(now));
+            if left == 0 {
+                continue;
+            }
+            let written = self
+                .worker_registry
+                .hand_over_leases(
+                    &self.scheduler_id,
+                    &worker_ids,
+                    UNIX_EPOCH + Duration::from_secs(until),
+                    Duration::from_secs(left),
+                )
+                .await;
+            if let Err(err) = written {
+                warn!(
+                    workers = worker_ids.len(),
+                    ?err,
+                    "Could not hand over held workers' leases; trying again at the next sweep"
+                );
+                continue;
+            }
+            let mut inner = self.inner.lock().await;
+            for worker_id in &worker_ids {
+                if let Some(detached) = inner.detached.get_mut(worker_id)
+                    && detached.until == until
+                {
+                    detached.lease_written = true;
+                }
+            }
+        }
+    }
+
+    /// Requeues what detached workers were running once their time to
+    /// reconnect has passed, unless another replica that adopts holds the
+    /// worker's lease by then: it reconnected there, and its operations
+    /// went with it. An older replica adopts nothing, so a worker that went
+    /// to one is requeued here.
+    async fn requeue_unadopted_workers(&self, now_timestamp: WorkerTimestamp) {
+        let mut expired: Vec<WorkerId> = {
+            let inner = self.inner.lock().await;
+            inner
+                .detached
+                .iter()
+                .filter(|(_, detached)| detached.until <= now_timestamp)
+                .map(|(worker_id, _)| worker_id.clone())
+                .collect()
+        };
+        expired.sort_by(|a, b| a.0.cmp(&b.0));
+        for worker_id in expired {
+            let moved = match self.worker_registry.adopted_by(&worker_id).await {
+                Ok(holder) => holder.is_some_and(|holder| holder != self.scheduler_id),
+                Err(err) => {
+                    warn!(
+                        ?worker_id,
+                        ?err,
+                        "Could not read a detached worker's lease; trying again"
+                    );
+                    continue;
+                }
+            };
+            {
+                let mut inner = self.inner.lock().await;
+                // It may have reconnected, and been detached again, since.
+                if inner
+                    .detached
+                    .get(&worker_id)
+                    .is_none_or(|detached| detached.until > now_timestamp)
+                {
+                    continue;
+                }
+                let Some(detached) = inner.detached.remove(&worker_id) else {
+                    continue;
+                };
+                let lost = if moved {
+                    info!(
+                        ?worker_id,
+                        "Detached worker reconnected to another scheduler; its operations went with it"
+                    );
+                    Vec::new()
+                } else {
+                    warn!(
+                        ?worker_id,
+                        running_actions = detached.worker.running_action_infos.len(),
+                        "Detached worker did not reconnect in time; requeuing its operations"
+                    );
+                    inner.lost_operations(
+                        &worker_id,
+                        detached.worker.running_action_infos,
+                        detached.fleet.filter(|_| !detached.worker.is_draining),
+                    )
+                };
+                self.worker_registry.remove_worker(&worker_id).await;
+                if lost.is_empty() {
+                    continue;
+                }
+                // Under the lock, so a reconnect that read the store before
+                // these writes finds the hold gone, and is refused.
+                if let Err(err) = requeue_lost_operations(
+                    inner.worker_state_manager.as_ref(),
+                    inner.attempt_events.as_ref(),
+                    &worker_id,
+                    lost,
+                    "The worker lost its connection and did not reconnect in time",
+                )
+                .await
+                {
+                    warn!(
+                        ?worker_id,
+                        ?err,
+                        "Could not requeue a detached worker's operations"
+                    );
+                }
+            }
+        }
     }
 
     /// A keepalive, or another message standing in for one. Only a
@@ -3436,9 +3999,33 @@ impl WorkerScheduler for ApiWorkerScheduler {
         Ok(())
     }
 
-    async fn add_worker(&self, worker: Worker) -> Result<(), Error> {
+    async fn add_worker(&self, mut worker: Worker) -> Result<(), Error> {
         let worker_id = worker.id.clone();
         let worker_timestamp = worker.last_update_timestamp;
+        let now = UNIX_EPOCH + Duration::from_secs(worker_timestamp);
+        // What a worker that kept its actions says it still runs, and which
+        // of it is still its own. Read before the lock is taken.
+        let reported = worker.running_on_connect.as_mut().map(core::mem::take);
+        let (adoptable, held_until) = match &reported {
+            Some(reported) => self
+                .adoptable_operations(&worker_id, reported)
+                .await
+                .err_tip(|| "Checking the operations a reconnecting worker runs")?,
+            None => (Vec::new(), None),
+        };
+        if let Some(reported) = &reported
+            && let Err(err) = self
+                .requeue_unreported(&worker_id, reported, worker_timestamp)
+                .await
+        {
+            warn!(
+                ?worker_id,
+                ?err,
+                "Could not requeue what another connection gave a reconnected worker"
+            );
+        }
+        let keepalive_to =
+            (worker.id_chosen_by == WorkerIdChosenBy::Worker).then(|| worker.tx.downgrade());
         let mut inner = self.inner.lock().await;
         if inner.shutting_down {
             warn!("Rejected worker add during shutdown: {}", worker_id);
@@ -3447,10 +4034,25 @@ impl WorkerScheduler for ApiWorkerScheduler {
                 "Received request to add worker while shutting down"
             ));
         }
+        // Its hold ended while its operations were read: the reads are older
+        // than the requeue that ended it.
+        if held_until.is_some()
+            && inner
+                .detached
+                .get(&worker_id)
+                .map(|detached| detached.until)
+                != held_until
+        {
+            return Err(make_err!(
+                Code::Unavailable,
+                "The hold of reconnecting worker {worker_id} ended while its operations were checked; connect again"
+            ));
+        }
         // A worker that names itself reconnects under the same id, possibly
         // before this scheduler has seen its earlier stream end. That
         // connection is gone either way: its actions requeue as its
-        // disconnect would have requeued them.
+        // disconnect would have requeued them, or are held as its
+        // disconnect would have held them.
         if inner
             .workers
             .peek(&worker_id)
@@ -3471,21 +4073,85 @@ impl WorkerScheduler for ApiWorkerScheduler {
                     .await,
             );
         }
+        let earlier = inner.detached.remove(&worker_id);
         let result = inner
             .add_worker(worker)
             .err_tip(|| "Error while adding worker, removing from pool");
         if let Err(err) = result {
+            // The worker tries again; what it held waits out its window.
+            if let Some(earlier) = earlier {
+                inner.detached.insert(worker_id.clone(), earlier);
+            }
             return Result::<(), _>::Err(err.clone()).merge(
                 inner
                     .immediate_evict_worker(&worker_id, err, false, WorkerDisconnectReason::Error)
                     .await,
             );
         }
-
-        let now = UNIX_EPOCH + Duration::from_secs(worker_timestamp);
+        let lost = if reported.is_some() || earlier.is_some() {
+            inner.adopt(
+                &worker_id,
+                earlier,
+                reported.as_deref().unwrap_or_default(),
+                adoptable,
+            )
+        } else {
+            Vec::new()
+        };
+        if let Some(keepalive_to) = keepalive_to {
+            self.keepalives
+                .lock()
+                .to
+                .insert(worker_id.clone(), keepalive_to);
+        }
+        // Under the lock, so the end of this connection, should it come at
+        // once, finds the worker registered.
         self.worker_registry.register_worker(&worker_id, now).await;
+        if reported.is_some() {
+            self.worker_registry.keeps_actions(&worker_id);
+        }
+        let worker_state_manager = inner.worker_state_manager.clone();
+        let attempt_events = inner.attempt_events.clone();
+        drop(inner);
 
         self.metrics.workers_added.fetch_add(1, Ordering::Relaxed);
+        if reported.is_some() {
+            // Written now rather than at the next renewal: the replica the
+            // worker was connected to reads it to learn the worker moved.
+            if let Err(err) = self
+                .worker_registry
+                .take_lease(
+                    &self.scheduler_id,
+                    &worker_id,
+                    now,
+                    Duration::from_secs(self.worker_timeout_s),
+                )
+                .await
+            {
+                debug!(
+                    ?worker_id,
+                    ?err,
+                    "Could not write a reconnected worker's lease"
+                );
+            }
+        }
+        // The connection stands whatever becomes of these; a requeue the
+        // store refuses is logged and not retried, as on any reconnect.
+        if let Err(err) = requeue_lost_operations(
+            worker_state_manager.as_ref(),
+            attempt_events.as_ref(),
+            &worker_id,
+            lost,
+            "The worker reconnected without this operation",
+        )
+        .await
+        {
+            warn!(
+                ?worker_id,
+                ?err,
+                "Could not requeue what a reconnected worker no longer runs"
+            );
+        }
         Ok(())
     }
 
@@ -3642,25 +4308,56 @@ impl WorkerScheduler for ApiWorkerScheduler {
             );
             return Ok(());
         }
-        self.worker_registry.remove_worker(worker_id).await;
-        inner
+        let result = inner
             .immediate_evict_worker(
                 worker_id,
                 make_err!(Code::Unavailable, "Worker stream ended without going away"),
                 true,
                 WorkerDisconnectReason::Disconnected,
             )
-            .await
+            .await;
+        // Detached just now, or already by a send that found the connection
+        // gone before its end was seen here.
+        let until = inner
+            .detached
+            .get(worker_id)
+            .filter(|detached| detached.worker.connection == connection)
+            .map(|detached| detached.until);
+        let Some(until) = until else {
+            self.worker_registry.remove_worker(worker_id).await;
+            return result;
+        };
+        self.worker_registry
+            .detach_worker(worker_id, UNIX_EPOCH + Duration::from_secs(until))
+            .await;
+        drop(inner);
+        self.hand_over_held_leases(None, Some(worker_id)).await;
+        result
     }
 
     async fn shutdown(&self, shutdown_guard: ShutdownGuard) {
         let mut inner = self.inner.lock().await;
         inner.shutting_down = true; // should reject further worker registration
+        let mut kept = 0;
         while let Some(worker_id) = inner
             .workers
             .peek_lru()
             .map(|(worker_id, _worker)| worker_id.clone())
         {
+            // With shared state, a worker that keeps its actions running
+            // reconnects to another replica, or to this one restarted, and
+            // goes on with them there: it is held as for a lost connection,
+            // nothing of its is requeued, and it is not told to disconnect,
+            // which would have it stop them.
+            if inner.shared && inner.detach_worker(&worker_id, WorkerDisconnectReason::Shutdown) {
+                if let Some(detached) = inner.detached.get(&worker_id) {
+                    self.worker_registry
+                        .detach_worker(&worker_id, UNIX_EPOCH + Duration::from_secs(detached.until))
+                        .await;
+                }
+                kept += 1;
+                continue;
+            }
             if let Err(err) = inner
                 .immediate_evict_worker(
                     &worker_id,
@@ -3673,7 +4370,42 @@ impl WorkerScheduler for ApiWorkerScheduler {
                 error!(?err, "Error evicting worker on shutdown.");
             }
         }
+        drop(inner);
+        if kept > 0 {
+            info!(
+                workers = kept,
+                "Shutting down without requeuing what these workers run; they reconnect with it"
+            );
+            // Without the lease, the replica the worker reconnects to finds
+            // its operations already requeued by a peer.
+            self.hand_over_held_leases(None, None).await;
+        }
         drop(shutdown_guard);
+    }
+
+    /// Sends each worker that named itself a keepalive, a third of the
+    /// worker timeout apart, so a connection that works never looks silent
+    /// to it. It takes neither the scheduler lock nor the store, which a
+    /// slow store would hold it behind: writes to the store are made under
+    /// the lock.
+    async fn send_keepalives(&self, now: WorkerTimestamp) {
+        let mut keepalives = self.keepalives.lock();
+        if now.saturating_sub(keepalives.sent_at) < (self.worker_timeout_s / 3).max(1) {
+            return;
+        }
+        keepalives.sent_at = now;
+        keepalives.to.retain(|_, connection| {
+            let Some(tx) = connection.upgrade() else {
+                return false;
+            };
+            // A full queue has messages ahead of the keepalive anyway.
+            !matches!(
+                tx.try_send(UpdateForWorker {
+                    update: Some(update_for_worker::Update::KeepAlive(())),
+                }),
+                Err(TrySendError::Closed(_))
+            )
+        });
     }
 
     async fn remove_timedout_workers(&self, now_timestamp: WorkerTimestamp) -> Result<(), Error> {
@@ -3687,6 +4419,9 @@ impl WorkerScheduler for ApiWorkerScheduler {
         self.worker_registry
             .renew_leases(&self.scheduler_id, timeout, now)
             .await;
+
+        self.hand_over_held_leases(Some(now_timestamp), None).await;
+        self.requeue_unadopted_workers(now_timestamp).await;
 
         let workers_to_check: Vec<(WorkerId, bool, bool)> = {
             let inner = self.inner.lock().await;
@@ -3774,7 +4509,14 @@ impl WorkerScheduler for ApiWorkerScheduler {
                     .immediate_evict_worker(worker_id, err, false, reason)
                     .await,
             );
+            if let Some(detached) = inner.detached.get(worker_id) {
+                self.worker_registry
+                    .detach_worker(worker_id, UNIX_EPOCH + Duration::from_secs(detached.until))
+                    .await;
+            }
         }
+        drop(inner);
+        self.hand_over_held_leases(Some(now_timestamp), None).await;
 
         result
     }

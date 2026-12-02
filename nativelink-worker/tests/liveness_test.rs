@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 // The harness is shared with the connection tests, which use all of it.
 #[allow(dead_code, reason = "this file uses part of the shared harness")]
@@ -41,8 +41,12 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     WorkerApi, WorkerApiServer,
 };
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    ConnectionResult, UpdateForScheduler, UpdateForWorker, WorkerLoad, update_for_scheduler,
+    ConnectionResult, StartExecute, UpdateForScheduler, UpdateForWorker, WorkerLoad,
+    update_for_scheduler,
 };
+use nativelink_util::action_messages::{ActionInfo, ActionUniqueKey, ActionUniqueQualifier};
+use nativelink_util::common::DigestInfo;
+use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::common::encode_stream_proto;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::{background_spawn, spawn};
@@ -52,8 +56,10 @@ use pretty_assertions::assert_eq;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status, Streaming};
-use utils::local_worker_test_utils::{TestContext, setup_local_worker_customized};
-use utils::mock_running_actions_manager::MockRunningActionsManager;
+use utils::local_worker_test_utils::{
+    TestContext, setup_grpc_stream, setup_local_worker_customized,
+};
+use utils::mock_running_actions_manager::{MockRunningAction, MockRunningActionsManager};
 
 /// A worker configuration whose keepalive period is `period`.
 fn config_with_keepalive_every(period: Duration) -> LocalWorkerConfig {
@@ -86,6 +92,9 @@ async fn register(
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    adopts: false,
+                    adoption_window_s: 0,
+                    silence_timeout_s: 0,
                 })),
             })
             .unwrap(),
@@ -288,7 +297,8 @@ async fn keepalives_stop_while_the_main_runtime_is_stuck_past_the_bound() -> Res
     // This thread, the only one the worker's runtime has, is held while the
     // keepalive's clock runs well past the bound.
     let bound = nativelink_worker::liveness::MAIN_RUNTIME_STALL_BOUND;
-    while seconds.load(Ordering::Relaxed) < bound.as_secs() + 30 {
+    let held_from = seconds.load(Ordering::Relaxed);
+    while seconds.load(Ordering::Relaxed) < held_from + bound.as_secs() + 30 {
         assert!(
             Instant::now() < give_up,
             "the keepalive's clock did not run"
@@ -312,6 +322,131 @@ async fn keepalives_stop_while_the_main_runtime_is_stuck_past_the_bound() -> Res
         assert!(Instant::now() < give_up, "keepalives did not resume");
         tokio::task::yield_now().await;
     }
+    Ok(())
+}
+
+/// A worker whose runtime is stuck keeps nothing for a scheduler to adopt.
+/// Past the stall bound it tells the scheduler it is leaving, so what it
+/// holds is requeued at once rather than held for an adoption window, and
+/// when its runtime runs again it stops what it ran rather than keep it
+/// across the loss that follows.
+#[nativelink_test]
+async fn a_stuck_worker_gives_up_what_it_would_have_kept() -> Result<(), Error> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test builds the paused runtime the keepalive runs on"
+    )]
+    let paused = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let liveness = LivenessRuntime::on_its_own_thread(paused)?;
+    let seconds = Arc::new(core::sync::atomic::AtomicU64::new(0));
+    let ticks = seconds.clone();
+    let test_context = setup_local_worker_customized(
+        config_with_keepalive_every(Duration::from_secs(1)),
+        move |worker| {
+            worker
+                .with_liveness_runtime(liveness)
+                .with_free_memory_fn(Arc::new(move || {
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                    None
+                }))
+        },
+    )
+    .await;
+    let client = test_context.client.clone();
+    client.keep_alives_succeed.store(true, Ordering::Release);
+
+    // An adopting scheduler, and one action held.
+    let request = client.take_connect_worker().await;
+    let (tx, response) = setup_grpc_stream();
+    client.answer_connect_worker(Ok(response));
+    let send = |update: Update| {
+        let tx = tx.clone();
+        async move {
+            tx.send(Frame::data(
+                encode_stream_proto(&UpdateForWorker {
+                    update: Some(update),
+                })
+                .unwrap(),
+            ))
+            .await
+            .map_err(|e| make_input_err!("Could not send : {:?}", e))
+        }
+    };
+    send(Update::ConnectionResult(ConnectionResult {
+        worker_id: request.worker_id.clone(),
+        dispatch_ack: false,
+        memory_property: String::new(),
+        adopts: true,
+        adoption_window_s: 60,
+        silence_timeout_s: 0,
+    }))
+    .await?;
+    let action_info = ActionInfo {
+        command_digest: DigestInfo::new([1u8; 32], 10),
+        input_root_digest: DigestInfo::new([2u8; 32], 10),
+        timeout: Duration::from_secs(1),
+        platform_properties: HashMap::new(),
+        priority: 0,
+        load_timestamp: SystemTime::UNIX_EPOCH,
+        insert_timestamp: SystemTime::UNIX_EPOCH,
+        unique_qualifier: ActionUniqueQualifier::Uncacheable(ActionUniqueKey {
+            execution_scope: None,
+            instance_name: "foo".to_string(),
+            digest_function: DigestHasherFunc::Sha256,
+            digest: DigestInfo::new([3u8; 32], 10),
+        }),
+    };
+    send(Update::StartAction(StartExecute {
+        execute_request: Some((&action_info).into()),
+        operation_id: "held".to_string(),
+        ..Default::default()
+    }))
+    .await?;
+    test_context
+        .actions_manager
+        .expect_create_and_add_action(Ok(Arc::new(MockRunningAction::new())))
+        .await;
+
+    let give_up = Instant::now() + Duration::from_secs(30);
+    while client.keep_alive_starts.lock().unwrap().is_empty() {
+        assert!(Instant::now() < give_up, "no keepalive was ever sent");
+        tokio::task::yield_now().await;
+    }
+    // Held past the bound, counted from now: the keepalive's clock may
+    // have run ahead while this runtime was busy registering.
+    let bound = nativelink_worker::liveness::MAIN_RUNTIME_STALL_BOUND;
+    let held_from = seconds.load(Ordering::Relaxed);
+    while seconds.load(Ordering::Relaxed) < held_from + bound.as_secs() + 10 {
+        assert!(
+            Instant::now() < give_up,
+            "the keepalive's clock did not run"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(client.going_away_count.load(Ordering::Relaxed), 1);
+    assert!(
+        !client.going_away_drain.load(Ordering::Relaxed),
+        "a stuck worker leaves; it does not drain"
+    );
+
+    // The scheduler removes it and its stream ends. Running again, the
+    // worker stops what it ran and holds nothing on its next connection.
+    drop(tx);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        test_context.actions_manager.expect_kill_all(),
+    )
+    .await
+    .map_err(|_| make_input_err!("What the stuck worker ran was kept"))?;
+    let again = client.take_connect_worker().await;
+    assert_eq!(
+        again.running_operations.map(|held| held.operation_ids),
+        Some(Vec::new())
+    );
     Ok(())
 }
 
@@ -348,6 +483,9 @@ impl WorkerApi for CountingScheduler {
                 worker_id: "counted".to_string(),
                 dispatch_ack: false,
                 memory_property: String::new(),
+                adopts: false,
+                adoption_window_s: 0,
+                silence_timeout_s: 0,
             })),
         };
         // The registration's answer, then an open stream.

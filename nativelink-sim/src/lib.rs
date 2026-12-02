@@ -26,6 +26,7 @@
 #![allow(clippy::use_debug, reason = "the harness's output is test diagnostics")]
 
 pub mod actions;
+pub mod adopting_worker;
 pub mod cas_load;
 pub mod checker;
 pub mod clock;
@@ -37,6 +38,7 @@ pub mod trace;
 pub mod world;
 
 pub use actions::{Action, Run};
+pub use adopting_worker::Keeps;
 pub use checker::{Facts, Invariant, Violation, check, verdict};
 pub use clock::SimClock;
 pub use nativelink_redis_tester::Fault;

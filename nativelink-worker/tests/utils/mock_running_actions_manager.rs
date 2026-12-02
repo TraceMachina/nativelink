@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_lock::Mutex;
 use nativelink_error::{Error, make_input_err};
@@ -50,6 +50,14 @@ pub(crate) struct MockRunningActionsManager {
     metrics: Arc<Metrics>,
     /// What `memory_peaks` answers, for the keepalive's memory report.
     pub(crate) memory_peaks: std::sync::Mutex<Vec<(String, u64)>>,
+    /// The actions `create_and_add_action` handed out, in order.
+    handed_out: std::sync::Mutex<Vec<Weak<MockRunningAction>>>,
+    /// At each `kill_all`, how many owners each handed-out action had.
+    owners_at_kill_all: std::sync::Mutex<Vec<Vec<usize>>>,
+    /// Set, `kill_all` drains: it waits for `kill_all_release` once it has
+    /// been seen, as a real one waits for the processes it killed.
+    pub(crate) kill_all_holds: core::sync::atomic::AtomicBool,
+    pub(crate) kill_all_release: tokio::sync::Notify,
 }
 
 impl Default for MockRunningActionsManager {
@@ -75,6 +83,10 @@ impl MockRunningActionsManager {
             tx_kill_operation,
             metrics: Arc::new(Metrics::default()),
             memory_peaks: std::sync::Mutex::new(Vec::new()),
+            handed_out: std::sync::Mutex::new(Vec::new()),
+            owners_at_kill_all: std::sync::Mutex::new(Vec::new()),
+            kill_all_holds: core::sync::atomic::AtomicBool::new(false),
+            kill_all_release: tokio::sync::Notify::new(),
         }
     }
 }
@@ -137,6 +149,28 @@ impl MockRunningActionsManager {
             .expect("Could not receive msg in mpsc");
     }
 
+    /// How many owners each handed-out action had at the last `kill_all`:
+    /// the test's own handle and, while its task still runs, the worker's.
+    pub(crate) fn owners_at_last_kill_all(&self) -> Vec<usize> {
+        self.owners_at_kill_all
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// How many times `kill_all` was called since the last look, without
+    /// waiting for one.
+    pub(crate) async fn kill_all_calls(&self) -> usize {
+        let mut rx_kill_all_lock = self.rx_kill_all.lock().await;
+        let mut calls = 0;
+        while rx_kill_all_lock.try_recv().is_ok() {
+            calls += 1;
+        }
+        calls
+    }
+
     pub(crate) async fn expect_kill_operation(&self) -> OperationId {
         let mut rx_kill_operation_lock = self.rx_kill_operation.lock().await;
         rx_kill_operation_lock
@@ -166,7 +200,12 @@ impl RunningActionsManager for MockRunningActionsManager {
             .await
             .expect("Could not receive msg in mpsc")
         {
-            RunningActionManagerReturns::CreateAndAddAction(result) => result,
+            RunningActionManagerReturns::CreateAndAddAction(result) => {
+                if let Ok(action) = &result {
+                    self.handed_out.lock().unwrap().push(Arc::downgrade(action));
+                }
+                result
+            }
         }
     }
 
@@ -196,9 +235,28 @@ impl RunningActionsManager for MockRunningActionsManager {
     }
 
     async fn kill_all(&self) {
+        // A real kill waits on the processes, long enough for a task
+        // aborted before it to be gone.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let owners = self
+            .handed_out
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Weak::strong_count)
+            .collect();
+        self.owners_at_kill_all.lock().unwrap().push(owners);
         self.tx_kill_all
             .send(())
             .expect("Could not send request to mpsc");
+        if self
+            .kill_all_holds
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
+            self.kill_all_release.notified().await;
+        }
     }
 
     fn memory_peaks(&self) -> Vec<(String, u64)> {

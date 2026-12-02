@@ -67,6 +67,7 @@ use tokio::task::JoinHandle;
 use tonic::{Code as TonicCode, Request};
 
 use crate::actions::{Action, Registry, SimActionsManager};
+use crate::adopting_worker::{self, Keeps};
 use crate::clock::{SimClock, SimInstant};
 use crate::net::{InProcessWorkerClient, Link, Net};
 use crate::trace::{Event, Outcome, Rejoin, Stage, Trace};
@@ -103,6 +104,9 @@ pub struct WorkerSpec {
     pub(crate) properties: Vec<(String, String)>,
     /// The worker's endpoint timeout; it keeps alive every half of it.
     pub(crate) keepalive_timeout_s: f32,
+    /// Set for a stand-in that keeps its actions running across a lost
+    /// connection, in place of the production worker, which stops them.
+    pub(crate) keeps: Option<Keeps>,
 }
 
 impl Default for WorkerSpec {
@@ -111,6 +115,7 @@ impl Default for WorkerSpec {
             max_inflight: 1,
             properties: Vec::new(),
             keepalive_timeout_s: 5.0,
+            keeps: None,
         }
     }
 }
@@ -533,9 +538,21 @@ impl World {
                 ..Default::default()
             };
             let manager = Arc::new(SimActionsManager::new(&name, self.net.clone()));
+            let home = Arc::new(AtomicUsize::new(replica));
+            if let Some(keeps) = spec.keeps {
+                let task =
+                    adopting_worker::spawn(&name, &self.net, &manager, spec, keeps, home.clone());
+                self.workers.push(Worker {
+                    task,
+                    manager,
+                    spec: spec.clone(),
+                    home,
+                    shutdown: broadcast::channel(1).0,
+                });
+                continue;
+            }
             let net = self.net.clone();
             let connect_name = name.clone();
-            let home = Arc::new(AtomicUsize::new(replica));
             let connect_home = home.clone();
             // A fixed sequence per worker, so backoffs repeat run to run.
             let jitter = AtomicU32::new(

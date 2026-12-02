@@ -30,7 +30,7 @@ use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::spawn;
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_worker::capacity::ObservedCapacity;
-use nativelink_worker::local_worker::{LocalWorker, WorkerRegistration};
+use nativelink_worker::local_worker::{LocalWorker, Metrics, WorkerRegistration};
 use nativelink_worker::worker_api_client_wrapper::WorkerApiClientTrait;
 use tokio::sync::{broadcast, mpsc};
 use tonic::{Code, Status};
@@ -135,8 +135,16 @@ impl MockWorkerApiClient {
         &self,
         result: Result<Response<Streaming<UpdateForWorker>>, Status>,
     ) -> ConnectWorkerRequest {
+        let req = self.take_connect_worker().await;
+        self.answer_connect_worker(result);
+        req
+    }
+
+    /// The next registration, left unanswered: the worker waits for
+    /// [`Self::answer_connect_worker`].
+    pub(crate) async fn take_connect_worker(&self) -> ConnectWorkerRequest {
         let mut rx_call_lock = self.rx_call.lock().await;
-        let req = match rx_call_lock
+        match rx_call_lock
             .recv()
             .await
             .expect("Could not receive msg in mpsc")
@@ -145,11 +153,21 @@ impl MockWorkerApiClient {
             req => {
                 panic!("expect_connect_worker expected ConnectWorker, got : {req:?}")
             }
-        };
+        }
+    }
+
+    pub(crate) fn answer_connect_worker(
+        &self,
+        result: Result<Response<Streaming<UpdateForWorker>>, Status>,
+    ) {
         self.tx_resp
             .send(WorkerClientApiReturns::ConnectWorker(result))
             .expect("Could not send request to mpsc");
-        req
+    }
+
+    /// Whether the worker has sent anything the test has not taken yet.
+    pub(crate) async fn has_unread_call(&self) -> bool {
+        !self.rx_call.lock().await.is_empty()
     }
 
     pub(crate) async fn expect_execute_accepted(
@@ -261,7 +279,7 @@ impl WorkerApiClientTrait for MockWorkerApiClient {
             tokio::time::sleep(send_time).await;
         }
         if self.keep_alives_count == 0 || self.keep_alives_succeed.load(Ordering::Acquire) {
-            self.keep_alives_count += 1;
+            self.keep_alives_count = self.keep_alives_count.saturating_add(1);
             Ok(())
         } else {
             Err(make_err!(Code::Internal, "KeepAlive fail"))
@@ -387,6 +405,7 @@ pub(crate) async fn setup_local_worker_customized(
     let (shutdown_tx, shutdown_rx) = broadcast::channel::<ShutdownGuard>(BROADCAST_CAPACITY);
 
     let registration = worker.registration();
+    let metrics = worker.metrics();
     let drop_guard = spawn!("local_worker_spawn", async move {
         worker.run(shutdown_rx).await
     });
@@ -400,6 +419,7 @@ pub(crate) async fn setup_local_worker_customized(
         maybe_tx_stream: Some(tx_stream),
         registration,
         shutdown_tx,
+        metrics,
 
         drop_guard,
     }
@@ -434,6 +454,12 @@ pub(crate) struct TestContext {
         reason = "sent by only some of the test files that share this harness"
     )]
     pub shutdown_tx: broadcast::Sender<ShutdownGuard>,
+    /// The worker's counters.
+    #[allow(
+        dead_code,
+        reason = "read by only some of the test files that share this harness"
+    )]
+    pub metrics: Arc<Metrics>,
 
     drop_guard: JoinHandleDropGuard<Result<(), Error>>,
 }

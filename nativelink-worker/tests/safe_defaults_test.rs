@@ -629,6 +629,9 @@ async fn shutdown_always_drains() -> Result<(), Error> {
         worker_id: "foobar".to_string(),
         dispatch_ack: false,
         memory_property: String::new(),
+        adopts: false,
+        adoption_window_s: 0,
+        silence_timeout_s: 0,
     }))
     .await?;
 

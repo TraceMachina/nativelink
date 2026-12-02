@@ -1967,6 +1967,10 @@ impl WorkerScheduler for SimpleScheduler {
             .await
     }
 
+    async fn send_keepalives(&self, now_timestamp: WorkerTimestamp) {
+        self.worker_scheduler.send_keepalives(now_timestamp).await;
+    }
+
     async fn set_drain_worker(&self, worker_id: &WorkerId, is_draining: bool) -> Result<(), Error> {
         self.worker_scheduler
             .set_drain_worker(worker_id, is_draining)

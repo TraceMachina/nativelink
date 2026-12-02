@@ -467,3 +467,37 @@ fn each_invariant_fires_on_its_mutation() -> Result<(), Error> {
     );
     Ok(())
 }
+
+/// A worker that names itself sends a result again until the scheduler
+/// acknowledges it: the repeat is that resend, not a second result. A
+/// result from a worker that was never sent the action still is one.
+#[test]
+fn a_result_sent_again_until_acknowledged_is_not_a_second_result() -> Result<(), Error> {
+    let report = passing_report()?;
+    let facts = report.facts;
+    let i = report
+        .records
+        .iter()
+        .rposition(|r| matches!(&r.event, Event::Result { action, .. } if action == "a2"))
+        .expect("a2 has a result");
+
+    let mut resent = report.records.clone();
+    resent.insert(i + 1, report.records[i].clone());
+    assert!(!fires(&resent, &facts, Invariant::I3), "a resend");
+
+    let mut stranger = report.records.clone();
+    let mut from_another = report.records[i].clone();
+    if let Event::Result { worker, .. } = &mut from_another.event {
+        *worker = if worker == "w2" {
+            "w1".into()
+        } else {
+            "w2".into()
+        };
+    }
+    stranger.insert(i + 1, from_another);
+    assert!(
+        fires(&stranger, &facts, Invariant::I3),
+        "a stranger's result"
+    );
+    Ok(())
+}

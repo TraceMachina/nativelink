@@ -15,6 +15,7 @@
 // The utils is used by multiple tests and some the code is dead on.
 #![allow(dead_code)]
 
+use core::future::Future;
 use core::ops::Bound;
 use core::time::Duration;
 use std::collections::HashMap;
@@ -828,4 +829,30 @@ pub(crate) async fn scripted_scheduler_on(
         task_change_notify,
         fake_redis,
     })
+}
+
+/// Drives `future` while the mock clock moves forward in 100 ms steps, for
+/// at most `mock_limit` of mock time; `None` if it has not finished by then.
+/// Each step also gives it up to 10 ms of real time, for the work the mock
+/// clock does not move, such as a round trip to the fake Redis: one yield a
+/// step would run a minute of mock time in about a millisecond, and a slow
+/// machine could run out of steps before the reply came.
+pub(crate) async fn on_the_mock_clock<F: Future>(
+    future: F,
+    mock_limit: Duration,
+) -> Option<F::Output> {
+    const STEP: Duration = Duration::from_millis(100);
+    const REAL_TIME_A_STEP: Duration = Duration::from_millis(10);
+    tokio::pin!(future);
+    let mut waited = Duration::ZERO;
+    loop {
+        if let Ok(output) = tokio::time::timeout(REAL_TIME_A_STEP, &mut future).await {
+            return Some(output);
+        }
+        if waited >= mock_limit {
+            return None;
+        }
+        MockClock::advance(STEP);
+        waited += STEP;
+    }
 }
