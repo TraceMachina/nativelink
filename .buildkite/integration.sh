@@ -29,6 +29,9 @@ NL_API_KEY=$(buildkite-agent secret get NATIVELINK_API_KEY)
     echo "common --remote_default_exec_properties=cpu_count=1000"
     echo "common --remote_default_exec_properties=memory_kb=2000000"
     echo "common --remote_default_exec_properties=disk_kb=1000000"
+    # Part of every cache key, as in test-bazel.sh, so the build reuses main's results.
+    echo "common --extra_toolchains=@@rules_python++python+pythons_hub//:all"
+    echo "common --action_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1"
     echo "common --remote_upload_local_results=$upload"
     echo "common --remote_header=x-nativelink-api-key=$NL_API_KEY"
     echo "common --remote_header=x-nativelink-project=nativelink-github-ci"
