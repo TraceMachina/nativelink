@@ -1841,15 +1841,21 @@ impl SimpleScheduler {
             })
         });
 
-        // The matching task starts before `new_cyclic` returns, while its weak
-        // handle cannot upgrade yet; woken then (a change notice is often
-        // waiting), it would read that as shutdown and never run again.
-        let (built_tx, built_rx) = oneshot::channel::<()>();
+        // The liveness and matching tasks start before `new_cyclic` returns,
+        // while their weak handle cannot upgrade yet. Run then (a lone
+        // leader's liveness task goes straight to it, the matching task does
+        // when a change notice is waiting), either would read that as
+        // shutdown and never run again.
+        let (liveness_built_tx, liveness_built_rx) = oneshot::channel::<()>();
+        let (matching_built_tx, matching_built_rx) = oneshot::channel::<()>();
         let action_scheduler = Arc::new_cyclic(move |weak_self| -> Self {
             let weak_liveness = weak_self.clone();
             let wheel = liveness.clone();
             let mut roles = leadership.watch_role();
             let task_liveness_spawn = spawn!("simple_scheduler_task_liveness", async move {
+                if liveness_built_rx.await.is_err() {
+                    return;
+                }
                 loop {
                     // Nothing is due here until this process leads; its
                     // takeover arms what is.
@@ -1897,7 +1903,7 @@ impl SimpleScheduler {
             let weak_inner = weak_self.clone();
             let task_worker_matching_spawn =
                 spawn!("simple_scheduler_task_worker_matching", async move {
-                    if built_rx.await.is_err() {
+                    if matching_built_rx.await.is_err() {
                         return;
                     }
                     let mut last_match_successful = true;
@@ -2028,7 +2034,8 @@ impl SimpleScheduler {
                 now_fn: scheduler_now_fn,
             }
         });
-        let _ = built_tx.send(());
+        let _ = liveness_built_tx.send(());
+        let _ = matching_built_tx.send(());
         if let Some(lease) = leader_lease {
             let weak_scheduler = Arc::downgrade(&action_scheduler);
             let duties: Weak<dyn LeaderDuties> = weak_scheduler;

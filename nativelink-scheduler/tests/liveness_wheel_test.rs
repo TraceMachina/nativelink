@@ -22,7 +22,7 @@ use std::time::UNIX_EPOCH;
 
 use mock_instant::thread_local::MockClock;
 use nativelink_config::schedulers::SimpleSpec;
-use nativelink_error::{Code, Error};
+use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     UpdateForWorker, update_for_worker,
@@ -729,5 +729,43 @@ async fn a_standby_waits_to_lead_and_does_not_spin_on_a_due_key() -> Result<(), 
         tokio::time::advance(Duration::from_millis(10)).await;
     }
     assert!(wheel.is_empty(), "not fired once leading");
+    Ok(())
+}
+
+/// The liveness task starts while the scheduler is still being built, and a
+/// lone leader's reaches its first look at the scheduler at once; it must
+/// wait for the scheduler, not take its absence for shutdown. Not every
+/// build loses that race, so the test builds many.
+#[nativelink_test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lone_leader_built_while_its_liveness_task_runs_still_fires() -> Result<(), Error> {
+    for attempt in 0..5_000 {
+        let task_change_notify = Arc::new(Notify::new());
+        // Fires on its own, as production does.
+        let (scheduler, _worker_scheduler) = SimpleScheduler::new_with_now_fn(
+            &spec(),
+            memory_awaited_action_db_factory(0, &task_change_notify, MockInstantWrapped::default),
+            || async move {},
+            task_change_notify,
+            MockInstantWrapped::default,
+            None,
+            None,
+        );
+        let wheel = scheduler.liveness_for_test().clone();
+        // Due on every thread's mock clock.
+        wheel.arm(Due::Ceiling(OperationId::from("op")), UNIX_EPOCH);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !wheel.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            make_err!(
+                Code::Internal,
+                "the liveness task exited, attempt {attempt}"
+            )
+        })?;
+        drop(scheduler);
+    }
     Ok(())
 }
