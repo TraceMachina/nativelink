@@ -1,5 +1,6 @@
 ---
 # Used by nativelink-ci and nativelink-ci-forks; the forks pipeline reads it from main.
+# nativelink-ci-nightly runs nightly.yml and weekly.yml instead.
 steps:
   - label: ":bazel: Bazel test"
     key: bazel
