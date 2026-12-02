@@ -276,13 +276,13 @@ async fn cache_size_limits_follow_listener_and_store() -> Result<(), Box<dyn cor
         &configs,
         &HashMap::new(),
         &RemoteCacheCompressionInstances::from_capabilities_configs(&configs),
-        &[WithInstanceName {
-            instance_name: COMPRESSION_INSTANCE.to_string(),
-            config: CasStoreConfig {
+        &[WithInstanceName::new(
+            COMPRESSION_INSTANCE.to_string(),
+            CasStoreConfig {
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: None,
             },
-        }],
+        )],
         &HashMap::new(),
         &store_manager,
         16 * 1024 * 1024,
