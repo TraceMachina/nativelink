@@ -52,15 +52,15 @@ fn capabilities_config(
     remote_cache_compression: bool,
     remote_execution: bool,
 ) -> WithInstanceName<CapabilitiesConfig> {
-    WithInstanceName {
-        instance_name: instance_name.to_string(),
-        config: CapabilitiesConfig {
+    WithInstanceName::new(
+        instance_name.to_string(),
+        CapabilitiesConfig {
             remote_execution: remote_execution.then(|| CapabilitiesRemoteExecutionConfig {
                 scheduler: SCHEDULER_NAME.to_string(),
             }),
             remote_cache_compression,
         },
-    }
+    )
 }
 
 async fn get_capabilities(

@@ -12,18 +12,55 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::fmt;
+use core::marker::PhantomData;
 use std::collections::HashMap;
 
+use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use tracing::warn;
 
 use crate::cas_server::{ByteStreamConfig, OldByteStreamConfig, WithInstanceName};
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
 enum WithInstanceNameBackCompat<T> {
     Map(HashMap<String, T>),
     Vec(Vec<WithInstanceName<T>>),
+}
+
+/// Picks the old map form or the new list form by the first token, instead
+/// of `#[serde(untagged)]`. Untagged buffers the value and tries each form
+/// in turn, so any mistake inside an entry was reported as "data did not
+/// match any variant" with no field name. Streaming keeps the error from the
+/// entry itself, with its line and column.
+struct MapOrSeq<M, S>(PhantomData<(M, S)>);
+
+impl<'de, M: Deserialize<'de>, S: Deserialize<'de>> Visitor<'de> for MapOrSeq<M, S> {
+    type Value = Option<Result<M, S>>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a list of service entries, or the older map from instance name to entry")
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        M::deserialize(MapAccessDeserializer::new(map)).map(|value| Some(Ok(value)))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        S::deserialize(SeqAccessDeserializer::new(seq)).map(|value| Some(Err(value)))
+    }
 }
 
 fn deprecated(old_map: &String, new_map: &String) {
@@ -48,7 +85,15 @@ where
     D: Deserializer<'de>,
     T: Deserialize<'de> + Serialize,
 {
-    let Some(back_compat) = Option::deserialize(deserializer)? else {
+    let Some(back_compat) = deserializer
+        .deserialize_option(MapOrSeq::<HashMap<String, T>, Vec<WithInstanceName<T>>>(
+            PhantomData,
+        ))?
+        .map(|form| match form {
+            Ok(map) => WithInstanceNameBackCompat::Map(map),
+            Err(vec) => WithInstanceNameBackCompat::Vec(vec),
+        })
+    else {
         return Ok(None);
     };
 
@@ -59,10 +104,7 @@ where
             let serde_map = serde_json::to_string_pretty(&map).expect("valid map");
             let vec: Vec<WithInstanceName<T>> = map
                 .into_iter()
-                .map(|(instance_name, config)| WithInstanceName {
-                    instance_name,
-                    config,
-                })
+                .map(|(instance_name, config)| WithInstanceName::new(instance_name, config))
                 .collect();
             deprecated(
                 &serde_map,
@@ -76,8 +118,6 @@ where
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
 enum ByteStreamKind {
     New(Vec<WithInstanceName<ByteStreamConfig>>),
     Old(OldByteStreamConfig),
@@ -92,7 +132,16 @@ pub(crate) fn opt_bytestream<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    let Some(back_compat) = Option::deserialize(deserializer)? else {
+    let Some(back_compat) = deserializer
+        .deserialize_option(MapOrSeq::<
+            OldByteStreamConfig,
+            Vec<WithInstanceName<ByteStreamConfig>>,
+        >(PhantomData))?
+        .map(|form| match form {
+            Ok(old) => ByteStreamKind::Old(old),
+            Err(new) => ByteStreamKind::New(new),
+        })
+    else {
         return Ok(None);
     };
 
@@ -109,15 +158,17 @@ where
             let names = old_config.cas_stores;
             let vec: Vec<WithInstanceName<_>> = names
                 .iter()
-                .map(|(instance_name, cas_store)| WithInstanceName {
-                    instance_name: instance_name.clone(),
-                    config: ByteStreamConfig {
-                        cas_store: cas_store.clone(),
-                        max_bytes_per_stream: old_config.max_bytes_per_stream,
-                        persist_stream_on_disconnect_timeout_s: old_config
-                            .persist_stream_on_disconnect_timeout_s,
-                        recover_unknown_uuid_resumes: true,
-                    },
+                .map(|(instance_name, cas_store)| {
+                    WithInstanceName::new(
+                        instance_name.clone(),
+                        ByteStreamConfig {
+                            cas_store: cas_store.clone(),
+                            max_bytes_per_stream: old_config.max_bytes_per_stream,
+                            persist_stream_on_disconnect_timeout_s: old_config
+                                .persist_stream_on_disconnect_timeout_s,
+                            recover_unknown_uuid_resumes: true,
+                        },
+                    )
                 })
                 .collect();
             deprecated(

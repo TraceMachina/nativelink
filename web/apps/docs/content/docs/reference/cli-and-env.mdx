@@ -59,7 +59,11 @@ The check covers:
 
 A scheduler name declared more than once is a warning, not a failure: startup
 accepts it, and later definitions replace earlier ones, so `--check` prints a
-`WARN:` line on stderr and still exits `0`. Startup logs the same warning, and
+`WARN:` line on stderr and still exits `0`. An unknown key in a service
+entry, such as a misspelled optional field, is also a warning: startup ignores
+it today, but will be rejected in a future release. Both modes name the key and the entry,
+such as
+``servers[0].services.cas[main] unknown field `typo`: ignored currently, will be an error in the future``. Startup logs the same warning, and
 any warning the parser logs, such as for deprecated syntax, reaches stderr in
 both modes.
 
