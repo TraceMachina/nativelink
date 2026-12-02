@@ -1,6 +1,10 @@
 ---
 # nativelink-nightly: a daily pipeline schedule on main, trusted lane only.
 # Runs what GitHub runs only on its nightly schedule.
+notify:
+  - slack: "#nightly-alerts"
+    if: build.state == "failed"
+
 steps:
   - label: ":rust: Cargo"
     key: cargo
