@@ -345,4 +345,27 @@ async fn telemetry_delivery_metrics_are_recorded() {
     shut_down(&shutdown_tx);
     timeout(LONG, running).await.unwrap().unwrap();
     assert_eq!(recorded.get("telemetry.pointers.dropped", ""), 1);
+
+    // Origin events sent to a spool with no room: dropped, by kind.
+    let (spool, _sealer) = TelemetrySpool::new(
+        Store::new(store.clone()),
+        None,
+        "pod",
+        SpoolLimits {
+            spool_bytes: 64,
+            ..LIMITS
+        },
+    );
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(usage_event()).await.unwrap();
+    drop(tx);
+    let before = by("full", "action_resource_usage");
+    let (shutdown_tx, _) = broadcast::channel(1);
+    timeout(
+        LONG,
+        OriginEventPublisher::with_spool(spool, rx, shutdown_tx).run(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(by("full", "action_resource_usage"), before + 1);
 }

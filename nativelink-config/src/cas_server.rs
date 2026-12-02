@@ -634,6 +634,11 @@ pub struct BepSegmentsConfig {
     /// a `fast_slow`, behind a `ref_store`, and so on): `filesystem` (no `/`
     /// in a key), `verify` and `size_partitioning` (digest keys only), and
     /// the existence caches (they write under a digest of the key).
+    ///
+    /// When nothing but `segments` blocks names this store and it cannot be
+    /// built at startup (credentials missing, for example), the process
+    /// starts without it and builds it when it can; events are held in the
+    /// spool meanwhile, then dropped and counted.
     /// The store name referenced in the `stores` map in the main config.
     #[serde(deserialize_with = "convert_string_with_shellexpand")]
     pub store: StoreRefName,
@@ -643,7 +648,9 @@ pub struct BepSegmentsConfig {
     /// (under the store's key prefix), so a reader learns of a segment in
     /// seconds. Losing an announcement loses no data: without this, or
     /// while Redis is down, a reader finds segments by listing the segment
-    /// store.
+    /// store. If nothing else names this store and it cannot be built at
+    /// startup, the process starts without announcing segments until it is
+    /// restarted.
     ///
     /// Default: unset (segments are not announced).
     #[serde(default, deserialize_with = "convert_optional_string_with_shellexpand")]
@@ -666,10 +673,24 @@ pub struct IdentityHeaderSpec {
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub struct OriginEventsPublisherSpec {
-    /// The store to publish nativelink events to.
+    /// The store to publish nativelink events to, one key per batch.
     /// The store name referenced in the `stores` map in the main config.
-    #[serde(deserialize_with = "convert_string_with_shellexpand")]
-    pub store: StoreRefName,
+    /// Exactly one of `store` and `segments` is set.
+    #[serde(default, deserialize_with = "convert_optional_string_with_shellexpand")]
+    pub store: Option<StoreRefName>,
+
+    /// Seal the events into segment files on an object store instead, as
+    /// `experimental_bep.segments` does for build events: each batch is a
+    /// record in the process's spool, so the scheduler never waits on a
+    /// store, and a batch there is no room for is dropped and counted in
+    /// `telemetry.origin_events.dropped`. A process that also serves build
+    /// events into segments shares one spool with them and must name the
+    /// same block. The spool holds 8 MiB in a process that serves no build
+    /// events, 64 MiB in one that does.
+    ///
+    /// Default: unset (events are written to `store`).
+    #[serde(default)]
+    pub segments: Option<BepSegmentsConfig>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -2766,10 +2787,22 @@ impl CasConfig {
         }
 
         if let Some(origin_events) = &self.experimental_origin_events {
-            checker.store(
-                "experimental_origin_events.publisher.store",
-                &origin_events.publisher.store,
-            );
+            let publisher = &origin_events.publisher;
+            if let Some(store) = &publisher.store {
+                checker.store("experimental_origin_events.publisher.store", store);
+            }
+            if let Some(segments) = &publisher.segments {
+                checker.store(
+                    "experimental_origin_events.publisher.segments.store",
+                    &segments.store,
+                );
+                if let Some(pointers) = &segments.pointers {
+                    checker.store(
+                        "experimental_origin_events.publisher.segments.pointers",
+                        pointers,
+                    );
+                }
+            }
         }
 
         // Startup binds every listener; an address that does not parse, or one

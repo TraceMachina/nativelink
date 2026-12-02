@@ -70,6 +70,7 @@ fn get_identity() -> Option<String> {
 pub fn segment_spool(
     config: &BepSegmentsConfig,
     store_manager: &StoreManager,
+    limits: SpoolLimits,
 ) -> Result<(TelemetrySpool, Sealer), Error> {
     let store = store_manager.get_store(&config.store).err_tip(|| {
         format!(
@@ -94,12 +95,7 @@ pub fn segment_spool(
         .transpose()?;
     // A pod's name, where there is one.
     let pod = std::env::var("HOSTNAME").unwrap_or_default();
-    Ok(TelemetrySpool::new(
-        store,
-        pointers,
-        &pod,
-        SpoolLimits::default(),
-    ))
+    Ok(TelemetrySpool::new(store, pointers, &pod, limits))
 }
 
 /// Hands an event to the spool without waiting. An event there is no room

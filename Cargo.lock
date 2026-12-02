@@ -2972,6 +2972,7 @@ dependencies = [
  "rand 0.9.4",
  "reqwest",
  "rustls-pki-types",
+ "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tokio-rustls",

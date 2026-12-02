@@ -17,7 +17,9 @@ use std::collections::BTreeMap;
 
 use bytes::BytesMut;
 use futures::{FutureExt, future};
-use nativelink_proto::com::github::trace_machina::nativelink::events::{OriginEvent, OriginEvents};
+use nativelink_proto::com::github::trace_machina::nativelink::events::{
+    OriginEvent, OriginEvents, segment_record,
+};
 use prost::Message;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::sleep;
@@ -28,11 +30,21 @@ use crate::metrics::record_origin_events_dropped;
 use crate::origin_event::origin_event_kind;
 use crate::shutdown_guard::{Priority, ShutdownGuard};
 use crate::store_trait::{Store, StoreLike};
+use crate::telemetry_spool::{Refused, TelemetrySpool};
+
+/// Where a batch of origin events goes.
+#[derive(Debug)]
+enum Target {
+    /// One key per batch, written with retries.
+    Store(Store),
+    /// One record per batch in a telemetry spool, never waited on.
+    Spool(TelemetrySpool),
+}
 
 /// Publishes origin events to the store.
 #[derive(Debug)]
 pub struct OriginEventPublisher {
-    store: Store,
+    target: Target,
     rx: mpsc::Receiver<OriginEvent>,
     shutdown_tx: broadcast::Sender<ShutdownGuard>,
     node_id: [u8; 6],
@@ -44,6 +56,24 @@ impl OriginEventPublisher {
         rx: mpsc::Receiver<OriginEvent>,
         shutdown_tx: broadcast::Sender<ShutdownGuard>,
     ) -> Self {
+        Self::with_target(Target::Store(store), rx, shutdown_tx)
+    }
+
+    /// Publishes into `spool`, sealed into segments with whatever else the
+    /// process spools.
+    pub fn with_spool(
+        spool: TelemetrySpool,
+        rx: mpsc::Receiver<OriginEvent>,
+        shutdown_tx: broadcast::Sender<ShutdownGuard>,
+    ) -> Self {
+        Self::with_target(Target::Spool(spool), rx, shutdown_tx)
+    }
+
+    fn with_target(
+        target: Target,
+        rx: mpsc::Receiver<OriginEvent>,
+        shutdown_tx: broadcast::Sender<ShutdownGuard>,
+    ) -> Self {
         // Generate a random node_id for this instance
         use rand::Rng;
         let mut rng = rand::rng();
@@ -51,7 +81,7 @@ impl OriginEventPublisher {
         rng.fill(&mut node_id);
 
         Self {
-            store,
+            target,
             rx,
             shutdown_tx,
             node_id,
@@ -116,6 +146,25 @@ impl OriginEventPublisher {
         if batch.is_empty() {
             return;
         }
+        let store = match &self.target {
+            Target::Store(store) => store,
+            Target::Spool(spool) => {
+                let kinds = kinds(batch);
+                let events = OriginEvents {
+                    events: core::mem::take(batch),
+                };
+                if let Err(refused) = spool.try_push(segment_record::Body::Origin(events)) {
+                    let reason = match refused {
+                        Refused::Full(_) => "full",
+                        Refused::Closed => "closed",
+                    };
+                    for (kind, count) in kinds {
+                        record_origin_events_dropped(reason, kind, count);
+                    }
+                }
+                return;
+            }
+        };
         // UUID v6 requires a timestamp and node ID
         // Create timestamp from current system time with nanosecond precision
         let now = std::time::SystemTime::now()
@@ -153,8 +202,7 @@ impl OriginEventPublisher {
         let key = format!("OriginEvents:{}", uuid.hyphenated());
         let data = data.freeze();
         for attempt in 1..=MAX_UPLOAD_ATTEMPTS {
-            match self
-                .store
+            match store
                 .as_store_driver_pin()
                 .update_oneshot(key.clone().into(), data.clone())
                 .await
@@ -172,13 +220,7 @@ impl OriginEventPublisher {
                 Err(err) => {
                     // Given up, so counted by kind: nothing else says these
                     // are gone, or which readers miss them.
-                    let mut by_kind: BTreeMap<&'static str, u64> = BTreeMap::new();
-                    for event in &events.events {
-                        *by_kind
-                            .entry(origin_event_kind(event.event.as_ref()))
-                            .or_default() += 1;
-                    }
-                    for (kind, count) in by_kind {
+                    for (kind, count) in kinds(&events.events) {
                         record_origin_events_dropped("store_failed", kind, count);
                     }
                     error!(
@@ -191,4 +233,15 @@ impl OriginEventPublisher {
             }
         }
     }
+}
+
+/// How many of `events` there are of each kind, for a drop count.
+fn kinds(events: &[OriginEvent]) -> BTreeMap<&'static str, u64> {
+    let mut by_kind: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for event in events {
+        *by_kind
+            .entry(origin_event_kind(event.event.as_ref()))
+            .or_default() += 1;
+    }
+    by_kind
 }

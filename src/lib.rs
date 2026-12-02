@@ -38,8 +38,8 @@ use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use nativelink_config::cas_server::{
     BepSegmentsConfig, CasConfig, CasStoreConfig, ConfigProblem, HttpCompressionAlgorithm,
-    ListenerConfig, SchedulerConfig, ServerConfig, ServicesConfig, Severity, StoreConfig,
-    WithInstanceName, WorkerConfig, store_reaches_object_store,
+    ListenerConfig, OriginEventsPublisherSpec, SchedulerConfig, ServerConfig, ServicesConfig,
+    Severity, StoreConfig, WithInstanceName, WorkerConfig, store_reaches_object_store,
 };
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_scheduler::default_scheduler_factory::scheduler_factory;
@@ -57,6 +57,7 @@ use nativelink_service::push_server::PushServer;
 use nativelink_service::wire_compression::RemoteCacheCompressionInstances;
 use nativelink_service::worker_api_server::WorkerApiServer;
 use nativelink_store::default_store_factory::store_factory;
+use nativelink_store::deferred_store::DeferredStore;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::health_utils::HealthRegistryBuilder;
 use nativelink_util::leadership::{
@@ -64,8 +65,9 @@ use nativelink_util::leadership::{
 };
 use nativelink_util::origin_event_publisher::OriginEventPublisher;
 use nativelink_util::shutdown_guard::ShutdownGuard;
+use nativelink_util::store_trait::Store;
 use nativelink_util::task::TaskExecutor;
-use nativelink_util::telemetry_spool::TelemetrySpool;
+use nativelink_util::telemetry_spool::{SpoolLimits, TelemetrySpool};
 use nativelink_util::{background_spawn, fs, spawn};
 use nativelink_worker::local_worker::{WorkerRegistration, new_local_worker};
 use rustls_pki_types::pem::PemObject;
@@ -292,6 +294,103 @@ fn admin_on_standby(
 /// Readiness for a scheduler pod, served beside the health service: whether
 /// this process leads, stands by or is starting; see `probe_answer`.
 const SCHEDULER_PROBE_PATH: &str = "/scheduler";
+
+/// The stores only `segments` blocks name. The process runs without them: a
+/// build or a schedule never waits on telemetry. A store anything else also
+/// names must build for the process to start, as before. Any other string in
+/// the config equal to the name counts as a use, which errs on that side.
+fn telemetry_only_stores(cfg: &CasConfig) -> HashSet<String> {
+    fn count(value: &serde_json::Value, name: &str) -> usize {
+        match value {
+            serde_json::Value::String(text) => usize::from(text == name),
+            serde_json::Value::Array(values) => values.iter().map(|v| count(v, name)).sum(),
+            serde_json::Value::Object(fields) => fields.values().map(|v| count(v, name)).sum(),
+            _ => 0,
+        }
+    }
+    let mut by_segments: HashMap<&str, usize> = HashMap::new();
+    let segments = cfg.servers.iter().filter_map(|server| {
+        server
+            .services
+            .as_ref()?
+            .experimental_bep
+            .as_ref()?
+            .segments
+            .as_ref()
+    });
+    let origin = cfg
+        .experimental_origin_events
+        .iter()
+        .filter_map(|origin| origin.publisher.segments.as_ref());
+    for segments in segments.chain(origin) {
+        for name in core::iter::once(&segments.store).chain(segments.pointers.as_ref()) {
+            *by_segments.entry(name).or_default() += 1;
+        }
+    }
+    let Ok(tree) = serde_json::to_value(cfg) else {
+        return HashSet::new();
+    };
+    by_segments
+        .into_iter()
+        // One more for the store's own entry in `stores`.
+        .filter(|(name, named)| count(&tree, name) == named + 1)
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
+/// The process's one telemetry spool for `segments`, made at its first use.
+/// Every `segments` block in a process must be the same: they share it.
+fn process_spool(
+    segments: &BepSegmentsConfig,
+    made: &mut Option<(BepSegmentsConfig, TelemetrySpool)>,
+    limits: SpoolLimits,
+    store_manager: &StoreManager,
+    shutdown_tx: &broadcast::Sender<ShutdownGuard>,
+    root_futures: &mut Vec<BoxFuture<'static, Result<(), Error>>>,
+) -> Result<TelemetrySpool, Error> {
+    match made {
+        Some((made_for, spool)) if made_for == segments => Ok(spool.clone()),
+        Some(_) => Err(make_input_err!(
+            "Every experimental_bep and experimental_origin_events in one process must name the same 'segments': they share one spool"
+        )),
+        None => {
+            let (spool, sealer) = segment_spool(segments, store_manager, limits)?;
+            root_futures.push(Box::pin(sealer.run(shutdown_tx).map(Ok)));
+            *made = Some((segments.clone(), spool.clone()));
+            Ok(spool)
+        }
+    }
+}
+
+/// A store built when it can be, for a telemetry store that could not be
+/// built at startup.
+fn deferred_store(
+    name: String,
+    spec: nativelink_config::stores::StoreSpec,
+    store_manager: &Arc<StoreManager>,
+    failed: &Error,
+) -> Store {
+    Store::new(DeferredStore::new(
+        name,
+        deferred_build(spec, store_manager),
+        failed,
+    ))
+}
+
+/// How a deferred store is built. The manager is held strongly: the
+/// caller's handle is gone once the server is built, and the store is built
+/// long after that. The cycle through the manager lasts as long as the
+/// process does anyway.
+fn deferred_build(
+    spec: nativelink_config::stores::StoreSpec,
+    store_manager: &Arc<StoreManager>,
+) -> nativelink_store::deferred_store::BuildStore {
+    let store_manager = Arc::clone(store_manager);
+    Box::new(move || {
+        let (spec, store_manager) = (spec.clone(), Arc::clone(&store_manager));
+        Box::pin(async move { store_factory(&spec, &store_manager, None).await })
+    })
+}
 
 /// Bind a [`TcpListener`] with `IP_FREEBIND` set.
 fn bind_freebind(socket_addr: SocketAddr) -> Result<TcpListener, std::io::Error> {
@@ -527,6 +626,7 @@ async fn construct_server(
         .map(|store| store.name.clone())
         .filter(|name| store_reaches_object_store(&cfg.stores, name))
         .collect();
+    let telemetry_only = telemetry_only_stores(&cfg);
     {
         let mut health_registry_lock = health_registry_builder.lock().await;
 
@@ -534,9 +634,20 @@ async fn construct_server(
             let health_component_name = format!("stores/{name}");
             let mut health_register_store =
                 health_registry_lock.sub_builder(&health_component_name);
-            let store = store_factory(&spec, &store_manager, Some(&mut health_register_store))
+            let store = match store_factory(&spec, &store_manager, Some(&mut health_register_store))
                 .await
-                .err_tip(|| format!("Failed to create store '{name}'"))?;
+            {
+                Ok(store) => store,
+                Err(err) if telemetry_only.contains(&name) => {
+                    error!(
+                        store = %name,
+                        ?err,
+                        "A telemetry store could not be built; the process starts without it and builds it when it can, and its telemetry is held, then dropped and counted, meanwhile"
+                    );
+                    deferred_store(name.clone(), spec, &store_manager, &err)
+                }
+                Err(err) => return Err(err).err_tip(|| format!("Failed to create store '{name}'")),
+            };
             store_manager
                 .add_store(&name, store)
                 .err_tip(|| format!("Failed to add store '{name}'"))?;
@@ -571,6 +682,21 @@ async fn construct_server(
         })
     });
 
+    // The process's one telemetry spool, with the config it was made for:
+    // every build event stream and the origin events draw on one budget.
+    let mut spool: Option<(BepSegmentsConfig, TelemetrySpool)> = None;
+    let serves_build_event_segments = cfg.servers.iter().any(|server| {
+        server
+            .services
+            .as_ref()
+            .and_then(|services| services.experimental_bep.as_ref())
+            .is_some_and(|bep| bep.segments.is_some())
+    });
+    let spool_limits = if serves_build_event_segments {
+        SpoolLimits::default()
+    } else {
+        SpoolLimits::without_build_events()
+    };
     let maybe_origin_event_tx = cfg
         .experimental_origin_events
         .as_ref()
@@ -580,16 +706,38 @@ async fn construct_server(
                 max_queued_events = DEFAULT_MAX_QUEUE_EVENTS;
             }
             let (tx, rx) = mpsc::channel(max_queued_events);
-            let store_name = origin_events_cfg.publisher.store.as_str();
-            let store = store_manager.get_store(store_name).err_tip(|| {
-                format!("Could not get store {store_name} for origin event publisher")
-            })?;
-
-            root_futures.push(Box::pin(
-                OriginEventPublisher::new(store, rx, shutdown_tx.clone())
-                    .run()
-                    .map(Ok),
-            ));
+            let publisher = match &origin_events_cfg.publisher {
+                OriginEventsPublisherSpec {
+                    store: Some(store_name),
+                    segments: None,
+                } => {
+                    let store = store_manager.get_store(store_name).err_tip(|| {
+                        format!("Could not get store {store_name} for origin event publisher")
+                    })?;
+                    OriginEventPublisher::new(store, rx, shutdown_tx.clone())
+                }
+                OriginEventsPublisherSpec {
+                    store: None,
+                    segments: Some(segments),
+                } => OriginEventPublisher::with_spool(
+                    process_spool(
+                        segments,
+                        &mut spool,
+                        spool_limits,
+                        &store_manager,
+                        &shutdown_tx,
+                        &mut root_futures,
+                    )?,
+                    rx,
+                    shutdown_tx.clone(),
+                ),
+                _ => {
+                    return Err(make_input_err!(
+                        "experimental_origin_events.publisher needs exactly one of 'store' and 'segments'"
+                    ));
+                }
+            };
+            root_futures.push(Box::pin(publisher.run().map(Ok)));
 
             Ok::<_, Error>(tx)
         })
@@ -626,10 +774,6 @@ async fn construct_server(
         .flatten()
         .cloned()
         .collect();
-
-    // The process's one build event spool, with the config it was made for,
-    // so every build event stream draws on the same byte budget.
-    let mut bep_spool: Option<(BepSegmentsConfig, TelemetrySpool)> = None;
 
     for server_cfg in server_cfgs {
         let services = server_cfg
@@ -670,23 +814,20 @@ async fn construct_server(
             .experimental_bep
             .as_ref()
             .map(|cfg| {
-                let spool = match (&cfg.segments, &bep_spool) {
-                    (None, _) => None,
-                    (Some(segments), Some((made_for, spool))) if segments == made_for => {
-                        Some(spool.clone())
-                    }
-                    (Some(_), Some(_)) => {
-                        return Err(make_input_err!(
-                            "Every experimental_bep in one process must name the same 'segments': they share one spool"
-                        ));
-                    }
-                    (Some(segments), None) => {
-                        let (spool, sealer) = segment_spool(segments, &store_manager)?;
-                        root_futures.push(Box::pin(sealer.run(&shutdown_tx).map(Ok)));
-                        bep_spool = Some((segments.clone(), spool.clone()));
-                        Some(spool)
-                    }
-                };
+                let spool = cfg
+                    .segments
+                    .as_ref()
+                    .map(|segments| {
+                        process_spool(
+                            segments,
+                            &mut spool,
+                            spool_limits,
+                            &store_manager,
+                            &shutdown_tx,
+                            &mut root_futures,
+                        )
+                    })
+                    .transpose()?;
                 BepServer::new(cfg, &store_manager, spool)
             })
             .transpose()
@@ -2444,6 +2585,162 @@ mod tests {
         .await
         .map_err(|_| "the connection was not closed")?;
         assert!(!logs_contain("Failed running service"));
+        Ok(())
+    }
+
+    /// A server with `store` as `STORE` and a memory store as `MEMORY`,
+    /// serving `services`.
+    async fn build_server_with(store: &str, services: &str) -> Result<Server, Error> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port()?;
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [ {{ name: "STORE", {store} }}, {{ name: "MEMORY", memory: {{}} }} ],
+                servers: [{{
+                    name: "main",
+                    listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                    services: {services},
+                }}],
+            }}"#
+        ))?;
+        build_server(config, shutdown_tx, scheduler_shutdown_tx).await
+    }
+
+    // A store only telemetry uses that cannot be built (Azure with workload
+    // identity and no federated environment) does not stop the process: the
+    // builds it serves never wait on telemetry. A store anything else uses
+    // still has to build.
+    #[nativelink_test]
+    async fn only_a_telemetry_store_that_cannot_be_built_lets_the_process_start() {
+        let azure = r#"experimental_cloud_object_store: {
+            provider: "azure", account_name: "telemetry", container: "segments"
+        }"#;
+        build_server_with(
+            azure,
+            r#"{ experimental_bep: { segments: { store: "STORE" } } }"#,
+        )
+        .await
+        .expect("the process did not start without its telemetry store");
+
+        let Err(err) = build_server_with(
+            azure,
+            r#"{ experimental_bep: { store: "STORE", segments: { store: "STORE" } } }"#,
+        )
+        .await
+        else {
+            panic!("a store build events are written to before the acknowledgement was deferred");
+        };
+        assert!(
+            err.to_string().contains("Failed to create store 'STORE'"),
+            "{err}"
+        );
+
+        // A name that only contains the telemetry store's name is another
+        // store: the comparison is of whole names.
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port().unwrap();
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [ {{ name: "STORE", {azure} }}, {{ name: "STORE_KEYS", memory: {{}} }} ],
+                servers: [{{
+                    name: "main",
+                    listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                    services: {{ experimental_bep: {{ store: "STORE_KEYS", segments: {{ store: "STORE" }} }} }},
+                }}],
+            }}"#
+        ))
+        .unwrap();
+        build_server(config, shutdown_tx, scheduler_shutdown_tx)
+            .await
+            .expect("a longer name holding the store's name counted as a use of it");
+
+        // A pointer store that cannot be built leaves the segments unannounced.
+        build_server_with(
+            azure,
+            r#"{ experimental_bep: { segments: { store: "MEMORY", pointers: "STORE" } } }"#,
+        )
+        .await
+        .expect("the process did not start without its pointer store");
+    }
+
+    /// A server publishing origin events as `origin` says and serving build
+    /// events as `bep` says.
+    async fn build_server_with_origin(origin: &str, bep: &str) -> Result<Server, Error> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port()?;
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [
+                    {{ name: "KEYS", memory: {{}} }},
+                    {{ name: "SEGMENTS", memory: {{}} }},
+                    {{ name: "OTHER_SEGMENTS", memory: {{}} }},
+                ],
+                experimental_origin_events: {{ publisher: {origin} }},
+                servers: [{{
+                    name: "bep",
+                    listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                    services: {{ experimental_bep: {bep} }},
+                }}],
+            }}"#
+        ))?;
+        build_server(config, shutdown_tx, scheduler_shutdown_tx).await
+    }
+
+    // Origin events sealed into segments share the process's one spool with
+    // the build events: one task drains both, from one byte budget.
+    #[nativelink_test]
+    async fn origin_events_and_build_events_share_one_spool() -> Result<(), Error> {
+        let keys = r#"{ store: "KEYS" }"#;
+        let segments = r#"{ segments: { store: "SEGMENTS" } }"#;
+        let without = build_server_with_origin(keys, keys)
+            .await?
+            .root_futures
+            .len();
+        let both = build_server_with_origin(segments, segments)
+            .await?
+            .root_futures
+            .len();
+        assert_eq!(both, without + 1, "one sealer for both");
+
+        let other = r#"{ segments: { store: "OTHER_SEGMENTS" } }"#;
+        let Err(err) = build_server_with_origin(other, segments).await else {
+            panic!("two spools in one process were accepted");
+        };
+        assert!(
+            err.to_string().contains("must name the same 'segments'"),
+            "{err}"
+        );
+
+        for publisher in [
+            "{}",
+            r#"{ store: "KEYS", segments: { store: "SEGMENTS" } }"#,
+        ] {
+            let Err(err) = build_server_with_origin(publisher, keys).await else {
+                panic!("{publisher} was accepted");
+            };
+            assert!(
+                err.to_string()
+                    .contains("exactly one of 'store' and 'segments'"),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    // The deferred store is built after the server is: the caller's handle
+    // on the store manager is gone by then, and the build still happens.
+    #[nativelink_test]
+    async fn a_deferred_store_is_built_after_its_callers_manager_is_gone() -> Result<(), Error> {
+        let store_manager = Arc::new(StoreManager::new());
+        let build = deferred_build(
+            nativelink_config::stores::StoreSpec::Memory(Default::default()),
+            &store_manager,
+        );
+        drop(store_manager);
+        build().await?;
         Ok(())
     }
 

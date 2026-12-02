@@ -974,7 +974,8 @@ async fn segments_and_the_spool_are_given_together() {
     .unwrap_err();
     assert_eq!(err.code, Code::Internal);
 
-    let (spool, _sealer) = segment_spool(&segments, &store_manager).unwrap();
+    let (spool, _sealer) =
+        segment_spool(&segments, &store_manager, SpoolLimits::default()).unwrap();
     let err = BepServer::new(
         &BepConfig {
             store: Some(KEY_STORE.to_string()),
@@ -1006,6 +1007,7 @@ async fn a_segments_block_naming_a_wrong_store_is_refused_by_name() {
             pointers: None,
         },
         &store_manager,
+        SpoolLimits::default(),
     )
     .unwrap_err();
     assert!(
@@ -1019,6 +1021,7 @@ async fn a_segments_block_naming_a_wrong_store_is_refused_by_name() {
             pointers: Some("missing".to_string()),
         },
         &store_manager,
+        SpoolLimits::default(),
     )
     .unwrap_err();
     assert!(
@@ -1032,6 +1035,7 @@ async fn a_segments_block_naming_a_wrong_store_is_refused_by_name() {
             pointers: Some("not_redis".to_string()),
         },
         &store_manager,
+        SpoolLimits::default(),
     )
     .unwrap_err();
     assert_eq!(err.code, Code::InvalidArgument);

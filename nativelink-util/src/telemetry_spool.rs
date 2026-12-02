@@ -125,6 +125,20 @@ pub struct SpoolLimits {
     pub seal_age: Duration,
 }
 
+impl SpoolLimits {
+    /// For a process that spools no build events, only the scheduler's
+    /// origin events: a few seconds of them at the busiest scheduler, in a
+    /// process on the build path.
+    #[must_use]
+    pub fn without_build_events() -> Self {
+        Self {
+            spool_bytes: 8 * 1024 * 1024,
+            segment_bytes: 1024 * 1024,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for SpoolLimits {
     /// 64 MiB is eight full segments: at 10,000 events a second of about
     /// 600 bytes that is some ten seconds of a store that takes nothing

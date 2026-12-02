@@ -23,10 +23,11 @@ use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
 use nativelink_proto::com::github::trace_machina::nativelink::events::{
-    BepEvent, SegmentRecord, Truncated, segment_record,
+    BepEvent, OriginEvent, SegmentRecord, Truncated, segment_record,
 };
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::health_utils::HealthStatusIndicator;
+use nativelink_util::origin_event_publisher::OriginEventPublisher;
 use nativelink_util::shutdown_guard::{Priority, ShutdownGuard};
 use nativelink_util::store_trait::{RemoveCallback, Store, StoreDriver, StoreKey, UploadSizeInfo};
 use nativelink_util::telemetry_segment::{SegmentInfo, decode_segment};
@@ -37,7 +38,7 @@ use nativelink_util::{background_spawn, default_health_status_indicator, spawn_b
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
 use prost::Message;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 use tonic::async_trait;
@@ -1247,4 +1248,46 @@ async fn the_writer_name_is_made_safe_for_a_key() {
     assert!(key.starts_with("telemetry/v1/"), "{key}");
     assert!(key.contains("/a-b-c-"), "{key}");
     assert_eq!(key.matches('/').count(), 3, "{key}");
+}
+
+// The scheduler's events go into the spool as one record a batch and are
+// sealed with the rest; with no room they are dropped, and the publisher,
+// which the scheduler feeds, never waits.
+#[nativelink_test(start_paused = true)]
+async fn origin_events_are_sealed_into_segments_and_never_wait() {
+    let running = start(Behaviour::Store, SMALL);
+    let (tx, rx) = mpsc::channel(16);
+    for _ in 0..3 {
+        tx.send(OriginEvent::default()).await.unwrap();
+    }
+    drop(tx);
+    let publisher =
+        OriginEventPublisher::with_spool(running.spool.clone(), rx, running.shutdown_tx.clone());
+    timeout(LONG, publisher.run()).await.unwrap();
+    running.store.stored(1).await;
+    let records = running.store.records();
+    assert_eq!(records.len(), 1, "one record for the batch");
+    let Some(segment_record::Body::Origin(batch)) = &records[0].body else {
+        panic!("{records:?}");
+    };
+    assert_eq!(batch.events.len(), 3);
+
+    // A store that hangs fills the spool; the publisher still returns at once.
+    let running = start(Behaviour::Hang, SMALL);
+    let (tx, rx) = mpsc::channel(4096);
+    for _ in 0..4000 {
+        tx.send(OriginEvent {
+            identity: "x".repeat(200),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    drop(tx);
+    let began = Instant::now();
+    let publisher =
+        OriginEventPublisher::with_spool(running.spool.clone(), rx, running.shutdown_tx.clone());
+    timeout(LONG, publisher.run()).await.unwrap();
+    assert_eq!(began.elapsed(), Duration::ZERO);
+    assert!(running.spool.held_bytes() <= SMALL.spool_bytes);
 }

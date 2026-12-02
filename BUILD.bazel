@@ -31,6 +31,7 @@ rust_library(
         "@crates//:hyper",
         "@crates//:hyper-util",
         "@crates//:rustls-pki-types",
+        "@crates//:serde_json",
         "@crates//:tokio",
         "@crates//:tokio-rustls",
         "@crates//:tonic",

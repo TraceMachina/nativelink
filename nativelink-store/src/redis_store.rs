@@ -73,6 +73,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::cas_utils::is_zero_digest;
+use crate::deferred_store::DeferredStore;
 use crate::redis_utils::index_migration::{
     self, IndexKind, Replacement, Step, drop_keeping_documents, index_kind, is_cursor_lost,
     is_out_of_memory, migrated_name,
@@ -1886,14 +1887,36 @@ pub const SEGMENT_POINTER_STREAM: &str = "telemetry:segments";
 const SEGMENT_POINTER_STREAM_MAX_LEN: usize = 100_000;
 
 /// `store` as the place to announce telemetry segments, when it is a Redis
-/// store in standard or sentinel mode; `None` for any other store.
+/// store in standard or sentinel mode, or one that could not be built at
+/// startup; `None` for any other store.
 pub fn segment_pointers(store: Store) -> Option<Arc<dyn SegmentPointers>> {
+    let store = match store.into_inner().as_any_arc().downcast::<DeferredStore>() {
+        Ok(deferred) => return Some(Arc::new(DeferredPointers(deferred))),
+        Err(store) => store,
+    };
     let redis = store
-        .into_inner()
-        .as_any_arc()
         .downcast::<RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>>>()
         .ok()?;
     Some(redis)
+}
+
+/// Pointers whose store could not be built at startup: an announcement
+/// builds it once its backoff has passed, and fails until then, for the
+/// announcer to try again. Segments are stored meanwhile.
+struct DeferredPointers(Arc<DeferredStore>);
+
+#[async_trait]
+impl SegmentPointers for DeferredPointers {
+    async fn announce(&self, pointer: &SegmentPointer) -> Result<(), Error> {
+        segment_pointers(self.0.built().await?)
+            .ok_or_else(|| {
+                make_input_err!(
+                    "The segment pointer store must be a Redis store in standard or sentinel mode"
+                )
+            })?
+            .announce(pointer)
+            .await
+    }
 }
 
 #[async_trait]
