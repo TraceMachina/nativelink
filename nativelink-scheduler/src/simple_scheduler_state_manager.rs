@@ -91,6 +91,45 @@ pub struct ExecutingSweepReport {
     /// Held results the record had moved past (another worker took the
     /// action, or it ended); there is nothing left to write them to.
     pub results_stale: Vec<(WorkerId, OperationId)>,
+    /// Overdue actions their worker, connected here, still runs: it is told
+    /// to stop each, and the action is queued again once it no longer runs
+    /// it, or once the worker is removed for not answering. With why.
+    pub kills: Vec<(WorkerId, OperationId, String)>,
+}
+
+/// Whether a worker connected to this scheduler runs an operation; `None`
+/// for a worker it does not hold.
+pub type RunningOnWorker<'a> =
+    dyn Fn(WorkerId, OperationId) -> BoxFuture<'static, Option<OnWorker>> + Send + Sync + 'a;
+
+/// What the state manager may ask of this scheduler's workers to retire an
+/// overdue action without a second copy running: whether a worker still
+/// runs it, and telling the worker to stop it.
+pub struct WorkerView {
+    pub running_on_worker: Box<RunningOnWorker<'static>>,
+    /// Tells the worker to stop it, and why.
+    pub kill: Box<dyn Fn(WorkerId, OperationId, String) -> BoxFuture<'static, ()> + Send + Sync>,
+    /// Forgets a held result once it is written (`true`) or stale.
+    pub settle: Box<dyn Fn(WorkerId, OperationId, bool) -> BoxFuture<'static, ()> + Send + Sync>,
+}
+
+impl core::fmt::Debug for WorkerView {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WorkerView").finish_non_exhaustive()
+    }
+}
+
+/// What becomes of an action `timeout_cause` says is overdue.
+enum Overdue {
+    /// Its worker no longer runs it, or may not: queued again.
+    Requeue,
+    /// Its live worker, connected here, still runs it: told to stop first.
+    Kill(WorkerId),
+    /// Left to the scheduler that holds its live worker.
+    Leave,
+    /// Its worker's result reached here and the store refused it: written
+    /// as the attempt's outcome instead.
+    WriteHeld(Box<ActionStage>),
 }
 
 /// Why the scheduler times out an executing action.
@@ -455,6 +494,47 @@ where
                 continue;
             };
 
+            if let Some(worker_view) = simple_scheduler_state_manager.worker_view.get() {
+                match simple_scheduler_state_manager
+                    .overdue_step(&awaited_action, &*worker_view.running_on_worker)
+                    .await
+                {
+                    Overdue::Kill(worker_id) => {
+                        (worker_view.kill)(
+                            worker_id,
+                            awaited_action.operation_id().clone(),
+                            format!("Operation {cause}"),
+                        )
+                        .await;
+                        continue;
+                    }
+                    Overdue::Leave => continue,
+                    Overdue::WriteHeld(stage) => {
+                        if let Some(worker_id) = awaited_action.worker_id() {
+                            let operation_id = awaited_action.operation_id();
+                            match simple_scheduler_state_manager
+                                .write_held_result(operation_id, worker_id, *stage)
+                                .await
+                            {
+                                Ok(written) => {
+                                    (worker_view.settle)(
+                                        worker_id.clone(),
+                                        operation_id.clone(),
+                                        written,
+                                    )
+                                    .await;
+                                }
+                                Err(err) => {
+                                    warn!(%operation_id, ?err, "Could not write a held result; the next check tries again");
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Overdue::Requeue => {}
+                }
+            }
+
             warn!(
                 ?awaited_action,
                 "OperationId {} / {} {cause}, issuing a retry",
@@ -463,7 +543,13 @@ where
             );
 
             simple_scheduler_state_manager
-                .timeout_operation_id(awaited_action.operation_id())
+                .timeout_operation_id(
+                    awaited_action.operation_id(),
+                    simple_scheduler_state_manager
+                        .worker_view
+                        .get()
+                        .map(|worker_view| &*worker_view.running_on_worker),
+                )
                 .await
                 .err_tip(|| "In MatchingEngineActionStateResult::changed")?;
 
@@ -623,6 +709,10 @@ where
 
     /// Worker registry for checking worker liveness.
     worker_registry: Option<SharedWorkerRegistry>,
+
+    /// This scheduler's workers, once its worker scheduler exists. Without
+    /// it a waiting client's check queues an overdue action again at once.
+    worker_view: std::sync::OnceLock<WorkerView>,
 }
 
 impl<T, I, NowFn> SimpleSchedulerStateManager<T, I, NowFn>
@@ -666,7 +756,13 @@ where
             weak_self: weak_self.clone(),
             now_fn,
             worker_registry,
+            worker_view: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Gives the state manager its scheduler's workers; see `WorkerView`.
+    pub fn set_worker_view(&self, worker_view: WorkerView) {
+        drop(self.worker_view.set(worker_view));
     }
 
     /// Retires queued actions whose client has stopped listening.
@@ -761,29 +857,45 @@ where
             let operation_id = awaited_action.operation_id().clone();
 
             if let Some(cause) = self.timeout_cause(&awaited_action).await {
-                match self.timeout_operation_id(&operation_id).await {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        report.retired += 1;
-                        if let Some(worker_id) = awaited_action.worker_id() {
-                            report.ended.push(SweptAttempt {
-                                operation_id: operation_id.clone(),
-                                worker_id: worker_id.clone(),
-                                reason: AttemptEndReason::Timeout,
-                                detail: format!("Operation {cause}"),
-                            });
-                        }
+                match self.overdue_step(&awaited_action, running_on_worker).await {
+                    Overdue::Kill(worker_id) => {
+                        report
+                            .kills
+                            .push((worker_id, operation_id, format!("Operation {cause}")));
+                        continue;
                     }
-                    // A conflicting write means someone else moved it, which
-                    // is what we wanted; anything else is logged and the
-                    // sweep goes on to the rest.
-                    Err(err) if err.code == Code::Aborted => {}
-                    Err(err) => {
-                        warn!(%operation_id, ?err, "Could not time out an executing operation");
-                        report.failed += 1;
+                    Overdue::Leave => continue,
+                    // Written below, as the attempt's outcome.
+                    Overdue::WriteHeld(_) => {}
+                    Overdue::Requeue => {
+                        match self
+                            .timeout_operation_id(&operation_id, Some(running_on_worker))
+                            .await
+                        {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                report.retired += 1;
+                                if let Some(worker_id) = awaited_action.worker_id() {
+                                    report.ended.push(SweptAttempt {
+                                        operation_id: operation_id.clone(),
+                                        worker_id: worker_id.clone(),
+                                        reason: AttemptEndReason::Timeout,
+                                        detail: format!("Operation {cause}"),
+                                    });
+                                }
+                            }
+                            // A conflicting write means someone else moved it, which
+                            // is what we wanted; anything else is logged and the
+                            // sweep goes on to the rest.
+                            Err(err) if err.code == Code::Aborted => {}
+                            Err(err) => {
+                                warn!(%operation_id, ?err, "Could not time out an executing operation");
+                                report.failed += 1;
+                            }
+                        }
+                        continue;
                     }
                 }
-                continue;
             }
 
             let Some(worker_id) = awaited_action.worker_id() else {
@@ -799,29 +911,16 @@ where
             }
             let on_worker = running_on_worker(worker_id.clone(), operation_id.clone()).await;
             if let Some(OnWorker::ResultHeld(stage)) = on_worker {
-                // The record is still the attempt the result came from, so
-                // the result completes it now as it would have then. A
-                // conflict means it has moved on, and the result with it.
                 match self
-                    .inner_update_operation(
-                        &operation_id,
-                        Some(worker_id),
-                        None,
-                        UpdateOperationType::UpdateWithActionStage(*stage),
-                    )
+                    .write_held_result(&operation_id, worker_id, *stage)
                     .await
                 {
-                    Ok(()) => {
-                        info!(
-                            %operation_id,
-                            ?worker_id,
-                            "Wrote a result the store had refused; the action is not run again"
-                        );
+                    Ok(true) => {
                         report
                             .results_written
                             .push((worker_id.clone(), operation_id.clone()));
                     }
-                    Err(err) if err.code == Code::Aborted => {
+                    Ok(false) => {
                         report
                             .results_stale
                             .push((worker_id.clone(), operation_id.clone()));
@@ -1371,11 +1470,97 @@ where
         true
     }
 
+    /// Writes a result the worker sent and the store refused. The record is
+    /// still the attempt the result came from, so the result completes it
+    /// now as it would have then: `Ok(true)`. A conflict means it has moved
+    /// on, and the result with it: `Ok(false)`.
+    async fn write_held_result(
+        &self,
+        operation_id: &OperationId,
+        worker_id: &WorkerId,
+        stage: ActionStage,
+    ) -> Result<bool, Error> {
+        match self
+            .inner_update_operation(
+                operation_id,
+                Some(worker_id),
+                None,
+                UpdateOperationType::UpdateWithActionStage(stage),
+            )
+            .await
+        {
+            Ok(()) => {
+                info!(
+                    %operation_id,
+                    ?worker_id,
+                    "Wrote a result the store had refused; the action is not run again"
+                );
+                Ok(true)
+            }
+            Err(err) if err.code == Code::Aborted => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// An overdue action is not queued again while its worker may still be
+    /// running it: two copies would run at once. A live worker connected
+    /// here that still runs it is told to stop it first, and the action is
+    /// queued again once it no longer does, or once the worker is removed
+    /// for leaving the kill unanswered.
+    async fn overdue_step(
+        &self,
+        awaited_action: &AwaitedAction,
+        running_on_worker: &RunningOnWorker<'_>,
+    ) -> Overdue {
+        let Some(worker_id) = awaited_action.worker_id() else {
+            return Overdue::Requeue;
+        };
+        let on_worker =
+            running_on_worker(worker_id.clone(), awaited_action.operation_id().clone()).await;
+        if let Some(OnWorker::ResultHeld(stage)) = on_worker {
+            return Overdue::WriteHeld(stage);
+        }
+        if !self.worker_is_alive(awaited_action).await {
+            return Overdue::Requeue;
+        }
+        match on_worker {
+            Some(OnWorker::Running) => Overdue::Kill(worker_id.clone()),
+            // A peer's, or ours held: left to whoever holds it.
+            None => Overdue::Leave,
+            Some(OnWorker::NotRunning | OnWorker::ResultHeld(_)) => Overdue::Requeue,
+        }
+    }
+
+    /// Whether the worker the record names is alive, connected here and
+    /// heartbeating or a peer's with a current lease, and so may still be
+    /// running the action.
+    async fn worker_is_alive(&self, awaited_action: &AwaitedAction) -> bool {
+        let (Some(worker_registry), Some(worker_id)) =
+            (&self.worker_registry, awaited_action.worker_id())
+        else {
+            return false;
+        };
+        worker_registry
+            .fleet_liveness(
+                worker_id,
+                self.no_event_action_timeout,
+                (self.now_fn)().now(),
+            )
+            .await
+            == WorkerLiveness::Alive
+    }
+
     /// Let the scheduler know that an operation has timed out from
     /// the client side (ie: worker has not updated in a while).
     /// Returns whether the operation was timed out; false when the check
-    /// under the lock finds it no longer needs to be.
-    async fn timeout_operation_id(&self, operation_id: &OperationId) -> Result<bool, Error> {
+    /// under the lock finds it no longer needs to be. With
+    /// `running_on_worker`, also false when the step's check of the worker,
+    /// run again under the lock, no longer says to queue it again.
+    async fn timeout_operation_id(
+        &self,
+        operation_id: &OperationId,
+        running_on_worker: Option<&RunningOnWorker<'_>>,
+    ) -> Result<bool, Error> {
         // Ensure that only one timeout operation is running at a time.
         // Failing to do this could result in the same operation being
         // timed out multiple times at the same time.
@@ -1407,6 +1592,16 @@ where
             );
             return Ok(false);
         };
+        // A worker that took the action back since the step looked (a
+        // reconnect that kept it) must not have it queued again under it.
+        if let Some(running_on_worker) = running_on_worker
+            && !matches!(
+                self.overdue_step(&awaited_action, running_on_worker).await,
+                Overdue::Requeue
+            )
+        {
+            return Ok(false);
+        }
 
         warn!(
             %operation_id,

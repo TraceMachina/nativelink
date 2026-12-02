@@ -465,7 +465,11 @@ minutes by default) elapses, and the scheduler re-queues an executing action
 whose worker stops sending updates for `worker_timeout_s`. What this knob
 adds is a ceiling for the case where the worker is alive and heartbeating
 but sends no update for a specific action; with it disabled, that case has no
-ceiling. On a shared cluster it is worth setting.
+ceiling. When it fires on a live worker, the worker is told to stop the action
+and the action is queued again only once that worker no longer runs it, or
+once the worker is removed for leaving the kill unanswered. The action does not
+run twice at once, unless the worker cannot stop it or another scheduler replica
+runs an older version. On a shared cluster it is worth setting.
 
 `client_action_timeout_s` defaults to 60. If no client is listening for that
 long, the action is killed with `DeadlineExceeded`. This is a deliberate

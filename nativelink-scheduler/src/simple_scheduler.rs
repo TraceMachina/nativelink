@@ -64,7 +64,7 @@ use crate::match_outcome::{MatchOutcome, PropertyShape, UnsatisfiableReason};
 use crate::platform_property_manager::PlatformPropertyManager;
 use crate::resource_sketch::ResourceSketch;
 use crate::simple_scheduler_state_manager::{
-    RetryLimits, SimpleSchedulerStateManager, is_lost_record,
+    RetryLimits, SimpleSchedulerStateManager, WorkerView, is_lost_record,
 };
 use crate::unsatisfiable_tracker::UnsatisfiableTracker;
 use crate::worker::{ActionInfoWithProps, Worker, WorkerTimestamp};
@@ -174,6 +174,9 @@ impl ActionStateResult for SimpleSchedulerActionStateResult {
 
 type AbandonedSweep = Arc<dyn Fn() -> BoxFuture<'static, Result<u64, Error>> + Send + Sync>;
 
+/// One pass of the executing sweep; false once the scheduler is gone.
+type ExecutingSweep = Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
+
 /// Engine used to manage the queued/running tasks and relationship with
 /// the worker nodes. All state on how the workers and actions are interacting
 /// should be held in this struct.
@@ -215,6 +218,9 @@ pub struct SimpleScheduler {
     /// quiet or no longer runs them. Dropped with the struct; `None` when
     /// `executing_sweep_interval_s` disables it.
     task_executing_sweep_spawn: Option<JoinHandleDropGuard<()>>,
+
+    /// One pass of that sweep, for a test to run when its clock says so.
+    executing_sweep: ExecutingSweep,
 
     /// Background task that swaps worker capabilities with peer schedulers
     /// on the same state. Dropped with the struct, like the matching task.
@@ -389,6 +395,12 @@ impl SimpleScheduler {
     /// timeout; returns how many actions it retired.
     pub async fn sweep_abandoned_queued_actions_for_test(&self) -> Result<u64, Error> {
         (self.abandoned_sweep)().await
+    }
+
+    /// Runs the executing sweep once, as its task does every
+    /// `executing_sweep_interval_s`, sending the kills it decides on.
+    pub async fn sweep_executing_actions_for_test(&self) {
+        (self.executing_sweep)().await;
     }
 
     /// A pass as production runs it between logging intervals: cached
@@ -1381,6 +1393,57 @@ impl SimpleScheduler {
             record_ttl,
             scheduler_id.clone(),
         );
+        state_manager.set_worker_view({
+            let running = Arc::downgrade(&worker_scheduler);
+            let killing = Arc::downgrade(&worker_scheduler);
+            let settling = Arc::downgrade(&worker_scheduler);
+            WorkerView {
+                running_on_worker: Box::new(move |worker_id, operation_id| {
+                    let worker_scheduler = running.clone();
+                    async move {
+                        match worker_scheduler.upgrade() {
+                            Some(worker_scheduler) => {
+                                worker_scheduler
+                                    .running_on_worker(&worker_id, &operation_id)
+                                    .await
+                            }
+                            None => None,
+                        }
+                    }
+                    .boxed()
+                }),
+                kill: Box::new(move |worker_id, operation_id, cause| {
+                    let worker_scheduler = killing.clone();
+                    async move {
+                        let Some(worker_scheduler) = worker_scheduler.upgrade() else {
+                            return;
+                        };
+                        if let Err(err) = worker_scheduler
+                            .kill_overdue_operation(&worker_id, operation_id, cause)
+                            .await
+                        {
+                            warn!(
+                                ?worker_id,
+                                ?err,
+                                "Could not tell a worker to stop an overdue operation"
+                            );
+                        }
+                    }
+                    .boxed()
+                }),
+                settle: Box::new(move |worker_id, operation_id, written| {
+                    let worker_scheduler = settling.clone();
+                    async move {
+                        if let Some(worker_scheduler) = worker_scheduler.upgrade() {
+                            worker_scheduler
+                                .settle_held_result(&worker_id, &operation_id, written)
+                                .await;
+                        }
+                    }
+                    .boxed()
+                }),
+            }
+        });
 
         let worker_scheduler_clone = worker_scheduler.clone();
 
@@ -1432,26 +1495,26 @@ impl SimpleScheduler {
             ..=0 => None,
             secs => Some(Duration::from_secs(secs.unsigned_abs())),
         };
-        // Disabled means no task at all, not a task that returns at once.
-        let task_executing_sweep_spawn = executing_sweep_interval.map(|interval| {
+        // Long enough that an assignment's store write and the dispatch
+        // behind it are never mistaken for a lost result.
+        let lost_grace = executing_sweep_interval.map_or(Duration::from_mins(1), |interval| {
+            (interval * 2).max(Duration::from_mins(1))
+        });
+        let executing_sweep: ExecutingSweep = {
             let state_manager = Arc::downgrade(&state_manager);
             let worker_scheduler = Arc::downgrade(&worker_scheduler);
-            spawn!("simple_scheduler_task_executing_sweep", async move {
-                // Long enough that an assignment's store write and the
-                // dispatch behind it are never mistaken for a lost result.
-                let lost_grace = (interval * 2).max(Duration::from_mins(1));
-                let mut lost_since = HashMap::new();
-                loop {
-                    tokio::time::sleep(interval).await;
+            let lost_since = Arc::new(Mutex::new(HashMap::new()));
+            Arc::new(move || {
+                let state_manager = state_manager.clone();
+                let worker_scheduler = worker_scheduler.clone();
+                let lost_since = lost_since.clone();
+                async move {
                     let (Some(state_manager), Some(worker_scheduler)) =
                         (state_manager.upgrade(), worker_scheduler.upgrade())
                     else {
-                        // Only on process shutdown, when the scheduler that
-                        // owned this task is gone; worth a line if it ever
-                        // happens any other way.
-                        info!("Scheduler dropped, stopping the executing sweep");
-                        return;
+                        return false;
                     };
+                    let mut lost_since_now = core::mem::take(&mut *lost_since.lock());
                     let check_scheduler = worker_scheduler.clone();
                     let running_on_worker =
                         move |worker_id: WorkerId, operation_id: OperationId| {
@@ -1464,7 +1527,11 @@ impl SimpleScheduler {
                             .boxed()
                         };
                     match state_manager
-                        .sweep_executing_actions(&running_on_worker, &mut lost_since, lost_grace)
+                        .sweep_executing_actions(
+                            &running_on_worker,
+                            &mut lost_since_now,
+                            lost_grace,
+                        )
                         .await
                     {
                         Ok(report) => {
@@ -1489,6 +1556,18 @@ impl SimpleScheduler {
                                     .settle_held_result(worker_id, operation_id, false)
                                     .await;
                             }
+                            for (worker_id, operation_id, cause) in report.kills {
+                                if let Err(err) = worker_scheduler
+                                    .kill_overdue_operation(&worker_id, operation_id, cause)
+                                    .await
+                                {
+                                    warn!(
+                                        ?worker_id,
+                                        ?err,
+                                        "Could not tell a worker to stop an overdue operation"
+                                    );
+                                }
+                            }
                             if report.retired
                                 + report.requeued
                                 + report.failed
@@ -1509,7 +1588,25 @@ impl SimpleScheduler {
                             error!(?err, "Error while sweeping executing actions");
                         }
                     }
-                    drop((state_manager, worker_scheduler));
+                    *lost_since.lock() = lost_since_now;
+                    true
+                }
+                .boxed()
+            })
+        };
+        // Disabled means no task at all, not a task that returns at once.
+        let task_executing_sweep_spawn = executing_sweep_interval.map(|interval| {
+            let executing_sweep = executing_sweep.clone();
+            spawn!("simple_scheduler_task_executing_sweep", async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    if !executing_sweep().await {
+                        // Only on process shutdown, when the scheduler that
+                        // owned this task is gone; worth a line if it ever
+                        // happens any other way.
+                        info!("Scheduler dropped, stopping the executing sweep");
+                        return;
+                    }
                 }
             })
         });
@@ -1695,6 +1792,7 @@ impl SimpleScheduler {
                 task_abandoned_sweep_spawn,
                 abandoned_sweep,
                 task_executing_sweep_spawn,
+                executing_sweep,
                 task_fleet_exchange_spawn,
                 worker_match_logging_interval,
                 typed_properties: Mutex::new(HashMap::new()),

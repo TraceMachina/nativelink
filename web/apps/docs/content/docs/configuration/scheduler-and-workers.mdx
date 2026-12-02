@@ -159,7 +159,10 @@ mid-action has every action it held re-queued, each with an attempt spent.
 action can sit in `Executing` with no update, even from a worker that is
 otherwise healthy. This is the setting that catches a worker stuck on one
 specific action rather than dead. Without it, such an action hangs until a
-client gives up.
+client gives up. When it fires on a worker that is still alive, the worker is
+told to stop the action first, and the action is queued again only once the
+worker no longer runs it. It does not run twice at once, unless the worker
+cannot stop it or another scheduler replica runs an older version.
 
 **`max_job_retries`** (default 3): how many times an action that fails with
 an internal error is retried before the last error is returned to the client.

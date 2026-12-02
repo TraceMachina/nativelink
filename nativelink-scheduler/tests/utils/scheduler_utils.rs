@@ -28,6 +28,7 @@ use nativelink_config::schedulers::SimpleSpec;
 use nativelink_config::stores::{EvictionPolicy, RedisSpec};
 use nativelink_error::{Code, Error};
 use nativelink_metric::MetricsComponent;
+use nativelink_proto::com::github::trace_machina::nativelink::events::OriginEvent;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     UpdateForWorker, update_for_worker,
 };
@@ -52,7 +53,7 @@ use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::operation_state_manager::ActionStateResult;
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::store_trait::SchedulerStore;
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 
 pub(crate) const INSTANCE_NAME: &str = "foobar_instance_name";
 
@@ -85,7 +86,6 @@ pub(crate) async fn verify_overlapping_invocations(
     use nativelink_util::action_messages::ActionStage;
     use nativelink_util::operation_state_manager::ClientStateManager;
     use nativelink_util::platform_properties::PlatformProperties;
-    use tokio::sync::mpsc;
 
     let digest = DigestInfo::new([51; 32], 123);
     let mut listeners = Vec::new();
@@ -288,6 +288,16 @@ pub(crate) async fn scheduler_on(
     backend: Backend,
     spec: &SimpleSpec,
 ) -> Result<BackendScheduler, Error> {
+    scheduler_with_events_on(backend, spec, None).await
+}
+
+/// `scheduler_on`, publishing the scheduler's origin events to
+/// `origin_event_tx`.
+pub(crate) async fn scheduler_with_events_on(
+    backend: Backend,
+    spec: &SimpleSpec,
+    origin_event_tx: Option<mpsc::Sender<OriginEvent>>,
+) -> Result<BackendScheduler, Error> {
     let task_change_notify = Arc::new(Notify::new());
     let (scheduler, worker_scheduler, fake_redis) = match backend {
         Backend::Memory => {
@@ -302,7 +312,7 @@ pub(crate) async fn scheduler_on(
                 || async move {},
                 task_change_notify.clone(),
                 MockInstantWrapped::default,
-                None,
+                origin_event_tx,
             );
             (scheduler, worker_scheduler, None)
         }
@@ -324,7 +334,7 @@ pub(crate) async fn scheduler_on(
                 || async move {},
                 task_change_notify.clone(),
                 MockInstantWrapped::default,
-                None,
+                origin_event_tx,
             );
             (scheduler, worker_scheduler, Some(fake_redis))
         }

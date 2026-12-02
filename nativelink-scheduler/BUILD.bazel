@@ -80,6 +80,7 @@ rust_test_suite(
         "tests/dispatch_ack_test.rs",
         "tests/escalation_test.rs",
         "tests/execute_after_finish_test.rs",
+        "tests/executing_ceiling_test.rs",
         "tests/execution_active_count_test.rs",
         "tests/execution_completed_count_cardinality_test.rs",
         "tests/failed_pass_retry_test.rs",

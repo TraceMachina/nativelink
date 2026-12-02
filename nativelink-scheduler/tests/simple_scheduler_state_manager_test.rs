@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use async_trait::async_trait;
 use futures::{FutureExt, Stream, StreamExt, future, stream};
 use mock_instant::thread_local::MockClock;
 use nativelink_config::schedulers::SimpleSpec;
@@ -39,7 +40,7 @@ use nativelink_scheduler::simple_scheduler_state_manager::{
     OnWorker, SimpleSchedulerStateManager, SweptAttempt, TimeoutCause,
 };
 use nativelink_scheduler::worker::Worker;
-use nativelink_scheduler::worker_registry::WorkerRegistry;
+use nativelink_scheduler::worker_registry::{WorkerLeases, WorkerRegistry};
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, ActionState, ActionUniqueKey, ActionUniqueQualifier,
@@ -1386,7 +1387,8 @@ async fn count_in_stage<T: AwaitedActionDb>(
 }
 
 /// The executing sweep retires an action past the ceiling with no client
-/// attached, which the client-driven check can never reach.
+/// attached, which the client-driven check can never reach. While its live
+/// worker still runs it, the worker is told to stop it first.
 #[nativelink_test]
 async fn executing_sweep_retires_a_silent_action_without_a_client() -> Result<(), Error> {
     MockClock::set_time(Duration::from_secs(NOW_TIME));
@@ -1421,7 +1423,8 @@ async fn executing_sweep_retires_a_silent_action_without_a_client() -> Result<()
     assert_eq!(report.ages.counts(), [0, 0, 1, 0, 0, 0]);
     assert_eq!(report.ages.oldest(), Duration::from_mins(5));
 
-    // Past the ceiling, silent since assignment: retired and queued again.
+    // Past the ceiling, silent since assignment, and the live worker still
+    // runs it: the worker is told to stop it, and it stays executing.
     MockClock::advance(MAX_EXECUTING);
     registry
         .update_worker_heartbeat(
@@ -1432,7 +1435,24 @@ async fn executing_sweep_retires_a_silent_action_without_a_client() -> Result<()
     let report = state_mgr
         .sweep_executing_actions(&still_running, &mut lost_since, Duration::from_mins(1))
         .await?;
+    assert_eq!(report.retired, 0);
+    let [(killed_on, _, cause)] = report.kills.as_slice() else {
+        panic!("one kill, got {:?}", report.kills);
+    };
+    assert_eq!(killed_on, &worker_id);
+    assert!(cause.starts_with("Operation "), "{cause}");
+    assert_eq!(
+        count_in_stage(&state_mgr, OperationStageFlags::Executing).await?,
+        1
+    );
+
+    // The worker has stopped it: retired and queued again.
+    let stopped = |_: WorkerId, _: OperationId| future::ready(Some(OnWorker::NotRunning)).boxed();
+    let report = state_mgr
+        .sweep_executing_actions(&stopped, &mut lost_since, Duration::from_mins(1))
+        .await?;
     assert_eq!(report.retired, 1);
+    assert_eq!(report.kills, Vec::new());
     let [ended] = report.ended.as_slice() else {
         panic!("one ended attempt, got {:?}", report.ended);
     };
@@ -1569,6 +1589,169 @@ async fn executing_sweep_lost_result_counts_against_max_job_retries() -> Result<
             .any(|m| m.contains("never reached the scheduler")),
         "the failure names the lost result: {err:?}"
     );
+    Ok(())
+}
+
+/// The sweep's check of the worker is run again under the timeout lock: a
+/// worker that has the action back by then (here the first check sees it
+/// stopped, the second running) does not have it queued again under it.
+#[nativelink_test]
+async fn executing_sweep_rechecks_the_worker_before_it_queues_an_overdue_action_again()
+-> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let worker_id = WorkerId::from(String::from("took-it-back"));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register_worker(&worker_id, make_system_time(0))
+        .await;
+    let state_mgr = state_manager(registry.clone());
+    queue_and_assign(&state_mgr, &worker_id).await?;
+
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first_stopped = {
+        let checks = checks.clone();
+        move |_: WorkerId, _: OperationId| {
+            let first = checks.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0;
+            future::ready(Some(if first {
+                OnWorker::NotRunning
+            } else {
+                OnWorker::Running
+            }))
+            .boxed()
+        }
+    };
+    let elapsed = MAX_EXECUTING + Duration::from_mins(1);
+    MockClock::advance(elapsed);
+    registry
+        .update_worker_heartbeat(&worker_id, make_system_time(elapsed.as_secs()))
+        .await;
+    let report = state_mgr
+        .sweep_executing_actions(&first_stopped, &mut HashMap::new(), Duration::from_mins(1))
+        .await?;
+    assert_eq!(report.retired, 0);
+    assert_eq!(
+        count_in_stage(&state_mgr, OperationStageFlags::Executing).await?,
+        1
+    );
+    Ok(())
+}
+
+/// Another scheduler replica holding every worker's lease, renewed now.
+#[derive(Debug)]
+struct PeerHoldsEveryLease;
+
+#[async_trait]
+impl WorkerLeases for PeerHoldsEveryLease {
+    async fn renew(
+        &self,
+        _scheduler_id: &str,
+        _worker_ids: &[WorkerId],
+        _now: SystemTime,
+        _ttl: Duration,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn renewed_at(&self, _worker_id: &WorkerId) -> Result<Option<SystemTime>, Error> {
+        Ok(Some(SystemTime::UNIX_EPOCH + MockClock::time()))
+    }
+}
+
+/// Past the ceiling, an action on a worker another replica holds by a
+/// current lease is left to that replica: it may still be running there,
+/// so this sweep neither queues it again nor has a worker to tell.
+#[nativelink_test]
+async fn executing_sweep_leaves_an_overdue_action_on_a_peers_live_worker() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let worker_id = WorkerId::from(String::from("held-by-a-peer"));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.set_leases(Arc::new(PeerHoldsEveryLease));
+    let state_mgr = state_manager(registry);
+    queue_and_assign(&state_mgr, &worker_id).await?;
+
+    let not_ours = |_: WorkerId, _: OperationId| future::ready(None).boxed();
+    MockClock::advance(MAX_EXECUTING + Duration::from_mins(1));
+    let report = state_mgr
+        .sweep_executing_actions(&not_ours, &mut HashMap::new(), Duration::from_mins(1))
+        .await?;
+    assert_eq!(report.retired, 0);
+    assert_eq!(report.kills, Vec::new());
+    assert_eq!(
+        count_in_stage(&state_mgr, OperationStageFlags::Executing).await?,
+        1
+    );
+    Ok(())
+}
+
+/// Past the ceiling, a result the store refused is still the attempt's
+/// outcome: the sweep writes it rather than queue the action again.
+#[nativelink_test]
+async fn executing_sweep_writes_a_held_result_of_an_overdue_action() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let worker_id = WorkerId::from(String::from("result-held-overdue"));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register_worker(&worker_id, make_system_time(0))
+        .await;
+    let state_mgr = state_manager(registry.clone());
+    let (operation_id, client) = queue_and_assign_with_client(&state_mgr, &worker_id).await?;
+
+    let stage = ActionStage::Completed(ActionResult {
+        exit_code: 7,
+        ..ActionResult::default()
+    });
+    let holding = move |_: WorkerId, _: OperationId| {
+        future::ready(Some(OnWorker::ResultHeld(Box::new(stage.clone())))).boxed()
+    };
+    let elapsed = MAX_EXECUTING + Duration::from_mins(1);
+    MockClock::advance(elapsed);
+    registry
+        .update_worker_heartbeat(&worker_id, make_system_time(elapsed.as_secs()))
+        .await;
+    let report = state_mgr
+        .sweep_executing_actions(&holding, &mut HashMap::new(), Duration::from_mins(1))
+        .await?;
+
+    assert_eq!(report.results_written, [(worker_id, operation_id)]);
+    assert_eq!(report.retired, 0);
+    let (state, _origin_metadata) = client.as_state().await?;
+    let ActionStage::Completed(result) = &state.stage else {
+        panic!("expected Completed, got {:?}", state.stage);
+    };
+    assert_eq!(result.exit_code, 7, "the held result, not a timeout");
+    Ok(())
+}
+
+/// The same with the worker gone, as it may well be by then: the result is
+/// held here whether or not its worker is still connected, and is still
+/// the attempt's outcome.
+#[nativelink_test]
+async fn executing_sweep_writes_a_gone_workers_held_result_of_an_overdue_action()
+-> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let worker_id = WorkerId::from(String::from("result-held-worker-gone"));
+    let state_mgr = state_manager(Arc::new(WorkerRegistry::new()));
+    let (operation_id, client) = queue_and_assign_with_client(&state_mgr, &worker_id).await?;
+
+    let stage = ActionStage::Completed(ActionResult {
+        exit_code: 7,
+        ..ActionResult::default()
+    });
+    let holding = move |_: WorkerId, _: OperationId| {
+        future::ready(Some(OnWorker::ResultHeld(Box::new(stage.clone())))).boxed()
+    };
+    MockClock::advance(MAX_EXECUTING + Duration::from_mins(1));
+    let report = state_mgr
+        .sweep_executing_actions(&holding, &mut HashMap::new(), Duration::from_mins(1))
+        .await?;
+
+    assert_eq!(report.results_written, [(worker_id, operation_id)]);
+    assert_eq!(report.retired, 0);
+    let (state, _origin_metadata) = client.as_state().await?;
+    let ActionStage::Completed(result) = &state.stage else {
+        panic!("expected Completed, got {:?}", state.stage);
+    };
+    assert_eq!(result.exit_code, 7, "the held result, not a timeout");
     Ok(())
 }
 

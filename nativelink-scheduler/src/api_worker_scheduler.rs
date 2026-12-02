@@ -2144,6 +2144,18 @@ impl ApiWorkerSchedulerImpl {
             ));
         }
 
+        // A kill for an operation the record still has executing here came
+        // from its executing ceiling, and the worker's answer ends the
+        // attempt: a result that raced the kill, or the kill's own error,
+        // which queues it again. One the record has moved past was revoked,
+        // and its updates are stale.
+        let revoked = worker.is_kill_requested(operation_id)
+            && !self
+                .worker_state_manager
+                .is_executing_on_worker(operation_id, worker_id)
+                .await
+                .unwrap_or(false);
+
         // How the attempt ended, for the outcome tripwire: a failure the
         // worker is answerable for (its command or input fetch timed out,
         // or it errored), a success (a result, whatever the exit code), or
@@ -2191,10 +2203,27 @@ impl ApiWorkerSchedulerImpl {
             }
         };
 
-        let attempt_ended = if worker.is_kill_requested(operation_id) {
+        // An error the worker answers a ceiling kill with ends the attempt
+        // as a timeout, and the action is queued again naming the ceiling.
+        let overdue_cause = worker
+            .running_action_infos
+            .get(operation_id)
+            .filter(|pending| pending.kill_requested_at.is_some())
+            .and_then(|pending| pending.overdue_cause.clone())
+            .filter(|_| !revoked);
+        let (update, overdue_end) = match (update, overdue_cause) {
+            (UpdateOperationType::UpdateWithError(err), Some(cause)) => (
+                UpdateOperationType::UpdateWithError(
+                    make_err!(Code::DeadlineExceeded, "{cause}").merge(err),
+                ),
+                Some((AttemptEndReason::Timeout, cause)),
+            ),
+            (update, _) => (update, None),
+        };
+        let attempt_ended = if revoked {
             None
         } else {
-            attempt_end_reason(&update).zip(
+            overdue_end.or_else(|| attempt_end_reason(&update)).zip(
                 worker
                     .running_action_infos
                     .get(operation_id)
@@ -2214,7 +2243,7 @@ impl ApiWorkerSchedulerImpl {
         };
 
         // Update the operation in the worker state manager.
-        let update_operation_res = if worker.is_kill_requested(operation_id) {
+        let update_operation_res = if revoked {
             debug!(
                 %operation_id,
                 ?worker_id,
@@ -2607,6 +2636,7 @@ impl ApiWorkerSchedulerImpl {
         &mut self,
         worker_id: &WorkerId,
         operation_id: OperationId,
+        reason: &'static str,
     ) -> Result<(), Error> {
         let Some(worker) = self.workers.get_mut(worker_id) else {
             // Gone between the snapshot and now; its actions were requeued.
@@ -2618,11 +2648,7 @@ impl ApiWorkerSchedulerImpl {
         {
             return Ok(());
         }
-        info!(
-            ?worker_id,
-            %operation_id,
-            "Killing operation the state manager no longer has executing on this worker"
-        );
+        info!(?worker_id, %operation_id, reason, "Killing operation on worker");
         if let Err(err) = worker
             .notify_update(WorkerUpdate::KillOperation(operation_id.clone()))
             .await
@@ -2728,16 +2754,23 @@ impl ApiWorkerSchedulerImpl {
                     .worker_state_manager
                     .update_operation(&operation_id, worker_id, update)
                     .await;
-                // An operation the worker was told to kill was already
-                // given up on; its loss is not a lost attempt.
-                if update_res.is_ok() && pending.kill_requested_at.is_none() {
+                // One stopped past the executing ceiling ended as a timeout;
+                // its worker's removal for leaving the kill unanswered only
+                // let it go back to the queue. Any other operation the
+                // worker was told to kill was given up on already.
+                let ended = match (pending.overdue_cause, pending.kill_requested_at) {
+                    (Some(cause), Some(_)) => Some((AttemptEndReason::Timeout, cause)),
+                    (_, None) => Some((AttemptEndReason::WorkerLost, err.message_string())),
+                    (None, Some(_)) => None,
+                };
+                if let (Ok(()), Some((reason, detail))) = (&update_res, ended) {
                     publish_attempt_ended(
                         self.attempt_events.as_ref(),
                         &pending.action_info,
                         worker_id,
                         &operation_id,
-                        AttemptEndReason::WorkerLost,
-                        err.message_string(),
+                        reason,
+                        detail,
                     );
                 }
                 result = result.merge(update_res);
@@ -2819,6 +2852,29 @@ impl ApiWorkerScheduler {
                 OnWorker::NotRunning
             }
         })
+    }
+
+    /// Tells the worker to stop an operation it still runs past the
+    /// executing ceiling. The operation is queued again once the worker no
+    /// longer runs it; a worker that does not answer is removed after
+    /// `unacknowledged_kill_timeout_s`, which queues it as well.
+    pub async fn kill_overdue_operation(
+        &self,
+        worker_id: &WorkerId,
+        operation_id: OperationId,
+        cause: String,
+    ) -> Result<(), Error> {
+        let mut inner = self.inner.lock().await;
+        if let Some(pending) = inner
+            .workers
+            .peek_mut(worker_id)
+            .and_then(|worker| worker.running_action_infos.get_mut(&operation_id))
+        {
+            pending.overdue_cause = Some(cause);
+        }
+        inner
+            .worker_notify_kill_operation(worker_id, operation_id, "past the executing ceiling")
+            .await
     }
 
     /// Forgets a result the sweep held: written, it reports the attempt's
@@ -3851,7 +3907,11 @@ impl WorkerScheduler for ApiWorkerScheduler {
         for (worker_id, operation_id) in confirmed {
             result = result.merge(
                 inner
-                    .worker_notify_kill_operation(&worker_id, operation_id)
+                    .worker_notify_kill_operation(
+                        &worker_id,
+                        operation_id,
+                        "the state manager no longer has it executing on this worker",
+                    )
                     .await,
             );
         }

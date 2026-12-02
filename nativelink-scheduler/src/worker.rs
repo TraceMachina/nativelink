@@ -109,6 +109,10 @@ pub struct PendingActionInfoData {
     /// to tell which of its actions grew past its reservation (RFC-0018).
     #[metric(help = "The highest memory the worker reported for this operation, in KiB.")]
     pub reported_peak_memory_kb: u64,
+    /// Why the worker was told to stop it past the executing ceiling, for
+    /// how its attempt ends and the error it is queued again with. It
+    /// counts only while that kill is outstanding (`kill_requested_at`).
+    pub overdue_cause: Option<String>,
 }
 
 /// How many keepalive reports in a row may leave an acknowledged operation
@@ -507,6 +511,7 @@ impl Worker {
                         accepted: false,
                         last_usage: None,
                         reported_peak_memory_kb: 0,
+                        overdue_cause: None,
                     },
                 );
                 Ok(())
