@@ -1420,6 +1420,7 @@ mod tests {
 
     /// Uploads a one-level input tree and stages it into a fresh directory,
     /// giving the libraries named in `libraries` an inode of their own.
+    #[cfg(target_family = "unix")]
     async fn stage_tree_with_libraries(
         slow_store: &Arc<MemoryStore>,
         cas_store: &Arc<FastSlowStore>,
@@ -1453,6 +1454,7 @@ mod tests {
 
     /// One blob under two names, `libjvm.dylib` and `libjava.dylib`, so that
     /// the name alone tells which of them a worker clones.
+    #[cfg(target_family = "unix")]
     fn library_nodes(digest: DigestInfo, is_executable: bool) -> Vec<FileNode> {
         ["libjvm.dylib", "libjava.dylib"]
             .into_iter()
