@@ -34,6 +34,9 @@ ARG BAZELISK_URL
 ARG BAZELISK_SHA256
 ARG TARGETARCH
 COPY ./tools/bazel-retry.sh /usr/local/bin/bazel-retry
+# Unpinned apt packages: Ubuntu removes superseded versions from its archive,
+# so a pinned version stops installing. The base image is pinned by digest.
+# hadolint ignore=DL3008
 RUN ARCH_SUFFIX=amd64 \
     && if [ "$TARGETARCH" = "arm64" ]; then ARCH_SUFFIX=arm64; fi \
     && BAZELISK_URL="${BAZELISK_URL:-https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-${ARCH_SUFFIX}}" \
@@ -47,11 +50,11 @@ RUN ARCH_SUFFIX=amd64 \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive \
     apt-get install --no-install-recommends -y \
-        git=1:2.43.0-1ubuntu7.4 \
-        gcc=4:13.2.0-7ubuntu1 \
-        g++=4:13.2.0-7ubuntu1 \
-        python3=3.12.3-0ubuntu2.1 \
-        ca-certificates=20261130ubuntu0.24.04.1 \
+        git \
+        gcc \
+        g++ \
+        python3 \
+        ca-certificates \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -c 'import hashlib, pathlib, stat, sys, urllib.request; data = urllib.request.urlopen(sys.argv[1], timeout=60).read(); digest = hashlib.sha256(data).hexdigest(); assert digest == sys.argv[2], f"sha256 mismatch: {digest}"; path = pathlib.Path("/usr/local/bin/bazel"); path.write_bytes(data); path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)' "$BAZELISK_URL" "$BAZELISK_SHA256" \
@@ -80,8 +83,10 @@ COPY --from=builder /root/nativelink-bin /usr/local/bin/nativelink
 
 ARG ADDITIONAL_SETUP_WORKER_CMD
 
+# Unpinned, as above.
+# hadolint ignore=DL3008
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl=8.5.0-2ubuntu10.16 \
+    && apt-get install -y --no-install-recommends curl \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
     && bash -ueo pipefail -c "${ADDITIONAL_SETUP_WORKER_CMD}" \
