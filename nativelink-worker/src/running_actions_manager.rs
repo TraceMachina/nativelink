@@ -346,7 +346,8 @@ pub struct PressureCandidate<T> {
 /// Picks the action a memory pressure kill lands on, among those with a
 /// sample and no kill already asked: the one furthest over its
 /// reservation, or, when none is over, the one whose last sample is
-/// largest. An action that reserves `whole_worker_kb` or more is never
+/// largest. An action with no reservation counts as reserved 0: it declared
+/// nothing, so all it uses is over. An action that reserves `whole_worker_kb` or more is never
 /// picked: it already has the worker to itself, and a memory kill there
 /// would leave the scheduler nothing larger to requeue it on. `None` when
 /// nothing qualifies, so a worker under pressure from something other than
@@ -1137,39 +1138,18 @@ async fn acquire_download_permit(downloads: &Semaphore) -> Result<SemaphorePermi
         .map_err(|e| make_err!(Code::Internal, "Input download pool closed: {e:?}"))
 }
 
-/// The pool `max_concurrent_input_downloads` asks for. At 0, the default,
-/// the pool is too large to bound anything: each action then fetches its
-/// inputs on its own, limited only by the per-level fan-out above.
+/// The size of the input fetch pool when none is configured: the fan-out
+/// one directory of an input tree already had, now shared by the worker.
+pub const DEFAULT_INPUT_DOWNLOADS: usize = 64;
+
+/// The pool every input fetch on this worker draws from. Never unbounded:
+/// 0, the default, is [`DEFAULT_INPUT_DOWNLOADS`], so several cold actions
+/// share one bounded set of fetches without a key asking for it.
 fn input_download_pool(max_concurrent_input_downloads: usize) -> Semaphore {
     Semaphore::new(match max_concurrent_input_downloads {
-        0 => Semaphore::MAX_PERMITS,
+        0 => DEFAULT_INPUT_DOWNLOADS,
         n => n.min(Semaphore::MAX_PERMITS),
     })
-}
-
-/// How often a worker without `max_concurrent_input_downloads` may suggest
-/// setting it. The signs that call for it arrive in storms; one line per
-/// storm is advice, one per failed fetch would bury it.
-const INPUT_POOL_HINT_INTERVAL: Duration = Duration::from_mins(10);
-
-/// Suggests a shared input pool to a worker running without one, at most
-/// once per `INPUT_POOL_HINT_INTERVAL`.
-#[derive(Debug, Default)]
-struct InputPoolHint {
-    last: Mutex<Option<Instant>>,
-}
-
-impl InputPoolHint {
-    /// Whether the hint is due at `now`. When it is, the next one is not
-    /// due until a full interval has passed.
-    fn due(&self, now: Instant) -> bool {
-        let mut last = self.last.lock();
-        if last.is_some_and(|last| now.saturating_duration_since(last) < INPUT_POOL_HINT_INTERVAL) {
-            return false;
-        }
-        *last = Some(now);
-        true
-    }
 }
 
 /// Keeps every digest used by an action present in locally eviction-managed
@@ -1459,10 +1439,10 @@ struct PendingLink {
     /// A held entry pins the inode but does not stop an eviction from renaming
     /// the blob, and a variant is deleted outright by the eviction callback, so
     /// a link in the batch can still find its source gone; [`relink_evicted_input`]
-    /// then fetches the blob back and links it at once. An operator who sees
-    /// those repairs often is running the store at its ceiling and should enable
-    /// `experimental_active_input_leases`, since a leased digest is not evicted,
-    /// or raise the store's `max_bytes`.
+    /// then fetches the blob back and links it at once. A worker leases its
+    /// active inputs, and a leased digest is not evicted, so an operator who
+    /// still sees those repairs often is running the store at its ceiling and
+    /// should raise the store's `max_bytes`.
     _keepalive: Option<Arc<FileEntryImpl>>,
 }
 
@@ -2947,6 +2927,11 @@ pub trait RunningAction: Sync + Send + Sized + Unpin + 'static {
     fn get_work_directory(&self) -> &String;
 }
 
+/// How much of an action's stdout or stderr stays in memory when no cap is
+/// configured; the rest spills to disk. An action that prints gigabytes
+/// would otherwise grow the worker by that much.
+pub const DEFAULT_MAX_CAPTURED_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+
 /// What an action wrote to stdout or stderr: in memory when small, on disk
 /// past `max_captured_output_bytes`, with the head kept for the log.
 #[derive(Debug)]
@@ -3154,8 +3139,8 @@ pub struct RunningActionImpl {
     /// The Action's `do_not_cache`. Kept here rather than on `ActionInfo`,
     /// which is serialized into the scheduler databases.
     do_not_cache: bool,
-    /// `Some` only when the manager was configured with
-    /// `experimental_active_input_leases`; `None` leaves eviction untouched.
+    /// `Some` when the manager leases active inputs, as a worker's always
+    /// does; `None` leaves eviction untouched.
     input_lease: Option<Arc<ActionInputLease>>,
     timeout: Duration,
     running_actions_manager: Arc<RunningActionsManagerImpl>,
@@ -3310,8 +3295,6 @@ impl RunningActionImpl {
                 }
             };
             fetched_earlier = fetched_earlier.saturating_add(total - cached);
-            self.running_actions_manager
-                .suggest_input_download_pool(&self.operation_id, &err);
             let pause = prepare_retry_pause(attempt, &self.action_info.input_root_digest);
             if deadline.is_some_and(|deadline| Instant::now() + pause >= deadline) {
                 retries.settle("exhausted");
@@ -3509,6 +3492,17 @@ impl RunningActionImpl {
         // already admitted reserved: four 4 GiB actions dispatched in one
         // second all see the same 10 GiB, so the disk alone would admit
         // them all. The reservation is held until the action's cleanup.
+        //
+        // An action that runs alone is admitted whatever it reserved:
+        // waiting frees nothing here, and the scheduler does not count a
+        // refusal, so it would be offered and refused for ever. Its own
+        // disk kill or the store's limit decides instead.
+        let alone = {
+            let running = self.running_actions_manager.running_actions.lock();
+            running.iter().all(|(operation_id, action)| {
+                *operation_id == self.operation_id || action.strong_count() == 0
+            })
+        };
         if let Some(property) = self
             .running_actions_manager
             .execution_configuration
@@ -3531,7 +3525,7 @@ impl RunningActionImpl {
                 .filter(|(operation_id, _)| **operation_id != self.operation_id)
                 .map(|(_, kb)| *kb)
                 .sum();
-            if free_kb.saturating_sub(reserved_by_others_kb) < reserved_kb {
+            if !alone && free_kb.saturating_sub(reserved_by_others_kb) < reserved_kb {
                 self.metrics().disk_guard_refusals.inc();
                 return Err(make_err!(
                     Code::ResourceExhausted,
@@ -4141,8 +4135,9 @@ impl RunningActionImpl {
             memory_reservation.map_or(0, |(reserved_kb, _)| reserved_kb),
             Ordering::Relaxed,
         );
-        // The disk reservation, held to only with `disk: soft`; disk is
-        // measured whenever the enforcement names a disk property.
+        // The disk reservation, held to only with `disk: soft`. Measuring
+        // walks the whole action directory, inputs included, so the guard
+        // alone pays for it only for an action that reserved disk.
         let disk_enforcement = self
             .running_actions_manager
             .execution_configuration
@@ -4159,7 +4154,7 @@ impl RunningActionImpl {
                 let limit_kb = (enforcement.disk_soft && reserved_kb > 0).then(|| {
                     reserved_kb.saturating_mul(100 + enforcement.disk_headroom_percent) / 100
                 });
-                Some((reserved_kb, limit_kb))
+                (reserved_kb > 0 || enforcement.disk_soft).then_some((reserved_kb, limit_kb))
             });
         let (over_limit_tx, over_limit_rx) = oneshot::channel::<OverLimit>();
         // Holds the sender when no ceiling is enforced, so the receiver
@@ -5095,7 +5090,6 @@ impl RunningAction for RunningActionImpl {
     async fn prepare_action(self: Arc<Self>) -> Result<Arc<Self>, Error> {
         let download_timeout = self.running_actions_manager.max_download_timeout;
         let operation_id = self.operation_id.clone();
-        let manager = self.running_actions_manager.clone();
         let metrics = self.metrics().clone();
         let mut kill_rx = self.kill_token.subscribe();
         // The retry loop inside stops short of this; the timeout below is
@@ -5155,13 +5149,11 @@ impl RunningAction for RunningActionImpl {
                 timeout_s = download_timeout.as_secs(),
                 "prepare_action: input fetch timed out"
             );
-            let err = make_err!(
+            make_err!(
                 Code::DeadlineExceeded,
                 "Fetching the inputs of operation {operation_id} took longer than max_download_timeout ({}s)",
                 download_timeout.as_secs(),
-            );
-            manager.suggest_input_download_pool(&operation_id, &err);
-            err
+            )
         })
         .and_then(|res| res);
         if let Err(ref e) = res {
@@ -5436,9 +5428,7 @@ impl ResourceEnforcement {
             largest_reservation_kb: None,
         });
         if pressure_kill.is_some() && memory.is_none() {
-            warn!(
-                "memory_pressure_kill_percent is set with memory: none; the pressure kill needs memory: soft and stays off"
-            );
+            info!("memory: none turns the memory pressure kill off too; it needs memory: soft");
         }
         let pressure_kill = pressure_kill.filter(|_| memory.is_some());
         (memory.is_some() || disk_property_name.is_some()).then_some(Self {
@@ -5480,7 +5470,7 @@ pub fn free_disk_kb(_path: &str) -> Option<u64> {
 #[derive(Debug, Default)]
 pub struct ExecutionConfiguration {
     /// Bytes of stdout or stderr kept in memory before the rest spills to a
-    /// file under the action directory; 0 keeps everything in memory.
+    /// file under the action directory; 0 is the default cap of 4 MiB.
     pub max_captured_output_bytes: u64,
     /// Kill an action that exceeds its memory reservation, before the
     /// pod's cgroup limit takes the whole worker with it.
@@ -5491,8 +5481,7 @@ pub struct ExecutionConfiguration {
     /// Point `TMPDIR` at a directory of the action's own, removed with it.
     pub set_tmpdir: bool,
     /// How many input blobs the worker fetches into its store at once,
-    /// across every action it is staging; 0 shares no pool, and each action
-    /// fetches on its own.
+    /// across every action it is staging; 0 is the default pool of 64.
     pub max_concurrent_input_downloads: usize,
     /// Buck2-only helper, configured for a dedicated execution container.
     pub buck2_file_capture: Option<Buck2FileCaptureConfig>,
@@ -5509,20 +5498,11 @@ pub struct ExecutionConfiguration {
     pub persistent_workers: PersistentWorkersSettings,
 }
 
-/// See `ExecutionConfiguration::persistent_workers`.
-#[derive(Debug, Clone, Copy)]
+/// See `ExecutionConfiguration::persistent_workers`. Off by default.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct PersistentWorkersSettings {
     pub enabled: bool,
     pub pool: PoolConfig,
-}
-
-impl Default for PersistentWorkersSettings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            pool: PoolConfig::default(),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -5879,16 +5859,12 @@ pub struct RunningActionsManagerImpl {
     /// input directories and using hardlinks.
     directory_cache: Option<Arc<crate::directory_cache::DirectoryCache>>,
     /// Whether active action inputs are leased against eviction in the local
-    /// CAS tiers (opt-in via `experimental_active_input_leases`).
+    /// CAS tiers. A worker always asks for it.
     active_input_leases: bool,
     /// The pool every input fetch draws a permit from, shared by all the
     /// actions this worker stages; see
-    /// `ExecutionConfiguration::max_concurrent_input_downloads`. Without
-    /// one configured it is too large to bound anything.
+    /// `ExecutionConfiguration::max_concurrent_input_downloads`.
     input_downloads: Semaphore,
-    /// Set while no pool is configured, to suggest one when fetches show
-    /// the store behind them struggling.
-    input_pool_hint: Option<InputPoolHint>,
     #[cfg(target_os = "linux")]
     readonly_input_mounts: Vec<String>,
     persistent_worker_pool: PersistentWorkerPool,
@@ -5898,28 +5874,20 @@ pub struct RunningActionsManagerImpl {
 }
 
 impl RunningActionsManagerImpl {
-    /// Permits free in the input fetch pool right now; with nothing staging,
-    /// the pool's size, which is `Semaphore::MAX_PERMITS` without one.
-    pub fn free_input_downloads(&self) -> usize {
-        self.input_downloads.available_permits()
+    /// How this manager runs actions, as it was built.
+    pub const fn execution_configuration(&self) -> &ExecutionConfiguration {
+        &self.execution_configuration
     }
 
-    /// Suggests `max_concurrent_input_downloads` when this worker fetches
-    /// without a shared pool and a fetch just failed or stalled the way an
-    /// overloaded store makes it. `DataLoss` is retried as transient but
-    /// means a truncated or corrupt stored copy, not a struggling store, so
-    /// it suggests nothing.
-    fn suggest_input_download_pool(&self, operation_id: &OperationId, error: &Error) {
-        let Some(hint) = &self.input_pool_hint else {
-            return;
-        };
-        if error.code != Code::DataLoss && hint.due(Instant::now()) {
-            warn!(
-                %operation_id,
-                %error,
-                "Input fetches are failing or stalling while max_concurrent_input_downloads is unset: every action this worker stages fetches its inputs on its own, and several cold actions at once can overload the CAS and the object store behind it. Consider setting max_concurrent_input_downloads to 64 so they share one pool of fetches (logged at most every 10 minutes)"
-            );
-        }
+    /// Whether this manager leases the inputs of its running actions.
+    pub const fn leases_active_inputs(&self) -> bool {
+        self.active_input_leases
+    }
+
+    /// Permits free in the input fetch pool right now; with nothing staging,
+    /// the pool's size.
+    pub fn free_input_downloads(&self) -> usize {
+        self.input_downloads.available_permits()
     }
 
     pub fn new_with_callbacks(
@@ -5950,17 +5918,20 @@ impl RunningActionsManagerImpl {
             .get_arc()
             .err_tip(|| "FilesystemStore's internal Arc was lost")?;
         let (action_done_tx, _) = watch::channel(());
+        let mut args = args;
+        if args.execution_configuration.max_captured_output_bytes == 0 {
+            args.execution_configuration.max_captured_output_bytes =
+                DEFAULT_MAX_CAPTURED_OUTPUT_BYTES;
+        }
         let persistent_worker_pool =
             PersistentWorkerPool::new(args.execution_configuration.persistent_workers.pool);
         let persistent_worker_sweeper = persistent_worker_pool.spawn_sweeper();
-        let max_downloads = args.execution_configuration.max_concurrent_input_downloads;
-        let input_downloads = input_download_pool(max_downloads);
-        let input_pool_hint = (max_downloads == 0).then(InputPoolHint::default);
+        let input_downloads =
+            input_download_pool(args.execution_configuration.max_concurrent_input_downloads);
         Ok(Self {
             root_action_directory: args.root_action_directory,
             execution_configuration: args.execution_configuration,
             input_downloads,
-            input_pool_hint,
             cas_store: args.cas_store,
             filesystem_store,
             upload_action_results: UploadActionResults::new(
@@ -6247,7 +6218,11 @@ impl RunningActionsManagerImpl {
     }
 
     /// Removes action directories under the root that no running action
-    /// owns and that have not been touched for `max_cleanup_wait`. A
+    /// owns and that have not been touched for `max_cleanup_wait`. Only a
+    /// directory named the way this worker names one, for an operation id
+    /// in the form a scheduler gives it, is the sweep's: anything else under
+    /// the root (a mount, a cache, a persistent worker's files, an
+    /// operator's) is left alone. A
     /// cleanup that failed (the store was down, the process restarted
     /// mid-removal) leaves its directory behind, and it counts against the
     /// pod's disk until something removes it. A directory that will not go
@@ -6274,6 +6249,9 @@ impl RunningActionsManagerImpl {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
+            if !is_operation_directory_name(&name) {
+                continue;
+            }
             // A running action's directory is not the sweep's to touch, and
             // its cleanup waits on the mark, so the mark is taken only for
             // an unowned directory and given back at once if the directory
@@ -6442,11 +6420,17 @@ impl RunningActionsManagerImpl {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = policy;
-            warn!(
-                "memory_pressure_kill_percent is set, but memory.pressure is a Linux cgroup v2 file; the pressure kill stays off"
+            info!(
+                "memory.pressure is a Linux cgroup v2 file; the memory pressure kill is off on this platform"
             );
         }
     }
+}
+
+/// Whether `name` is one this worker gives an action directory: the
+/// operation id, which a scheduler makes a UUID, in its canonical form.
+fn is_operation_directory_name(name: &str) -> bool {
+    matches!(OperationId::from(name), OperationId::Uuid(uuid) if uuid.to_string() == name)
 }
 
 /// Reads the worker cgroup's `memory.pressure` every few seconds and, once
@@ -6459,11 +6443,22 @@ impl RunningActionsManagerImpl {
 /// is readable.
 #[cfg(target_os = "linux")]
 async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, policy: PressureKill) {
-    let Some(path) = crate::capacity::memory_pressure_file() else {
-        warn!(
-            "no readable memory.pressure for this worker's cgroup (cgroup v2 only); the memory pressure kill stays off"
-        );
-        return;
+    let path = match crate::capacity::memory_pressure_file() {
+        Ok(path) => path,
+        // The kill is on by default, so a worker outside a cgroup v2
+        // hierarchy gets here without having asked for it.
+        Err(crate::capacity::NoPressureFile::Unreadable) => {
+            info!(
+                "no readable memory.pressure for this worker's cgroup (cgroup v2 only); the memory pressure kill is off"
+            );
+            return;
+        }
+        Err(crate::capacity::NoPressureFile::HostWide) => {
+            warn!(
+                "this worker's cgroup is the root of the cgroup hierarchy, whose memory.pressure is the whole host's; the memory pressure kill is off"
+            );
+            return;
+        }
     };
     info!(
         path = %path.display(),
@@ -6896,31 +6891,9 @@ mod tests {
         assert_eq!(resolves.load(Ordering::Relaxed), 0);
     }
 
-    /// The hint is reported for the first sign of trouble and then not
-    /// again until a full interval has passed, however many signs follow.
     #[test]
-    fn input_pool_hint_is_due_once_per_interval() {
-        let hint = InputPoolHint::default();
-        let start = Instant::now();
-        assert!(hint.due(start), "the first sign is reported");
-        assert!(!hint.due(start), "a second sign at once is not");
-        let almost = start + INPUT_POOL_HINT_INTERVAL - Duration::from_secs(1);
-        assert!(!hint.due(almost), "nor one before the interval has passed");
-        let next = start + INPUT_POOL_HINT_INTERVAL;
-        assert!(hint.due(next), "one a full interval later is reported");
-        assert!(
-            !hint.due(next + Duration::from_secs(1)),
-            "and starts the next interval"
-        );
-    }
-
-    #[test]
-    fn input_download_pool_is_unbounded_only_when_unset() {
-        assert_eq!(
-            input_download_pool(0).available_permits(),
-            Semaphore::MAX_PERMITS
-        );
-        assert_eq!(input_download_pool(64).available_permits(), 64);
+    fn input_download_pool_takes_the_configured_size() {
+        assert_eq!(input_download_pool(7).available_permits(), 7);
         assert_eq!(
             input_download_pool(usize::MAX).available_permits(),
             Semaphore::MAX_PERMITS,

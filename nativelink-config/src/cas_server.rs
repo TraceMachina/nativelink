@@ -1017,6 +1017,20 @@ pub struct CapacityConfig {
     pub memory_headroom_percent: Option<u64>,
 }
 
+/// The block as an empty `capacity: {}` reads it.
+impl Default for CapacityConfig {
+    fn default() -> Self {
+        Self {
+            cpu_property_name: default_capacity_cpu_property_name(),
+            memory_property_name: default_capacity_memory_property_name(),
+            cpu_unit: CpuUnit::default(),
+            overhead_cpu_millicores: default_capacity_overhead_cpu_millicores(),
+            overhead_memory_kb: default_capacity_overhead_memory_kb(),
+            memory_headroom_percent: None,
+        }
+    }
+}
+
 fn default_capacity_cpu_property_name() -> String {
     "cpu_count".to_string()
 }
@@ -1116,8 +1130,11 @@ pub struct ResourceEnforcementConfig {
     /// admitted reserved, before its inputs are fetched. The
     /// refusal is `ResourceExhausted`, which the scheduler requeues without
     /// counting an attempt and holds off this worker until its next
-    /// keepalive.
-    /// Default: none
+    /// keepalive. An action that carries no disk reservation is never
+    /// refused, nor one that would run with nothing else on the worker:
+    /// waiting would free nothing, so it runs and `soft` or the store's
+    /// own limit decides. `none` turns the guard off.
+    /// Default: guard
     #[serde(default)]
     pub disk: DiskEnforcement,
 
@@ -1166,19 +1183,27 @@ pub struct ResourceEnforcementConfig {
     /// ends the action instead, as a memory kill, so the scheduler requeues
     /// it with a larger reservation. The kill lands on the action furthest
     /// over its reservation, or the largest when none is over, and never
-    /// on one that reserves the whole worker. It does not check that the
+    /// on one that reserves the whole worker; an action with no reservation
+    /// counts as reserved 0, so it is over by all it uses. It does not check that the
     /// actions caused the pressure: pressure from the worker itself (page
     /// cache from the filesystem store, a large upload) still kills an
     /// action. Needs `memory: soft`, which supplies the per-action samples
     /// the choice is made from. Values over 100 are read as 100. 0 disables.
-    /// Default: 0
-    #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
+    /// Where the worker has no `memory.pressure` to read (not Linux, cgroup
+    /// v1), or its cgroup is the root of the hierarchy, whose file is the
+    /// whole host's (a privileged container that sees the host's cgroups
+    /// and cannot find its own), the kill is off whatever this says.
+    /// Default: 50
+    #[serde(
+        default = "default_memory_pressure_kill_percent",
+        deserialize_with = "convert_numeric_with_shellexpand"
+    )]
     pub memory_pressure_kill_percent: u64,
 
     /// How long `memory.pressure` must stay at or above
     /// `memory_pressure_kill_percent` before an action is killed, in
     /// seconds. Another kill waits this long again. 0 is read as 1.
-    /// Default: 30
+    /// Default: 10
     #[serde(
         default = "default_memory_pressure_kill_after_s",
         deserialize_with = "convert_duration_with_shellexpand"
@@ -1186,8 +1211,28 @@ pub struct ResourceEnforcementConfig {
     pub memory_pressure_kill_after_s: u64,
 }
 
+const fn default_memory_pressure_kill_percent() -> u64 {
+    50
+}
+
 const fn default_memory_pressure_kill_after_s() -> u64 {
-    30
+    10
+}
+
+/// The same as an absent `resource_enforcement` block: every default above.
+impl Default for ResourceEnforcementConfig {
+    fn default() -> Self {
+        Self {
+            memory: MemoryEnforcement::default(),
+            disk: DiskEnforcement::default(),
+            disk_property_name: default_disk_property_name(),
+            memory_property_name: default_memory_property_name(),
+            memory_headroom_percent: default_memory_headroom_percent(),
+            disk_headroom_percent: default_memory_headroom_percent(),
+            memory_pressure_kill_percent: default_memory_pressure_kill_percent(),
+            memory_pressure_kill_after_s: default_memory_pressure_kill_after_s(),
+        }
+    }
 }
 
 fn default_memory_property_name() -> String {
@@ -1207,10 +1252,10 @@ fn default_disk_property_name() -> String {
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub enum DiskEnforcement {
     /// Fetch inputs regardless of free space.
-    #[default]
     None,
     /// Refuse the action when the free space under the work directory is
     /// below its reservation.
+    #[default]
     Guard,
     /// `guard`, and kill an action whose files under its own directory
     /// grow past its reservation plus `disk_headroom_percent`. Sampled
@@ -1360,8 +1405,9 @@ pub struct UploadActionResultConfig {
     pub failure_message_template: String,
 }
 
-/// The pool of persistent worker processes (Bazel `supports-workers`).
-#[derive(Deserialize, Serialize, Debug, Clone, Copy)]
+/// The pool of persistent worker processes (Bazel `supports-workers`). The
+/// default is an absent block: the pool off, every size at its default.
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, Default)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub struct PersistentWorkersConfig {
@@ -1369,8 +1415,11 @@ pub struct PersistentWorkersConfig {
     /// in a pooled worker process that outlives it and serves the next
     /// action with the same executable, startup arguments and environment.
     /// Off, every such action runs as a one-shot process like any other.
-    /// Default: true
-    #[serde(default = "default_true")]
+    /// A pooled process is not held to any action's reservation and outlives
+    /// the action directory it was started from, so the pool is something
+    /// to turn on, not something a worker has unless told otherwise.
+    /// Default: false
+    #[serde(default)]
     pub enabled: bool,
 
     /// Most worker processes kept per key (executable, startup arguments,
@@ -1406,20 +1455,6 @@ pub struct PersistentWorkersConfig {
     /// Default: 30
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub acquire_timeout_s: u64,
-}
-
-/// The same as an absent block: the pool on, every size at its default.
-impl Default for PersistentWorkersConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            max_workers_per_key: 0,
-            idle_timeout_s: 0,
-            max_requests_per_worker: 0,
-            shutdown_grace_ms: 0,
-            acquire_timeout_s: 0,
-        }
-    }
 }
 
 /// Opt-in file capture for the actual container executing a Buck2 action.
@@ -1539,17 +1574,14 @@ pub struct LocalWorkerConfig {
     /// CAS or the object store, so this bounds what one worker asks of
     /// them at a time: several cold actions share this many fetches
     /// instead of each opening its own. Blobs already in the store are
-    /// linked without one. 0 shares no pool; each action fetches on its
-    /// own.
+    /// linked without one.
     ///
-    /// Without a pool, an action fetches up to 64 inputs at a time per
-    /// directory of its input tree. Set this when several cold actions on
-    /// one worker overload the CAS or the object store behind it; 64 is a
-    /// good start. A worker without it logs a warning suggesting it, at
-    /// most every 10 minutes, when an input fetch times out or fails with
-    /// a transient error other than `DataLoss`.
+    /// Unset or 0 is the default pool; there is no setting that leaves
+    /// each action to fetch on its own. Raise it where the store behind
+    /// the worker takes more, for example a `grpc` store with read
+    /// batching.
     ///
-    /// Default: 0 (no shared pool)
+    /// Default: 64
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub max_concurrent_input_downloads: usize,
 
@@ -1567,9 +1599,17 @@ pub struct LocalWorkerConfig {
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
     pub max_cleanup_backoff_ms: usize,
 
-    /// Maximum number of inflight tasks this worker can cope with.
+    /// Maximum number of inflight tasks this worker can cope with. The
+    /// scheduler sends it no more, and the worker declines a dispatch past
+    /// it.
     ///
-    /// Default: 0 (infinite tasks)
+    /// Unset or 0 it is derived, never unlimited: one action per core the
+    /// worker advertises (`cpu_count`, or the `capacity` block's property;
+    /// the cores the worker can see when it advertises none), and no more
+    /// than its advertised memory holds at 1 GiB each; at least 1. Set a
+    /// number to take more, or fewer.
+    ///
+    /// Default: 0 (derived from the advertised cores and memory)
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub max_inflight_tasks: u64,
 
@@ -1611,16 +1651,15 @@ pub struct LocalWorkerConfig {
     #[serde(default)]
     pub timeout_handled_externally: bool,
 
-    /// On shutdown, tell the scheduler at once that this worker is draining
-    /// so it stops dispatching here, then finish the running actions (up to
-    /// `max_action_timeout_s`) and exit. Off, the worker finishes first and
-    /// only then announces itself, while the scheduler keeps offering it
-    /// work it has to refuse. Needs a scheduler that understands the drain
-    /// flag (v1.7.3+); an older one removes the worker and requeues its
-    /// actions as soon as the message arrives.
-    /// Default: false
+    /// No longer read. On shutdown the worker always tells the scheduler
+    /// at once that it is draining, so nothing more is dispatched to it,
+    /// then finishes the running actions (up to `max_action_timeout_s`)
+    /// and exits. A scheduler older than v1.7.3 does not know the drain
+    /// flag and requeues the worker's actions when the message arrives. A
+    /// configuration that still carries the key loads and the worker logs
+    /// a warning at startup; remove it, a later release rejects it.
     #[serde(default)]
-    pub drain_on_shutdown: bool,
+    pub drain_on_shutdown: Option<bool>,
 
     /// Kill an action that grows past its memory reservation before the
     /// pod's cgroup limit does. On cgroup v2 the container cgroup carries
@@ -1635,6 +1674,12 @@ pub struct LocalWorkerConfig {
     /// scheduler's `StartExecute` rather than the client's request, so a
     /// reservation the scheduler placed the action by is the one enforced
     /// and exported to the environment.
+    ///
+    /// Unset is the block with every default, so a worker enforces without
+    /// being asked; an action that carries no reservation is not held to
+    /// one. To run without enforcement set both `memory` and `disk` to
+    /// `none`.
+    /// Default: every default of the block
     #[serde(default)]
     pub resource_enforcement: Option<ResourceEnforcementConfig>,
 
@@ -1666,17 +1711,22 @@ pub struct LocalWorkerConfig {
     /// Bytes of an action's stdout or stderr kept in memory. Past this the
     /// output spills to a file under the action directory and is uploaded
     /// from disk, so an action that prints gigabytes does not grow the
-    /// worker by that much. 0 keeps everything in memory.
-    /// Default: 0
+    /// worker by that much. Unset or 0 is the default; there is no setting
+    /// that keeps everything in memory, only a larger number.
+    /// Default: 4194304 (4 MiB)
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub max_captured_output_bytes: u64,
 
-    /// Seconds between sweeps of `work_directory` for action directories no
-    /// running action owns, left by a cleanup that failed. 0 disables the
-    /// sweep; the directory is still purged at startup.
-    /// Default: 0
-    #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
-    pub orphan_sweep_interval_s: u64,
+    /// No longer read. The worker sweeps `work_directory` every five
+    /// minutes for action directories no running action owns, left by a
+    /// cleanup that failed, whatever this says. A configuration that
+    /// still carries the key loads and the worker logs a warning at
+    /// startup; remove it, a later release rejects it.
+    #[serde(
+        default,
+        deserialize_with = "convert_optional_numeric_with_shellexpand"
+    )]
+    pub orphan_sweep_interval_s: Option<u64>,
 
     /// Milliseconds between the SIGTERM a timed-out or cancelled action
     /// receives and the SIGKILL that follows if it is still running, so a
@@ -1697,7 +1747,8 @@ pub struct LocalWorkerConfig {
 
     /// Bazel persistent workers: how an action whose platform properties
     /// carry `supports-workers=1` is run and how the pool of worker
-    /// processes is sized. Unset takes every default below.
+    /// processes is sized. Unset takes every default below, which leaves
+    /// the pool off.
     #[serde(default)]
     pub persistent_workers: Option<PersistentWorkersConfig>,
 
@@ -1733,8 +1784,29 @@ pub struct LocalWorkerConfig {
     /// values above stand and a warning says so; if they carry neither
     /// property the worker refuses to start rather than register unable to
     /// take any action that asks for CPU or memory.
+    ///
+    /// Unset, the worker still never advertises more memory than its cgroup
+    /// allows: where a limit is readable, a `memory_kb` above what this
+    /// block's defaults derive from it is lowered to that (the worker keeps
+    /// at most half of a small pod for itself), and a lower one stands.
+    /// Nothing is added that was not typed, and `cpu_count` is sent as
+    /// written: without this block's `cpu_unit` the worker cannot tell
+    /// cores from thousandths of a core. Where no limit is readable the
+    /// values above are sent as written and nothing is refused.
+    /// Default: unset (memory capped at the cgroup's limit)
     #[serde(default)]
     pub capacity: Option<CapacityConfig>,
+
+    /// Advertise the `platform_properties` above as written even where they
+    /// exceed what the cgroup allows, for a fleet that overcommits memory
+    /// on purpose. Without a `capacity` block the worker otherwise lowers
+    /// an advertised `memory_kb` to its cgroup's limit, less what it keeps
+    /// for itself, over the enforcement headroom; an action reserving more
+    /// than that then matches no worker of that size. No effect with a
+    /// `capacity` block, which derives both figures itself.
+    /// Default: false
+    #[serde(default)]
+    pub advertise_above_cgroup_limits: bool,
 
     /// An optional mapping of environment names to set for the execution
     /// as well as those specified in the action itself. If set, will set each
@@ -1749,22 +1821,17 @@ pub struct LocalWorkerConfig {
     /// Default: None (directory cache disabled)
     pub directory_cache: Option<DirectoryCacheConfig>,
 
-    /// Optional and experimental: lease every digest in an active action's
-    /// input Merkle closure in the worker's locally eviction-managed CAS
-    /// tiers (the `cas_fast_slow_store`'s filesystem-backed stores) until the
-    /// action has finished cleanup. This prevents `Lost inputs no longer
-    /// available remotely` failures caused by local fast-tier eviction while
-    /// inputs are being materialized under cache pressure.
-    ///
-    /// Trade-off: while leases are held, a local filesystem tier may
-    /// temporarily exceed its configured `max_bytes` / `max_count` eviction
-    /// limits; normal eviction resumes once the action's leases are released.
-    /// Operators should leave headroom on the underlying disk when enabling
-    /// this.
-    ///
-    /// Default: false (eviction behavior is unchanged)
+    /// No longer read. The worker always leases every digest in an active
+    /// action's input Merkle closure in its locally eviction-managed CAS
+    /// tiers (the `cas_fast_slow_store`'s filesystem-backed stores) until
+    /// the action has finished cleanup, so eviction under cache pressure
+    /// cannot take an input out from under a running action. While leases
+    /// are held a local filesystem tier may temporarily exceed its
+    /// `max_bytes` / `max_count` limits; leave headroom on the disk. A
+    /// configuration that still carries the key loads and the worker logs
+    /// a warning at startup; remove it, a later release rejects it.
     #[serde(default)]
-    pub experimental_active_input_leases: bool,
+    pub experimental_active_input_leases: Option<bool>,
 
     /// Reuse immutable input directories through read-only bind mounts on Linux.
     /// The worker prepares each selected subtree once per REAPI `Directory`

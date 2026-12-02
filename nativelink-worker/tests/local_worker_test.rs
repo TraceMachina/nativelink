@@ -55,7 +55,7 @@ use nativelink_util::common::{DigestInfo, encode_stream_proto, fs, make_temp_pat
 use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
 use nativelink_util::store_trait::Store;
-use nativelink_worker::capacity::{free_memory_kb, memory_is_limited};
+use nativelink_worker::capacity::{free_memory_kb, host_cores, memory_is_limited};
 use nativelink_worker::local_worker::new_local_worker;
 #[cfg(target_family = "unix")]
 use nativelink_worker::local_worker::preconditions_met;
@@ -121,7 +121,7 @@ async fn platform_properties_smoke_test() -> Result<(), Error> {
                     value: "bar2".to_string(),
                 }
             ],
-            max_inflight_tasks: 0,
+            max_inflight_tasks: host_cores(),
             admits_when_idle: memory_is_limited(),
             worker_id: String::new(),
         }
@@ -144,6 +144,7 @@ async fn reconnect_on_server_disconnect_test() -> Result<(), Error> {
         assert_eq!(
             props,
             ConnectWorkerRequest {
+                max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
                 ..Default::default()
             }
@@ -163,6 +164,7 @@ async fn reconnect_on_server_disconnect_test() -> Result<(), Error> {
         assert_eq!(
             props,
             ConnectWorkerRequest {
+                max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
                 ..Default::default()
             }
@@ -186,6 +188,7 @@ async fn kill_all_called_on_disconnect() -> Result<(), Error> {
         assert_eq!(
             props,
             ConnectWorkerRequest {
+                max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
                 ..Default::default()
             }
@@ -299,6 +302,7 @@ async fn reconnects_when_action_stuck_in_transit_on_disconnect() -> Result<(), E
     assert_eq!(
         props,
         ConnectWorkerRequest {
+            max_inflight_tasks: host_cores(),
             admits_when_idle: memory_is_limited(),
             ..Default::default()
         }
@@ -321,6 +325,7 @@ async fn blake3_digest_function_registered_properly() -> Result<(), Error> {
         assert_eq!(
             props,
             ConnectWorkerRequest {
+                max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
                 ..Default::default()
             }
@@ -445,7 +450,7 @@ async fn start_action_lifecycle_test(single_use: bool) -> Result<(), Error> {
         assert_eq!(
             props,
             ConnectWorkerRequest {
-                max_inflight_tasks: u64::from(single_use),
+                max_inflight_tasks: if single_use { 1 } else { host_cores() },
                 admits_when_idle: memory_is_limited(),
                 ..Default::default()
             }
@@ -784,6 +789,7 @@ async fn experimental_precondition_script_fails() -> Result<(), Error> {
         assert_eq!(
             props,
             ConnectWorkerRequest {
+                max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
                 ..Default::default()
             }
@@ -881,6 +887,7 @@ async fn kill_action_request_kills_action() -> Result<(), Error> {
         assert_eq!(
             props,
             ConnectWorkerRequest {
+                max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
                 ..Default::default()
             }
@@ -988,6 +995,7 @@ async fn cas_not_found_returns_failed_precondition_test() -> Result<(), Error> {
         assert_eq!(
             props,
             ConnectWorkerRequest {
+                max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
                 ..Default::default()
             }
@@ -1119,6 +1127,7 @@ async fn non_cas_not_found_returns_internal_error_test() -> Result<(), Error> {
         assert_eq!(
             props,
             ConnectWorkerRequest {
+                max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
                 ..Default::default()
             }
@@ -1257,6 +1266,7 @@ async fn keep_alive_fail_logs() -> Result<(), Error> {
     assert_eq!(
         props,
         ConnectWorkerRequest {
+            max_inflight_tasks: host_cores(),
             admits_when_idle: memory_is_limited(),
             ..Default::default()
         }
@@ -1841,7 +1851,7 @@ async fn disconnect_with_action_in_transit(single_use: bool) -> Result<(), Error
         assert_eq!(
             props,
             ConnectWorkerRequest {
-                max_inflight_tasks: u64::from(single_use),
+                max_inflight_tasks: if single_use { 1 } else { host_cores() },
                 admits_when_idle: memory_is_limited(),
                 ..Default::default()
             }
@@ -1933,6 +1943,7 @@ async fn disconnect_with_action_in_transit(single_use: bool) -> Result<(), Error
         assert_eq!(
             props,
             ConnectWorkerRequest {
+                max_inflight_tasks: host_cores(),
                 admits_when_idle: memory_is_limited(),
                 ..Default::default()
             }

@@ -25,9 +25,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use nativelink_config::cas_server::{
-    CapacityConfig, CpuUnit, MemoryEnforcement, ResourceEnforcementConfig, WorkerProperty,
+    CapacityConfig, CpuUnit, LocalWorkerConfig, MemoryEnforcement, ResourceEnforcementConfig,
+    WorkerProperty,
 };
 use nativelink_error::{Code, Error, make_err};
+use nativelink_proto::build::bazel::remote::execution::v2::platform::Property;
+use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::ConnectWorkerRequest;
 use tracing::{info, warn};
 
 /// CPU and memory as the cgroup (or, failing a limit, the host) reports them.
@@ -122,10 +125,163 @@ pub const fn advertised(
     (cpu, memory)
 }
 
+/// The most memory a worker with no `capacity` block may advertise: what its
+/// cgroup allows less the worker's own share, divided by the headroom an
+/// enforced action may grow into. The share is the block's default but never
+/// more than half of what the worker sees, so a pod smaller than the
+/// defaults assume still has something to offer.
+pub fn default_memory_ceiling_kb(observed: ObservedCapacity, memory_headroom_percent: u64) -> u64 {
+    let defaults = CapacityConfig::default();
+    let config = CapacityConfig {
+        overhead_memory_kb: defaults.overhead_memory_kb.min(observed.memory_kb / 2),
+        ..defaults
+    };
+    advertised(observed, &config, memory_headroom_percent).1
+}
+
+/// A figure the default cap lowered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lowered {
+    pub property: String,
+    pub typed: u64,
+    pub advertised: u64,
+}
+
+/// Lowers every value of the default memory property above
+/// [`default_memory_ceiling_kb`] to it, and returns what it lowered. It only
+/// lowers: a value typed below the ceiling stands, since the cgroup bounds
+/// what the worker may claim, not what an operator chose to offer, and a
+/// property nobody typed is not added, since a property the scheduler does
+/// not declare matches only by exact value. CPU is left alone: without a
+/// `capacity` block's `cpu_unit` a typed figure could be cores or
+/// thousandths of one, and it is the operator's statement either way.
+pub fn cap_to_cgroup(
+    properties: &mut [Property],
+    observed: ObservedCapacity,
+    memory_headroom_percent: u64,
+) -> Vec<Lowered> {
+    let name = CapacityConfig::default().memory_property_name;
+    let ceiling_kb = default_memory_ceiling_kb(observed, memory_headroom_percent);
+    properties
+        .iter_mut()
+        .filter(|property| property.name == name)
+        .filter_map(|property| {
+            let typed = property.value.trim().parse::<u64>().ok()?;
+            (typed > ceiling_kb).then(|| {
+                property.value = ceiling_kb.to_string();
+                Lowered {
+                    property: name.clone(),
+                    typed,
+                    advertised: ceiling_kb,
+                }
+            })
+        })
+        .collect()
+}
+
+/// The percent the advertised memory is reduced by: the capacity block's
+/// own figure, or, without one, its default, which follows the enforcement
+/// headroom while memory enforcement is on.
+pub fn advertised_memory_headroom_percent(config: &LocalWorkerConfig) -> u64 {
+    let defaults = CapacityConfig::default();
+    memory_headroom_percent(
+        config.capacity.as_ref().unwrap_or(&defaults),
+        Some(&config.resource_enforcement.clone().unwrap_or_default()),
+    )
+}
+
+/// What a registration adds to the configured properties, decided in one
+/// place: with no `capacity` block, an advertised memory figure above what
+/// `observed` allows is lowered to it (unless the configuration opts out),
+/// and with no `max_inflight_tasks` the limit is derived from what the
+/// request advertises. Returns what the cap lowered.
+pub fn finish_registration(
+    request: &mut ConnectWorkerRequest,
+    observed: Option<ObservedCapacity>,
+    config: &LocalWorkerConfig,
+) -> Vec<Lowered> {
+    let lowered = match observed {
+        Some(observed) if config.capacity.is_none() && !config.advertise_above_cgroup_limits => {
+            cap_to_cgroup(
+                &mut request.properties,
+                observed,
+                advertised_memory_headroom_percent(config),
+            )
+        }
+        _ => Vec::new(),
+    };
+    // Zero is "no limit" to a scheduler; it is never sent.
+    if request.max_inflight_tasks == 0 {
+        let visible_cores = observed.map_or_else(host_cores, |observed| {
+            (observed.cpu_millicores / 1000).max(1)
+        });
+        let (cores, memory_kb) = advertised_cores_and_memory(
+            &request.properties,
+            config.capacity.as_ref(),
+            visible_cores,
+        );
+        request.max_inflight_tasks = derived_max_inflight_tasks(cores, memory_kb);
+    }
+    lowered
+}
+
+/// Memory an action in flight is assumed to need at the least. It is below
+/// the smallest reservation class of any fleet sized from its pools, so it
+/// only binds on a worker with less than this per core, where one action
+/// per core would not fit in memory.
+const SMALLEST_RESERVATION_KB: u64 = 1024 * 1024;
+
+/// How many actions a worker takes at once when no number is configured:
+/// one per core it advertises, and no more than its advertised memory
+/// holds at [`SMALLEST_RESERVATION_KB`] each. Never zero, which a scheduler
+/// reads as no limit: its ledger bounds actions that carry a reservation,
+/// and this bounds the ones that carry none.
+pub fn derived_max_inflight_tasks(cores: u64, memory_kb: Option<u64>) -> u64 {
+    let by_memory = memory_kb.map_or(u64::MAX, |kb| kb / SMALLEST_RESERVATION_KB);
+    cores.min(by_memory).max(1)
+}
+
+/// The cores this process may run on, as the operating system reports
+/// them; the stand-in for a CPU limit where no cgroup gives one.
+pub fn host_cores() -> u64 {
+    std::thread::available_parallelism().map_or(1, |n| n.get() as u64)
+}
+
+/// The cores and the memory (KiB) a registration advertises, read back
+/// from the request so they are the figures the scheduler packs against.
+/// The CPU property is on the scale the capacity block's `cpu_unit` names,
+/// and in whole cores without a block, the scale `cpu_count` is documented
+/// in: nothing is guessed from the figure's size. A request with no CPU
+/// property has `visible_cores`; one with no memory property has `None`.
+pub fn advertised_cores_and_memory(
+    properties: &[Property],
+    capacity: Option<&CapacityConfig>,
+    visible_cores: u64,
+) -> (u64, Option<u64>) {
+    let defaults = CapacityConfig::default();
+    let names = capacity.unwrap_or(&defaults);
+    let largest = |name: &str| {
+        properties
+            .iter()
+            .filter(|property| property.name == name)
+            .filter_map(|property| property.value.trim().parse::<u64>().ok())
+            .max()
+    };
+    let millicores = names.cpu_unit == CpuUnit::Millicores;
+    let cores = largest(&names.cpu_property_name).map_or(visible_cores, |cpu| {
+        if millicores { cpu / 1000 } else { cpu }
+    });
+    (cores, largest(&names.memory_property_name))
+}
+
 /// The largest memory reservation the scheduler can match to this worker:
-/// what it advertises under `property`, from the cgroup when the capacity
-/// block sets that property and the cgroup was read, else from the static
-/// platform properties. `None` when the worker advertises no such figure.
+/// what it advertises under `property`. With a capacity block that sets
+/// that property and a cgroup that was read, the figure derived from it;
+/// with no block, the static platform property lowered to
+/// [`default_memory_ceiling_kb`], as the registration lowers it; without a
+/// cgroup, the static platform property. `None` when the worker advertises
+/// no such figure. Pass `observed` as `None` for a worker that advertises
+/// above its cgroup's limits on purpose.
 pub fn advertised_memory_kb<S: BuildHasher>(
     capacity: Option<&CapacityConfig>,
     memory_headroom_percent: u64,
@@ -133,14 +289,21 @@ pub fn advertised_memory_kb<S: BuildHasher>(
     properties: &HashMap<String, WorkerProperty, S>,
     property: &str,
 ) -> Option<u64> {
-    if let (Some(config), Some(observed)) = (capacity, observed)
-        && config.memory_property_name == property
-    {
-        return Some(advertised(observed, config, memory_headroom_percent).1);
-    }
-    match properties.get(property)? {
-        WorkerProperty::Values(values) => values.iter().filter_map(|v| v.parse().ok()).max(),
-        WorkerProperty::QueryCmd(_) => None,
+    let typed = match properties.get(property) {
+        Some(WorkerProperty::Values(values)) => {
+            values.iter().filter_map(|v| v.parse::<u64>().ok()).max()
+        }
+        Some(WorkerProperty::QueryCmd(_)) | None => None,
+    };
+    match (capacity, observed) {
+        (Some(config), Some(observed)) if config.memory_property_name == property => {
+            Some(advertised(observed, config, memory_headroom_percent).1)
+        }
+        (None, Some(observed)) if CapacityConfig::default().memory_property_name == property => {
+            let ceiling_kb = default_memory_ceiling_kb(observed, memory_headroom_percent);
+            typed.map(|typed_kb| typed_kb.min(ceiling_kb))
+        }
+        _ => typed,
     }
 }
 
@@ -224,21 +387,54 @@ pub fn parse_pressure_full_avg10(text: &str) -> Option<f64> {
     })
 }
 
+/// Why a worker has no `memory.pressure` to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoPressureFile {
+    /// cgroup v1, a kernel without PSI, or no permission.
+    Unreadable,
+    /// The worker's cgroup resolves to the root of the hierarchy. The root
+    /// has a `memory.pressure` on current kernels, but it is the whole
+    /// host's (the figures of `/proc/pressure/memory`), so pressure from
+    /// anything on the host would kill this worker's actions.
+    HostWide,
+}
+
+/// The first of `candidates` that has a `memory.pressure`, among those
+/// that are not the hierarchy's root. The root is the one directory with
+/// no `memory.max`: every other cgroup with the memory controller has one,
+/// including the root of a container's own cgroup namespace.
+pub fn pressure_file_among(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    is_file: impl Fn(&Path) -> bool,
+) -> Result<PathBuf, NoPressureFile> {
+    let mut host_wide = false;
+    for dir in candidates {
+        let path = dir.join("memory.pressure");
+        if !is_file(&path) {
+            continue;
+        }
+        if is_file(&dir.join("memory.max")) {
+            return Ok(path);
+        }
+        host_wide = true;
+    }
+    Err(if host_wide {
+        NoPressureFile::HostWide
+    } else {
+        NoPressureFile::Unreadable
+    })
+}
+
 /// The `memory.pressure` file that describes this worker: the one in the
 /// nearest limited cgroup (the limit the kernel enforces, see
-/// [`find_limit`]), else the one in the worker's own cgroup directory.
-/// `None` where neither exists: cgroup v1, a kernel without PSI, or a
-/// cgroup root, which has no `memory.pressure`.
+/// [`find_limit`]), else the one in the worker's own cgroup directory,
+/// never the host's (see [`pressure_file_among`]).
 #[cfg(target_os = "linux")]
-pub fn memory_pressure_file() -> Option<PathBuf> {
+pub fn memory_pressure_file() -> Result<PathBuf, NoPressureFile> {
     let mount_root = Path::new("/sys/fs/cgroup");
     let own = cgroup_dir();
     let limited = find_limit(&own, mount_root, "memory.max", read_file).map(|(dir, _)| dir);
-    [limited, Some(own)]
-        .into_iter()
-        .flatten()
-        .map(|dir| dir.join("memory.pressure"))
-        .find(|path| path.is_file())
+    pressure_file_among(limited.into_iter().chain([own]), Path::is_file)
 }
 
 /// Whether a `cpu.max` or `memory.max` value is "no limit": `max`, or for
@@ -282,7 +478,7 @@ fn read_file(path: &Path) -> Option<String> {
 /// limit applies at any level (not Linux, cgroup v1, no permission, or a
 /// host where nothing is limited), so the configured properties stand.
 pub fn observe_cgroup() -> Option<ObservedCapacity> {
-    let host_cpus = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+    let host_cpus = host_cores();
     let host_memory_kb = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|meminfo| parse_meminfo_total_kb(&meminfo))
@@ -292,7 +488,8 @@ pub fn observe_cgroup() -> Option<ObservedCapacity> {
     let cpu = find_limit(&dir, mount_root, "cpu.max", read_file);
     let memory = find_limit(&dir, mount_root, "memory.max", read_file);
     if cpu.is_none() && memory.is_none() {
-        warn!(
+        // The usual case outside Kubernetes, and every worker asks now.
+        info!(
             cgroup = %dir.display(),
             "no cgroup v2 cpu.max or memory.max limit from this cgroup up to the mount root; keeping the configured platform_properties"
         );

@@ -20,13 +20,16 @@ use nativelink_config::cas_server::{
     WorkerProperty,
 };
 use nativelink_error::Code;
+use nativelink_proto::build::bazel::remote::execution::v2::platform::Property;
 #[cfg(target_family = "unix")]
 use nativelink_worker::capacity::find_limit;
 use nativelink_worker::capacity::{
-    ObservedCapacity, advertised, advertised_memory_kb, free_memory_kb_from, free_memory_kb_with,
-    memory_headroom_percent, own_memory_limit_in, parse_cpu_max, parse_meminfo_available_kb,
-    parse_meminfo_total_kb, parse_memory_current_kb, parse_memory_max,
-    parse_memory_stat_reclaimable_kb, parse_self_cgroup, resolve_cgroup_dir, without_cgroup,
+    Lowered, NoPressureFile, ObservedCapacity, advertised, advertised_cores_and_memory,
+    advertised_memory_kb, cap_to_cgroup, default_memory_ceiling_kb, derived_max_inflight_tasks,
+    free_memory_kb_from, free_memory_kb_with, memory_headroom_percent, own_memory_limit_in,
+    parse_cpu_max, parse_meminfo_available_kb, parse_meminfo_total_kb, parse_memory_current_kb,
+    parse_memory_max, parse_memory_stat_reclaimable_kb, parse_self_cgroup, pressure_file_among,
+    resolve_cgroup_dir, without_cgroup,
 };
 use pretty_assertions::assert_eq;
 
@@ -559,4 +562,263 @@ fn pressure_full_avg10_is_read_from_the_full_line() {
     );
     assert_eq!(parse_pressure_full_avg10("full avg10=x\n"), None);
     assert_eq!(parse_pressure_full_avg10(""), None);
+}
+
+const GIB_KB: u64 = 1024 * 1024;
+
+/// The pod of the incident that started this: 15 cores and 56 GiB.
+const POD: ObservedCapacity = ObservedCapacity {
+    cpu_millicores: 15_000,
+    memory_kb: 56 * GIB_KB,
+};
+
+fn properties(entries: &[(&str, &str)]) -> Vec<Property> {
+    entries
+        .iter()
+        .map(|(name, value)| Property {
+            name: (*name).to_string(),
+            value: (*value).to_string(),
+        })
+        .collect()
+}
+
+/// A worker with no capacity block that typed more memory than its cgroup
+/// allows advertises what the cgroup allows: 2 GiB kept back, the rest
+/// divided by the enforcement headroom. CPU and every other property are
+/// sent as typed.
+#[test]
+fn cap_to_cgroup_lowers_a_memory_figure_above_the_limit() {
+    let typed_memory_kb = 60 * GIB_KB;
+    let mut request = properties(&[
+        ("cpu_count", "16"),
+        ("memory_kb", &typed_memory_kb.to_string()),
+        ("pool", "large"),
+    ]);
+    let ceiling_kb = 54 * GIB_KB * 100 / 120;
+    assert_eq!(
+        cap_to_cgroup(&mut request, POD, 20),
+        vec![Lowered {
+            property: "memory_kb".to_string(),
+            typed: typed_memory_kb,
+            advertised: ceiling_kb,
+        }]
+    );
+    assert_eq!(
+        request,
+        properties(&[
+            ("cpu_count", "16"),
+            ("memory_kb", &ceiling_kb.to_string()),
+            ("pool", "large")
+        ])
+    );
+}
+
+/// The cgroup bounds what the worker may claim, not what an operator chose
+/// to offer: a typed value under the ceiling is not raised to it.
+#[test]
+fn cap_to_cgroup_leaves_a_lower_typed_value_alone() {
+    let mut request = properties(&[("cpu_count", "4"), ("memory_kb", "8388608")]);
+    assert_eq!(cap_to_cgroup(&mut request, POD, 20), Vec::new());
+    assert_eq!(
+        request,
+        properties(&[("cpu_count", "4"), ("memory_kb", "8388608")])
+    );
+}
+
+/// A property the scheduler does not declare matches only by exact value,
+/// and a scheduler older than v1.6.6 rejects one it does not know, so the
+/// cap never adds a property the worker did not advertise.
+#[test]
+fn cap_to_cgroup_adds_nothing() {
+    let mut request = properties(&[("pool", "large")]);
+    assert_eq!(cap_to_cgroup(&mut request, POD, 0), Vec::new());
+    assert_eq!(request, properties(&[("pool", "large")]));
+}
+
+/// Without a capacity block's `cpu_unit` nothing says whether a CPU figure
+/// is cores or thousandths of one: 1000 typed to switch CPU packing off, a
+/// half-core pod advertising 500 millicores and a deliberate overcommit are
+/// all sent as typed.
+#[test]
+fn cap_to_cgroup_sends_cpu_as_typed() {
+    let half_core = ObservedCapacity {
+        cpu_millicores: 500,
+        memory_kb: 2 * GIB_KB,
+    };
+    for (typed, observed) in [("1000", POD), ("500", half_core), ("64", POD)] {
+        let mut request = properties(&[("cpu_count", typed)]);
+        assert_eq!(cap_to_cgroup(&mut request, observed, 20), Vec::new());
+        assert_eq!(request, properties(&[("cpu_count", typed)]), "{typed}");
+    }
+}
+
+/// On a pod smaller than the defaults assume the worker keeps at most half
+/// for itself, so it still has memory to offer. What it offers is what an
+/// action may reserve: on a 4 GiB pod with the default headroom, at most
+/// 1.67 GiB, which is why the startup warning names the figure.
+#[test]
+fn cap_to_cgroup_leaves_a_small_pod_something_to_offer() {
+    let small = ObservedCapacity {
+        cpu_millicores: 1000,
+        memory_kb: 2 * GIB_KB,
+    };
+    assert_eq!(default_memory_ceiling_kb(small, 0), GIB_KB);
+    let mut request = properties(&[("cpu_count", "1"), ("memory_kb", "4194304")]);
+    cap_to_cgroup(&mut request, small, 0);
+    assert_eq!(
+        request,
+        properties(&[("cpu_count", "1"), ("memory_kb", &GIB_KB.to_string())])
+    );
+    let four = ObservedCapacity {
+        cpu_millicores: 2000,
+        memory_kb: 4 * GIB_KB,
+    };
+    assert_eq!(default_memory_ceiling_kb(four, 20), 2 * GIB_KB * 100 / 120);
+    let nothing = ObservedCapacity {
+        cpu_millicores: 0,
+        memory_kb: 0,
+    };
+    assert_eq!(default_memory_ceiling_kb(nothing, 20), 0);
+}
+
+/// A value that is not a number is the scheduler's to judge, and every
+/// value of a property listed more than once is capped.
+#[test]
+fn cap_to_cgroup_caps_each_value_and_skips_what_it_cannot_read() {
+    let mut request = properties(&[
+        ("memory_kb", "plenty"),
+        ("memory_kb", "1024"),
+        ("memory_kb", " 99999999999 "),
+    ]);
+    cap_to_cgroup(&mut request, POD, 0);
+    let ceiling_kb = (54 * GIB_KB).to_string();
+    assert_eq!(
+        request,
+        properties(&[
+            ("memory_kb", "plenty"),
+            ("memory_kb", "1024"),
+            ("memory_kb", &ceiling_kb)
+        ])
+    );
+}
+
+/// The figure the pressure kill exempts as "the whole worker" follows the
+/// same cap when no capacity block is written, and is nothing when the
+/// worker advertises no memory.
+#[test]
+fn advertised_memory_without_a_block_is_capped_too() {
+    let typed = HashMap::from([(
+        "memory_kb".to_string(),
+        WorkerProperty::Values(vec![(60 * GIB_KB).to_string()]),
+    )]);
+    let ceiling_kb = 54 * GIB_KB * 100 / 120;
+    assert_eq!(
+        advertised_memory_kb(None, 20, Some(POD), &typed, "memory_kb"),
+        Some(ceiling_kb)
+    );
+    let untyped: HashMap<String, WorkerProperty> = HashMap::new();
+    assert_eq!(
+        advertised_memory_kb(None, 20, Some(POD), &untyped, "memory_kb"),
+        None
+    );
+    assert_eq!(
+        advertised_memory_kb(None, 20, None, &typed, "memory_kb"),
+        Some(60 * GIB_KB)
+    );
+}
+
+/// One action per advertised core, no more than the memory holds at 1 GiB
+/// each, and never zero: zero is "no limit" to a scheduler.
+#[test]
+fn derived_max_inflight_tasks_is_one_per_core_bounded_by_memory() {
+    assert_eq!(derived_max_inflight_tasks(14, Some(45 * GIB_KB)), 14);
+    assert_eq!(derived_max_inflight_tasks(64, Some(32 * GIB_KB)), 32);
+    assert_eq!(derived_max_inflight_tasks(8, None), 8);
+    // Less than 1 GiB, no cores, or nothing at all: still one.
+    assert_eq!(derived_max_inflight_tasks(8, Some(GIB_KB - 1)), 1);
+    assert_eq!(derived_max_inflight_tasks(0, Some(64 * GIB_KB)), 1);
+    assert_eq!(derived_max_inflight_tasks(0, Some(0)), 1);
+    // The largest inputs do not overflow.
+    assert_eq!(derived_max_inflight_tasks(u64::MAX, None), u64::MAX);
+    assert_eq!(
+        derived_max_inflight_tasks(u64::MAX, Some(u64::MAX)),
+        u64::MAX / GIB_KB
+    );
+}
+
+/// The limit is derived from what the request advertises, on the scale it
+/// advertises it.
+#[test]
+fn advertised_cores_and_memory_reads_the_request() {
+    let request = properties(&[("cpu_count", "7"), ("memory_kb", "8388608"), ("pool", "a")]);
+    assert_eq!(
+        advertised_cores_and_memory(&request, None, 16),
+        (7, Some(8 * GIB_KB))
+    );
+    // Nothing advertised: the cores the worker can see, and no memory bound.
+    assert_eq!(advertised_cores_and_memory(&[], None, 16), (16, None));
+    // Without a block nothing is guessed from the size: whole cores, the
+    // scale `cpu_count` is documented in.
+    let large = properties(&[("cpu_count", "7000")]);
+    assert_eq!(advertised_cores_and_memory(&large, None, 8), (7000, None));
+    // With a block, its unit and its property names decide.
+    let block = CapacityConfig {
+        cpu_property_name: "cpu".to_string(),
+        memory_property_name: "mem".to_string(),
+        ..config_in(CpuUnit::Millicores)
+    };
+    let named = properties(&[("cpu", "500"), ("mem", "1048576"), ("cpu_count", "99")]);
+    assert_eq!(
+        advertised_cores_and_memory(&named, Some(&block), 8),
+        (0, Some(GIB_KB))
+    );
+    let cores_block = config_in(CpuUnit::Cores);
+    let many = properties(&[("cpu_count", "2000")]);
+    assert_eq!(
+        advertised_cores_and_memory(&many, Some(&cores_block), 8),
+        (2000, None)
+    );
+}
+
+/// The root of the cgroup hierarchy has a `memory.pressure` too, but it is
+/// the whole host's: a privileged worker whose own cgroup resolves there
+/// reads none. A container's own namespace root has a `memory.max` and is
+/// read like any other cgroup.
+#[test]
+fn pressure_is_never_read_from_the_host_root() {
+    let files = |present: &'static [&'static str]| {
+        move |path: &Path| present.iter().any(|file| path == Path::new(file))
+    };
+    let root = || PathBuf::from("/sys/fs/cgroup");
+    let pod = || PathBuf::from("/sys/fs/cgroup/kubepods/pod");
+
+    // A container with a private cgroup namespace: its root is its own.
+    let own_namespace = files(&[
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory.pressure",
+    ]);
+    assert_eq!(
+        pressure_file_among([root()], own_namespace),
+        Ok(root().join("memory.pressure"))
+    );
+    // The host's root, as a Linux 6.10 host shows it: no memory.max.
+    let host_root = files(&["/sys/fs/cgroup/memory.pressure"]);
+    assert_eq!(
+        pressure_file_among([root()], host_root),
+        Err(NoPressureFile::HostWide)
+    );
+    // The limited ancestor is found first and read.
+    let limited = files(&[
+        "/sys/fs/cgroup/memory.pressure",
+        "/sys/fs/cgroup/kubepods/pod/memory.max",
+        "/sys/fs/cgroup/kubepods/pod/memory.pressure",
+    ]);
+    assert_eq!(
+        pressure_file_among([pod(), root()], limited),
+        Ok(pod().join("memory.pressure"))
+    );
+    assert_eq!(
+        pressure_file_among([pod(), root()], files(&[])),
+        Err(NoPressureFile::Unreadable)
+    );
 }

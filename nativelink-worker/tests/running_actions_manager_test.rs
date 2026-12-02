@@ -4480,111 +4480,140 @@ exit 0
         Ok(())
     }
 
+    /// An action reserving more disk than is free is refused while another
+    /// action runs, since one of them finishing may free it. Alone, the same
+    /// action runs: nothing here would free the disk, and a scheduler that
+    /// does not count refusals would offer it and see it refused for ever.
     #[cfg(target_family = "unix")]
     #[nativelink_test]
-    async fn action_reserving_more_disk_than_is_free_is_refused_as_backpressure()
+    async fn action_reserving_more_disk_than_is_free_waits_only_for_other_actions()
     -> Result<(), Box<dyn core::error::Error>> {
         const WORKER_ID: &str = "foo_worker_id";
         let (_, _, cas_store, _ac_store) = setup_stores().await?;
         let root_action_directory = make_temp_path("root_action_directory");
         fs::create_dir_all(&root_action_directory).await?;
+        // The guard alone: the memory axis is off.
+        let running_actions_manager = enforcing_manager(
+            &root_action_directory,
+            &cas_store,
+            ExecutionConfiguration {
+                resource_enforcement: Some(ResourceEnforcement {
+                    memory: None,
+                    disk_property_name: Some("disk_kb".to_string()),
+                    disk_soft: false,
+                    disk_headroom_percent: 20,
+                    pressure_kill: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let action_digest = upload_action(
+            &cas_store,
+            &Command {
+                arguments: vec!["true".to_string()],
+                working_directory: ".".to_string(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        // More than any test machine has free.
+        let too_large =
+            || dispatch_with_properties(action_digest, &[("disk_kb", (u64::MAX / 2).to_string())]);
 
-        let running_actions_manager =
-            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
-                root_action_directory: root_action_directory.clone(),
-                execution_configuration: ExecutionConfiguration {
-                    persistent_workers: PersistentWorkersSettings::default(),
-                    // The guard alone: the memory axis is off.
-                    resource_enforcement: Some(ResourceEnforcement {
-                        memory: None,
-                        disk_property_name: Some("disk_kb".to_string()),
-                        disk_soft: false,
-                        disk_headroom_percent: 20,
-                        pressure_kill: None,
-                    }),
-                    ..Default::default()
-                },
-                cas_store: cas_store.clone(),
-                ac_store: None,
-                historical_store: Store::new(cas_store.clone()),
-                upload_action_result_config: &UploadActionResultConfig {
-                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
-                    ..Default::default()
-                },
-                max_action_timeout: Duration::MAX,
-                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
-                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
-                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
-                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
-                timeout_handled_externally: false,
-                active_input_leases: false,
-                #[cfg(target_os = "linux")]
-                readonly_input_mounts: Vec::new(),
-                directory_cache: None,
-                #[cfg(target_os = "linux")]
-                use_namespaces: use_namespaces(),
-            })?);
-        let command = Command {
-            arguments: vec!["true".to_string()],
-            working_directory: ".".to_string(),
-            ..Default::default()
-        };
-        let command_digest = serialize_and_upload_message(
-            &command,
-            cas_store.as_pin(),
-            &mut DigestHasherFunc::Sha256.hasher(),
-        )
-        .await?;
-        let input_root_digest = serialize_and_upload_message(
-            &Directory::default(),
-            cas_store.as_pin(),
-            &mut DigestHasherFunc::Sha256.hasher(),
-        )
-        .await?;
-        let action = Action {
-            command_digest: Some(command_digest.into()),
-            input_root_digest: Some(input_root_digest.into()),
-            ..Default::default()
-        };
-        let action_digest = serialize_and_upload_message(
-            &action,
-            cas_store.as_pin(),
-            &mut DigestHasherFunc::Sha256.hasher(),
-        )
-        .await?;
-
-        let running_action_impl = running_actions_manager
+        let other = running_actions_manager
             .create_and_add_action(
                 WORKER_ID.to_string(),
-                StartExecute {
-                    request_metadata: None,
-                    execute_request: Some(ExecuteRequest {
-                        action_digest: Some(action_digest.into()),
-                        digest_function: ProtoDigestFunction::Sha256.into(),
-                        ..Default::default()
-                    }),
-                    operation_id: OperationId::default().to_string(),
-                    queued_timestamp: None,
-                    // More than any test machine has free.
-                    platform: Some(Platform {
-                        properties: vec![Property {
-                            name: "disk_kb".into(),
-                            value: (u64::MAX / 2).to_string(),
-                        }],
-                    }),
-                    worker_id: WORKER_ID.to_string(),
-                },
+                dispatch_with_properties(action_digest, &[]),
             )
             .await?;
-
-        let err = run_action(running_action_impl)
+        let refused = running_actions_manager
+            .create_and_add_action(WORKER_ID.to_string(), too_large())
+            .await?;
+        let err = run_action(refused)
             .await
-            .expect_err("an action reserving more disk than is free must be refused");
+            .expect_err("with another action running it must wait");
         assert_eq!(err.code, Code::ResourceExhausted, "{err}");
         assert!(
             err.to_string().contains("Not enough free disk"),
             "the refusal should name the disk: {err}"
         );
+        other.cleanup().await?;
+
+        let alone = running_actions_manager
+            .create_and_add_action(WORKER_ID.to_string(), too_large())
+            .await?;
+        let result = run_action(alone).await?;
+        assert_eq!(result.exit_code, 0, "alone, the action runs");
+        Ok(())
+    }
+
+    /// With the guard alone an action's directory, inputs included, is
+    /// walked to measure what the action wrote only when it reserved disk:
+    /// nothing else needs the figure, and the walk stats every entry.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn the_disk_guard_measures_only_an_action_that_reserved_disk()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+        let (_, _, cas_store, _ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        let running_actions_manager = enforcing_manager(
+            &root_action_directory,
+            &cas_store,
+            ExecutionConfiguration {
+                resource_enforcement: Some(ResourceEnforcement {
+                    memory: None,
+                    disk_property_name: Some("disk_kb".to_string()),
+                    disk_soft: false,
+                    disk_headroom_percent: 20,
+                    pressure_kill: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let action_digest = upload_action(
+            &cas_store,
+            &Command {
+                arguments: vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "dd if=/dev/zero of=written.bin bs=1024 count=256 2>/dev/null".to_string(),
+                ],
+                working_directory: ".".to_string(),
+                environment_variables: vec![EnvironmentVariable {
+                    name: "PATH".to_string(),
+                    value: env::var("PATH").unwrap(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+        let peak_disk_kb = async |properties: &[(&str, String)]| {
+            let action = running_actions_manager
+                .create_and_add_action(
+                    WORKER_ID.to_string(),
+                    dispatch_with_properties(action_digest, properties),
+                )
+                .await?;
+            run_action(action.clone()).await?;
+            Ok::<_, Error>(
+                action
+                    .resource_usage()
+                    .expect("usage is reported for every executed action")
+                    .peak_disk_kb,
+            )
+        };
+
+        assert_eq!(
+            peak_disk_kb(&[]).await?,
+            0,
+            "an unreserved action was walked"
+        );
+        let reserved = peak_disk_kb(&[("disk_kb", "1048576".to_string())]).await?;
+        assert!(reserved >= 256, "the reserved action's 256 KiB: {reserved}");
         Ok(())
     }
 
@@ -5035,14 +5064,13 @@ exit 0
         Ok(())
     }
 
-    /// `max_concurrent_input_downloads` of 0, the default, shares no pool:
-    /// each action fetches on its own, as before the setting existed. Any
-    /// other value is the size of the pool every action shares.
+    /// `max_concurrent_input_downloads` of 0, the default, is a pool of 64
+    /// that every action shares. Any other value is the size of that pool.
     #[nativelink_test]
-    async fn input_download_pool_is_unbounded_unless_configured()
+    async fn input_download_pool_is_shared_and_bounded_unless_configured()
     -> Result<(), Box<dyn core::error::Error>> {
         let (_, _, cas_store, _) = setup_stores().await?;
-        for (configured, expected) in [(0, Semaphore::MAX_PERMITS), (7, 7)] {
+        for (configured, expected) in [(0, 64), (7, 7)] {
             let manager = RunningActionsManagerImpl::new(RunningActionsManagerArgs {
                 root_action_directory: make_temp_path("root_action_directory"),
                 execution_configuration: ExecutionConfiguration {
@@ -5672,8 +5700,6 @@ exit 0
             "took {:?}",
             started.elapsed()
         );
-        // A stall is a sign of an overloaded store too.
-        assert!(logs_contain(INPUT_POOL_HINT));
         action.cleanup().await?;
         assert!(
             !Path::new(&action_directory).exists(),
@@ -5951,119 +5977,6 @@ exit 0
                 }
             }
         }
-        Ok(())
-    }
-
-    /// The advice `max_concurrent_input_downloads` logs, in part.
-    #[cfg(target_family = "unix")]
-    const INPUT_POOL_HINT: &str = "Consider setting max_concurrent_input_downloads to 64";
-
-    /// How many log lines carry the advice.
-    #[cfg(target_family = "unix")]
-    fn input_pool_hints(lines: &[&str]) -> usize {
-        lines
-            .iter()
-            .filter(|line| line.contains(INPUT_POOL_HINT))
-            .count()
-    }
-
-    /// A worker without a shared input pool whose fetches fail the way an
-    /// overloaded store fails them suggests `max_concurrent_input_downloads`,
-    /// once for the two failures rather than once per failure.
-    #[cfg(target_family = "unix")]
-    #[nativelink_test(start_paused = true)]
-    async fn prepare_action_suggests_a_shared_input_pool_once()
-    -> Result<(), Box<dyn core::error::Error>> {
-        let (running_actions_manager, action_digest, store) =
-            fetch_setup(Duration::from_mins(10), |inner, digest| {
-                FlakyStore::new(inner, digest, 2, Code::Unavailable)
-            })
-            .await?;
-        let operation_id = OperationId::default();
-        let action = running_actions_manager
-            .create_and_add_action(
-                "test-worker".to_string(),
-                start_execute_for(action_digest, &operation_id.to_string()),
-            )
-            .await?;
-        let action = action.prepare_action().await?;
-        assert_eq!(store.reads(), 3, "two refused reads, then the one served");
-        logs_assert(|lines: &[&str]| match input_pool_hints(lines) {
-            1 => Ok(()),
-            n => Err(format!("{n} pool suggestions for two failed fetches")),
-        });
-        action.cleanup().await?;
-        tokio::time::timeout(Duration::from_secs(5), running_actions_manager.kill_all())
-            .await
-            .expect("an entry was left behind");
-        Ok(())
-    }
-
-    /// A read that fails with `DataLoss` is retried like any transient
-    /// failure, but it means a bad stored copy rather than an overloaded
-    /// store, so a worker without a pool is not told to set one.
-    #[cfg(target_family = "unix")]
-    #[nativelink_test(start_paused = true)]
-    async fn prepare_action_with_data_loss_suggests_nothing()
-    -> Result<(), Box<dyn core::error::Error>> {
-        let (running_actions_manager, action_digest, store) =
-            fetch_setup(Duration::from_mins(10), |inner, digest| {
-                FlakyStore::new(inner, digest, 2, Code::DataLoss)
-            })
-            .await?;
-        let operation_id = OperationId::default();
-        let action = running_actions_manager
-            .create_and_add_action(
-                "test-worker".to_string(),
-                start_execute_for(action_digest, &operation_id.to_string()),
-            )
-            .await?;
-        let action = action.prepare_action().await?;
-        assert_eq!(store.reads(), 3, "two corrupt reads, then the one served");
-        logs_assert(|lines: &[&str]| match input_pool_hints(lines) {
-            0 => Ok(()),
-            n => Err(format!("{n} pool suggestions for corrupt reads")),
-        });
-        action.cleanup().await?;
-        tokio::time::timeout(Duration::from_secs(5), running_actions_manager.kill_all())
-            .await
-            .expect("an entry was left behind");
-        Ok(())
-    }
-
-    /// A worker that already shares a pool is not told to set one.
-    #[cfg(target_family = "unix")]
-    #[nativelink_test(start_paused = true)]
-    async fn prepare_action_with_a_shared_input_pool_suggests_nothing()
-    -> Result<(), Box<dyn core::error::Error>> {
-        let (running_actions_manager, action_digest, store) = fetch_setup_tree(
-            Duration::from_mins(10),
-            None,
-            false,
-            ExecutionConfiguration {
-                max_concurrent_input_downloads: 64,
-                ..Default::default()
-            },
-            |inner, digest| FlakyStore::new(inner, digest, 2, Code::Unavailable),
-        )
-        .await?;
-        let operation_id = OperationId::default();
-        let action = running_actions_manager
-            .create_and_add_action(
-                "test-worker".to_string(),
-                start_execute_for(action_digest, &operation_id.to_string()),
-            )
-            .await?;
-        let action = action.prepare_action().await?;
-        assert_eq!(store.reads(), 3, "two refused reads, then the one served");
-        logs_assert(|lines: &[&str]| match input_pool_hints(lines) {
-            0 => Ok(()),
-            n => Err(format!("{n} pool suggestions with a pool configured")),
-        });
-        action.cleanup().await?;
-        tokio::time::timeout(Duration::from_secs(5), running_actions_manager.kill_all())
-            .await
-            .expect("an entry was left behind");
         Ok(())
     }
 
@@ -7114,6 +7027,107 @@ exit 0
         Ok(())
     }
 
+    /// With no cap configured the worker still keeps only a few MiB of an
+    /// action's output in memory: the rest is on disk by the time the
+    /// command has ended, and the result carries all of it.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn output_is_capped_by_default() -> Result<(), Box<dyn core::error::Error>> {
+        const OUTPUT_BYTES: usize = 5_000_000;
+        let (_, slow_store, cas_store, _ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory: root_action_directory.clone(),
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store: cas_store.clone(),
+                ac_store: None,
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            })?);
+        let command = Command {
+            arguments: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!("head -c {OUTPUT_BYTES} /dev/zero | tr '\\0' a"),
+            ],
+            working_directory: ".".to_string(),
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".to_string(),
+                value: env::var("PATH").unwrap(),
+            }],
+            ..Default::default()
+        };
+        let command_digest = serialize_and_upload_message(
+            &command,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_root_digest = serialize_and_upload_message(
+            &Directory::default(),
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action_digest = serialize_and_upload_message(
+            &Action {
+                command_digest: Some(command_digest.into()),
+                input_root_digest: Some(input_root_digest.into()),
+                ..Default::default()
+            },
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let operation_id = OperationId::default();
+        let action = running_actions_manager
+            .create_and_add_action(
+                "test-worker".to_string(),
+                start_execute_for(action_digest, &operation_id.to_string()),
+            )
+            .await?;
+        let action = action.prepare_action().await?.execute().await?;
+        let spill = Path::new(&root_action_directory)
+            .join(operation_id.to_string())
+            .join("nativelink.stdout");
+        assert_eq!(
+            std::fs::metadata(&spill)
+                .map(|metadata| metadata.len())
+                .ok(),
+            Some(OUTPUT_BYTES as u64),
+            "{} holds the output",
+            spill.display()
+        );
+        let action = action.upload_results().await?;
+        let result = action.clone().get_finished_result().await?;
+        action.cleanup().await?;
+        assert_eq!(result.exit_code, 0);
+        let stdout = slow_store
+            .as_ref()
+            .get_part_unchunked(result.stdout_digest, 0, None)
+            .await?;
+        assert_eq!(stdout.len(), OUTPUT_BYTES);
+        assert!(stdout.iter().all(|b| *b == b'a'), "the output is intact");
+        Ok(())
+    }
+
     /// Output past the cap spills to disk and is uploaded whole; the worker
     /// keeps only the cap in memory.
     #[cfg(target_family = "unix")]
@@ -7278,7 +7292,7 @@ exit 0
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
             })?);
-        let operation_id = OperationId::from("mid-cleanup");
+        let operation_id = OperationId::default();
         fs::create_dir_all(format!("{root_action_directory}/{operation_id}")).await?;
         let held = running_actions_manager
             .perform_cleanup(operation_id.clone())
@@ -7517,10 +7531,20 @@ exit 0
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
             })?);
-        let stray = format!("{root_action_directory}/left-behind-by-a-failed-cleanup");
+        let stray = format!("{root_action_directory}/{}", OperationId::default());
         fs::create_dir_all(&stray).await?;
-        let stray_file = format!("{root_action_directory}/not-a-directory");
+        let stray_file = format!("{root_action_directory}/{}", OperationId::default());
         tokio::fs::write(&stray_file, b"x").await?;
+        // Settled and unowned, but not named for an operation: a cache, a
+        // mount or an operator's files under the work directory.
+        let foreign = format!("{root_action_directory}/directory_cache");
+        fs::create_dir_all(&foreign).await?;
+        tokio::fs::write(format!("{foreign}/kept"), b"x").await?;
+        let not_canonical = format!(
+            "{root_action_directory}/{}",
+            OperationId::default().to_string().to_uppercase()
+        );
+        fs::create_dir_all(&not_canonical).await?;
 
         assert_eq!(
             running_actions_manager.sweep_orphaned_directories().await?,
@@ -7530,6 +7554,14 @@ exit 0
         assert!(
             Path::new(&stray_file).exists(),
             "files are not the sweep's business"
+        );
+        assert!(
+            Path::new(&format!("{foreign}/kept")).exists(),
+            "a directory not named for an operation is not the sweep's business"
+        );
+        assert!(
+            Path::new(&not_canonical).exists(),
+            "nor is one this worker would not have named that way"
         );
         assert_eq!(
             running_actions_manager.sweep_orphaned_directories().await?,
@@ -7577,7 +7609,7 @@ exit 0
         tokio::fs::write(format!("{elsewhere}/kept"), b"x").await?;
         let link = format!("{root_action_directory}/a-link");
         tokio::fs::symlink(&elsewhere, &link).await?;
-        let orphan = format!("{root_action_directory}/b-orphan");
+        let orphan = format!("{root_action_directory}/{}", OperationId::default());
         fs::create_dir_all(&orphan).await?;
 
         assert_eq!(
@@ -10475,7 +10507,14 @@ while [ ! -f "$0.d/release" ]; do "{sleep}" 0.01; done
         let running_actions_manager = Arc::new(RunningActionsManagerImpl::new_with_callbacks(
             RunningActionsManagerArgs {
                 root_action_directory,
-                execution_configuration: ExecutionConfiguration::default(),
+                execution_configuration: ExecutionConfiguration {
+                    // The pool is off unless asked for.
+                    persistent_workers: PersistentWorkersSettings {
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
                 cas_store: cas_store.clone(),
                 ac_store: Some(Store::new(ac_store.clone())),
                 historical_store: Store::new(cas_store.clone()),

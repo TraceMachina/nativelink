@@ -80,6 +80,7 @@ rust_test_suite(
         "tests/process_table_test.rs",
         "tests/reaper_test.rs",
         "tests/running_actions_manager_test.rs",
+        "tests/safe_defaults_test.rs",
         "tests/worker_utils_test.rs",
     ],
     compile_data = [
@@ -107,6 +108,7 @@ rust_test_suite(
         "@crates//:pretty_assertions",
         "@crates//:prost",
         "@crates//:prost-types",
+        "@crates//:serde_json5",
         "@crates//:serial_test",
         "@crates//:tempfile",
         "@crates//:tokio",

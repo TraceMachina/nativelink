@@ -29,6 +29,7 @@ use nativelink_util::channel_body_for_tests::ChannelBody;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::spawn;
 use nativelink_util::task::JoinHandleDropGuard;
+use nativelink_worker::capacity::ObservedCapacity;
 use nativelink_worker::local_worker::{LocalWorker, WorkerRegistration};
 use nativelink_worker::worker_api_client_wrapper::WorkerApiClientTrait;
 use tokio::sync::{broadcast, mpsc};
@@ -342,6 +343,15 @@ pub(crate) fn setup_grpc_stream() -> (
 pub(crate) async fn setup_local_worker_with_config(
     local_worker_config: LocalWorkerConfig,
 ) -> TestContext {
+    // No cgroup limits, wherever the test runs.
+    setup_local_worker_with_capacity(local_worker_config, None).await
+}
+
+/// A worker whose cgroup allows `observed`, or one with no limit to read.
+pub(crate) async fn setup_local_worker_with_capacity(
+    local_worker_config: LocalWorkerConfig,
+    observed: Option<ObservedCapacity>,
+) -> TestContext {
     let mock_worker_api_client = MockWorkerApiClient::new();
     let mock_worker_api_client_clone = mock_worker_api_client.clone();
     let actions_manager = Arc::new(MockRunningActionsManager::new());
@@ -356,12 +366,13 @@ pub(crate) async fn setup_local_worker_with_config(
         // the actions-in-transit drain after a disconnect) still give the
         // runtime a chance to drop aborted tasks, as real sleeps do.
         Box::new(move |_| Box::pin(async move { tokio::task::yield_now().await })),
-    );
-    let (shutdown_tx_test, _) = broadcast::channel::<ShutdownGuard>(BROADCAST_CAPACITY);
+    )
+    .with_capacity_fn(Box::new(move || observed));
+    let (shutdown_tx, shutdown_rx) = broadcast::channel::<ShutdownGuard>(BROADCAST_CAPACITY);
 
     let registration = worker.registration();
     let drop_guard = spawn!("local_worker_spawn", async move {
-        worker.run(shutdown_tx_test.subscribe()).await
+        worker.run(shutdown_rx).await
     });
 
     let (tx_stream, streaming_response) = setup_grpc_stream();
@@ -372,6 +383,7 @@ pub(crate) async fn setup_local_worker_with_config(
         maybe_streaming_response: Some(streaming_response),
         maybe_tx_stream: Some(tx_stream),
         registration,
+        shutdown_tx,
 
         drop_guard,
     }
@@ -400,6 +412,12 @@ pub(crate) struct TestContext {
     pub maybe_tx_stream: Option<mpsc::Sender<Frame<Bytes>>>,
     /// The flag the worker's readiness reads.
     pub registration: Arc<WorkerRegistration>,
+    /// Sends the worker its shutdown signal; held so the channel stays open.
+    #[allow(
+        dead_code,
+        reason = "sent by only some of the test files that share this harness"
+    )]
+    pub shutdown_tx: broadcast::Sender<ShutdownGuard>,
 
     drop_guard: JoinHandleDropGuard<Result<(), Error>>,
 }

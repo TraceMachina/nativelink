@@ -27,15 +27,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{Future, FutureExt, StreamExt, TryFutureExt, select};
-use nativelink_config::cas_server::{EnvironmentSource, LocalWorkerConfig};
+use nativelink_config::cas_server::{
+    DiskEnforcement, EnvironmentSource, LocalWorkerConfig, MemoryEnforcement,
+    ResourceEnforcementConfig, WorkerProperty,
+};
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err, make_input_err};
 use nativelink_metric::{MetricsComponent, RootMetricsComponent};
+use nativelink_proto::build::bazel::remote::execution::v2::platform::Property;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_worker::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::worker_api_client::WorkerApiClient;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    ActionResourceUsage, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult,
-    GoingAwayRequest, KeepAliveRequest, OperationMemory, RunningOperations, StartExecute,
-    UpdateForWorker, WorkerLoad, execute_declined, execute_result,
+    ActionResourceUsage, ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined,
+    ExecuteResult, GoingAwayRequest, KeepAliveRequest, OperationMemory, RunningOperations,
+    StartExecute, UpdateForWorker, WorkerLoad, execute_declined, execute_result,
 };
 use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId};
@@ -55,9 +59,10 @@ use tonic::{Streaming, async_trait};
 use tracing::{Level, debug, error, event, info, info_span, instrument, trace, warn};
 
 use crate::running_actions_manager::{
-    ExecutionConfiguration, MISSING_INPUT_ERROR_TIP, Metrics as RunningActionManagerMetrics,
-    ResourceEnforcement, RunningAction, RunningActionsManager, RunningActionsManagerArgs,
-    RunningActionsManagerImpl, with_phases,
+    DEFAULT_INPUT_DOWNLOADS, DEFAULT_MAX_CAPTURED_OUTPUT_BYTES, ExecutionConfiguration,
+    MISSING_INPUT_ERROR_TIP, Metrics as RunningActionManagerMetrics, ResourceEnforcement,
+    RunningAction, RunningActionsManager, RunningActionsManagerArgs, RunningActionsManagerImpl,
+    with_phases,
 };
 use crate::worker_api_client_wrapper::{WorkerApiClientTrait, WorkerApiClientWrapper};
 use crate::worker_utils::make_connect_worker_request;
@@ -113,6 +118,9 @@ fn wall_clock_jitter() -> u32 {
 }
 
 type JitterFn = Box<dyn Fn() -> u32 + Send + Sync>;
+
+/// What the worker's cgroup allows, as `capacity::observe_cgroup` reads it.
+type CapacityFn = Box<dyn Fn() -> Option<crate::capacity::ObservedCapacity> + Send + Sync>;
 
 /// Default endpoint timeout. If this value gets modified the documentation in
 /// `cas_server.rs` must also be updated.
@@ -173,6 +181,10 @@ const DEFAULT_MAX_CLEANUP_BACKOFF: Duration = Duration::from_millis(500);
 const DEFAULT_PRECONDITION_TIMEOUT: Duration = Duration::from_secs(30);
 /// If this value gets modified the documentation in `cas_server.rs` must also be updated.
 const DEFAULT_KILL_GRACE: Duration = Duration::from_secs(5);
+/// How often the work directory is swept for action directories no running
+/// action owns. If this value gets modified the documentation in
+/// `cas_server.rs` must also be updated.
+const ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_mins(5);
 
 struct FinishedActionResult {
     action_result: ActionResult,
@@ -200,8 +212,12 @@ struct LocalWorkerImpl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsM
     metrics: Arc<Metrics>,
 }
 
-/// What local admission needs to refuse an action for load.
+/// What local admission needs: the limit on actions in flight, and what it
+/// takes to refuse one for load.
 struct MemoryAdmission {
+    /// The most actions this worker holds at once, as it registered:
+    /// configured, or derived from what it advertises. Never zero.
+    max_inflight_tasks: u64,
     /// The platform property the scheduler reads an action's memory
     /// reservation from, as it told us on connection; empty when it does
     /// not veto on memory. Read from the same property, a refusal for load
@@ -364,8 +380,8 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
     /// action now. The scheduler's ledger says what it believes the worker
     /// has; this is what the worker has.
     fn admission(&self, start_execute: &StartExecute, in_flight: u64) -> Option<Refusal> {
-        let max = self.config.max_inflight_tasks;
-        if max > 0 && in_flight >= max {
+        let max = self.memory.max_inflight_tasks;
+        if in_flight >= max {
             return Some(Refusal::AtCapacity { in_flight, max });
         }
         // The cgroup is read only for an action that reserves memory.
@@ -934,8 +950,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                         Error::from_std_err(Code::Internal, &e).append("Failed to receive shutdown message"))?;
                     let actions_in_flight = actions_in_flight.clone();
                     let actions_notify = actions_notify.clone();
-                    let drain_on_shutdown = self.config.drain_on_shutdown;
-                    // The GoingAway messages below are bounded: a stalled
+                    // The GoingAway below is bounded: a stalled
                     // connection must not hold the pod past its grace
                     // period. One that fails or misses is logged and the
                     // shutdown goes on, the in-flight actions still drained;
@@ -948,15 +963,12 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                         Duration::from_secs(self.config.max_action_timeout_s as u64)
                     };
                     let shutdown_future = async move {
-                        // Said first on a drain, so nothing new is dispatched
-                        // here while the running actions finish; the
-                        // scheduler removes this worker when the stream
+                        // Said first, as a drain, so nothing new is
+                        // dispatched here while the running actions finish;
+                        // the scheduler removes this worker when the stream
                         // closes.
-                        let mut going_away_result = if drain_on_shutdown {
-                            send_going_away(&mut grpc_client, true, going_away_deadline).await
-                        } else {
-                            Ok(())
-                        };
+                        let going_away_result =
+                            send_going_away(&mut grpc_client, true, going_away_deadline).await;
                         // Wait for in-flight operations to be fully completed,
                         // for as long as one action is allowed to run.
                         let wait = async {
@@ -969,11 +981,6 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 actions_in_flight = actions_in_flight.load(Ordering::Acquire),
                                 "Drain deadline passed with actions still in flight; shutting down anyway"
                             );
-                        }
-                        if !drain_on_shutdown {
-                            // Sending this message immediately evicts all jobs from
-                            // this worker, of which there should be none.
-                            going_away_result = send_going_away(&mut grpc_client, false, going_away_deadline).await;
                         }
                         // Allow shutdown to occur now.
                         drop(shutdown_guard);
@@ -988,6 +995,161 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
     }
 }
 
+/// The enforcement block the worker runs with: the one written, or every
+/// default when there is none, so enforcement needs no key to be on.
+fn enforcement_config(config: &LocalWorkerConfig) -> ResourceEnforcementConfig {
+    config.resource_enforcement.clone().unwrap_or_default()
+}
+
+/// What the worker holds its actions to. `None` only when the
+/// configuration turns both axes off.
+fn resource_enforcement(config: &LocalWorkerConfig) -> Option<ResourceEnforcement> {
+    ResourceEnforcement::from_config(&enforcement_config(config))
+}
+
+/// A removed key's sentence for the startup warning: what it asked for and
+/// what the worker does instead.
+fn ignored_key(key: &str, asked: &str, instead: &str) -> String {
+    format!("{key} {asked}; the worker {instead} (remove the key, a later release rejects it)")
+}
+
+/// What this worker does that its configuration does not say: each default
+/// a key used to have to turn on, each key whose 0 changed meaning, and
+/// each key no longer read, one sentence apiece for the one warning the
+/// worker logs at start. An entry also stands when the key is written with
+/// the default's own value, which the parsed configuration cannot tell from
+/// an absent key. `observed` is the cgroup as read at start; the figures of
+/// a `query_cmd` property are only known at registration.
+pub fn unstated_defaults(
+    config: &LocalWorkerConfig,
+    observed: Option<crate::capacity::ObservedCapacity>,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    match config.drain_on_shutdown {
+        Some(true) => notes.push(ignored_key(
+            "drain_on_shutdown",
+            "is no longer read",
+            "always drains on shutdown",
+        )),
+        Some(false) => notes.push(ignored_key(
+            "drain_on_shutdown: false",
+            "asked to finish the running actions before telling the scheduler",
+            "tells it at once that it is draining, so nothing more is sent to it",
+        )),
+        None => {}
+    }
+    match config.experimental_active_input_leases {
+        Some(true) => notes.push(ignored_key("experimental_active_input_leases", "is no longer read", "always leases active inputs")),
+        Some(false) => notes.push(ignored_key(
+            "experimental_active_input_leases: false",
+            "asked for no input leases",
+            "leases a running action's inputs in its local store, which may exceed its max_bytes while they are held",
+        )),
+        None => {}
+    }
+    match config.orphan_sweep_interval_s {
+        Some(0) => notes.push(ignored_key(
+            "orphan_sweep_interval_s: 0",
+            "asked for no periodic sweep",
+            "sweeps every 5 minutes, removing only directories named for an operation that no running action owns",
+        )),
+        Some(seconds) => notes.push(ignored_key(
+            &format!("orphan_sweep_interval_s: {seconds}"),
+            &format!("asked for a sweep every {seconds} s"),
+            "sweeps every 5 minutes",
+        )),
+        None => {}
+    }
+    let enforcement = enforcement_config(config);
+    if config.resource_enforcement.is_none() {
+        notes.push(format!(
+            "resource_enforcement is unset: an action is held to its {} reservation plus {} percent and sees the scheduler's platform properties (`memory: \"none\", disk: \"none\"` turns that off)",
+            enforcement.memory_property_name, enforcement.memory_headroom_percent
+        ));
+    }
+    if enforcement.disk != DiskEnforcement::None {
+        notes.push(format!(
+            "the disk guard is on: an action whose {} does not fit the free disk waits while other actions run (`disk: \"none\"` turns it off)",
+            enforcement.disk_property_name
+        ));
+    }
+    if enforcement.memory == MemoryEnforcement::Soft && enforcement.memory_pressure_kill_percent > 0
+    {
+        notes.push(format!(
+            "the memory pressure kill is on at {} percent full avg10 for {} s (`memory_pressure_kill_percent: 0` turns it off)",
+            enforcement.memory_pressure_kill_percent.min(100),
+            enforcement.memory_pressure_kill_after_s.max(1)
+        ));
+    }
+    // The registration this configuration makes, from what is typed.
+    let mut properties: HashMap<String, WorkerProperty> = config.platform_properties.clone();
+    let headroom = crate::capacity::advertised_memory_headroom_percent(config);
+    if let (Some(capacity), Some(observed)) = (&config.capacity, observed) {
+        let (cpu, memory_kb) = crate::capacity::advertised(observed, capacity, headroom);
+        properties.insert(
+            capacity.cpu_property_name.clone(),
+            WorkerProperty::Values(vec![cpu.to_string()]),
+        );
+        properties.insert(
+            capacity.memory_property_name.clone(),
+            WorkerProperty::Values(vec![memory_kb.to_string()]),
+        );
+    }
+    let mut request = ConnectWorkerRequest {
+        properties: properties
+            .into_iter()
+            .flat_map(|(name, property)| {
+                match property {
+                    WorkerProperty::Values(values) => values,
+                    WorkerProperty::QueryCmd(_) => Vec::new(),
+                }
+                .into_iter()
+                .map(move |value| Property {
+                    name: name.clone(),
+                    value,
+                })
+            })
+            .collect(),
+        max_inflight_tasks: if config.single_use {
+            1
+        } else {
+            config.max_inflight_tasks
+        },
+        ..Default::default()
+    };
+    let lowered = crate::capacity::finish_registration(&mut request, observed, config);
+    if config.max_inflight_tasks == 0 && !config.single_use {
+        notes.push(format!(
+            "max_inflight_tasks is unset or 0: at most {} actions at once, one per advertised core and no more than one per GiB of advertised memory; 0 no longer means unlimited (set a number to change it)",
+            request.max_inflight_tasks
+        ));
+    }
+    if config.max_concurrent_input_downloads == 0 {
+        notes.push(format!(
+            "max_concurrent_input_downloads is unset or 0: the actions share {DEFAULT_INPUT_DOWNLOADS} input fetches; 0 no longer means a pool per action (set a larger number to fetch more at once)"
+        ));
+    }
+    if config.max_captured_output_bytes == 0 {
+        notes.push(format!(
+            "max_captured_output_bytes is unset or 0: {} MiB of each output stream stays in memory and the rest spills to disk; 0 no longer means everything in memory",
+            DEFAULT_MAX_CAPTURED_OUTPUT_BYTES / (1024 * 1024)
+        ));
+    }
+    if !config.persistent_workers.is_some_and(|pool| pool.enabled) {
+        notes.push(
+            "persistent workers are off: an action with supports-workers=1 runs as a one-shot process, so Java and Kotlin builds lose their worker pool (`persistent_workers: { enabled: true }` turns it back on; a pooled process is not held to any reservation)".to_string(),
+        );
+    }
+    for lowered in lowered {
+        let limit_kb = observed.map_or(0, |observed| observed.memory_kb);
+        notes.push(format!(
+            "{} is advertised as {} KiB, not the {} typed: the cgroup allows {limit_kb} KiB, the worker keeps up to 2 GiB of it and leaves {headroom} percent for enforcement headroom, so an action reserving more than {} KiB matches no worker of this size (`advertise_above_cgroup_limits: true` sends what is typed)",
+            lowered.property, lowered.advertised, lowered.typed, lowered.advertised
+        ));
+    }
+    notes
+}
+
 type ConnectionFactory<T> = Box<dyn Fn() -> BoxFuture<'static, Result<T, Error>> + Send + Sync>;
 
 pub struct LocalWorker<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> {
@@ -996,6 +1158,7 @@ pub struct LocalWorker<T: WorkerApiClientTrait + 'static, U: RunningActionsManag
     connection_factory: ConnectionFactory<T>,
     sleep_fn: Option<Box<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>>,
     jitter_fn: JitterFn,
+    capacity_fn: CapacityFn,
     metrics: Arc<Metrics>,
     registration: Arc<WorkerRegistration>,
 }
@@ -1100,6 +1263,15 @@ pub async fn new_local_worker(
         return Err(make_input_err!(
             "Buck2 container file capture requires a Linux execution container"
         ));
+    }
+    let observed = crate::capacity::observe_cgroup();
+    let notes = unstated_defaults(&config, observed);
+    if !notes.is_empty() {
+        warn!(
+            worker_name = %config.name,
+            "This worker runs with defaults its configuration does not state: {}",
+            notes.join("; ")
+        );
     }
     let fast_slow_store = cas_store
         .downcast_ref::<FastSlowStore>(None)
@@ -1313,26 +1485,24 @@ pub async fn new_local_worker(
                 buck2_file_capture: config.experimental_buck2_file_capture.clone(),
                 entrypoint,
                 additional_environment: config.additional_environment.clone(),
-                resource_enforcement: config.resource_enforcement.as_ref().and_then(
-                    |enforcement| {
-                        let mut resource_enforcement =
-                            ResourceEnforcement::from_config(enforcement)?;
+                resource_enforcement: resource_enforcement(&config).map(
+                    |mut resource_enforcement| {
+                        let enforcement = enforcement_config(&config);
                         if let Some(pressure_kill) = &mut resource_enforcement.pressure_kill {
                             pressure_kill.largest_reservation_kb =
                                 crate::capacity::advertised_memory_kb(
                                     config.capacity.as_ref(),
-                                    config.capacity.as_ref().map_or(0, |capacity| {
-                                        crate::capacity::memory_headroom_percent(
-                                            capacity,
-                                            Some(enforcement),
-                                        )
+                                    crate::capacity::advertised_memory_headroom_percent(&config),
+                                    // Read as the registration reads it.
+                                    observed.filter(|_| {
+                                        config.capacity.is_some()
+                                            || !config.advertise_above_cgroup_limits
                                     }),
-                                    crate::capacity::observe_cgroup(),
                                     &config.platform_properties,
                                     &enforcement.memory_property_name,
                                 );
                         }
-                        Some(resource_enforcement)
+                        resource_enforcement
                     },
                 ),
             },
@@ -1347,7 +1517,7 @@ pub async fn new_local_worker(
             max_cleanup_backoff,
             timeout_handled_externally: config.timeout_handled_externally,
             directory_cache,
-            active_input_leases: config.experimental_active_input_leases,
+            active_input_leases: true,
             #[cfg(target_os = "linux")]
             readonly_input_mounts: config.experimental_readonly_input_mounts.clone(),
             #[cfg(target_os = "linux")]
@@ -1376,15 +1546,13 @@ pub async fn new_local_worker(
             }
         }
     }));
-    if config.orphan_sweep_interval_s > 0 {
-        let interval = Duration::from_secs(config.orphan_sweep_interval_s);
+    {
         let manager = running_actions_manager.clone();
         // Detached on purpose: the guarded spawn aborts its task when the
         // handle drops, and this one runs for the worker's whole life.
         drop(background_spawn!("orphan_sweep", async move {
-            info!(interval_s = interval.as_secs(), "Orphan sweep scheduled");
             loop {
-                time::sleep(interval).await;
+                time::sleep(ORPHAN_SWEEP_INTERVAL).await;
                 match manager.sweep_orphaned_directories().await {
                     Ok(0) => debug!("Orphan sweep found nothing"),
                     Ok(removed) => info!(removed, "Orphan sweep finished"),
@@ -1466,9 +1634,18 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             connection_factory,
             sleep_fn: Some(sleep_fn),
             jitter_fn: Box::new(wall_clock_jitter),
+            capacity_fn: Box::new(crate::capacity::observe_cgroup),
             metrics,
             registration,
         }
+    }
+
+    /// Takes the cgroup's limits from `capacity_fn` instead of reading
+    /// them, for tests that must not depend on where they run.
+    #[must_use]
+    pub fn with_capacity_fn(mut self, capacity_fn: CapacityFn) -> Self {
+        self.capacity_fn = capacity_fn;
+        self
     }
 
     /// Takes the reconnect jitter from `jitter_fn` instead of the wall
@@ -1482,6 +1659,11 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
     /// The registration flag this worker flips, for a health registry.
     pub fn registration(&self) -> Arc<WorkerRegistration> {
         self.registration.clone()
+    }
+
+    /// The manager that runs this worker's actions.
+    pub const fn running_actions_manager(&self) -> &Arc<U> {
+        &self.running_actions_manager
     }
 
     /// Flip a flag that was registered with a health registry before the
@@ -1525,18 +1707,16 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
         }
 
         let mut platform_properties = self.config.platform_properties.clone();
+        let memory_headroom_percent =
+            crate::capacity::advertised_memory_headroom_percent(&self.config);
         if let Some(capacity) = &self.config.capacity {
-            let memory_headroom_percent = crate::capacity::memory_headroom_percent(
-                capacity,
-                self.config.resource_enforcement.as_ref(),
-            );
             crate::capacity::apply(capacity, memory_headroom_percent, &mut platform_properties)
                 .err_tip(|| "Advertising capacity from the cgroup")?;
         }
         // Decided once, so what admission does and what the scheduler is
         // told always agree.
         let admits_when_idle = crate::capacity::memory_is_limited();
-        let connect_worker_request = make_connect_worker_request(
+        let mut connect_worker_request = make_connect_worker_request(
             self.config.name.clone(),
             &platform_properties,
             &extra_envs,
@@ -1548,6 +1728,20 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             admits_when_idle,
         )
         .await?;
+        let observed = (self.capacity_fn)();
+        for lowered in crate::capacity::finish_registration(
+            &mut connect_worker_request,
+            observed,
+            &self.config,
+        ) {
+            debug!(
+                property = lowered.property,
+                typed = lowered.typed,
+                advertised = lowered.advertised,
+                "Advertising less than configured: the cgroup allows no more"
+            );
+        }
+        let max_inflight_tasks = connect_worker_request.max_inflight_tasks;
         let mut update_for_worker_stream = client
             .connect_worker(connect_worker_request)
             .await
@@ -1578,6 +1772,7 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             worker_id,
             dispatch_ack,
             MemoryAdmission {
+                max_inflight_tasks,
                 property: memory_property,
                 admits_when_idle,
             },
@@ -1810,7 +2005,7 @@ fn persistent_worker_settings(
         }
     });
     crate::running_actions_manager::PersistentWorkersSettings {
-        enabled: config.is_none_or(|c| c.enabled),
+        enabled: config.is_some_and(|c| c.enabled),
         pool: PoolConfig { namespaced, ..pool },
     }
 }
