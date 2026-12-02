@@ -32,6 +32,15 @@ NL_API_KEY=$(buildkite-agent secret get NATIVELINK_API_KEY)
     echo "common --remote_upload_local_results=$upload"
     echo "common --remote_header=x-nativelink-api-key=$NL_API_KEY"
     echo "common --remote_header=x-nativelink-project=nativelink-github-ci"
+    # Build events, so the build shows on ci.nativelink.com.
+    echo "common --bes_backend=$endpoint"
+    echo "common --bes_header=x-nativelink-api-key=$NL_API_KEY"
+    echo "common --bes_header=x-nativelink-project=nativelink-github-ci"
+    echo "common --bes_results_url=https://ci.nativelink.com/a/loadtest/build/"
+    # The NAT gateway drops connections idle for 350 s without telling either
+    # end. Keepalives hold execution streams open, and catch a dropped one.
+    echo "common --grpc_keepalive_time=30s"
+    echo "common --grpc_keepalive_timeout=20s"
 } > "$work/user.bazelrc"
 {
     echo "common --build_metadata=ROLE=CI"

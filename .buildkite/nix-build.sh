@@ -56,7 +56,10 @@ else
         key: ("rbe-" + .),
         command: (".buildkite/rbe-toolchain.sh " + .),
         timeout_in_minutes: 45,
-        retry: {automatic: [{exit_status: -1, limit: 2}]}
+        retry: {automatic: [
+            {exit_status: -1, signal_reason: "none", limit: 2},
+            {exit_status: -1, signal_reason: "agent_stop", limit: 2}
+        ]}
     }]}' <<< "$commands" | buildkite-agent pipeline upload --no-interpolation
     buildkite-agent meta-data set rbe-steps-uploaded true
 fi
