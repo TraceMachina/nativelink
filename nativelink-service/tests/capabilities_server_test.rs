@@ -17,8 +17,7 @@ use std::sync::Arc;
 
 use futures::join;
 use nativelink_config::cas_server::{
-    AcStoreConfig, CapabilitiesConfig, CapabilitiesRemoteExecutionConfig, CasStoreConfig,
-    WithInstanceName,
+    CapabilitiesConfig, CapabilitiesRemoteExecutionConfig, CasStoreConfig, WithInstanceName,
 };
 use nativelink_config::stores::MemorySpec;
 use nativelink_macro::nativelink_test;
@@ -38,24 +37,36 @@ use tonic::Request;
 
 const COMPRESSION_INSTANCE: &str = "compression";
 const EXECUTION_INSTANCE: &str = "execution";
+const AC_INSTANCE: &str = "ac";
 const SCHEDULER_NAME: &str = "main_scheduler";
 /// The listener's default `max_decoding_message_size`.
 const DECODING_LIMIT: usize = 4 * 1024 * 1024;
+
+const fn update_enabled(response: &ServerCapabilities) -> bool {
+    response
+        .cache_capabilities
+        .as_ref()
+        .expect("cache capabilities should be set")
+        .action_cache_update_capabilities
+        .as_ref()
+        .expect("action cache update capabilities should be set")
+        .update_enabled
+}
 
 fn capabilities_config(
     instance_name: &str,
     remote_cache_compression: bool,
     remote_execution: bool,
 ) -> WithInstanceName<CapabilitiesConfig> {
-    WithInstanceName {
-        instance_name: instance_name.to_string(),
-        config: CapabilitiesConfig {
+    WithInstanceName::new(
+        instance_name.to_string(),
+        CapabilitiesConfig {
             remote_execution: remote_execution.then(|| CapabilitiesRemoteExecutionConfig {
                 scheduler: SCHEDULER_NAME.to_string(),
             }),
             remote_cache_compression,
         },
-    }
+    )
 }
 
 async fn get_capabilities(
@@ -82,9 +93,9 @@ async fn compression_only_instance_advertises_zstd_cache_capabilities()
         &HashMap::new(),
         &remote_cache_compression_instances,
         &[],
+        &HashMap::new(),
         &store_manager,
         DECODING_LIMIT,
-        &[],
     )
     .await?;
 
@@ -124,9 +135,9 @@ async fn compression_only_instance_does_not_advertise_execution_capabilities()
         &HashMap::new(),
         &remote_cache_compression_instances,
         &[],
+        &HashMap::new(),
         &store_manager,
         DECODING_LIMIT,
-        &[],
     )
     .await?;
 
@@ -151,15 +162,16 @@ async fn remote_execution_instance_advertises_execution_capabilities_and_node_pr
     scheduler_map.insert(SCHEDULER_NAME.to_string(), mock_scheduler.clone());
 
     let expected_properties = vec!["cpu".to_string(), "os".to_string()];
+    let ac_read_only_for_instance = HashMap::new();
     let store_manager = StoreManager::new();
     let new_server_fut = CapabilitiesServer::new(
         &configs,
         &scheduler_map,
         &remote_cache_compression_instances,
         &[],
+        &ac_read_only_for_instance,
         &store_manager,
         DECODING_LIMIT,
-        &[],
     );
     let expected_scheduler_call_fut =
         mock_scheduler.expect_get_known_properties(Ok(expected_properties.clone()));
@@ -193,6 +205,60 @@ async fn remote_execution_instance_advertises_execution_capabilities_and_node_pr
     Ok(())
 }
 
+#[nativelink_test]
+async fn writable_action_cache_reports_update_enabled_true()
+-> Result<(), Box<dyn core::error::Error>> {
+    let configs = [capabilities_config(AC_INSTANCE, false, false)];
+    let remote_cache_compression_instances =
+        RemoteCacheCompressionInstances::from_capabilities_configs(&configs);
+    let ac_read_only_for_instance = HashMap::from([(AC_INSTANCE.to_string(), false)]);
+    let server = CapabilitiesServer::new(
+        &configs,
+        &HashMap::new(),
+        &remote_cache_compression_instances,
+        &[],
+        &ac_read_only_for_instance,
+        &StoreManager::new(),
+        DECODING_LIMIT,
+    )
+    .await?;
+
+    let response = get_capabilities(&server, AC_INSTANCE).await?;
+
+    assert!(
+        update_enabled(&response),
+        "a writable action cache must advertise update_enabled=true"
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn read_only_action_cache_reports_update_enabled_false()
+-> Result<(), Box<dyn core::error::Error>> {
+    let configs = [capabilities_config(AC_INSTANCE, false, false)];
+    let remote_cache_compression_instances =
+        RemoteCacheCompressionInstances::from_capabilities_configs(&configs);
+    let ac_read_only_for_instance = HashMap::from([(AC_INSTANCE.to_string(), true)]);
+    let server = CapabilitiesServer::new(
+        &configs,
+        &HashMap::new(),
+        &remote_cache_compression_instances,
+        &[],
+        &ac_read_only_for_instance,
+        &StoreManager::new(),
+        DECODING_LIMIT,
+    )
+    .await?;
+
+    let response = get_capabilities(&server, AC_INSTANCE).await?;
+
+    assert!(
+        !update_enabled(&response),
+        "a read-only action cache must advertise update_enabled=false"
+    );
+    Ok(())
+}
+
 // REv2 CacheCapabilities: `max_batch_total_size_bytes` should match what the
 // server accepts, and `max_cas_blob_size_bytes` is 0 when no limit is set.
 // The batch limit follows the listener's decoding limit (less headroom for
@@ -217,9 +283,9 @@ async fn cache_size_limits_follow_listener_and_store() -> Result<(), Box<dyn cor
                 experimental_chunking: None,
             },
         }],
+        &HashMap::new(),
         &store_manager,
         16 * 1024 * 1024,
-        &[],
     )
     .await?;
 
@@ -232,60 +298,5 @@ async fn cache_size_limits_follow_listener_and_store() -> Result<(), Box<dyn cor
         16 * 1024 * 1024 - 1024 * 1024
     );
     assert_eq!(cache_capabilities.max_cas_blob_size_bytes, 0);
-    Ok(())
-}
-
-// REv2 `ActionCacheUpdateCapabilities.update_enabled` tells the client
-// whether `UpdateActionResult` will be accepted. A `read_only` Action Cache
-// refuses it, so the instance must not advertise updates. An instance with
-// no Action Cache in this config keeps advertising them, since another
-// process may serve it.
-#[nativelink_test]
-async fn read_only_action_cache_disables_update_enabled() -> Result<(), Box<dyn core::error::Error>>
-{
-    let ac_config = |instance_name: &str, read_only: bool| WithInstanceName {
-        instance_name: instance_name.to_string(),
-        config: AcStoreConfig {
-            ac_store: "AC_STORE".to_string(),
-            read_only,
-        },
-    };
-    let configs = [
-        capabilities_config("read_only", false, false),
-        capabilities_config("writable", false, false),
-        capabilities_config("mixed", false, false),
-        capabilities_config("no_ac", false, false),
-    ];
-    let server = CapabilitiesServer::new(
-        &configs,
-        &HashMap::new(),
-        &RemoteCacheCompressionInstances::from_capabilities_configs(&configs),
-        &[],
-        &StoreManager::new(),
-        DECODING_LIMIT,
-        &[
-            ac_config("read_only", true),
-            ac_config("writable", false),
-            ac_config("mixed", true),
-            ac_config("mixed", false),
-        ],
-    )
-    .await?;
-
-    for (instance_name, expected) in [
-        ("read_only", false),
-        ("writable", true),
-        ("mixed", true),
-        ("no_ac", true),
-    ] {
-        let update_enabled = get_capabilities(&server, instance_name)
-            .await?
-            .cache_capabilities
-            .expect("cache capabilities should be set")
-            .action_cache_update_capabilities
-            .expect("action cache update capabilities should be set")
-            .update_enabled;
-        assert_eq!(update_enabled, expected, "instance {instance_name}");
-    }
     Ok(())
 }

@@ -73,13 +73,13 @@ async fn make_store_manager() -> Result<Arc<StoreManager>, Error> {
 
 fn make_cas_server(store_manager: &StoreManager) -> Result<CasServer, Error> {
     CasServer::new(
-        &[WithInstanceName {
-            instance_name: "foo_instance_name".to_string(),
-            config: nativelink_config::cas_server::CasStoreConfig {
+        &[WithInstanceName::new(
+            "foo_instance_name".to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: None,
             },
-        }],
+        )],
         store_manager,
         &RemoteCacheCompressionInstances::default(),
     )
@@ -87,13 +87,13 @@ fn make_cas_server(store_manager: &StoreManager) -> Result<CasServer, Error> {
 
 fn make_cas_server_with_zstd(store_manager: &StoreManager) -> Result<CasServer, Error> {
     CasServer::new(
-        &[WithInstanceName {
-            instance_name: "foo_instance_name".to_string(),
-            config: nativelink_config::cas_server::CasStoreConfig {
+        &[WithInstanceName::new(
+            "foo_instance_name".to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: None,
             },
-        }],
+        )],
         store_manager,
         &RemoteCacheCompressionInstances::from_enabled_instance_names([
             "foo_instance_name".to_string()
@@ -495,7 +495,10 @@ async fn get_tree_pages_through_repeated_directories() -> Result<(), Box<dyn cor
         }
         page_token = next_page_token;
     }
-    assert!(finished, "paging did not finish after 10 pages: {directories:?}");
+    assert!(
+        finished,
+        "paging did not finish after 10 pages: {directories:?}"
+    );
     assert_eq!(directories, vec![root, empty]);
     Ok(())
 }
@@ -1039,13 +1042,13 @@ fn make_cas_server_with_stall_store(delay: Duration) -> Result<CasServer, Error>
     let store_manager = Arc::new(StoreManager::new());
     store_manager.add_store("main_cas", Store::new(Arc::new(StallStore { delay })))?;
     CasServer::new(
-        &[WithInstanceName {
-            instance_name: INSTANCE_NAME.to_string(),
-            config: nativelink_config::cas_server::CasStoreConfig {
+        &[WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: None,
             },
-        }],
+        )],
         &store_manager,
         &RemoteCacheCompressionInstances::default(),
     )
@@ -1333,9 +1336,9 @@ fn make_chunking_cas_server_with_avg(
     avg_chunk_size_bytes: u64,
 ) -> Result<CasServer, Error> {
     CasServer::new(
-        &[WithInstanceName {
-            instance_name: INSTANCE_NAME.to_string(),
-            config: nativelink_config::cas_server::CasStoreConfig {
+        &[WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: Some(nativelink_config::cas_server::CasChunkingConfig {
                     index_store: Some("chunk_index".to_string()),
@@ -1343,7 +1346,7 @@ fn make_chunking_cas_server_with_avg(
                     max_chunk_count: 0,
                 }),
             },
-        }],
+        )],
         store_manager,
         &RemoteCacheCompressionInstances::default(),
     )
@@ -1788,9 +1791,9 @@ async fn chunking_rejects_index_store_same_as_cas_store() -> Result<(), Box<dyn 
 {
     let store_manager = make_store_manager().await?;
     let error = CasServer::new(
-        &[WithInstanceName {
-            instance_name: INSTANCE_NAME.to_string(),
-            config: nativelink_config::cas_server::CasStoreConfig {
+        &[WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: Some(nativelink_config::cas_server::CasChunkingConfig {
                     index_store: Some("main_cas".to_string()),
@@ -1798,7 +1801,7 @@ async fn chunking_rejects_index_store_same_as_cas_store() -> Result<(), Box<dyn 
                     max_chunk_count: 0,
                 }),
             },
-        }],
+        )],
         &store_manager,
         &RemoteCacheCompressionInstances::default(),
     )
@@ -1847,9 +1850,9 @@ async fn chunking_on_grpc_store_forbids_index_store() -> Result<(), Box<dyn core
     )?;
 
     let make_config = |index_store: Option<String>| {
-        vec![WithInstanceName {
-            instance_name: INSTANCE_NAME.to_string(),
-            config: nativelink_config::cas_server::CasStoreConfig {
+        vec![WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
                 cas_store: "grpc_cas".to_string(),
                 experimental_chunking: Some(nativelink_config::cas_server::CasChunkingConfig {
                     index_store,
@@ -1857,7 +1860,7 @@ async fn chunking_on_grpc_store_forbids_index_store() -> Result<(), Box<dyn core
                     max_chunk_count: 0,
                 }),
             },
-        }]
+        )]
     };
 
     // A local index store is meaningless when the RPCs are forwarded.
@@ -1891,9 +1894,9 @@ async fn max_chunk_count_limits_split_and_splice() -> Result<(), Box<dyn core::e
 
     let store_manager = make_chunking_store_manager().await?;
     let cas_server = CasServer::new(
-        &[WithInstanceName {
-            instance_name: INSTANCE_NAME.to_string(),
-            config: nativelink_config::cas_server::CasStoreConfig {
+        &[WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: Some(nativelink_config::cas_server::CasChunkingConfig {
                     index_store: Some("chunk_index".to_string()),
@@ -1901,7 +1904,7 @@ async fn max_chunk_count_limits_split_and_splice() -> Result<(), Box<dyn core::e
                     max_chunk_count: 2,
                 }),
             },
-        }],
+        )],
         &store_manager,
         &RemoteCacheCompressionInstances::default(),
     )?;
