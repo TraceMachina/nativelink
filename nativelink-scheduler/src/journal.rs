@@ -72,6 +72,18 @@ pub trait JournalSink: Send + Sync + Debug {
     /// What the journal holds, for a new leader to replay.
     async fn read(&self) -> Result<Replayed, Error>;
 
+    /// Whether records are answered without landing for now.
+    fn is_degraded(&self) -> bool {
+        false
+    }
+
+    /// Waits at most `within` for the record with `ticket` to land: false
+    /// when it has not, or when the journal is degraded and may have
+    /// dropped it. Fails `not_leader` as `durable` does.
+    async fn landed(&self, ticket: u64, _within: Duration) -> Result<bool, Error> {
+        self.durable(ticket).await.map(|()| true)
+    }
+
     /// Starts appending after what `read` found, and snapshotting what
     /// `source` gives. What was queued before is dropped: the state it
     /// changed was just replaced.
@@ -104,6 +116,7 @@ pub struct SnapshotCursor {
     pub(crate) operations_done: bool,
     pub(crate) after_client: Option<OperationId>,
     pub(crate) clients_done: bool,
+    pub(crate) pods_done: bool,
 }
 
 pub(crate) fn put_line(action: &AwaitedAction) -> Result<String, Error> {
@@ -121,6 +134,16 @@ pub(crate) fn gone_line(client: &OperationId, operation: &OperationId) -> String
     format!("gone {client} {operation}")
 }
 
+/// The fact kinds this build keeps; a fact of another kind is skipped.
+pub(crate) const FACT_KINDS: [&str; 2] = ["busy", "drain"];
+
+/// A fact record: `fact <kind> <key> <json>`. The latest per kind and key
+/// wins on replay, and a body of `null` (`&()`) deletes the entry.
+pub(crate) fn fact_line(kind: &str, key: &str, body: &impl serde::Serialize) -> String {
+    let body = serde_json::to_string(body).unwrap_or_else(|_| "null".to_string());
+    format!("fact {kind} {key} {body}")
+}
+
 /// The state a sequence of records adds up to.
 #[derive(Debug, Default)]
 pub struct Replayed {
@@ -129,6 +152,11 @@ pub struct Replayed {
     forgotten: HashSet<OperationId>,
     undecodable: u64,
     skipped: u64,
+    /// Fact records by kind and key: the latest body of each.
+    facts: HashMap<String, HashMap<String, String>>,
+    /// Whether the records may leave out state: a batch or chunk missing,
+    /// a record that forgot its operation, an import cut short.
+    partial: bool,
 }
 
 impl Replayed {
@@ -155,6 +183,8 @@ impl Replayed {
                     _ => self.forget(operation),
                 }
             }
+            // A `put` cut short names its operation, whose state is lost.
+            (Some("put"), Some(operation), None) => self.forget(operation),
             (Some("client"), Some(client), Some(operation)) => {
                 self.client(OperationId::from(client), OperationId::from(operation));
             }
@@ -164,19 +194,52 @@ impl Replayed {
                     self.clients.remove(&client);
                 }
             }
+            (Some("fact"), Some(kind), Some(key_and_body)) if FACT_KINDS.contains(&kind) => {
+                match key_and_body.split_once(' ') {
+                    Some((key, body))
+                        if serde_json::from_str::<serde::de::IgnoredAny>(body).is_ok() =>
+                    {
+                        self.fact(kind, key, body);
+                    }
+                    _ => self.not_read(line),
+                }
+            }
             (Some("fact"), Some(_kind), Some(_key_and_body)) => {
                 self.skipped += 1;
                 record_skipped_journal_record();
             }
-            _ => {
-                self.undecodable += 1;
-                record_undecodable_journal_record();
-                error!(
-                    record = line.chars().take(80).collect::<String>(),
-                    "A journal record does not read; skipped"
-                );
-            }
+            _ => self.not_read(line),
         }
+    }
+
+    fn not_read(&mut self, line: &str) {
+        self.undecodable += 1;
+        record_undecodable_journal_record();
+        error!(
+            record = line.chars().take(80).collect::<String>(),
+            "A journal record does not read; skipped"
+        );
+    }
+
+    /// A fact's latest body; `null` deletes it.
+    fn fact(&mut self, kind: &str, key: &str, body: &str) {
+        let facts = self.facts.entry(kind.to_string()).or_default();
+        if body.trim() == "null" {
+            facts.remove(key);
+        } else {
+            facts.insert(key.to_string(), body.to_string());
+        }
+    }
+
+    /// The live facts of `kind` by key, taken out for what keeps them.
+    pub fn take_facts(&mut self, kind: &str) -> HashMap<String, String> {
+        self.facts.remove(kind).unwrap_or_default()
+    }
+
+    /// Whether the replay may have lost state.
+    #[must_use]
+    pub const fn is_partial(&self) -> bool {
+        self.partial
     }
 
     /// An operation's state, kept unless a higher version is known.
@@ -193,6 +256,7 @@ impl Replayed {
     }
 
     fn forget(&mut self, operation: &str) {
+        self.partial = true;
         self.undecodable += 1;
         record_undecodable_journal_record();
         error!(
@@ -273,10 +337,16 @@ impl Deferred {
     }
 }
 
+/// Whether this task is inside a deferral, whose opener waits for the
+/// journal.
+pub(crate) fn deferring() -> bool {
+    DEFERRED.try_with(|_| ()).is_ok()
+}
+
 /// Runs `pass` with the journal waits of its changes deferred to one.
 /// Inside another deferral, the outer one waits for them.
 pub(crate) async fn deferring_durability<F: Future>(pass: F) -> (F::Output, Deferred) {
-    if DEFERRED.try_with(|_| ()).is_ok() {
+    if deferring() {
         return (pass.await, Deferred::default());
     }
     DEFERRED
@@ -506,6 +576,9 @@ struct JournalState {
     appending: bool,
     /// Appending nothing, every record answered unjournaled.
     degraded: bool,
+    /// The highest ticket answered without its record appended: dropped
+    /// while degraded, before a term began, or as one ended.
+    dropped_through: u64,
     /// The store refused an append for the lease: until a snapshot lands,
     /// every record fails `not_leader`.
     refused: bool,
@@ -638,6 +711,7 @@ impl Journal {
         record_unjournaled_acks(state.records.len() as u64);
         state.records.clear();
         state.bytes = 0;
+        state.dropped_through = state.next_ticket;
         self.answer(state.next_ticket);
     }
 
@@ -1186,7 +1260,10 @@ impl Journal {
                     bound = ?self.import_bound,
                     "Importing the previous scheduler backend's state ran past its bound; starting empty, and its clients will execute again"
                 );
-                Ok(Replayed::default())
+                Ok(Replayed {
+                    partial: true,
+                    ..Replayed::default()
+                })
             }
         }
     }
@@ -1248,6 +1325,7 @@ impl Journal {
             if let Some(chunk) = chunk {
                 replayed.apply_batch(&String::from_utf8_lossy(&chunk));
             } else {
+                replayed.partial = true;
                 record_missing_journal_batch();
                 error!(snapshot = %snapshot.id, chunk = n, "A chunk of the scheduler's snapshot is missing; its operations are not known");
             }
@@ -1272,6 +1350,7 @@ impl JournalSink for Journal {
         state.next_ticket += count;
         let last = state.next_ticket;
         if !state.appending {
+            state.dropped_through = last;
             self.answer(last);
             return last;
         }
@@ -1290,6 +1369,7 @@ impl JournalSink for Journal {
         }
         if state.degraded {
             record_unjournaled_acks(count);
+            state.dropped_through = last;
             self.answer(last);
             return last;
         }
@@ -1333,6 +1413,28 @@ impl JournalSink for Journal {
         Ok(())
     }
 
+    fn is_degraded(&self) -> bool {
+        Self::is_degraded(self)
+    }
+
+    async fn landed(&self, ticket: u64, within: Duration) -> Result<bool, Error> {
+        if self.is_degraded() {
+            return Ok(false);
+        }
+        let mut answered = self.answered.subscribe();
+        let mut failed = self.failed.subscribe();
+        tokio::select! {
+            biased;
+            _ = answered.wait_for(|answered| *answered >= ticket) => {}
+            _ = failed.wait_for(|failed| *failed >= ticket) => return Err(not_leader()),
+            () = (self.sleep)(within) => return Ok(false),
+        }
+        // A degraded journal answers what it drops, and recovering does not
+        // bring a dropped record back.
+        let state = self.state.lock();
+        Ok(!state.degraded && ticket > state.dropped_through)
+    }
+
     async fn read(&self) -> Result<Replayed, Error> {
         self.check_eviction_policy().await;
         {
@@ -1345,6 +1447,7 @@ impl JournalSink for Journal {
             state.ending = false;
             state.records.clear();
             state.bytes = 0;
+            state.dropped_through = state.next_ticket;
             self.answer(state.next_ticket);
         }
         let current = self
@@ -1404,6 +1507,7 @@ impl JournalSink for Journal {
             if let Some(batch) = batch {
                 replayed.apply_batch(&String::from_utf8_lossy(&batch));
             } else {
+                replayed.partial = true;
                 record_missing_journal_batch();
                 error!(
                     seq,
@@ -1437,6 +1541,7 @@ impl JournalSink for Journal {
             let mut state = self.state.lock();
             state.records.clear();
             state.bytes = 0;
+            state.dropped_through = state.next_ticket;
             self.answer(state.next_ticket);
             state.appending = true;
             if state.degraded {

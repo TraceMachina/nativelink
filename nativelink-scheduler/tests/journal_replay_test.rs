@@ -31,6 +31,7 @@ use nativelink_scheduler::awaited_action_db::{
 };
 use nativelink_scheduler::journal::{JournalSink, Replayed, SnapshotSource};
 use nativelink_scheduler::memory_awaited_action_db::{MemoryAwaitedActionDb, OperationIdFn};
+use nativelink_scheduler::pod_facts::{Drain, DrainSource, ReplayedPod, replayed_pods};
 use nativelink_util::action_messages::{ActionStage, ActionState, OperationId};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::{InstantWrapper, MockInstantWrapped};
@@ -272,7 +273,7 @@ async fn a_fact_of_an_unknown_kind_is_skipped_quietly() -> Result<(), Error> {
     let action = add(&live, "client-a", 1).await?;
     let mut records = lines.0.lock().unwrap().clone();
     records.insert(0, r#"fact census pool-a {"workers":3}"#.to_string());
-    records.push(r#"fact drain workers-7 {"since_ms":1,"source":"admin"}"#.to_string());
+    records.push(r#"fact placement workers-7 {"zone":"a"}"#.to_string());
 
     let mut replayed_records = replay(&records);
     assert_eq!(replayed_records.undecodable(), 0);
@@ -332,5 +333,67 @@ async fn replay_arms_each_clients_lease_from_now() -> Result<(), Error> {
         serde_json::to_value(&action).unwrap()["last_client_keepalive_timestamp"],
         serde_json::to_value(MockInstantWrapped::default().now()).unwrap()
     );
+    Ok(())
+}
+
+/// Pod facts replay by pod, the latest of each kind winning, so a drain a
+/// later `null` deleted is gone. A body that does not read counts and
+/// forgets no operation.
+#[nativelink_test]
+async fn pod_facts_replay_by_pod() -> Result<(), Error> {
+    let mut replayed = replay(&[
+        r#"fact busy pod-a {"last_busy_ms":7}"#.to_string(),
+        r#"fact busy pod-a {"last_busy_ms":10}"#.to_string(),
+        r#"fact drain pod-a {"since_ms":5,"source":"admin"}"#.to_string(),
+        r#"fact drain pod-b {"since_ms":6,"source":"admin"}"#.to_string(),
+        "fact drain pod-b null".to_string(),
+        r#"fact drain pod-c {"since_ms":"soon","source":"admin"}"#.to_string(),
+        "fact drain pod-d {not json".to_string(),
+    ]);
+    assert_eq!(replayed.undecodable(), 1);
+    assert!(
+        !replayed.is_partial(),
+        "a pod fact that does not read loses no operation"
+    );
+    let pods = replayed_pods(replayed.take_facts("drain"), replayed.take_facts("busy"));
+    assert_eq!(
+        pods.get("pod-a"),
+        Some(&ReplayedPod {
+            drain: Some(Drain {
+                since_ms: 5,
+                source: DrainSource::Admin
+            }),
+            last_busy_ms: Some(10),
+        })
+    );
+    assert!(!pods.contains_key("pod-b"));
+    assert!(!pods.contains_key("pod-c"));
+    assert!(!pods.contains_key("pod-d"));
+    Ok(())
+}
+
+/// A drain whose source a newer image named is kept, as an operator's.
+#[nativelink_test]
+async fn a_drain_of_an_unknown_source_is_kept() -> Result<(), Error> {
+    let mut replayed =
+        replay(&[r#"fact drain pod-e {"since_ms":9,"source":"provisioner"}"#.to_string()]);
+    let pods = replayed_pods(replayed.take_facts("drain"), replayed.take_facts("busy"));
+    assert_eq!(
+        pods.get("pod-e").and_then(|pod| pod.drain),
+        Some(Drain {
+            since_ms: 9,
+            source: DrainSource::Admin
+        })
+    );
+    Ok(())
+}
+
+/// A `put` cut short before its body forgets its operation, and the replay
+/// says it may have lost state.
+#[nativelink_test]
+async fn a_put_cut_short_makes_the_replay_partial() -> Result<(), Error> {
+    let replayed = replay(&["put operation-a".to_string()]);
+    assert_eq!(replayed.undecodable(), 1);
+    assert!(replayed.is_partial());
     Ok(())
 }

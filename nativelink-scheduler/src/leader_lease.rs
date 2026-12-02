@@ -37,6 +37,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::pod_facts::PodFacts;
 use crate::worker::ADOPTION_WINDOW;
 
 /// The lease's numbers, from the worker timeout.
@@ -171,7 +172,8 @@ impl<S: SchedulerStore> LeaderLease for StoreLeaderLease<S> {
 /// one left.
 #[async_trait]
 pub trait StateReplay: Send + Sync {
-    async fn replay(&self) -> Result<(), Error>;
+    /// Also replaces `pods` with the pod facts the journal holds.
+    async fn replay(&self, pods: &Arc<PodFacts>) -> Result<(), Error>;
 
     /// Stops what the replay began, as this process steps down.
     async fn end(&self) {}

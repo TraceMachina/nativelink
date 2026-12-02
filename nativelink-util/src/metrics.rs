@@ -1213,6 +1213,18 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("{pass}")
             .build(),
 
+        matching_worker_lock_wait: meter
+            .f64_histogram("scheduler.matching.worker_lock_wait")
+            .with_description(
+                "How long a matching pass waited for the worker lock to place one action, in seconds",
+            )
+            .with_unit("s")
+            .with_boundaries(vec![
+                0.000_01, 0.0001, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+                10.0,
+            ])
+            .build(),
+
         unsatisfiable_queued: meter
             .u64_gauge("scheduler.unsatisfiable.queued")
             .with_description(
@@ -1348,6 +1360,22 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("{record}")
             .build(),
 
+        admin_view_builds: meter
+            .u64_counter("scheduler.admin.view_builds")
+            .with_description(
+                "Views the admin API built; reads within a second of one are answered from it",
+            )
+            .with_unit("{view}")
+            .build(),
+
+        admin_view_lock_hold: meter
+            .f64_histogram("scheduler.admin.view_lock_hold")
+            .with_description(
+                "How long building an admin view held the worker scheduler's lock",
+            )
+            .with_unit("ms")
+            .build(),
+
         journal_evicting_store: meter
             .u64_gauge("scheduler.journal.evicting_store")
             .with_description(
@@ -1432,6 +1460,10 @@ pub struct SchedulerOtlpMetrics {
     pub matching_duration: metrics::Histogram<f64>,
     /// Matching passes, by result.
     pub matching_passes: metrics::Counter<u64>,
+    /// How long a matching pass waited for the worker lock to place an
+    /// action. Long waits are the pass queued behind worker events holding
+    /// that lock.
+    pub matching_worker_lock_wait: metrics::Histogram<f64>,
     /// Queued actions seen in the last matching pass that no worker
     /// connected to this scheduler could run even when idle. Per scheduler
     /// instance, judged against that instance's own workers.
@@ -1474,6 +1506,10 @@ pub struct SchedulerOtlpMetrics {
     pub journal_skipped_records: metrics::Counter<u64>,
     /// Records a replay could not read.
     pub journal_undecodable_records: metrics::Counter<u64>,
+    /// Admin views built.
+    pub admin_view_builds: metrics::Counter<u64>,
+    /// How long an admin view held the worker scheduler's lock.
+    pub admin_view_lock_hold: metrics::Histogram<f64>,
     /// 1 when the state store may evict keys.
     pub journal_evicting_store: metrics::Gauge<u64>,
     /// Operations of the previous backend not imported.
@@ -1530,6 +1566,14 @@ pub fn record_hints_snapshot(bytes: u64, age_s: u64) {
 /// Records a sketch snapshot write that failed.
 pub fn record_hints_snapshot_failure() {
     SCHEDULER_METRICS.hints_snapshot_failures.add(1, &[]);
+}
+
+/// Records how long a matching pass waited for the worker lock to place an
+/// action.
+pub fn record_matching_worker_lock_wait(seconds: f64) {
+    SCHEDULER_METRICS
+        .matching_worker_lock_wait
+        .record(seconds, &[]);
 }
 
 /// Records a completed matching pass.
@@ -1726,6 +1770,14 @@ pub fn record_skipped_journal_record() {
 /// Records a journal record a replay could not read.
 pub fn record_undecodable_journal_record() {
     SCHEDULER_METRICS.journal_undecodable_records.add(1, &[]);
+}
+
+/// Records an admin view built, and how long it held the worker lock.
+pub fn record_admin_view_build(workers_hold: core::time::Duration) {
+    SCHEDULER_METRICS.admin_view_builds.add(1, &[]);
+    SCHEDULER_METRICS
+        .admin_view_lock_hold
+        .record(workers_hold.as_secs_f64() * 1000.0, &[]);
 }
 
 /// Whether the scheduler's state store may evict keys.

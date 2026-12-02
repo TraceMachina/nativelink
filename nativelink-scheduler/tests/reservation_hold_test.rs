@@ -1454,3 +1454,32 @@ async fn two_big_actions_under_steady_load_are_held_one_at_a_time() -> Result<()
     assert_eq!(dispatched, 2, "within {bound_s} s");
     Ok(())
 }
+
+/// A held worker has no free slots in the admin view, whatever its limit
+/// leaves: dispatch offers it nothing but its action.
+#[nativelink_test]
+async fn a_held_worker_has_no_free_slots_in_the_admin_view() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options::default());
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    two_busy_workers_and_a_large_action(&scheduler, &mut listeners, &mut a, &mut b).await?;
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    let (held_worker, _free) = held_and_free(&scheduler, &mut listeners, &mut a, &mut b).await?;
+
+    let view: serde_json::Value =
+        serde_json::from_slice(&scheduler.admin_view().await?).expect("the view is JSON");
+    let held_row = view["workers"]
+        .as_array()
+        .expect("workers")
+        .iter()
+        .find(|worker| worker["id"] == held_worker)
+        .expect("the held worker is listed");
+    let (limit, running) = (
+        held_row["max_inflight_tasks"].as_u64().expect("a limit"),
+        held_row["running_actions"].as_u64().expect("a count"),
+    );
+    assert!(limit == 0 || limit > running, "its limit alone leaves room");
+    assert_eq!(held_row["free_slots"], 0);
+    Ok(())
+}

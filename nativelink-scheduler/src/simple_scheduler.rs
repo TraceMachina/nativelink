@@ -18,6 +18,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{Future, FutureExt, StreamExt, future};
 use nativelink_config::schedulers::SimpleSpec;
@@ -59,6 +60,7 @@ use tokio::time::Duration;
 use tracing::{debug, error, info, info_span, warn};
 use uuid::Uuid;
 
+use crate::admin::AdminViews;
 use crate::api_worker_scheduler::{AVOID_FALLBACK_AFTER, ApiWorkerScheduler, QueuedAction};
 use crate::awaited_action_db::{AwaitedActionDb, CLIENT_KEEPALIVE_DURATION};
 use crate::journal::{Deferred, deferring_durability};
@@ -194,6 +196,9 @@ pub struct SimpleScheduler {
     /// order based on the allocation strategy.
     #[metric(group = "worker_scheduler")]
     worker_scheduler: Arc<ApiWorkerScheduler>,
+
+    /// The admin API v2 view and drain.
+    admin_views: Arc<AdminViews>,
 
     /// The sender to send origin events to the origin events.
     maybe_origin_event_tx: Option<mpsc::Sender<OriginEvent>>,
@@ -1318,6 +1323,10 @@ impl SimpleScheduler {
             let now_fn = now_fn.clone();
             Box::new(move || now_fn().now())
         };
+        let view_now_fn: Arc<dyn Fn() -> SystemTime + Send + Sync> = {
+            let now_fn = now_fn.clone();
+            Arc::new(move || now_fn().now())
+        };
         let state_replay = awaited_action_db.state_replay();
         let (leadership, leader_lease) = match awaited_action_db.leader_lease() {
             Some((leadership, lease)) => (leadership, Some(lease)),
@@ -1422,6 +1431,16 @@ impl SimpleScheduler {
         });
 
         worker_scheduler.set_leadership(leadership.clone());
+        worker_scheduler.pod_facts().set_clock(view_now_fn.clone());
+        let admin_views = AdminViews::new(
+            worker_scheduler.clone(),
+            state_manager.clone(),
+            leadership.clone(),
+            view_now_fn,
+            Duration::from_secs(worker_timeout_s),
+            Duration::from_secs(client_action_timeout_s),
+            platform_property_manager.get_known_properties(),
+        );
         let worker_scheduler_clone = worker_scheduler.clone();
 
         let fallback_match_interval = match spec.fallback_match_interval_s {
@@ -1714,6 +1733,7 @@ impl SimpleScheduler {
                 matching_engine_state_manager: state_manager.clone(),
                 client_state_manager: state_manager.clone(),
                 worker_scheduler,
+                admin_views,
                 platform_property_manager,
                 maybe_origin_event_tx,
                 task_worker_matching_spawn,
@@ -1767,6 +1787,18 @@ impl SimpleScheduler {
         &self.leadership
     }
 
+    /// The worker scheduler this matches onto.
+    #[must_use]
+    pub const fn worker_scheduler(&self) -> &Arc<ApiWorkerScheduler> {
+        &self.worker_scheduler
+    }
+
+    /// The admin API v2 of this scheduler.
+    #[must_use]
+    pub const fn admin_views(&self) -> &Arc<AdminViews> {
+        &self.admin_views
+    }
+
     fn while_leading(&self, result: Box<dyn ActionStateResult>) -> Box<dyn ActionStateResult> {
         if self.leadership.is_alone() {
             return result;
@@ -1790,13 +1822,14 @@ impl SimpleScheduler {
 impl LeaderDuties for SimpleScheduler {
     async fn prepare(&self) -> Result<(), Error> {
         match &self.state_replay {
-            Some(state_replay) => state_replay.replay().await,
+            Some(state_replay) => state_replay.replay(self.worker_scheduler.pod_facts()).await,
             None => Ok(()),
         }
     }
 
     async fn take_over(&self) {
         self.worker_scheduler.take_over(self.takeover_hold).await;
+        self.admin_views.took_over();
     }
 
     async fn step_down(&self, _reason: &str) {
@@ -1804,6 +1837,7 @@ impl LeaderDuties for SimpleScheduler {
             state_replay.end().await;
         }
         self.worker_scheduler.step_down().await;
+        self.admin_views.invalidate();
     }
 }
 
@@ -2012,6 +2046,27 @@ impl WorkerScheduler for SimpleScheduler {
 
     fn leadership(&self) -> Option<Arc<Leadership>> {
         self.worker_scheduler.leadership()
+    }
+
+    async fn admin_set_drain_worker(
+        &self,
+        worker_id: &WorkerId,
+        is_draining: bool,
+    ) -> Result<(), Error> {
+        let drained = self
+            .worker_scheduler
+            .admin_set_drain_worker(worker_id, is_draining)
+            .await;
+        self.admin_views.invalidate();
+        drained
+    }
+
+    async fn admin_view(&self) -> Result<Bytes, Error> {
+        self.admin_views.view().await
+    }
+
+    async fn admin_drain_pod(&self, pod: &str, draining: bool) -> Result<String, Error> {
+        self.admin_views.drain(pod, draining).await
     }
 
     async fn set_drain_worker(&self, worker_id: &WorkerId, is_draining: bool) -> Result<(), Error> {

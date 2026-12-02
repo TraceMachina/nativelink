@@ -50,6 +50,7 @@ use super::awaited_action_db::{
     AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, CLIENT_KEEPALIVE_DURATION,
     SortedAwaitedActionState,
 };
+use crate::journal::{deferring, deferring_durability};
 use crate::worker_registry::{SharedWorkerRegistry, WorkerLiveness};
 
 /// An attempt the executing sweep ended, for the scheduler to report.
@@ -203,6 +204,14 @@ const fn is_transient_store_error(code: Code) -> bool {
             | Code::ResourceExhausted
             | Code::Unknown
     )
+}
+
+/// The pause before retry `retry_count` after `last` failed: none after a
+/// version conflict, since the record changed in memory and reading it again
+/// is enough, a backoff after a store that did not take the write.
+fn retry_pause(retry_count: usize, last: Option<&Error>) -> Option<Duration> {
+    last.is_some_and(|err| err.code != Code::Aborted)
+        .then(|| version_conflict_backoff(retry_count))
 }
 
 fn version_conflict_backoff(retry_count: usize) -> Duration {
@@ -806,11 +815,27 @@ where
     /// connected to and holds no result of: the last leader's worker, or one
     /// already gone, which the timeout path handles. A record the listing names but
     /// cannot read is skipped, so one bad entry does not stop the sweep.
+    ///
+    /// The sweep's changes wait for the journal once, after the last, and
+    /// before the report goes out: not once for each action in turn.
     pub async fn sweep_executing_actions(
         &self,
-        running_on_worker: &(
-             dyn Fn(WorkerId, OperationId) -> BoxFuture<'static, Option<OnWorker>> + Send + Sync
-         ),
+        running_on_worker: &RunningOnWorker<'_>,
+        lost_since: &mut HashMap<OperationId, SystemTime>,
+        lost_grace: Duration,
+    ) -> Result<ExecutingSweepReport, Error> {
+        let (report, deferred) = deferring_durability(self.sweep_executing_actions_deferred(
+            running_on_worker,
+            lost_since,
+            lost_grace,
+        ))
+        .await;
+        deferred.durable().await.and(report)
+    }
+
+    async fn sweep_executing_actions_deferred(
+        &self,
+        running_on_worker: &RunningOnWorker<'_>,
         lost_since: &mut HashMap<OperationId, SystemTime>,
         lost_grace: Duration,
     ) -> Result<ExecutingSweepReport, Error> {
@@ -1123,8 +1148,8 @@ where
         // a version conflict reload it and, if it is still queued, try again.
         let mut last_err = None;
         for attempt in 1..=MAX_UPDATE_RETRIES {
-            if attempt > 1 {
-                tokio::time::sleep(version_conflict_backoff(attempt)).await;
+            if let Some(pause) = retry_pause(attempt, last_err.as_ref()) {
+                tokio::time::sleep(pause).await;
             }
             let awaited_action = match subscriber.borrow().await {
                 Ok(awaited_action) => awaited_action,
@@ -1175,6 +1200,7 @@ where
             ?last_err,
             "Could not fail an unsatisfiable action after repeated version conflicts, will try again on the next matching pass"
         );
+        record_retry_outcome("scheduler_state", "exhausted");
         Ok(false)
     }
 
@@ -1290,10 +1316,12 @@ where
             {
                 Ok(()) => return Ok(awaited_action),
                 Err(err) if err.code == Code::Aborted && attempt < MAX_UPDATE_RETRIES => {
-                    tokio::time::sleep(version_conflict_backoff(attempt)).await;
                     awaited_action = subscriber.borrow().await?;
                 }
                 Err(err) => {
+                    if err.code == Code::Aborted {
+                        record_retry_outcome("scheduler_state", "exhausted");
+                    }
                     warn!(
                         operation_id = ?awaited_action.operation_id(),
                         ?err,
@@ -1554,8 +1582,26 @@ where
         // timed out multiple times at the same time.
         // Note: We could implement this on a per-operation_id basis, but it is quite
         // complex to manage the locks.
-        let _lock = self.timeout_operation_mux.lock().await;
+        // The journal is waited for once the lock is let go, so timeouts in
+        // a row do not each wait a store round trip in turn.
+        let (timed_out, deferred) = deferring_durability(async {
+            let _lock = self.timeout_operation_mux.lock().await;
+            self.timeout_operation_id_in_turn(operation_id, running_on_worker)
+                .await
+        })
+        .await;
+        deferred.durable().await.and(timed_out)
+    }
 
+    /// `timeout_operation_id`, its lock held.
+    async fn timeout_operation_id_in_turn(
+        &self,
+        operation_id: &OperationId,
+        running_on_worker: Option<&RunningOnWorker<'_>>,
+    ) -> Result<bool, Error> {
+        // Outside a deferral its change would wait for the journal here,
+        // with every other timeout queued behind the lock.
+        debug_assert!(deferring());
         let awaited_action_subscriber = self
             .action_db
             .get_by_operation_id(operation_id)
@@ -1663,18 +1709,20 @@ where
         for _ in 0..MAX_UPDATE_RETRIES {
             retry_count += 1;
             if retry_count > 1 {
-                let delay = version_conflict_backoff(retry_count);
+                let delay = retry_pause(retry_count, last_err.as_ref());
 
                 warn!(
                     %operation_id,
                     ?maybe_worker_id,
                     retry_count,
-                    delay_ms = delay.as_millis(),
+                    delay_ms = delay.unwrap_or_default().as_millis(),
                     update_type = %update_type_str,
-                    "Retrying operation update after a version conflict or a transient store error (with backoff)"
+                    "Retrying operation update after a version conflict or a transient store error"
                 );
 
-                tokio::time::sleep(delay).await;
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
             }
             let maybe_awaited_action_subscriber = self
                 .action_db
@@ -2084,6 +2132,7 @@ where
             retry_count = MAX_UPDATE_RETRIES,
             "inner_update_operation EXHAUSTED all retries"
         );
+        record_retry_outcome("scheduler_state", "exhausted");
         Err(last_err.unwrap_or_else(|| {
             make_err!(
                 Code::Internal,
@@ -2110,8 +2159,8 @@ where
     ) {
         let mut last_err = None;
         for attempt in 1..=MAX_UPDATE_RETRIES {
-            if attempt > 1 {
-                tokio::time::sleep(version_conflict_backoff(attempt)).await;
+            if let Some(pause) = retry_pause(attempt, last_err.as_ref()) {
+                tokio::time::sleep(pause).await;
             }
             let read = match self.action_db.get_by_operation_id(operation_id).await {
                 Ok(Some(subscriber)) => subscriber.borrow().await,

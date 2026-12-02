@@ -46,6 +46,7 @@ use crate::journal::{
     JournalSink, Replayed, SnapshotCursor, SnapshotSource, client_line, defer, gone_line, put_line,
 };
 use crate::leader_lease::{LeaderLease, StateReplay};
+use crate::pod_facts::{PodFacts, replayed_pods};
 
 /// Number of events to process per cycle.
 const MAX_ACTION_EVENTS_RX_PER_CYCLE: usize = 1024;
@@ -1172,7 +1173,7 @@ struct TakeOver<I: InstantWrapper, NowFn: Fn() -> I> {
 impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> StateReplay
     for TakeOver<I, NowFn>
 {
-    async fn replay(&self) -> Result<(), Error> {
+    async fn replay(&self, pods: &Arc<PodFacts>) -> Result<(), Error> {
         let Some(inner) = self.inner.upgrade() else {
             return Ok(());
         };
@@ -1180,12 +1181,17 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> StateR
         let Some(journal) = journal else {
             return Ok(());
         };
-        let replayed = journal.read().await?;
+        let mut replayed = journal.read().await?;
+        let pod_records = replayed_pods(replayed.take_facts("drain"), replayed.take_facts("busy"));
+        let partial = replayed.is_partial();
         let mut state = inner.lock().await;
+        let now = (state.now_fn)().now();
         state.load(replayed).await;
+        pods.load(pod_records, partial, journal.clone(), now);
         // Under the lock, so no change lands between the two.
         journal.begin(Arc::new(StateSource {
             inner: Arc::downgrade(&inner),
+            pods: pods.clone(),
         }));
         drop(state);
         self.tasks_change_notify.notify_one();
@@ -1206,6 +1212,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> StateR
 /// The db's state as a snapshot reads it.
 struct StateSource<I: InstantWrapper, NowFn: Fn() -> I> {
     inner: Weak<Mutex<AwaitedActionDbImpl<I, NowFn>>>,
+    pods: Arc<PodFacts>,
 }
 
 #[async_trait]
@@ -1213,7 +1220,17 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> Snapsh
     for StateSource<I, NowFn>
 {
     async fn slice(&self, cursor: &mut SnapshotCursor) -> Option<Vec<String>> {
-        self.inner.upgrade()?.lock().await.snapshot_slice(cursor)
+        let inner = self.inner.upgrade()?;
+        let (lines, now) = {
+            let state = inner.lock().await;
+            (state.snapshot_slice(cursor), (state.now_fn)().now())
+        };
+        if lines.is_some() || cursor.pods_done {
+            return lines;
+        }
+        // Last, and from memory: what a snapshot drops is gone.
+        cursor.pods_done = true;
+        Some(self.pods.snapshot_lines(now))
     }
 
     async fn operations(&self) -> usize {
@@ -1344,7 +1361,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static>
     /// Replaces the state with what the journal holds and starts appending
     /// after it: what a new leader does before it opens.
     pub async fn take_over(&self) -> Result<(), Error> {
-        self.take_over_handle().replay().await
+        self.take_over_handle().replay(&Arc::default()).await
     }
 
     fn take_over_handle(&self) -> TakeOver<I, NowFn> {
@@ -1359,6 +1376,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static>
     pub fn snapshot_source(&self) -> Arc<dyn SnapshotSource> {
         Arc::new(StateSource {
             inner: Arc::downgrade(&self.inner),
+            pods: Arc::default(),
         })
     }
 

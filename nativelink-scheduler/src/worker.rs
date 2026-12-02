@@ -33,6 +33,8 @@ use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyV
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{OwnedPermit, Sender};
 
+use crate::pod_facts::Drain;
+
 pub type WorkerTimestamp = u64;
 
 /// How long a worker that keeps its actions across a lost connection has to
@@ -211,6 +213,12 @@ pub struct Worker {
     #[metric(help = "If the worker is draining.")]
     pub is_draining: bool,
 
+    /// Who drained the worker and when, while it is draining.
+    pub drain: Option<Drain>,
+
+    /// When this registration connected, on the scheduler's clock.
+    pub registered_at: WorkerTimestamp,
+
     /// How the worker's recent attempts ended, oldest first, `true` for a
     /// failure (a command or input fetch timeout, a worker error); a result
     /// of any exit code is a success. Bounded by the outcome tripwire's
@@ -342,6 +350,8 @@ impl Worker {
             running_on_connect: None,
             idle_declined_kb: None,
             is_draining: false,
+            drain: None,
+            registered_at: timestamp,
             recent_outcomes: VecDeque::new(),
             tripwire: TripwireState::Clear,
             max_inflight_tasks,
@@ -397,12 +407,11 @@ impl Worker {
     }
 
     /// Notifies the worker of a requested state change.
-    pub async fn notify_update(&mut self, worker_update: WorkerUpdate) -> Result<(), Error> {
+    pub fn notify_update(&mut self, worker_update: WorkerUpdate) -> Result<(), Error> {
         match worker_update {
             WorkerUpdate::RunAction(action) => {
                 let (operation_id, action_info, dispatched_at) = *action;
                 self.run_action(operation_id, action_info, dispatched_at)
-                    .await
             }
             WorkerUpdate::Disconnect => {
                 self.metrics.notify_disconnect.inc();
@@ -531,7 +540,7 @@ impl Worker {
             .collect()
     }
 
-    async fn run_action(
+    fn run_action(
         &mut self,
         operation_id: OperationId,
         action_info: ActionInfoWithProps,
@@ -541,71 +550,68 @@ impl Worker {
         let worker_platform_properties = &mut self.platform_properties;
         let running_action_infos = &mut self.running_action_infos;
         let worker_id = self.id.clone().into();
-        self.metrics
-            .run_action
-            .wrap(async move {
-                let action_info_clone = action_info.clone();
-                let operation_id_string = operation_id.to_string();
-                let start_execute = StartExecute {
-                    execute_request: Some(action_info_clone.inner.as_ref().into()),
-                    operation_id: operation_id_string,
-                    queued_timestamp: Some(action_info.inner.insert_timestamp.into()),
-                    platform: Some((&action_info.platform_properties).into()),
-                    worker_id,
-                    request_metadata: action_info.origin_metadata.bazel_metadata.clone(),
-                };
-                // A place in the channel first: a channel that will not take
-                // the message leaves the ledger untouched, and the caller
-                // requeues. Within a matching pass the message waits there.
-                let permit = tx.clone().try_reserve_owned().map_err(|err| match err {
-                    TrySendError::Full(_) => {
-                        Error::new(Code::ResourceExhausted, "Worker channel full".to_string())
-                    }
-                    TrySendError::Closed(_) => {
-                        make_err!(Code::Internal, "Worker disconnected")
-                    }
-                })?;
-                let mut start = Some((
-                    permit,
-                    UpdateForWorker {
-                        update: Some(update_for_worker::Update::StartAction(start_execute)),
-                    },
-                ));
-                if HELD_STARTS
-                    .try_with(|held| held.borrow_mut().extend(start.take()))
-                    .is_err()
-                    && let Some((permit, message)) = start
-                {
-                    permit.send(message);
+        self.metrics.run_action.wrap_fn(move || {
+            let action_info_clone = action_info.clone();
+            let operation_id_string = operation_id.to_string();
+            let start_execute = StartExecute {
+                execute_request: Some(action_info_clone.inner.as_ref().into()),
+                operation_id: operation_id_string,
+                queued_timestamp: Some(action_info.inner.insert_timestamp.into()),
+                platform: Some((&action_info.platform_properties).into()),
+                worker_id,
+                request_metadata: action_info.origin_metadata.bazel_metadata.clone(),
+            };
+            // A place in the channel first: a channel that will not take
+            // the message leaves the ledger untouched, and the caller
+            // requeues. Within a matching pass the message waits there.
+            let permit = tx.clone().try_reserve_owned().map_err(|err| match err {
+                TrySendError::Full(_) => {
+                    Error::new(Code::ResourceExhausted, "Worker channel full".to_string())
                 }
-                // Dispatched here again while on the ledger, as a requeue on
-                // another replica crossing an adoption here can do: the run
-                // keeps its entry and the reservation charged for it, and
-                // the latest word to the worker is to run it.
-                if let Some(pending) = running_action_infos.get_mut(&operation_id) {
-                    pending.kill_requested_at = None;
-                    return Ok(());
+                TrySendError::Closed(_) => {
+                    make_err!(Code::Internal, "Worker disconnected")
                 }
-                reduce_platform_properties(
-                    worker_platform_properties,
-                    &action_info.platform_properties,
-                );
-                running_action_infos.insert(
-                    operation_id,
-                    PendingActionInfoData {
-                        action_info,
-                        kill_requested_at: None,
-                        missed_reports: 0,
-                        dispatched_at,
-                        accepted: false,
-                        last_usage: None,
-                        reported_peak_memory_kb: 0,
-                        overdue_cause: None,
-                    },
-                );
-                Ok(())
-            })
-            .await
+            })?;
+            let mut start = Some((
+                permit,
+                UpdateForWorker {
+                    update: Some(update_for_worker::Update::StartAction(start_execute)),
+                },
+            ));
+            if HELD_STARTS
+                .try_with(|held| held.borrow_mut().extend(start.take()))
+                .is_err()
+                && let Some((permit, message)) = start
+            {
+                permit.send(message);
+            }
+            // Dispatched here again while on the ledger, as a requeue on
+            // another replica crossing an adoption here can do: the run
+            // keeps its entry and the reservation charged for it, and
+            // the latest word to the worker is to run it.
+            if let Some(pending) = running_action_infos.get_mut(&operation_id) {
+                pending.kill_requested_at = None;
+                return Ok(());
+            }
+            reduce_platform_properties(
+                worker_platform_properties,
+                &action_info.platform_properties,
+            );
+            running_action_infos.insert(
+                operation_id,
+                PendingActionInfoData {
+                    action_info,
+                    kill_requested_at: None,
+                    missed_reports: 0,
+                    dispatched_at,
+                    accepted: false,
+                    last_usage: None,
+                    reported_peak_memory_kb: 0,
+                    overdue_cause: None,
+                },
+            );
+            Ok(())
+        })
     }
 
     /// Whether the worker keeps its actions running when its connection is
@@ -775,11 +781,9 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let mut worker = Worker::new(WorkerId("worker".to_string()), memory(1_000), tx, 0, 0);
         let operation_id = OperationId::from("operation");
-        worker.notify_update(dispatch(&operation_id, 400)).await?;
-        worker
-            .notify_update(WorkerUpdate::KillOperation(operation_id.clone()))
-            .await?;
-        worker.notify_update(dispatch(&operation_id, 400)).await?;
+        worker.notify_update(dispatch(&operation_id, 400))?;
+        worker.notify_update(WorkerUpdate::KillOperation(operation_id.clone()))?;
+        worker.notify_update(dispatch(&operation_id, 400))?;
         assert_eq!(free_kb(&worker), Some(&PlatformPropertyValue::Minimum(600)));
         assert!(!worker.is_kill_requested(&operation_id));
         worker.complete_action(&operation_id)?;

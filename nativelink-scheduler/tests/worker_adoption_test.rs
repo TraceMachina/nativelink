@@ -47,7 +47,7 @@ use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, OperationId, WorkerId,
 };
 use nativelink_util::common::DigestInfo;
-use nativelink_util::leadership::is_not_leader;
+use nativelink_util::leadership::{is_not_leader, not_leader};
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ClientStateManager, OperationFilter, UpdateOperationType, WorkerStateManager,
 };
@@ -1225,13 +1225,50 @@ async fn holds_that_end_together_are_requeued_in_a_stable_order() -> Result<(), 
     Ok(())
 }
 
+/// Holds that end together on a leader the store no longer takes changes
+/// from stop at the first refusal: it would refuse the rest too.
+#[nativelink_test]
+async fn holds_that_end_together_stop_at_a_refusal() -> Result<(), Error> {
+    let store = Arc::new(ListedStore::default());
+    let scheduler = api_scheduler(store.clone());
+    let mut connections = Vec::new();
+    for name in ["w2", "w1"] {
+        let id = WorkerId(name.to_string());
+        let (mut worker, rx) = worker_named(name, NOW_TIME);
+        worker.id_chosen_by = WorkerIdChosenBy::Worker;
+        worker.connection = 1;
+        worker.running_on_connect = Some(Vec::new());
+        scheduler.add_worker(worker).await?;
+        connections.push(rx);
+        let operation_id = operation(&format!("{name}-a"));
+        scheduler
+            .worker_notify_run_action(id.clone(), operation_id.clone(), plain_action(), NOW_TIME)
+            .await?;
+        store
+            .executing
+            .lock()
+            .insert(id.clone(), vec![operation_id]);
+        scheduler.worker_disconnected(&id, 1).await?;
+    }
+
+    store.refusing.store(true, Ordering::Relaxed);
+    scheduler
+        .remove_timedout_workers(NOW_TIME + HELD_FOR_S)
+        .await?;
+    assert_eq!(store.requeued.lock().clone(), vec![operation("w1-a")]);
+    drop(connections);
+    Ok(())
+}
+
 /// Lists `executing` and says an operation runs on a worker while that
-/// listing has it there; records each listing and each requeue.
+/// listing has it there; records each listing and each requeue, and
+/// refuses each requeue as from a deposed leader while `refusing`.
 #[derive(Default, MetricsComponent)]
 struct ListedStore {
     executing: Mutex<HashMap<WorkerId, Vec<OperationId>>>,
     listings: Mutex<usize>,
     requeued: Mutex<Vec<OperationId>>,
+    refusing: AtomicBool,
 }
 
 #[async_trait]
@@ -1244,6 +1281,9 @@ impl WorkerStateManager for ListedStore {
     ) -> Result<(), Error> {
         if matches!(update, UpdateOperationType::UpdateWithDisconnect(_)) {
             self.requeued.lock().push(operation_id.clone());
+            if self.refusing.load(Ordering::Relaxed) {
+                return Err(not_leader());
+            }
             if let Some(operations) = self.executing.lock().get_mut(worker_id) {
                 operations.retain(|listed| listed != operation_id);
             }

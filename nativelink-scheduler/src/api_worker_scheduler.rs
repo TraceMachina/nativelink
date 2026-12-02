@@ -45,9 +45,10 @@ use nativelink_util::action_messages::{
 use nativelink_util::leadership::{Leadership, is_not_leader, not_leader};
 use nativelink_util::metrics::{
     WorkerDisconnectReason, record_dispatch_requeue, record_execution_cpu_time,
-    record_execution_peak_memory, record_held_workers, record_worker_connected,
-    record_worker_disconnected, record_worker_hold, record_worker_keepalive,
-    record_worker_keepalive_gap, record_worker_state, record_worker_tripwire,
+    record_execution_peak_memory, record_held_workers, record_matching_worker_lock_wait,
+    record_worker_connected, record_worker_disconnected, record_worker_hold,
+    record_worker_keepalive, record_worker_keepalive_gap, record_worker_state,
+    record_worker_tripwire,
 };
 use nativelink_util::operation_state_manager::{
     Decline, Escalation, LossEscalation, UpdateOperationType, WorkerStateManager,
@@ -485,12 +486,14 @@ pub struct SchedulerMetrics {
     pub dispatches_unacknowledged: AtomicU64,
 }
 
-use crate::journal::deferring_durability;
+use crate::admin::{DRAIN_WAIT, DrainedRegistration, Registration};
+use crate::journal::{deferring, deferring_durability};
 use crate::leader_lease::LeaseTiming;
 use crate::match_outcome::{
     MatchOutcome, PropertyShape, UnsatisfiableReason, explain_unsatisfiable,
 };
 use crate::platform_property_manager::PlatformPropertyManager;
+use crate::pod_facts::{Drain, DrainSource, PodFacts, pod_of};
 use crate::resource_sketch::{Observation, ResourceSketch, SketchKey};
 use crate::simple_scheduler_state_manager::OnWorker;
 use crate::worker::{
@@ -712,6 +715,38 @@ fn runs_an_action_behind(worker: &Worker, asking: QueuedAction<'_>) -> bool {
     })
 }
 
+fn as_strings(properties: &PlatformProperties) -> HashMap<String, String> {
+    properties
+        .properties
+        .iter()
+        .map(|(name, value)| {
+            let value = match value {
+                PlatformPropertyValue::Minimum(v) => v.to_string(),
+                PlatformPropertyValue::Exact(v)
+                | PlatformPropertyValue::Priority(v)
+                | PlatformPropertyValue::Ignore(v)
+                | PlatformPropertyValue::Unknown(v) => v.clone(),
+            };
+            (name.clone(), value)
+        })
+        .collect()
+}
+
+/// A worker as the admin API lists it.
+fn summary_of(worker: &Worker) -> WorkerSummary {
+    WorkerSummary {
+        id: worker.id.to_string(),
+        running_actions: u32::try_from(worker.running_action_infos.len()).unwrap_or(u32::MAX),
+        max_inflight_tasks: worker.max_inflight_tasks,
+        is_paused: worker.is_paused,
+        is_draining: worker.is_draining,
+        last_update_timestamp: worker.last_update_timestamp,
+        platform_properties: as_strings(&worker.total_platform_properties),
+        available_platform_properties: as_strings(&worker.platform_properties),
+        free_memory_kb: worker.last_load.map(|load| load.free_memory_kb),
+    }
+}
+
 /// A collection of workers that are available to run tasks.
 #[derive(MetricsComponent)]
 struct ApiWorkerSchedulerImpl {
@@ -763,6 +798,8 @@ struct ApiWorkerSchedulerImpl {
     /// Workers that lost their connection and may reconnect with what they
     /// run; see `Detached`.
     detached: HashMap<WorkerId, Detached>,
+    /// What is kept per worker pod; its lock is taken inside this one.
+    pod_facts: Arc<PodFacts>,
     /// How long a detached worker has, from when it was last heard from:
     /// the window it was told, and two worker timeouts. A worker notices a
     /// silent connection a worker timeout after it last heard from here,
@@ -923,12 +960,24 @@ impl ApiWorkerSchedulerImpl {
 
     /// Adds a worker to the pool.
     /// Note: This function will not do any task matching.
-    fn add_worker(&mut self, worker: Worker) -> Result<(), Error> {
+    fn add_worker(&mut self, mut worker: Worker) -> Result<(), Error> {
         let worker_id = worker.id.clone();
         let platform_properties = worker.platform_properties.clone();
+        // Before it is in the pool: a registration of a drained pod, a
+        // container restarted mid-drain included, is never matchable.
+        let connected_at = UNIX_EPOCH + Duration::from_secs(worker.last_update_timestamp);
+        if let Some(drain) = self.pod_facts.registered(&worker_id.0, connected_at) {
+            worker.is_draining = true;
+            worker.drain = Some(drain);
+            record_worker_state("draining", true);
+        }
         // A replacement is one out and one in, so the gauge only moves for a
         // genuinely new worker.
         let replaced = self.workers.put(worker_id.clone(), worker);
+        if replaced.is_some() {
+            self.pod_facts
+                .unregistered(&worker_id.0, connected_at, false);
+        }
 
         // Add to capability index for fast matching
         self.capability_index
@@ -976,6 +1025,13 @@ impl ApiWorkerSchedulerImpl {
         // Pop before recomputing the shapes, or the departing worker still
         // counts and a cached verdict that only it satisfied survives it.
         let result = self.workers.pop(worker_id);
+        if let Some(worker) = &result {
+            self.pod_facts.unregistered(
+                &worker_id.0,
+                UNIX_EPOCH + Duration::from_secs(worker.last_update_timestamp),
+                worker.has_actions(),
+            );
+        }
         self.fleet_changed();
 
         self.capacity_changed();
@@ -1003,8 +1059,15 @@ impl ApiWorkerSchedulerImpl {
         self.worker_change_notify.notify_one();
     }
 
-    /// Sets if the worker is draining or not.
-    fn set_drain_worker(&mut self, worker_id: &WorkerId, is_draining: bool) -> Result<(), Error> {
+    /// Drains the worker, `drain` saying who and since when, or lifts its
+    /// drain with `None`. A worker already draining keeps its first drain,
+    /// unless the new one is its own.
+    fn set_drain_worker(
+        &mut self,
+        worker_id: &WorkerId,
+        drain: Option<Drain>,
+    ) -> Result<(), Error> {
+        let is_draining = drain.is_some();
         let worker = self
             .workers
             .get_mut(worker_id)
@@ -1013,6 +1076,13 @@ impl ApiWorkerSchedulerImpl {
             record_worker_state("draining", is_draining);
         }
         worker.is_draining = is_draining;
+        // A worker's own drain replaces any other: it is going away, and no
+        // undrain of its pod may give it work again.
+        worker.drain = match drain {
+            Some(own) if own.source == DrainSource::Worker => Some(own),
+            Some(_) => worker.drain.or(drain),
+            None => None,
+        };
         if !is_draining {
             // An operator lifting a tripped worker's drain gives it a clean
             // slate; the tripwire judges it afresh.
@@ -1025,6 +1095,17 @@ impl ApiWorkerSchedulerImpl {
         }
         self.capacity_changed();
         Ok(())
+    }
+
+    /// A drain by `source` from the worker's last word on: the scheduler's
+    /// clock as it last heard from it.
+    fn drain_now(&self, worker_id: &WorkerId, source: DrainSource) -> Drain {
+        Drain {
+            since_ms: self.workers.peek(worker_id).map_or(0, |worker| {
+                worker.last_update_timestamp.saturating_mul(1000)
+            }),
+            source,
+        }
     }
 
     /// Records how an attempt on `worker_id` ended, `true` for a failure,
@@ -1095,7 +1176,8 @@ impl ApiWorkerSchedulerImpl {
             "Worker drained by the outcome tripwire: its recent attempts failed"
         );
         record_worker_tripwire("drained");
-        if let Err(err) = self.set_drain_worker(worker_id, true) {
+        let drain = self.drain_now(worker_id, DrainSource::Scheduler);
+        if let Err(err) = self.set_drain_worker(worker_id, Some(drain)) {
             error!(%worker_id, ?err, "Failed to drain the worker the outcome tripwire judged");
         }
     }
@@ -1963,6 +2045,10 @@ impl ApiWorkerSchedulerImpl {
         operation_id: &OperationId,
         update: UpdateOperationType,
     ) -> Result<(), Error> {
+        debug_assert!(
+            deferring(),
+            "changed under the worker lock outside a deferral"
+        );
         // Any word from the worker about an action it was sent, other than
         // sending it back, is the worker taking it: a hold for it ends as
         // placed. A decline or a disconnect requeues the action, and its
@@ -2174,6 +2260,9 @@ impl ApiWorkerSchedulerImpl {
             // Note: We need to run this before dealing with backpressure logic.
             let was_paused = worker.is_paused;
             let complete_action_res = worker.complete_action(operation_id);
+            if !worker.has_actions() {
+                self.pod_facts.went_idle(&worker_id.0, self.pod_facts.now());
+            }
 
             // Backpressure pauses the worker even when it holds nothing
             // else: an idle worker that refuses work and is not paused is
@@ -2210,17 +2299,19 @@ impl ApiWorkerSchedulerImpl {
         action_info: ActionInfoWithProps,
         dispatched_at: WorkerTimestamp,
     ) -> Result<(), Error> {
+        debug_assert!(
+            deferring(),
+            "changed under the worker lock outside a deferral"
+        );
         // A dispatch starts a new attempt. A result still held for this
         // operation is an earlier attempt's, and must not complete this one.
         self.lost_results.forget(&operation_id);
         if let Some(worker) = self.workers.get_mut(&worker_id) {
-            let notify_worker_result = worker
-                .notify_update(WorkerUpdate::RunAction(Box::new((
-                    operation_id.clone(),
-                    action_info.clone(),
-                    dispatched_at,
-                ))))
-                .await;
+            let notify_worker_result = worker.notify_update(WorkerUpdate::RunAction(Box::new((
+                operation_id.clone(),
+                action_info.clone(),
+                dispatched_at,
+            ))));
 
             if let Err(notify_worker_result) = notify_worker_result {
                 if notify_worker_result.code == Code::ResourceExhausted {
@@ -2366,6 +2457,10 @@ impl ApiWorkerSchedulerImpl {
         reason: String,
         needs_kb: Option<u64>,
     ) -> Result<bool, Error> {
+        debug_assert!(
+            deferring(),
+            "changed under the worker lock outside a deferral"
+        );
         let holds_it = self
             .workers
             .peek(worker_id)
@@ -2459,6 +2554,10 @@ impl ApiWorkerSchedulerImpl {
         worker_id: &WorkerId,
         reported: &HashSet<OperationId>,
     ) {
+        debug_assert!(
+            deferring(),
+            "changed under the worker lock outside a deferral"
+        );
         let Some(worker) = self.workers.0.peek_mut(worker_id) else {
             return;
         };
@@ -2504,6 +2603,10 @@ impl ApiWorkerSchedulerImpl {
         operation_id: OperationId,
         reason: &'static str,
     ) -> Result<(), Error> {
+        debug_assert!(
+            deferring(),
+            "changed under the worker lock outside a deferral"
+        );
         let Some(worker) = self.workers.get_mut(worker_id) else {
             // Gone between the snapshot and now; its actions were requeued.
             return Ok(());
@@ -2515,10 +2618,7 @@ impl ApiWorkerSchedulerImpl {
             return Ok(());
         }
         info!(?worker_id, %operation_id, reason, "Killing operation on worker");
-        if let Err(err) = worker
-            .notify_update(WorkerUpdate::KillOperation(operation_id.clone()))
-            .await
-        {
+        if let Err(err) = worker.notify_update(WorkerUpdate::KillOperation(operation_id.clone())) {
             // A full channel is a worker that is behind, not one that is
             // gone. It keeps its place; the request is forgotten so the
             // next sweep sends the kill again.
@@ -2714,6 +2814,10 @@ impl ApiWorkerSchedulerImpl {
         is_disconnect: bool,
         reason: WorkerDisconnectReason,
     ) -> Result<(), Error> {
+        debug_assert!(
+            deferring(),
+            "changed under the worker lock outside a deferral"
+        );
         // A timeout is held too: the worker was told it has the window,
         // and a silent one may still be running what it holds.
         if matches!(
@@ -2746,7 +2850,7 @@ impl ApiWorkerSchedulerImpl {
             );
             record_worker_disconnected(reason, worker.is_draining, worker.is_paused);
             // We don't care if we fail to send message to worker, this is only a best attempt.
-            drop(worker.notify_update(WorkerUpdate::Disconnect).await);
+            drop(worker.notify_update(WorkerUpdate::Disconnect));
             // Whatever took the worker away (its stream ended, it timed
             // out, a command to it failed, an operator removed it), the
             // action running on it did nothing wrong: it is a worker loss
@@ -2830,6 +2934,10 @@ pub struct ApiWorkerScheduler {
 
     /// See `WorkerScheduler::leadership`.
     leadership: OnceLock<Arc<Leadership>>,
+
+    /// The same as `ApiWorkerSchedulerImpl::pod_facts`, read without the
+    /// scheduler lock.
+    pod_facts: Arc<PodFacts>,
 }
 
 /// The connections of the workers that named themselves, which keepalives
@@ -2875,17 +2983,25 @@ impl ApiWorkerScheduler {
         operation_id: OperationId,
         cause: String,
     ) -> Result<(), Error> {
-        let mut inner = self.inner.lock().await;
-        if let Some(pending) = inner
-            .workers
-            .peek_mut(worker_id)
-            .and_then(|worker| worker.running_action_infos.get_mut(&operation_id))
-        {
-            pending.overdue_cause = Some(cause);
-        }
-        inner
-            .worker_notify_kill_operation(worker_id, operation_id, "past the executing ceiling")
-            .await
+        let (result, durable) = self
+            .decide_under_lock(async |inner| {
+                if let Some(pending) = inner
+                    .workers
+                    .peek_mut(worker_id)
+                    .and_then(|worker| worker.running_action_infos.get_mut(&operation_id))
+                {
+                    pending.overdue_cause = Some(cause);
+                }
+                inner
+                    .worker_notify_kill_operation(
+                        worker_id,
+                        operation_id,
+                        "past the executing ceiling",
+                    )
+                    .await
+            })
+            .await;
+        durable.and(result)
     }
 
     /// Forgets a result the sweep held: written, it reports the attempt's
@@ -2973,6 +3089,7 @@ impl ApiWorkerScheduler {
             "reservation_hold.hold_after_s and max_hold_s must be above zero; the factory refuses them"
         );
         let capacity_generation = Arc::new(AtomicU64::new(0));
+        let pod_facts = Arc::new(PodFacts::default());
         let memory_property = memory_escalation
             .as_ref()
             .map(|policy| policy.property.clone());
@@ -2995,6 +3112,7 @@ impl ApiWorkerScheduler {
                 capacity_generation: capacity_generation.clone(),
                 worker_registry: worker_registry.clone(),
                 detached: HashMap::new(),
+                pod_facts: pod_facts.clone(),
                 detach_for_s: worker_timeout_s
                     .saturating_mul(2)
                     .saturating_add(ADOPTION_WINDOW.as_secs()),
@@ -3018,7 +3136,125 @@ impl ApiWorkerScheduler {
             executing_listing: Mutex::new(None),
             keepalives: parking_lot::Mutex::default(),
             leadership: OnceLock::new(),
+            pod_facts,
         })
+    }
+
+    /// Every registration, connected or detached, for the admin view, with
+    /// what lists the operations and how long the lock was held. Copies
+    /// only: nothing else is done under the lock.
+    pub async fn view_registrations(
+        &self,
+    ) -> (Vec<Registration>, Arc<dyn WorkerStateManager>, Duration) {
+        let inner = self.inner.lock().await;
+        let held_since = Instant::now();
+        let row = |worker: &Worker, connected: bool| {
+            let held = inner.holds.contains_key(&worker.id);
+            Registration {
+                summary: summary_of(worker),
+                connected,
+                registered_at_ms: worker.registered_at.saturating_mul(1000),
+                drain: worker.drain,
+                // The dispatch predicate's own terms; memory is per action,
+                // in `free_memory_kb`.
+                free_slots: if !connected || held || !worker.can_accept_work() {
+                    Some(0)
+                } else {
+                    (worker.max_inflight_tasks > 0).then(|| {
+                        u32::try_from(
+                            worker
+                                .max_inflight_tasks
+                                .saturating_sub(worker.running_action_infos.len() as u64),
+                        )
+                        .unwrap_or(u32::MAX)
+                    })
+                },
+            }
+        };
+        let registrations = inner
+            .workers
+            .iter()
+            .map(|(_, worker)| row(worker, true))
+            .chain(
+                inner
+                    .detached
+                    .values()
+                    .map(|detached| row(&detached.worker, false)),
+            )
+            .collect();
+        let worker_state_manager = inner.worker_state_manager.clone();
+        let held = held_since.elapsed();
+        drop(inner);
+        (registrations, worker_state_manager, held)
+    }
+
+    /// What this scheduler keeps per worker pod.
+    pub const fn pod_facts(&self) -> &Arc<PodFacts> {
+        &self.pod_facts
+    }
+
+    /// Drains every registration of `pod`, connected or held, and every
+    /// later one; or lifts that, leaving a worker's own drain. Decided under
+    /// the lock and waited for outside it: the registrations, and whether
+    /// the record landed within `within` (always, without a journal).
+    pub async fn drain_pod(
+        &self,
+        pod: &str,
+        draining: bool,
+        now: SystemTime,
+        within: Duration,
+    ) -> Result<(Vec<DrainedRegistration>, bool), Error> {
+        let (registrations, ticket) = {
+            let mut inner = self.inner.lock().await;
+            let (drain, ticket) = self.pod_facts.set_drain(pod, draining, now);
+            let liftable = |worker: &Worker| {
+                draining
+                    || worker
+                        .drain
+                        .is_none_or(|drain| drain.source != DrainSource::Worker)
+            };
+            let mine: Vec<WorkerId> = inner
+                .workers
+                .iter()
+                .filter(|(worker_id, worker)| pod_of(&worker_id.0) == Some(pod) && liftable(worker))
+                .map(|(worker_id, _)| worker_id.clone())
+                .collect();
+            for worker_id in &mine {
+                inner.set_drain_worker(worker_id, drain)?;
+            }
+            for (worker_id, detached) in &mut inner.detached {
+                if pod_of(&worker_id.0) == Some(pod) && liftable(&detached.worker) {
+                    detached.worker.is_draining = draining;
+                    detached.worker.drain = drain.filter(|_| draining);
+                }
+            }
+            let row = |worker: &Worker, connected: bool| DrainedRegistration {
+                id: worker.id.0.clone(),
+                connected,
+                running_actions: u32::try_from(worker.running_action_infos.len())
+                    .unwrap_or(u32::MAX),
+                is_draining: worker.is_draining,
+            };
+            let registrations = inner
+                .workers
+                .iter()
+                .filter(|(worker_id, _)| pod_of(&worker_id.0) == Some(pod))
+                .map(|(_, worker)| row(worker, true))
+                .chain(
+                    inner
+                        .detached
+                        .iter()
+                        .filter(|(worker_id, _)| pod_of(&worker_id.0) == Some(pod))
+                        .map(|(_, detached)| row(&detached.worker, false)),
+                )
+                .collect();
+            (registrations, ticket)
+        };
+        let landed = match (ticket, self.pod_facts.journal()) {
+            (Some(ticket), Some(journal)) => journal.landed(ticket, within).await?,
+            _ => true,
+        };
+        Ok((registrations, landed))
     }
 
     /// The leadership of the scheduler this serves; set once.
@@ -3080,6 +3316,26 @@ impl ApiWorkerScheduler {
         &self.worker_registry
     }
 
+    /// Runs `decide` under the worker lock. The operations it changes are
+    /// changed in memory there; their journal batch is waited for once the
+    /// lock is let go, so nobody queues behind a store round trip. Returns
+    /// what `decide` returned and the outcome of that wait, `not_leader`
+    /// when the store refused the batch, which goes before any other answer
+    /// and is never tried again. Inside an enclosing deferral (a
+    /// matching pass) that one waits and this wait is `Ok(())`, which then
+    /// proves nothing: only the outermost caller may answer anyone.
+    async fn decide_under_lock<T>(
+        &self,
+        decide: impl AsyncFnOnce(&mut ApiWorkerSchedulerImpl) -> T,
+    ) -> (T, Result<(), Error>) {
+        let (decided, deferred) = deferring_durability(async {
+            let mut inner = self.inner.lock().await;
+            decide(&mut inner).await
+        })
+        .await;
+        (decided, deferred.durable().await)
+    }
+
     /// `dispatched_at` is the scheduler's clock at the send; the
     /// acknowledgement timeout counts from it.
     pub async fn worker_notify_run_action(
@@ -3092,10 +3348,14 @@ impl ApiWorkerScheduler {
         self.metrics
             .actions_dispatched
             .fetch_add(1, Ordering::Relaxed);
-        let mut inner = self.inner.lock().await;
-        inner
-            .worker_notify_run_action(worker_id, operation_id, action_info, dispatched_at)
-            .await
+        let (result, durable) = self
+            .decide_under_lock(async |inner| {
+                inner
+                    .worker_notify_run_action(worker_id, operation_id, action_info, dispatched_at)
+                    .await
+            })
+            .await;
+        durable.and(result)
     }
 
     /// Which of the operations a reconnecting worker says it still runs are
@@ -3262,64 +3522,64 @@ impl ApiWorkerScheduler {
     }
 
     /// Requeues what detached workers were running once their time to
-    /// reconnect has passed.
+    /// reconnect has passed, all in one batch waited for once.
     async fn requeue_unadopted_workers(&self, now_timestamp: WorkerTimestamp) {
-        let mut expired: Vec<WorkerId> = {
-            let inner = self.inner.lock().await;
-            inner
-                .detached
-                .iter()
-                .filter(|(_, detached)| detached.until <= now_timestamp)
-                .map(|(worker_id, _)| worker_id.clone())
-                .collect()
-        };
-        expired.sort_by(|a, b| a.0.cmp(&b.0));
-        for worker_id in expired {
-            {
-                let mut inner = self.inner.lock().await;
-                // It may have reconnected, and been detached again, since.
-                if inner
+        let ((), durable) = self
+            .decide_under_lock(async |inner| {
+                let mut expired: Vec<WorkerId> = inner
                     .detached
-                    .get(&worker_id)
-                    .is_none_or(|detached| detached.until > now_timestamp)
-                {
-                    continue;
-                }
-                let Some(detached) = inner.detached.remove(&worker_id) else {
-                    continue;
-                };
-                warn!(
-                    ?worker_id,
-                    running_actions = detached.worker.running_action_infos.len(),
-                    "Detached worker did not reconnect in time; requeuing its operations"
-                );
-                let lost = inner.lost_operations(
-                    &worker_id,
-                    detached.worker.running_action_infos,
-                    detached.fleet.filter(|_| !detached.worker.is_draining),
-                );
-                self.worker_registry.remove_worker(&worker_id).await;
-                if lost.is_empty() {
-                    continue;
-                }
-                // Under the lock, so a reconnect that read the store before
-                // these writes finds the hold gone, and is refused.
-                if let Err(err) = requeue_lost_operations(
-                    inner.worker_state_manager.as_ref(),
-                    inner.attempt_events.as_ref(),
-                    &worker_id,
-                    lost,
-                    "The worker lost its connection and did not reconnect in time",
-                )
-                .await
-                {
+                    .iter()
+                    .filter(|(_, detached)| detached.until <= now_timestamp)
+                    .map(|(worker_id, _)| worker_id.clone())
+                    .collect();
+                expired.sort_by(|a, b| a.0.cmp(&b.0));
+                for worker_id in expired {
+                    let Some(detached) = inner.detached.remove(&worker_id) else {
+                        continue;
+                    };
                     warn!(
                         ?worker_id,
-                        ?err,
-                        "Could not requeue a detached worker's operations"
+                        running_actions = detached.worker.running_action_infos.len(),
+                        "Detached worker did not reconnect in time; requeuing its operations"
                     );
+                    let lost = inner.lost_operations(
+                        &worker_id,
+                        detached.worker.running_action_infos,
+                        detached.fleet.filter(|_| !detached.worker.is_draining),
+                    );
+                    self.worker_registry.remove_worker(&worker_id).await;
+                    if lost.is_empty() {
+                        continue;
+                    }
+                    // Under the lock, so a reconnect that read the store before
+                    // these changes finds the hold gone, and is refused.
+                    if let Err(err) = requeue_lost_operations(
+                        inner.worker_state_manager.as_ref(),
+                        inner.attempt_events.as_ref(),
+                        &worker_id,
+                        lost,
+                        "The worker lost its connection and did not reconnect in time",
+                    )
+                    .await
+                    {
+                        warn!(
+                            ?worker_id,
+                            ?err,
+                            "Could not requeue a detached worker's operations"
+                        );
+                        // The lease is another's: it would refuse the rest too.
+                        if is_not_leader(&err) {
+                            return;
+                        }
+                    }
                 }
-            }
+            })
+            .await;
+        if let Err(err) = durable {
+            warn!(
+                ?err,
+                "The requeue of detached workers' operations did not reach the journal"
+            );
         }
     }
 
@@ -3333,47 +3593,55 @@ impl ApiWorkerScheduler {
         load: Option<WorkerLoad>,
         keepalive: bool,
     ) -> Result<(), Error> {
-        {
-            let mut inner = self.inner.lock().await;
-            inner
-                .refresh_lifetime(worker_id, timestamp, load, keepalive)
-                .err_tip(|| "Error refreshing lifetime in worker_keep_alive_received()")?;
-            if self.dispatch_ack_timeout_s > 0 {
-                let stale = inner.unacknowledged_dispatches(
-                    worker_id,
-                    timestamp,
-                    self.dispatch_ack_timeout_s,
-                );
-                for operation_id in stale {
-                    warn!(
-                        ?worker_id,
-                        %operation_id,
-                        timeout_s = self.dispatch_ack_timeout_s,
-                        "Dispatch never acknowledged, requeuing untried"
+        let (refreshed, durable) = self
+            .decide_under_lock(async |inner| {
+                inner
+                    .refresh_lifetime(worker_id, timestamp, load, keepalive)
+                    .err_tip(|| "Error refreshing lifetime in worker_keep_alive_received()")?;
+                if self.dispatch_ack_timeout_s > 0 {
+                    let stale = inner.unacknowledged_dispatches(
+                        worker_id,
+                        timestamp,
+                        self.dispatch_ack_timeout_s,
                     );
-                    match inner
-                        .dispatch_declined(
-                            worker_id,
-                            &operation_id,
-                            "unacknowledged".to_string(),
-                            None,
-                        )
-                        .await
-                    {
-                        Ok(true) => {
-                            self.metrics
-                                .dispatches_unacknowledged
-                                .fetch_add(1, Ordering::Relaxed);
-                            record_dispatch_requeue("unacknowledged");
-                        }
-                        Ok(false) => {}
-                        Err(err) => {
-                            warn!(?worker_id, %operation_id, ?err, "Could not requeue unacknowledged dispatch");
+                    for operation_id in stale {
+                        warn!(
+                            ?worker_id,
+                            %operation_id,
+                            timeout_s = self.dispatch_ack_timeout_s,
+                            "Dispatch never acknowledged, requeuing untried"
+                        );
+                        match inner
+                            .dispatch_declined(
+                                worker_id,
+                                &operation_id,
+                                "unacknowledged".to_string(),
+                                None,
+                            )
+                            .await
+                        {
+                            Ok(true) => {
+                                self.metrics
+                                    .dispatches_unacknowledged
+                                    .fetch_add(1, Ordering::Relaxed);
+                                record_dispatch_requeue("unacknowledged");
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                warn!(
+                                    ?worker_id,
+                                    %operation_id,
+                                    ?err,
+                                    "Could not requeue unacknowledged dispatch"
+                                );
+                            }
                         }
                     }
                 }
-            }
-        }
+                Ok(())
+            })
+            .await;
+        durable.and(refreshed)?;
         let now = UNIX_EPOCH + Duration::from_secs(timestamp);
         self.worker_registry
             .update_worker_heartbeat(worker_id, now)
@@ -3456,6 +3724,7 @@ impl ApiWorkerScheduler {
             .fetch_add(1, Ordering::Relaxed);
 
         let mut inner = self.inner.lock().await;
+        record_matching_worker_lock_wait(start.elapsed().as_secs_f64());
         let worker_count = inner.workers.len() as u64;
         let result = inner.inner_find_worker_for_action(
             platform_properties,
@@ -3715,93 +3984,107 @@ impl WorkerScheduler for ApiWorkerScheduler {
         }
         let keepalive_to =
             (worker.id_chosen_by == WorkerIdChosenBy::Worker).then(|| worker.tx.downgrade());
-        let mut inner = self.inner.lock().await;
-        if inner.shutting_down {
-            warn!("Rejected worker add during shutdown: {}", worker_id);
-            return Err(make_err!(
-                Code::Unavailable,
-                "Received request to add worker while shutting down"
-            ));
-        }
-        // Its hold ended while its operations were read: the reads are older
-        // than the requeue that ended it.
-        if held_until.is_some()
-            && inner
-                .detached
-                .get(&worker_id)
-                .map(|detached| detached.until)
-                != held_until
-        {
-            return Err(make_err!(
-                Code::Unavailable,
-                "The hold of reconnecting worker {worker_id} ended while its operations were checked; connect again"
-            ));
-        }
-        // A worker that names itself reconnects under the same id, possibly
-        // before this scheduler has seen its earlier stream end. That
-        // connection is gone either way: its actions requeue as its
-        // disconnect would have requeued them, or are held as its
-        // disconnect would have held them.
-        if inner
-            .workers
-            .peek(&worker_id)
-            .is_some_and(|existing| existing.connection != worker.connection)
-        {
-            info!(
-                ?worker_id,
-                "Worker reconnected; ending its earlier connection"
-            );
-            drop(
-                inner
-                    .immediate_evict_worker(
+        let (added, durable) = self
+            .decide_under_lock(async |inner| {
+                if inner.shutting_down {
+                    warn!("Rejected worker add during shutdown: {}", worker_id);
+                    return Err(make_err!(
+                        Code::Unavailable,
+                        "Received request to add worker while shutting down"
+                    ));
+                }
+                // Its hold ended while its operations were read: the reads are older
+                // than the requeue that ended it.
+                if held_until.is_some()
+                    && inner
+                        .detached
+                        .get(&worker_id)
+                        .map(|detached| detached.until)
+                        != held_until
+                {
+                    return Err(make_err!(
+                        Code::Unavailable,
+                        "The hold of reconnecting worker {worker_id} ended while its operations \
+                         were checked; connect again"
+                    ));
+                }
+                // A worker that names itself reconnects under the same id, possibly
+                // before this scheduler has seen its earlier stream end. That
+                // connection is gone either way: its actions requeue as its
+                // disconnect would have requeued them, or are held as its
+                // disconnect would have held them.
+                if inner
+                    .workers
+                    .peek(&worker_id)
+                    .is_some_and(|existing| existing.connection != worker.connection)
+                {
+                    info!(
+                        ?worker_id,
+                        "Worker reconnected; ending its earlier connection"
+                    );
+                    drop(
+                        inner
+                            .immediate_evict_worker(
+                                &worker_id,
+                                make_err!(Code::Unavailable, "Worker reconnected"),
+                                true,
+                                WorkerDisconnectReason::Disconnected,
+                            )
+                            .await,
+                    );
+                }
+                let earlier = inner.detached.remove(&worker_id);
+                let result = inner
+                    .add_worker(worker)
+                    .err_tip(|| "Error while adding worker, removing from pool");
+                if let Err(err) = result {
+                    // The worker tries again; what it held waits out its window.
+                    if let Some(earlier) = earlier {
+                        inner.detached.insert(worker_id.clone(), earlier);
+                    }
+                    let evicted = inner
+                        .immediate_evict_worker(
+                            &worker_id,
+                            err.clone(),
+                            false,
+                            WorkerDisconnectReason::Error,
+                        )
+                        .await;
+                    return Err(match evicted {
+                        Ok(()) => err,
+                        Err(evict_err) => err.merge(evict_err),
+                    });
+                }
+                let lost = if reported.is_some() || earlier.is_some() {
+                    inner.adopt(
                         &worker_id,
-                        make_err!(Code::Unavailable, "Worker reconnected"),
-                        true,
-                        WorkerDisconnectReason::Disconnected,
+                        earlier,
+                        reported.as_deref().unwrap_or_default(),
+                        adoptable,
                     )
-                    .await,
-            );
-        }
-        let earlier = inner.detached.remove(&worker_id);
-        let result = inner
-            .add_worker(worker)
-            .err_tip(|| "Error while adding worker, removing from pool");
-        if let Err(err) = result {
-            // The worker tries again; what it held waits out its window.
-            if let Some(earlier) = earlier {
-                inner.detached.insert(worker_id.clone(), earlier);
-            }
-            return Result::<(), _>::Err(err.clone()).merge(
-                inner
-                    .immediate_evict_worker(&worker_id, err, false, WorkerDisconnectReason::Error)
-                    .await,
-            );
-        }
-        let lost = if reported.is_some() || earlier.is_some() {
-            inner.adopt(
-                &worker_id,
-                earlier,
-                reported.as_deref().unwrap_or_default(),
-                adoptable,
-            )
-        } else {
-            Vec::new()
-        };
-        if let Some(keepalive_to) = keepalive_to {
-            self.keepalives
-                .lock()
-                .to
-                .insert(worker_id.clone(), keepalive_to);
-        }
-        // Under the lock, so the end of this connection, should it come at
-        // once, finds the worker registered.
-        self.worker_registry.register_worker(&worker_id, now).await;
-        if reported.is_some() {
-            self.worker_registry.keeps_actions(&worker_id);
-        }
-        let worker_state_manager = inner.worker_state_manager.clone();
-        let attempt_events = inner.attempt_events.clone();
-        drop(inner);
+                } else {
+                    Vec::new()
+                };
+                if let Some(keepalive_to) = keepalive_to {
+                    self.keepalives
+                        .lock()
+                        .to
+                        .insert(worker_id.clone(), keepalive_to);
+                }
+                // Under the lock, so the end of this connection, should it come at
+                // once, finds the worker registered.
+                self.worker_registry.register_worker(&worker_id, now).await;
+                if reported.is_some() {
+                    self.worker_registry.keeps_actions(&worker_id);
+                }
+                Ok((
+                    lost,
+                    inner.worker_state_manager.clone(),
+                    inner.attempt_events.clone(),
+                ))
+            })
+            .await;
+        let (lost, worker_state_manager, attempt_events) = durable.and(added)?;
 
         self.metrics.workers_added.fetch_add(1, Ordering::Relaxed);
         // The connection stands whatever becomes of these; a requeue the
@@ -3833,19 +4116,16 @@ impl WorkerScheduler for ApiWorkerScheduler {
         operation_id: &OperationId,
         update: UpdateOperationType,
     ) -> Result<(), Error> {
-        // The change is decided under the lock and made durable outside it,
-        // so one result's journal round trip never holds up the next.
-        let (result, deferred) = deferring_durability(async {
-            let mut inner = self.inner.lock().await;
-            let (update, escalated) = inner.maybe_escalate(worker_id, operation_id, update);
-            if escalated {
-                record_dispatch_requeue("memory_escalation");
-            }
-            inner.update_action(worker_id, operation_id, update).await
-        })
-        .await;
-        let durable = deferred.durable().await;
-        result.and(durable)
+        let (result, durable) = self
+            .decide_under_lock(async |inner| {
+                let (update, escalated) = inner.maybe_escalate(worker_id, operation_id, update);
+                if escalated {
+                    record_dispatch_requeue("memory_escalation");
+                }
+                inner.update_action(worker_id, operation_id, update).await
+            })
+            .await;
+        durable.and(result)
     }
 
     async fn worker_dispatch_accepted(
@@ -3865,12 +4145,15 @@ impl WorkerScheduler for ApiWorkerScheduler {
         reason: String,
         needs_kb: Option<u64>,
     ) -> Result<(), Error> {
-        let mut inner = self.inner.lock().await;
+        let (declined, durable) = self
+            .decide_under_lock(async |inner| {
+                inner
+                    .dispatch_declined(worker_id, operation_id, reason, needs_kb)
+                    .await
+            })
+            .await;
         // Counted once the action is back in the queue, not per message.
-        if inner
-            .dispatch_declined(worker_id, operation_id, reason, needs_kb)
-            .await?
-        {
+        if durable.and(declined)? {
             self.metrics
                 .dispatches_declined
                 .fetch_add(1, Ordering::Relaxed);
@@ -3894,11 +4177,14 @@ impl WorkerScheduler for ApiWorkerScheduler {
         operation_ids: Vec<OperationId>,
     ) -> Result<(), Error> {
         let reported: HashSet<OperationId> = operation_ids.into_iter().collect();
-        let mut inner = self.inner.lock().await;
-        inner
-            .running_operations_reported(worker_id, &reported)
+        let ((), durable) = self
+            .decide_under_lock(async |inner| {
+                inner
+                    .running_operations_reported(worker_id, &reported)
+                    .await;
+            })
             .await;
-        Ok(())
+        durable
     }
 
     async fn worker_operation_memory_reported(
@@ -3936,15 +4222,19 @@ impl WorkerScheduler for ApiWorkerScheduler {
     async fn remove_worker(&self, worker_id: &WorkerId) -> Result<(), Error> {
         self.worker_registry.remove_worker(worker_id).await;
 
-        let mut inner = self.inner.lock().await;
-        inner
-            .immediate_evict_worker(
-                worker_id,
-                make_err!(Code::Internal, "Received request to remove worker"),
-                false,
-                WorkerDisconnectReason::Removed,
-            )
-            .await
+        let (result, durable) = self
+            .decide_under_lock(async |inner| {
+                inner
+                    .immediate_evict_worker(
+                        worker_id,
+                        make_err!(Code::Internal, "Received request to remove worker"),
+                        false,
+                        WorkerDisconnectReason::Removed,
+                    )
+                    .await
+            })
+            .await;
+        durable.and(result)
     }
 
     async fn worker_result_settled(
@@ -3961,10 +4251,7 @@ impl WorkerScheduler for ApiWorkerScheduler {
         }
         // A worker that does not hear it sends the result again later, and
         // is acknowledged then.
-        if let Err(err) = worker
-            .notify_update(WorkerUpdate::ResultAccepted(operation_id.clone()))
-            .await
-        {
+        if let Err(err) = worker.notify_update(WorkerUpdate::ResultAccepted(operation_id.clone())) {
             debug!(?worker_id, %operation_id, ?err, "Could not acknowledge a result");
         }
         Ok(())
@@ -3975,42 +4262,45 @@ impl WorkerScheduler for ApiWorkerScheduler {
         worker_id: &WorkerId,
         connection: u64,
     ) -> Result<(), Error> {
-        let mut inner = self.inner.lock().await;
-        if inner
-            .workers
-            .peek(worker_id)
-            .is_some_and(|worker| worker.connection != connection)
-        {
-            debug!(
-                ?worker_id,
-                connection, "An earlier connection of a reconnected worker ended"
-            );
-            return Ok(());
-        }
-        let result = inner
-            .immediate_evict_worker(
-                worker_id,
-                make_err!(Code::Unavailable, "Worker stream ended without going away"),
-                true,
-                WorkerDisconnectReason::Disconnected,
-            )
+        let (result, durable) = self
+            .decide_under_lock(async |inner| {
+                if inner
+                    .workers
+                    .peek(worker_id)
+                    .is_some_and(|worker| worker.connection != connection)
+                {
+                    debug!(
+                        ?worker_id,
+                        connection, "An earlier connection of a reconnected worker ended"
+                    );
+                    return Ok(());
+                }
+                let result = inner
+                    .immediate_evict_worker(
+                        worker_id,
+                        make_err!(Code::Unavailable, "Worker stream ended without going away"),
+                        true,
+                        WorkerDisconnectReason::Disconnected,
+                    )
+                    .await;
+                // Detached just now, or already by a send that found the connection
+                // gone before its end was seen here.
+                let until = inner
+                    .detached
+                    .get(worker_id)
+                    .filter(|detached| detached.worker.connection == connection)
+                    .map(|detached| detached.until);
+                let Some(until) = until else {
+                    self.worker_registry.remove_worker(worker_id).await;
+                    return result;
+                };
+                self.worker_registry
+                    .detach_worker(worker_id, UNIX_EPOCH + Duration::from_secs(until))
+                    .await;
+                result
+            })
             .await;
-        // Detached just now, or already by a send that found the connection
-        // gone before its end was seen here.
-        let until = inner
-            .detached
-            .get(worker_id)
-            .filter(|detached| detached.worker.connection == connection)
-            .map(|detached| detached.until);
-        let Some(until) = until else {
-            self.worker_registry.remove_worker(worker_id).await;
-            return result;
-        };
-        self.worker_registry
-            .detach_worker(worker_id, UNIX_EPOCH + Duration::from_secs(until))
-            .await;
-        drop(inner);
-        result
+        durable.and(result)
     }
 
     async fn shutdown(&self, shutdown_guard: ShutdownGuard) {
@@ -4022,28 +4312,32 @@ impl WorkerScheduler for ApiWorkerScheduler {
             // A worker that stops what it runs when its stream ends has its
             // operations requeued now, while this leader may still write,
             // rather than held by the next leader for a hold.
-            {
-                let mut inner = self.inner.lock().await;
-                inner.shutting_down = true;
-                let stopping: Vec<WorkerId> = inner
-                    .workers
-                    .iter()
-                    .filter(|(_, worker)| !worker.keeps_actions())
-                    .map(|(worker_id, _)| worker_id.clone())
-                    .collect();
-                for worker_id in stopping {
-                    if let Err(err) = inner
-                        .immediate_evict_worker(
-                            &worker_id,
-                            make_err!(Code::Internal, "Scheduler shutdown"),
-                            true,
-                            WorkerDisconnectReason::Shutdown,
-                        )
-                        .await
-                    {
-                        error!(?err, "Error evicting worker on shutdown.");
+            let ((), durable) = self
+                .decide_under_lock(async |inner| {
+                    inner.shutting_down = true;
+                    let stopping: Vec<WorkerId> = inner
+                        .workers
+                        .iter()
+                        .filter(|(_, worker)| !worker.keeps_actions())
+                        .map(|(worker_id, _)| worker_id.clone())
+                        .collect();
+                    for worker_id in stopping {
+                        if let Err(err) = inner
+                            .immediate_evict_worker(
+                                &worker_id,
+                                make_err!(Code::Internal, "Scheduler shutdown"),
+                                true,
+                                WorkerDisconnectReason::Shutdown,
+                            )
+                            .await
+                        {
+                            error!(?err, "Error evicting worker on shutdown.");
+                        }
                     }
-                }
+                })
+                .await;
+            if let Err(err) = durable {
+                error!(?err, "Workers evicted on shutdown were not journaled.");
             }
             // Then it steps down: the streams of the workers that keep what
             // they run end with nothing written, the next leader holds that,
@@ -4061,26 +4355,31 @@ impl WorkerScheduler for ApiWorkerScheduler {
             drop(shutdown_guard);
             return;
         }
-        let mut inner = self.inner.lock().await;
-        inner.shutting_down = true; // should reject further worker registration
-        while let Some(worker_id) = inner
-            .workers
-            .peek_lru()
-            .map(|(worker_id, _worker)| worker_id.clone())
-        {
-            if let Err(err) = inner
-                .immediate_evict_worker(
-                    &worker_id,
-                    make_err!(Code::Internal, "Scheduler shutdown"),
-                    true,
-                    WorkerDisconnectReason::Shutdown,
-                )
-                .await
-            {
-                error!(?err, "Error evicting worker on shutdown.");
-            }
+        let ((), durable) = self
+            .decide_under_lock(async |inner| {
+                inner.shutting_down = true; // should reject further worker registration
+                while let Some(worker_id) = inner
+                    .workers
+                    .peek_lru()
+                    .map(|(worker_id, _worker)| worker_id.clone())
+                {
+                    if let Err(err) = inner
+                        .immediate_evict_worker(
+                            &worker_id,
+                            make_err!(Code::Internal, "Scheduler shutdown"),
+                            true,
+                            WorkerDisconnectReason::Shutdown,
+                        )
+                        .await
+                    {
+                        error!(?err, "Error evicting worker on shutdown.");
+                    }
+                }
+            })
+            .await;
+        if let Err(err) = durable {
+            error!(?err, "Workers evicted on shutdown were not journaled.");
         }
-        drop(inner);
         drop(shutdown_guard);
     }
 
@@ -4180,83 +4479,90 @@ impl WorkerScheduler for ApiWorkerScheduler {
             return Ok(());
         }
 
-        let mut inner = self.inner.lock().await;
-        let mut result = Ok(());
-
-        for (worker_id, kill_overdue) in &worker_ids_to_remove {
-            let err = if *kill_overdue {
-                make_err!(
-                    Code::Internal,
-                    "Worker {worker_id} did not acknowledge a kill within {}s, removing from pool",
-                    self.unacknowledged_kill_timeout_s
-                )
-            } else {
-                warn!(?worker_id, "Worker timed out, removing from pool");
-                make_err!(
-                    Code::Internal,
-                    "Worker {worker_id} timed out, removing from pool"
-                )
-            };
-            let reason = if *kill_overdue {
-                WorkerDisconnectReason::KillUnacknowledged
-            } else {
-                WorkerDisconnectReason::Timeout
-            };
-            result = result.merge(
-                inner
-                    .immediate_evict_worker(worker_id, err, false, reason)
-                    .await,
-            );
-            if let Some(detached) = inner.detached.get(worker_id) {
-                self.worker_registry
-                    .detach_worker(worker_id, UNIX_EPOCH + Duration::from_secs(detached.until))
-                    .await;
-            }
-        }
-        drop(inner);
-
-        result
+        let (result, durable) = self
+            .decide_under_lock(async |inner| {
+                let mut result = Ok(());
+                for (worker_id, kill_overdue) in &worker_ids_to_remove {
+                    let err = if *kill_overdue {
+                        make_err!(
+                            Code::Internal,
+                            "Worker {worker_id} did not acknowledge a kill within {}s, \
+                             removing from pool",
+                            self.unacknowledged_kill_timeout_s
+                        )
+                    } else {
+                        warn!(?worker_id, "Worker timed out, removing from pool");
+                        make_err!(
+                            Code::Internal,
+                            "Worker {worker_id} timed out, removing from pool"
+                        )
+                    };
+                    let reason = if *kill_overdue {
+                        WorkerDisconnectReason::KillUnacknowledged
+                    } else {
+                        WorkerDisconnectReason::Timeout
+                    };
+                    result = result.merge(
+                        inner
+                            .immediate_evict_worker(worker_id, err, false, reason)
+                            .await,
+                    );
+                    if let Some(detached) = inner.detached.get(worker_id) {
+                        self.worker_registry
+                            .detach_worker(
+                                worker_id,
+                                UNIX_EPOCH + Duration::from_secs(detached.until),
+                            )
+                            .await;
+                    }
+                }
+                result
+            })
+            .await;
+        durable.and(result)
     }
 
     async fn worker_snapshot(&self) -> Vec<WorkerSummary> {
-        fn as_strings(properties: &PlatformProperties) -> HashMap<String, String> {
-            properties
-                .properties
-                .iter()
-                .map(|(name, value)| {
-                    let value = match value {
-                        PlatformPropertyValue::Minimum(v) => v.to_string(),
-                        PlatformPropertyValue::Exact(v)
-                        | PlatformPropertyValue::Priority(v)
-                        | PlatformPropertyValue::Ignore(v)
-                        | PlatformPropertyValue::Unknown(v) => v.clone(),
-                    };
-                    (name.clone(), value)
-                })
-                .collect()
-        }
         let inner = self.inner.lock().await;
         inner
             .workers
             .iter()
-            .map(|(_, worker)| WorkerSummary {
-                id: worker.id.to_string(),
-                running_actions: u32::try_from(worker.running_action_infos.len())
-                    .unwrap_or(u32::MAX),
-                max_inflight_tasks: worker.max_inflight_tasks,
-                is_paused: worker.is_paused,
-                is_draining: worker.is_draining,
-                last_update_timestamp: worker.last_update_timestamp,
-                platform_properties: as_strings(&worker.total_platform_properties),
-                available_platform_properties: as_strings(&worker.platform_properties),
-                free_memory_kb: worker.last_load.map(|load| load.free_memory_kb),
-            })
+            .map(|(_, worker)| summary_of(worker))
             .collect()
     }
 
     async fn set_drain_worker(&self, worker_id: &WorkerId, is_draining: bool) -> Result<(), Error> {
         let mut inner = self.inner.lock().await;
-        inner.set_drain_worker(worker_id, is_draining)
+        let drain = is_draining.then(|| inner.drain_now(worker_id, DrainSource::Worker));
+        inner.set_drain_worker(worker_id, drain)
+    }
+
+    async fn admin_set_drain_worker(
+        &self,
+        worker_id: &WorkerId,
+        is_draining: bool,
+    ) -> Result<(), Error> {
+        let since_ms = {
+            let mut inner = self.inner.lock().await;
+            let drain = inner.drain_now(worker_id, DrainSource::Admin);
+            inner.set_drain_worker(worker_id, is_draining.then_some(drain))?;
+            drain.since_ms
+        };
+        // Lifting it lifts its pod's drain, durably and on every registration
+        // of the pod, since the pod's record goes: an operator undoes a pod
+        // drain with the route they already use.
+        if let Some(pod) = pod_of(&worker_id.0)
+            .filter(|pod| !is_draining && self.pod_facts.drain_of(pod).is_some())
+        {
+            self.drain_pod(
+                pod,
+                false,
+                UNIX_EPOCH + Duration::from_millis(since_ms),
+                DRAIN_WAIT,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn kill_revoked_operations(&self) -> Result<(), Error> {
@@ -4341,20 +4647,24 @@ impl WorkerScheduler for ApiWorkerScheduler {
             return Ok(());
         }
 
-        let mut inner = self.inner.lock().await;
-        let mut result = Ok(());
-        for (worker_id, operation_id) in confirmed {
-            result = result.merge(
-                inner
-                    .worker_notify_kill_operation(
-                        &worker_id,
-                        operation_id,
-                        "the state manager no longer has it executing on this worker",
-                    )
-                    .await,
-            );
-        }
-        result
+        let (result, durable) = self
+            .decide_under_lock(async |inner| {
+                let mut result = Ok(());
+                for (worker_id, operation_id) in confirmed {
+                    result = result.merge(
+                        inner
+                            .worker_notify_kill_operation(
+                                &worker_id,
+                                operation_id,
+                                "the state manager no longer has it executing on this worker",
+                            )
+                            .await,
+                    );
+                }
+                result
+            })
+            .await;
+        durable.and(result)
     }
 }
 

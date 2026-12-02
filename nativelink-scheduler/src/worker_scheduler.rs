@@ -16,7 +16,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nativelink_error::Error;
+use bytes::Bytes;
+use nativelink_error::{Code, Error, make_err};
 use nativelink_metric::RootMetricsComponent;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ActionResourceUsage, WorkerLoad,
@@ -191,12 +192,40 @@ pub trait WorkerScheduler: Sync + Send + Unpin + RootMetricsComponent + 'static 
         None
     }
 
-    /// Sets if the worker is draining or not.
+    /// Sets if the worker is draining or not: the worker's own drain as it
+    /// goes away, for this registration only.
     async fn set_drain_worker(&self, worker_id: &WorkerId, is_draining: bool) -> Result<(), Error>;
+
+    /// The admin API's per-worker drain. Lifting it also lifts the drain
+    /// of the worker's pod.
+    async fn admin_set_drain_worker(
+        &self,
+        worker_id: &WorkerId,
+        is_draining: bool,
+    ) -> Result<(), Error> {
+        self.set_drain_worker(worker_id, is_draining).await
+    }
 
     /// Every connected worker as the scheduler sees it right now, for the
     /// admin API: what it advertised, what it has left, what it runs.
     async fn worker_snapshot(&self) -> Vec<WorkerSummary>;
+
+    /// The admin API v2 view as JSON; `Unimplemented` where there is none.
+    async fn admin_view(&self) -> Result<Bytes, Error> {
+        Err(make_err!(
+            Code::Unimplemented,
+            "This scheduler has no admin API v2"
+        ))
+    }
+
+    /// The admin API v2 drain of `pod`, answered as JSON once it is
+    /// durable; `Unavailable` while it is held in memory only.
+    async fn admin_drain_pod(&self, _pod: &str, _draining: bool) -> Result<String, Error> {
+        Err(make_err!(
+            Code::Unimplemented,
+            "This scheduler has no admin API v2"
+        ))
+    }
 
     /// Tells workers to kill operations they are still running but the
     /// scheduler has finished, requeued or dropped without them (client

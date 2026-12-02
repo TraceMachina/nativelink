@@ -26,6 +26,7 @@ pub mod match_outcome;
 pub mod memory_awaited_action_db;
 pub mod mock_scheduler;
 pub mod platform_property_manager;
+pub mod pod_facts;
 pub mod property_modifier_scheduler;
 pub mod resource_sketch;
 pub mod simple_scheduler;

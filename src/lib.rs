@@ -223,6 +223,41 @@ const fn carries_the_scheduler(services: &ServicesConfig) -> bool {
     services.execution.is_some() || services.worker_api.is_some() || services.admin.is_some()
 }
 
+/// A v2 admin request to a process that holds the lease but has not opened
+/// (it is replaying): `503 starting`, so the provisioner waits rather than
+/// read an empty state. v1 answers as before.
+fn answer_while_starting(
+    leaderships: &[Arc<Leadership>],
+    path: &str,
+    prefix: &str,
+) -> Option<axum::response::Response> {
+    path.strip_prefix(prefix)?.strip_prefix("/v2/")?;
+    leaderships
+        .iter()
+        .any(|leadership| {
+            !leadership.is_alone()
+                && leadership.role() == Role::Starting
+                && leadership.token().is_some()
+        })
+        .then(|| {
+            axum::response::IntoResponse::into_response((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "starting",
+            ))
+        })
+}
+
+/// The status an admin API v2 error answers with.
+fn admin_v2_error(err: &Error) -> (StatusCode, String) {
+    let status = match err.code {
+        Code::Unimplemented | Code::NotFound => StatusCode::NOT_FOUND,
+        Code::InvalidArgument => StatusCode::BAD_REQUEST,
+        Code::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, err.message_string())
+}
+
 /// `admin`, nested at `prefix`, answered by the leader's admin API while
 /// this process stands by; see `answer_on_standby`.
 fn admin_on_standby(
@@ -243,7 +278,9 @@ fn admin_on_standby(
                         .path_and_query()
                         .map_or("/", axum::http::uri::PathAndQuery::as_str)
                 );
-                match answer_on_standby(&leaderships, &path) {
+                match answer_while_starting(&leaderships, &path, &prefix)
+                    .or_else(|| answer_on_standby(&leaderships, &path))
+                {
                     Some(answer) => answer,
                     None => next.run(request).await,
                 }
@@ -862,6 +899,55 @@ async fn construct_server(
                         },
                     ),
                 );
+            // Admin API v2: the leader's view in one read, and the drain of a
+            // worker pod that covers its later registrations.
+            let view_schedulers = worker_schedulers.clone();
+            let drain_schedulers = worker_schedulers.clone();
+            let admin_router = admin_router
+                .route(
+                    "/v2/scheduler/{instance_name}/view",
+                    axum::routing::get(move |params: axum::extract::Path<String>| async move {
+                        let instance_name = params.0;
+                        let Some(scheduler) = view_schedulers.get(&instance_name) else {
+                            return Err((
+                                StatusCode::NOT_FOUND,
+                                format!("No scheduler named '{instance_name}'"),
+                            ));
+                        };
+                        scheduler
+                            .admin_view()
+                            .await
+                            .map(|body| {
+                                (
+                                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                    body,
+                                )
+                            })
+                            .map_err(|err| admin_v2_error(&err))
+                    }),
+                )
+                .route(
+                    "/v2/scheduler/{instance_name}/drain",
+                    axum::routing::post(
+                        move |params: axum::extract::Path<String>, body: axum::body::Bytes| async move {
+                            let instance_name = params.0;
+                            let Some(scheduler) = drain_schedulers.get(&instance_name) else {
+                                return Err((
+                                    StatusCode::NOT_FOUND,
+                                    format!("No scheduler named '{instance_name}'"),
+                                ));
+                            };
+                            let (pod, draining) =
+                                nativelink_scheduler::admin::parse_drain_request(&body)
+                                    .map_err(|err| admin_v2_error(&err))?;
+                            scheduler
+                                .admin_drain_pod(&pod, draining)
+                                .await
+                                .map(json_response)
+                                .map_err(|err| admin_v2_error(&err))
+                        },
+                    ),
+                );
             let admin_prefix: Arc<str> = Arc::from(path.trim_end_matches('/'));
             let admin_leaderships: Arc<[Arc<Leadership>]> = worker_schedulers
                 .values()
@@ -892,7 +978,7 @@ async fn construct_server(
                                     )
                                 })?
                                 .clone()
-                                .set_drain_worker(&worker_id.clone().into(), is_draining)
+                                .admin_set_drain_worker(&worker_id.clone().into(), is_draining)
                                 .await?;
                             Ok::<_, Error>(format!("Draining worker {worker_id}"))
                         })
@@ -1444,6 +1530,70 @@ mod tests {
         );
         drop(hyper::service::Service::call(&svc, hyper::Request::new(String::new())).await);
         assert!(futures::poll!(Box::pin(refused.notified())).is_ready());
+        Ok(())
+    }
+
+    /// A v2 read of a process that holds the lease and is still replaying
+    /// is answered `503 starting`; v1 answers as a standby, and so does a
+    /// process starting without the lease.
+    #[nativelink_test]
+    async fn starting_is_answered_on_v2_only_and_only_with_the_lease() -> Result<(), Error> {
+        let ask = |leadership: Arc<Leadership>, path: &'static str| async move {
+            let router = Router::new().nest_service(
+                "/admin",
+                admin_on_standby(
+                    Router::new()
+                        .route(
+                            "/scheduler/main/workers",
+                            axum::routing::get(|| async { "workers" }),
+                        )
+                        .route(
+                            "/v2/scheduler/main/view",
+                            axum::routing::get(|| async { "view" }),
+                        ),
+                    Arc::from([leadership]),
+                    Arc::from("/admin"),
+                ),
+            );
+            let request = hyper::Request::get(path)
+                .body(axum::body::Body::empty())
+                .expect("a request");
+            let answer = hyper::service::Service::call(&TowerToHyperService::new(router), request)
+                .await
+                .expect("the router answers");
+            let status = answer.status();
+            let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+                .await
+                .expect("a body");
+            (status, String::from_utf8_lossy(&body).to_string())
+        };
+        let replaying = Leadership::shared();
+        assert!(replaying.extend(
+            &Arc::from("pod-a/1 7 http://10.0.0.5:9091/"),
+            replaying.gate(),
+            tokio::time::Instant::now() + Duration::from_secs(60)
+        ));
+        replaying.set_role(Role::Starting);
+        assert_eq!(
+            ask(replaying.clone(), "/admin/v2/scheduler/main/view").await,
+            (StatusCode::SERVICE_UNAVAILABLE, "starting".to_string())
+        );
+        assert_eq!(
+            ask(replaying, "/admin/scheduler/main/workers").await,
+            (StatusCode::SERVICE_UNAVAILABLE, NOT_LEADER.to_string())
+        );
+        // Starting without the lease is not this process's state to serve.
+        let unleased = Leadership::shared();
+        assert_eq!(
+            ask(unleased, "/admin/v2/scheduler/main/view").await,
+            (StatusCode::SERVICE_UNAVAILABLE, NOT_LEADER.to_string())
+        );
+        let leader = Leadership::shared();
+        leader.set_role(Role::Leader);
+        assert_eq!(
+            ask(leader, "/admin/v2/scheduler/main/view").await,
+            (StatusCode::OK, "view".to_string())
+        );
         Ok(())
     }
 

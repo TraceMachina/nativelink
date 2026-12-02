@@ -795,7 +795,7 @@ async fn a_journaled_db_appends_only_under_the_lease_it_hands_out() -> Result<()
     ));
     db.state_replay()
         .expect("a journaled db replays")
-        .replay()
+        .replay(&Arc::default())
         .await?;
     drop(
         db.add_action(OperationId::from("held"), action(), Duration::from_mins(1))
