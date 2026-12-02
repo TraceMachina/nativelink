@@ -30,7 +30,7 @@ use async_lock::Mutex as AsyncMutex;
 use axum::Router;
 use axum::http::Uri;
 use futures::FutureExt;
-use futures::future::{BoxFuture, Either, OptionFuture, TryFutureExt};
+use futures::future::{BoxFuture, OptionFuture, TryFutureExt};
 use hyper::StatusCode;
 use hyper_util::rt::TokioTimer;
 use hyper_util::rt::tokio::TokioIo;
@@ -70,14 +70,14 @@ use rustls_pki_types::{CertificateRevocationListDer, PrivateKeyDer};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::select;
 use tokio::sync::oneshot::Sender;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{RootCertStore, ServerConfig as TlsServerConfig};
 use tonic::codec::CompressionEncoding;
 use tonic::service::Routes;
-use tracing::{error, error_span, info, trace_span, warn};
+use tracing::{debug, error, error_span, info, trace_span, warn};
 
 // Note: This must be kept in sync with the documentation in
 // `OriginEventsConfig::max_event_queue_size`.
@@ -88,6 +88,26 @@ const DEFAULT_MAX_DECODING_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 
 /// Note: This must be kept in sync with the documentation in `AdminConfig::path`.
 const DEFAULT_ADMIN_API_PATH: &str = "/admin";
+
+/// Serves one connection until it ends, or until `go_away` resolves: then
+/// the client is sent GOAWAY, so that it opens its next streams on another
+/// connection, and the streams already open are served to their end.
+/// `graceful_shutdown` is the connection's own. Returns what serving it
+/// returned, and whether it was told to go away.
+async fn serve_until_told_to_go_away<C: Future>(
+    connection: C,
+    graceful_shutdown: impl FnOnce(Pin<&mut C>),
+    go_away: impl Future<Output = ()>,
+) -> (C::Output, bool) {
+    tokio::pin!(connection);
+    select! {
+        served = connection.as_mut() => (served, false),
+        () = go_away => {
+            graceful_shutdown(connection.as_mut());
+            (connection.await, true)
+        }
+    }
+}
 
 /// Bind a [`TcpListener`] with `IP_FREEBIND` set.
 fn bind_freebind(socket_addr: SocketAddr) -> Result<TcpListener, std::io::Error> {
@@ -428,6 +448,13 @@ async fn construct_server(
 
         // Currently we only support http as our socket type.
         let ListenerConfig::Http(http_config) = server_cfg.listener;
+        // A build event client must not be sent back here while the process
+        // stops: this listener closes at shutdown and its connections are told
+        // to go away. Not one that also serves workers, which report their
+        // last results while they drain. Subscribed now so a shutdown before
+        // the first poll counts.
+        let shutdown_rx = (services.experimental_bep.is_some() && services.worker_api.is_none())
+            .then(|| shutdown_tx.subscribe());
 
         let execution_server = services
             .execution
@@ -863,9 +890,23 @@ async fn construct_server(
             http.http2().max_header_list_size(value);
         }
         info!("Ready, listening on {socket_addr}",);
+        // Dropped to tell every connection of this listener to go away.
+        let (go_away_tx, go_away_rx) = watch::channel(());
         root_futures.push(Box::pin(async move {
+            let shutdown = async move {
+                let Some(mut shutdown_rx) = shutdown_rx else {
+                    return core::future::pending().await;
+                };
+                match shutdown_rx.recv().await {
+                    // The guard is not held: the flush, not this, keeps the process alive.
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => core::future::pending().await,
+                }
+            };
+            tokio::pin!(shutdown);
             loop {
                 select! {
+                    () = &mut shutdown => break,
                     accept_result = accept_tcp_connection(&tcp_listener, tcp_nodelay) => {
                         match accept_result {
                             Ok((tcp_stream, remote_addr)) => {
@@ -878,6 +919,8 @@ async fn construct_server(
 
                                 let (http, svc, maybe_tls_acceptor) =
                                     (http.clone(), svc.clone(), maybe_tls_acceptor.clone());
+                                let mut go_away_rx = go_away_rx.clone();
+                                let go_away = async move { drop(go_away_rx.changed().await) };
 
                                 background_spawn!(
                                     name: "http_connection",
@@ -887,25 +930,41 @@ async fn construct_server(
                                         socket_addr = %socket_addr,
                                     ).in_scope(|| async move {
                                         let connected_at = std::time::Instant::now();
-                                        let serve_connection = if let Some(tls_acceptor) = maybe_tls_acceptor {
+                                        let svc = TowerToHyperService::new(svc);
+                                        let (served, went_away) = if let Some(tls_acceptor) = maybe_tls_acceptor {
                                             match tls_acceptor.accept(tcp_stream).await {
-                                                Ok(tls_stream) => Either::Left(http.serve_connection(
-                                                    TokioIo::new(tls_stream),
-                                                    TowerToHyperService::new(svc),
-                                                )),
+                                                Ok(tls_stream) => serve_until_told_to_go_away(
+                                                    http.serve_connection(TokioIo::new(tls_stream), svc),
+                                                    |connection| connection.graceful_shutdown(),
+                                                    go_away,
+                                                ).await,
                                                 Err(err) => {
                                                     error!(?err, "Failed to accept tls stream");
                                                     return;
                                                 }
                                             }
                                         } else {
-                                            Either::Right(http.serve_connection(
-                                                TokioIo::new(tcp_stream),
-                                                TowerToHyperService::new(svc),
-                                            ))
+                                            serve_until_told_to_go_away(
+                                                http.serve_connection(TokioIo::new(tcp_stream), svc),
+                                                |connection| connection.graceful_shutdown(),
+                                                go_away,
+                                            ).await
                                         };
 
-                                        if let Err(err) = serve_connection.await {
+                                        if let Err(err) = served {
+                                            // Told to go away before its first bytes, a
+                                            // connection is cancelled; nothing was served on it.
+                                            let interrupted = err
+                                                .downcast_ref::<std::io::Error>()
+                                                .is_some_and(|err| err.kind() == ErrorKind::Interrupted);
+                                            if went_away && interrupted {
+                                                debug!(
+                                                    target: "nativelink::services",
+                                                    ?err,
+                                                    "Connection closed for shutdown before its first request"
+                                                );
+                                                return;
+                                            }
                                             // The HTTP/2 layer closes a connection with
                                             // ENHANCE_YOUR_CALM when one of its internal
                                             // limits trips, taking every multiplexed
@@ -951,7 +1010,15 @@ async fn construct_server(
                     },
                 }
             }
-            // Unreachable
+            // Closed before the connections are told, so a client told to go
+            // away cannot reconnect here.
+            drop(tcp_listener);
+            drop(go_away_tx);
+            info!(%socket_addr, "Stopped listening for shutdown");
+            // The exit ends this, not a return: with every root future done,
+            // main returns and drops the runtime under the signal handler
+            // while it is still flushing.
+            core::future::pending().await
         }));
     }
 
@@ -1073,6 +1140,7 @@ mod tests {
     use futures::future::try_join_all;
     use nativelink_config::cas_server::HttpListener;
     use nativelink_macro::nativelink_test;
+    use tokio::time::timeout;
 
     use super::*;
 
@@ -1624,6 +1692,240 @@ mod tests {
             without + 1,
             "a second listener did not start a second spool"
         );
+        Ok(())
+    }
+
+    // A listener serving build events closes at shutdown and tells its
+    // connections to go away, so a client opens its next stream on another
+    // server while this one writes what it holds. A stream already open is
+    // served to its end.
+    #[nativelink_test]
+    async fn a_build_event_listener_sends_its_clients_away_at_shutdown()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port()?;
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [ {{ name: "SEGMENTS", memory: {{}} }} ],
+                servers: [{{
+                    name: "bep",
+                    listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                    services: {{ experimental_bep: {{ segments: {{ store: "SEGMENTS" }} }} }},
+                }}],
+            }}"#
+        ))?;
+        let server = build_server(config, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
+        let _serving = background_spawn!("server", try_join_all(server.root_futures));
+
+        let (client, mut connection) =
+            h2::client::handshake(TcpStream::connect(("127.0.0.1", port)).await?).await?;
+        let mut ping_pong = connection.ping_pong().ok_or("the ping handle was taken")?;
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let _connection = background_spawn!("client_connection", async move {
+            drop(closed_tx.send(connection.await));
+        });
+        let stream_request = || {
+            hyper::Request::post(format!(
+                "http://127.0.0.1:{port}/google.devtools.build.v1.PublishBuildEvent/PublishBuildToolEventStream"
+            ))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+        };
+        let (response, mut open) = client
+            .clone()
+            .ready()
+            .await?
+            .send_request(stream_request()?, false)?;
+        let response = response.await?;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        shutdown_tx.send(ShutdownGuard::default())?;
+        // Each round trip gives the server a turn; bounded so that a server
+        // that never sends GOAWAY fails here instead of hanging.
+        let refused = timeout(Duration::from_secs(10), async {
+            loop {
+                ping_pong.ping(h2::Ping::opaque()).await?;
+                let opened = match client.clone().ready().await {
+                    Ok(mut ready) => ready.send_request(stream_request().unwrap(), true),
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = opened {
+                    return Ok::<_, h2::Error>(err);
+                }
+            }
+        })
+        .await
+        .map_err(|_| "the connection was not told to go away")??;
+        assert!(refused.is_go_away() && refused.is_remote(), "{refused:?}");
+
+        open.send_data(Default::default(), true)?;
+        let mut body = response.into_body();
+        while let Some(data) = body.data().await {
+            data?;
+        }
+        let trailers = body.trailers().await?.ok_or("no trailers")?;
+        assert_eq!(
+            trailers.get("grpc-status").map(|status| status.as_bytes()),
+            Some(&b"0"[..])
+        );
+        // With its last stream done the connection closes, and the listener
+        // takes no new one.
+        let _closed = timeout(Duration::from_secs(10), closed_rx).await??;
+        let refused = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect_err("a new connection was taken after shutdown");
+        assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
+        Ok(())
+    }
+
+    // A process that serves only build events, the shape of a gateway, still
+    // runs once its listener has gone away and its spool is written, so the
+    // signal handler can export the metrics and exit the process itself.
+    #[nativelink_test]
+    async fn a_build_event_only_server_runs_until_the_process_exits()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port()?;
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [ {{ name: "SEGMENTS", memory: {{}} }} ],
+                servers: [{{
+                    name: "bep",
+                    listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                    services: {{ experimental_bep: {{ segments: {{ store: "SEGMENTS" }} }} }},
+                }}],
+            }}"#
+        ))?;
+        let server = build_server(config, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
+        let serving = background_spawn!("server", try_join_all(server.root_futures));
+
+        // As the binary does on SIGTERM, up to where it exports the metrics.
+        let mut binary_guard = ShutdownGuard::default();
+        shutdown_tx.send(binary_guard.clone())?;
+        binary_guard
+            .wait_for(nativelink_util::shutdown_guard::Priority::P0)
+            .await;
+        timeout(Duration::from_secs(10), async {
+            while TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| "the listener did not close")?;
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !serving.is_finished(),
+            "the server's futures all ended, which lets main drop the runtime before the exit"
+        );
+        Ok(())
+    }
+
+    // A listener that serves workers as well as build events stays open at
+    // shutdown: a draining worker may need a new connection to report back.
+    // A listener of build events alone, beside it, closes.
+    #[nativelink_test]
+    async fn a_build_event_listener_that_also_serves_workers_stays_open_at_shutdown()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let (shared, alone) = (get_ephemeral_port()?, get_ephemeral_port()?);
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [ {{ name: "KEYS", memory: {{}} }} ],
+                schedulers: [ {{ name: "MAIN", simple: {{}} }} ],
+                servers: [
+                    {{
+                        name: "shared",
+                        listener: {{ http: {{ socket_address: "127.0.0.1:{shared}" }} }},
+                        services: {{
+                            experimental_bep: {{ store: "KEYS" }},
+                            worker_api: {{ scheduler: "MAIN" }},
+                        }},
+                    }},
+                    {{
+                        name: "alone",
+                        listener: {{ http: {{ socket_address: "127.0.0.1:{alone}" }} }},
+                        services: {{ experimental_bep: {{ store: "KEYS" }} }},
+                    }},
+                ],
+            }}"#
+        ))?;
+        let server = build_server(config, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
+        let _serving = background_spawn!("server", try_join_all(server.root_futures));
+
+        shutdown_tx.send(ShutdownGuard::default())?;
+        timeout(Duration::from_secs(10), async {
+            while TcpStream::connect(("127.0.0.1", alone)).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| "the build event listener did not close")?;
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        // Still accepting, and still serving what it accepts.
+        let (client, connection) =
+            h2::client::handshake(TcpStream::connect(("127.0.0.1", shared)).await?).await?;
+        let _connection = background_spawn!("client_connection", connection);
+        let (response, _body) = client.ready().await?.send_request(
+            hyper::Request::post(format!(
+                "http://127.0.0.1:{shared}/google.devtools.build.v1.PublishBuildEvent/PublishBuildToolEventStream"
+            ))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())?,
+            false,
+        )?;
+        assert_eq!(response.await?.status(), StatusCode::OK);
+        Ok(())
+    }
+
+    // A connection that has sent nothing yet when its listener goes away is
+    // cancelled by the go-away. That is the go-away working, not a failure.
+    #[nativelink_test]
+    async fn a_connection_cancelled_by_the_go_away_is_not_an_error()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port()?;
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [ {{ name: "SEGMENTS", memory: {{}} }} ],
+                servers: [{{
+                    name: "bep",
+                    listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                    services: {{ experimental_bep: {{ segments: {{ store: "SEGMENTS" }} }} }},
+                }}],
+            }}"#
+        ))?;
+        let server = build_server(config, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
+        let _serving = background_spawn!("server", try_join_all(server.root_futures));
+
+        let _silent = TcpStream::connect(("127.0.0.1", port)).await?;
+        timeout(Duration::from_secs(10), async {
+            while !logs_contain("Client connected") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| "the connection was not accepted")?;
+        shutdown_tx.send(ShutdownGuard::default())?;
+        timeout(Duration::from_secs(10), async {
+            while !logs_contain("before its first request")
+                && !logs_contain("Failed running service")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| "the connection was not closed")?;
+        assert!(!logs_contain("Failed running service"));
         Ok(())
     }
 

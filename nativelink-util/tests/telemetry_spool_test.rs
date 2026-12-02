@@ -31,9 +31,9 @@ use nativelink_util::shutdown_guard::{Priority, ShutdownGuard};
 use nativelink_util::store_trait::{RemoveCallback, Store, StoreDriver, StoreKey, UploadSizeInfo};
 use nativelink_util::telemetry_segment::{SegmentInfo, decode_segment};
 use nativelink_util::telemetry_spool::{
-    SegmentPointer, SegmentPointers, SpoolLimits, TelemetrySpool,
+    Refused, SegmentPointer, SegmentPointers, SpoolLimits, TelemetrySpool,
 };
-use nativelink_util::{background_spawn, default_health_status_indicator};
+use nativelink_util::{background_spawn, default_health_status_indicator, spawn_blocking};
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
 use prost::Message;
@@ -419,10 +419,9 @@ async fn the_largest_record_is_bounded_by_the_budget() {
     // Twelve bytes more is past the budget whatever the receive time
     // encodes to: refused though the spool is empty, and at once.
     assert!(encoded_len(largest + 12, 0) > room);
-    let dropped = running
-        .spool
-        .try_push(event("a", 2, largest + 12))
-        .unwrap_err();
+    let Err(Refused::Full(dropped)) = running.spool.try_push(event("a", 2, largest + 12)) else {
+        panic!("a record past the budget was not refused for room");
+    };
     assert!(dropped > room as u64);
     assert_eq!(running.spool.held_bytes(), 0);
     tokio::time::sleep(SMALL.seal_age * 2).await;
@@ -438,7 +437,10 @@ async fn the_spool_stays_under_its_bound_while_the_store_hangs() {
     for sequence in 1..=1000 {
         match running.spool.try_push(event("a", sequence, 1024)) {
             Ok(()) => admitted += 1,
-            Err(bytes) => {
+            Err(refused) => {
+                let Refused::Full(bytes) = refused else {
+                    panic!("{refused:?}");
+                };
                 dropped += 1;
                 running
                     .spool
@@ -456,7 +458,10 @@ async fn the_spool_stays_under_its_bound_while_the_store_hangs() {
 
     // However long the store hangs, nothing more is admitted.
     tokio::time::sleep(Duration::from_mins(10)).await;
-    assert!(running.spool.try_push(event("a", 1001, 1024)).is_err());
+    assert!(matches!(
+        running.spool.try_push(event("a", 1001, 1024)),
+        Err(Refused::Full(_))
+    ));
     assert!(running.spool.held_bytes() <= SMALL.spool_bytes);
     assert!(running.store.written.lock().is_empty());
 }
@@ -485,7 +490,9 @@ async fn every_pushed_event_is_stored_or_marked() {
                 next[which] += 1;
                 pushed += 1;
                 let size = 16 + usize::try_from(rng.below(2048)).unwrap();
-                if let Err(bytes) = running.spool.try_push(event(stream, sequence, size)) {
+                if let Err(Refused::Full(bytes)) =
+                    running.spool.try_push(event(stream, sequence, size))
+                {
                     refused.entry(stream).or_default().push(sequence);
                     running
                         .spool
@@ -692,7 +699,10 @@ async fn many_producers_share_one_budget() {
             for sequence in 1..=EACH {
                 match spool.try_push(event(&stream, sequence, 512)) {
                     Ok(()) => admitted += 512,
-                    Err(bytes) => spool.truncated("build", &stream, false, sequence, bytes),
+                    Err(Refused::Full(bytes)) => {
+                        spool.truncated("build", &stream, false, sequence, bytes);
+                    }
+                    Err(Refused::Closed) => panic!("the spool stopped while running"),
                 }
                 highest_held = highest_held.max(spool.held_bytes());
                 tokio::task::yield_now().await;
@@ -831,7 +841,10 @@ async fn shutdown_writes_what_it_holds() {
     assert_eq!(running.spool.held_bytes(), 0);
     // The sealer is gone: a late record is refused, not lost quietly.
     timeout(LONG, running.sealer).await.unwrap().unwrap();
-    assert!(running.spool.try_push(event("a", 6, 100)).is_err());
+    assert_eq!(
+        running.spool.try_push(event("a", 6, 100)),
+        Err(Refused::Closed)
+    );
 }
 
 // The process exits as soon as the binary's wait returns, so what is held
@@ -878,9 +891,10 @@ async fn a_record_pushed_during_the_final_seal_is_refused() {
     let exit = tokio::spawn(async move { shut_down_as_the_binary_does(&shutdown_tx).await });
     // The sealer has taken what was handed over and is sealing the last of it.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(
-        running.spool.try_push(event("a", 4, 100)).is_err(),
-        "a record nothing will read was accepted"
+    assert_eq!(
+        running.spool.try_push(event("a", 4, 100)),
+        Err(Refused::Closed),
+        "a record nothing will read was accepted, or taken for one there was no room for"
     );
 
     let _binary_guard = timeout(LONG, exit).await.unwrap().unwrap();
@@ -894,6 +908,28 @@ async fn a_record_pushed_during_the_final_seal_is_refused() {
 
 /// The whole flush at shutdown is given this long, whatever the store does.
 const FLUSH_LIMIT: Duration = Duration::from_secs(20);
+
+// A full spool that has stopped refuses a record as closed, not as full: a
+// marker for it would never be sealed, and its producer would acknowledge it.
+#[nativelink_test(start_paused = true)]
+async fn a_full_spool_that_has_stopped_refuses_as_closed() {
+    let running = start(Behaviour::Hang, SMALL);
+    while running.spool.try_push(event("a", 1, 1024)).is_ok() {}
+    assert!(matches!(
+        running.spool.try_push(event("a", 2, 1024)),
+        Err(Refused::Full(_))
+    ));
+    let shutdown_tx = running.shutdown_tx.clone();
+    let exit = tokio::spawn(async move { shut_down_as_the_binary_does(&shutdown_tx).await });
+    // The flush holds the budget until its limit.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!exit.is_finished());
+    assert_eq!(
+        running.spool.try_push(event("a", 3, 1024)),
+        Err(Refused::Closed)
+    );
+    drop(timeout(LONG, exit).await.unwrap().unwrap());
+}
 
 // A write that never returns is cut off at the flush limit, not at its own
 // one minute, and the rest is given up with it.
@@ -969,6 +1005,75 @@ async fn announcements_stop_at_the_first_failure_once_stopping() {
     assert!(pointers.announced.lock().is_empty());
 }
 
+// A segment the blocking pool has not built by the flush's limit is given up
+// with the rest, so the binary exits at the limit and not some time later.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test needs a runtime with a one-thread blocking pool it can hold; no util wrapper exposes max_blocking_threads"
+)]
+fn a_segment_not_built_by_the_flush_limit_is_given_up_at_the_limit() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // Ticks enough for every task woken to run; nothing here waits on I/O.
+        async fn settle() {
+            for _ in 0..1000 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let running = start(Behaviour::Store, SMALL);
+        // The pool's one thread is taken, so no segment can be built. A
+        // blocking task also stops the paused clock from moving by itself.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let held = spawn_blocking!("hold_the_blocking_pool", move || release_rx.recv().is_ok());
+        for sequence in 1..=3 {
+            running.spool.try_push(event("a", sequence, 100)).unwrap();
+        }
+        let began = Instant::now();
+        let shutdown_tx = running.shutdown_tx.clone();
+        let exit = tokio::spawn(async move { shut_down_as_the_binary_does(&shutdown_tx).await });
+        settle().await;
+        tokio::time::advance(FLUSH_LIMIT.saturating_sub(Duration::from_millis(1))).await;
+        settle().await;
+        assert!(!exit.is_finished(), "the flush gave up before its limit");
+        assert!(running.spool.held_bytes() > 0);
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+        assert!(exit.is_finished(), "the flush outlasted its limit");
+        assert_eq!(began.elapsed(), FLUSH_LIMIT);
+        assert!(running.store.attempts.lock().is_empty());
+        assert_eq!(running.spool.held_bytes(), 0);
+        release_tx.send(()).unwrap();
+        assert!(held.await.unwrap());
+    });
+}
+
+// An announcement still in flight when the flush runs out of time is cut
+// at the limit, not at its own five seconds after it.
+#[nativelink_test(start_paused = true)]
+async fn an_announcement_in_flight_at_the_flush_limit_is_cut_there() {
+    let store = ScriptedStore::new(Behaviour::Sleep(Duration::from_secs(18)));
+    let pointers = Arc::new(RecordingPointers::default());
+    *pointers.hang.lock() = true;
+    let running = start_on(&store, Some(pointers.clone()), SMALL);
+    running.spool.try_push(event("a", 1, 100)).unwrap();
+
+    let began = Instant::now();
+    let _binary_guard = timeout(LONG, shut_down_as_the_binary_does(&running.shutdown_tx))
+        .await
+        .unwrap();
+    // Stored at 18 s, announced from then on, and cut at 20 s.
+    assert_eq!(began.elapsed(), FLUSH_LIMIT);
+    assert_eq!(store.written.lock().len(), 1);
+    assert_eq!(pointers.attempts.load(Ordering::SeqCst), 1);
+}
+
 #[nativelink_test(start_paused = true)]
 async fn shutdown_does_not_wait_for_a_store_that_is_down() {
     let running = start(Behaviour::Fail, SMALL);
@@ -985,10 +1090,40 @@ async fn shutdown_does_not_wait_for_a_store_that_is_down() {
         .expect("the binary was kept from exiting by a store that is down");
     timeout(LONG, running.sealer).await.unwrap().unwrap();
 
-    assert_eq!(began.elapsed(), Duration::ZERO);
-    // The write in its wait is not tried again, and no later segment is.
-    assert_eq!(running.store.attempts.lock().len(), attempts_before);
+    // Tried until the limit and no longer: at once, then with the waits it
+    // had before, and only the oldest segment, since they go in order.
+    assert_eq!(began.elapsed(), FLUSH_LIMIT);
+    let attempts = running.store.attempts.lock()[attempts_before..].to_vec();
+    assert!(attempts.len() > 1 && attempts.len() < 10, "{attempts:?}");
+    assert!(
+        attempts.iter().all(|key| *key == attempts[0]),
+        "{attempts:?}"
+    );
     assert!(running.store.written.lock().is_empty());
+    assert_eq!(running.spool.held_bytes(), 0);
+}
+
+// One failed write before SIGTERM does not give up what is held: the store
+// is back by then, and the flush stores all of it.
+#[nativelink_test(start_paused = true)]
+async fn a_write_that_failed_before_shutdown_is_tried_again_at_shutdown() {
+    let running = start(Behaviour::Store, SMALL);
+    running.store.script.lock().push(Behaviour::Fail);
+    // Three segments: two full and one open.
+    for sequence in 1..=20 {
+        running.spool.try_push(event("a", sequence, 1024)).unwrap();
+    }
+    // The first write failed and is waiting to be tried again.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(running.store.attempts.lock().len(), 1);
+
+    let began = Instant::now();
+    let _binary_guard = shut_down_as_the_binary_does(&running.shutdown_tx).await;
+    assert_eq!(began.elapsed(), Duration::ZERO);
+    assert_eq!(
+        sequences(&running.store.records()),
+        (1..=20).collect::<Vec<_>>()
+    );
     assert_eq!(running.spool.held_bytes(), 0);
 }
 

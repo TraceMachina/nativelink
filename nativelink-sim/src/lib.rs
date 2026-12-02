@@ -17,7 +17,9 @@
 //! `ExecutionServer`, workers are the production `LocalWorker` talking to
 //! the production `WorkerApiServer`, and only execution is simulated. A
 //! scenario runs on the memory and the Redis backend in virtual time, and
-//! the checker holds the trace to the invariants.
+//! the checker holds the trace to the invariants. A third backend runs two
+//! or three scheduler replicas on one fake Redis, with each worker and each
+//! client attached to one of them.
 
 // The harness reports to test output, where `Debug` is the format a reader
 // expects for traces, verdicts and expectations.

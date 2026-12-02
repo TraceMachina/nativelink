@@ -19,7 +19,9 @@
 //! reads, through a `ChannelBody`. Every message crosses the trace on the
 //! way, when it is delivered. A link can be cut (the connection closes) or
 //! silenced (it stays open and holds what is sent until it is back, as TCP
-//! does across a blip), and a scheduler restart cuts them all.
+//! does across a blip), and a scheduler restart cuts them all. With several
+//! scheduler replicas each connection is to one of them, and only that
+//! replica going down closes it.
 
 use core::sync::atomic::Ordering;
 use std::collections::HashMap;
@@ -81,13 +83,18 @@ impl Default for LinkState {
     }
 }
 
-/// The servers a client or worker reaches, and the state every connection
-/// shares.
-pub struct Net {
+/// The servers of one scheduler replica.
+struct Replica {
     worker_api: Mutex<Option<Arc<WorkerApiServer>>>,
     execution: Mutex<Option<ExecutionServer>>,
-    /// Bumped when the scheduler goes down; every connection closes.
+    /// Bumped when the replica goes down; every connection to it closes.
     epoch: watch::Sender<u64>,
+}
+
+/// The servers a client or worker reaches, one set per scheduler replica,
+/// and the state every connection shares.
+pub struct Net {
+    replicas: Vec<Replica>,
     links: Mutex<HashMap<String, LinkState>>,
     /// Scheduler operation id to the scenario's action label.
     actions: Mutex<HashMap<String, String>>,
@@ -107,11 +114,15 @@ impl core::fmt::Debug for Net {
 }
 
 impl Net {
-    pub(crate) fn new(registry: Arc<Registry>, trace: Trace) -> Arc<Self> {
+    pub(crate) fn new(registry: Arc<Registry>, trace: Trace, replicas: usize) -> Arc<Self> {
         Arc::new(Self {
-            worker_api: Mutex::new(None),
-            execution: Mutex::new(None),
-            epoch: watch::channel(0).0,
+            replicas: (0..replicas)
+                .map(|_| Replica {
+                    worker_api: Mutex::new(None),
+                    execution: Mutex::new(None),
+                    epoch: watch::channel(0).0,
+                })
+                .collect(),
             links: Mutex::new(HashMap::new()),
             actions: Mutex::new(HashMap::new()),
             keys: Mutex::new(HashMap::new()),
@@ -125,24 +136,36 @@ impl Net {
         &self.trace
     }
 
-    pub(crate) fn serve(&self, worker_api: Arc<WorkerApiServer>, execution: ExecutionServer) {
-        *self.worker_api.lock() = Some(worker_api);
-        *self.execution.lock() = Some(execution);
+    pub(crate) fn serve(
+        &self,
+        replica: usize,
+        worker_api: Arc<WorkerApiServer>,
+        execution: ExecutionServer,
+    ) {
+        *self.replicas[replica].worker_api.lock() = Some(worker_api);
+        *self.replicas[replica].execution.lock() = Some(execution);
     }
 
-    /// Takes the servers away and closes every connection to them.
-    pub(crate) fn unserve(&self) {
-        self.worker_api.lock().take();
-        self.execution.lock().take();
-        self.epoch.send_modify(|epoch| *epoch += 1);
+    /// Takes the replica's servers away and closes every connection to
+    /// them.
+    pub(crate) fn unserve(&self, replica: usize) {
+        self.replicas[replica].worker_api.lock().take();
+        self.replicas[replica].execution.lock().take();
+        self.replicas[replica]
+            .epoch
+            .send_modify(|epoch| *epoch += 1);
     }
 
-    pub(crate) fn execution(&self) -> Option<ExecutionServer> {
-        self.execution.lock().clone()
+    pub(crate) fn execution(&self, replica: usize) -> Option<ExecutionServer> {
+        self.replicas[replica].execution.lock().clone()
     }
 
-    pub(crate) fn epoch(&self) -> watch::Receiver<u64> {
-        self.epoch.subscribe()
+    pub(crate) fn epoch(&self, replica: usize) -> watch::Receiver<u64> {
+        self.replicas[replica].epoch.subscribe()
+    }
+
+    fn worker_api(&self, replica: usize) -> Option<Arc<WorkerApiServer>> {
+        self.replicas[replica].worker_api.lock().clone()
     }
 
     pub(crate) fn set_link(&self, worker: &str, link: Link) {
@@ -351,13 +374,15 @@ fn deliver_up(
 #[derive(Clone, Debug)]
 pub struct InProcessWorkerClient {
     worker: String,
+    /// The replica this connection is to.
+    replica: usize,
     net: Arc<Net>,
     outbox: Outbox,
 }
 
 impl InProcessWorkerClient {
-    pub(crate) fn connect(worker: &str, net: &Arc<Net>) -> Result<Self, Error> {
-        if net.worker_api.lock().is_none() {
+    pub(crate) fn connect(worker: &str, replica: usize, net: &Arc<Net>) -> Result<Self, Error> {
+        if net.worker_api(replica).is_none() {
             return Err(make_err!(
                 nativelink_error::Code::Unavailable,
                 "No scheduler is serving"
@@ -365,6 +390,7 @@ impl InProcessWorkerClient {
         }
         Ok(Self {
             worker: worker.to_string(),
+            replica,
             net: net.clone(),
             outbox: Arc::new(Mutex::new(OutboxState::default())),
         })
@@ -400,11 +426,9 @@ impl WorkerApiClientTrait for InProcessWorkerClient {
     ) -> Result<Response<Streaming<UpdateForWorker>>, Status> {
         let server = self
             .net
-            .worker_api
-            .lock()
-            .clone()
+            .worker_api(self.replica)
             .ok_or_else(|| Status::unavailable("No scheduler is serving"))?;
-        let mut epoch = self.net.epoch();
+        let mut epoch = self.net.epoch(self.replica);
         let start_epoch = *epoch.borrow_and_update();
         let mut cuts = self.net.cuts(&self.worker);
         let start_cuts = *cuts.borrow_and_update();

@@ -53,8 +53,14 @@ pub enum Invariant {
     /// Queued.
     I10,
     /// Store commands between two matching passes stay inside the declared
-    /// bound.
+    /// bound: every command sent between them, keepalives included. With
+    /// several replicas, each one's own commands between two of its own
+    /// passes.
     I11,
+    /// An action never starts on a second worker while the first still
+    /// runs it, unless the scheduler was told the first is gone: its stream
+    /// ended, its process stopped, or it was asked to kill the action.
+    I12,
 }
 
 impl fmt::Display for Invariant {
@@ -87,7 +93,8 @@ pub struct Facts {
     pub max_inflight: HashMap<String, u64>,
     /// Whether each action label is cacheable.
     pub cacheable: HashMap<String, bool>,
-    /// The most executions one action may get; 0 does not check.
+    /// The most executions one action may get, from the scheduler's retry
+    /// budgets or the scenario's own; 0 does not check.
     pub dispatch_budget: u64,
     /// After every client of an action left, how long it may still be
     /// dispatched.
@@ -127,6 +134,7 @@ pub fn check(records: &[Record], facts: &Facts) -> Vec<Violation> {
     check_i8(records, quiet, end_ms, &mut out);
     check_i9(records, facts, &mut out);
     check_i10(records, &mut out);
+    check_i12(records, facts, &mut out);
     if let Some(bound) = facts.command_bound
         && facts.max_commands_per_pass > bound
     {
@@ -629,6 +637,79 @@ fn check_i10(records: &[Record], out: &mut Vec<Violation>) {
             }
             Event::ClientDone { op, .. } => {
                 done.insert(op);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_i12(records: &[Record], facts: &Facts, out: &mut Vec<Violation>) {
+    // shortcut: judged only when the second execution starts, so a worker
+    // that reconnects still running a copy is not caught; judge reconnects
+    // too once workers keep their actions across a lost connection.
+
+    // Workers with a stream to a scheduler.
+    let mut connected: HashSet<&str> = HashSet::new();
+    // Dispatch key to the workers running it.
+    let mut running: HashMap<String, Vec<&str>> = HashMap::new();
+    for r in records {
+        match &r.event {
+            Event::WorkerConnected { worker, .. } => {
+                connected.insert(worker);
+            }
+            Event::WorkerDisconnected { worker } => {
+                connected.remove(worker.as_str());
+            }
+            Event::WorkerStopped { worker } => {
+                connected.remove(worker.as_str());
+                running.retain(|_, workers| {
+                    workers.retain(|w| w != worker);
+                    !workers.is_empty()
+                });
+            }
+            Event::ExecStart {
+                worker,
+                action,
+                key,
+            } => {
+                let workers = running.entry(dispatch_key(facts, action, key)).or_default();
+                if let Some(first) = workers
+                    .iter()
+                    .find(|w| **w != worker && connected.contains(**w))
+                {
+                    out.push(Violation {
+                        invariant: Invariant::I12,
+                        at_ms: r.at_ms,
+                        detail: format!(
+                            "{action} started on {worker} while {first}, still connected, ran it"
+                        ),
+                    });
+                }
+                workers.push(worker);
+            }
+            Event::ExecEnd {
+                worker,
+                action,
+                key,
+                ..
+            } => {
+                let dkey = dispatch_key(facts, action, key);
+                if let Some(workers) = running.get_mut(&dkey) {
+                    if let Some(i) = workers.iter().position(|w| w == worker) {
+                        workers.swap_remove(i);
+                    }
+                    if workers.is_empty() {
+                        running.remove(&dkey);
+                    }
+                }
+            }
+            Event::Kill { worker, action } => {
+                running.retain(|key, workers| {
+                    if key_is_action(facts, key, action, records) {
+                        workers.retain(|w| w != worker);
+                    }
+                    !workers.is_empty()
+                });
             }
             _ => {}
         }

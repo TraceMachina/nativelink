@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nativelink_config::schedulers::SimpleSpec;
-use nativelink_error::{Code, Error, make_err};
+use nativelink_error::{Code, Error, make_err, make_input_err};
 use nativelink_redis_tester::Fault;
 
 use crate::actions::Action;
@@ -64,6 +64,12 @@ pub enum Step {
     KillWorker {
         worker: usize,
     },
+    /// The worker process gets a termination signal and drains as the
+    /// chart configures it: it tells its scheduler, takes no new work,
+    /// finishes what it runs, then exits.
+    StopWorker {
+        worker: usize,
+    },
     /// The worker's connection closes; the worker reconnects.
     CutWorker {
         worker: usize,
@@ -76,14 +82,33 @@ pub enum Step {
     /// The scheduler process dies and a new one starts at once.
     SchedulerRestart,
     SchedulerDown,
+    /// The scheduler process gets a termination signal: its shutdown
+    /// evicts every worker connected to it, requeueing what they run at
+    /// once, and the process exits.
+    // shortcut: the runner waits for the shutdown on the stepped clock, so
+    // a stop while the replica's store is slow or silent hangs the run; move
+    // it to a task of its own when a scenario needs that.
+    SchedulerStop,
+    /// A new scheduler process starts. It reaches the store even when the
+    /// one before it was cut off: the partition went with the process that
+    /// died, as when a pod comes back on another node.
     SchedulerUp,
     /// Every Redis connection closes, then writes answer `READONLY`.
     RedisFailover {
         readonly_writes: u64,
     },
     /// Redis connections close and are refused (`true`) or accepted again.
+    /// Named for one replica, only that one's, until it restarts.
     RedisPartition {
         partitioned: bool,
+    },
+    /// The replica's Redis connections stay open, and every command sent on
+    /// them waits for the client's timeout without running (`true`), as
+    /// across a partition that drops packets; `false` ends it, closing the
+    /// connections that went silent. At the replica the step names, until it
+    /// restarts.
+    RedisSilent {
+        silent: bool,
     },
     /// `command` (`*` for any) answers `fault` `times` times.
     RedisFail {
@@ -99,9 +124,28 @@ pub enum Step {
     RedisLatency {
         ms: Option<u64>,
     },
-    /// What the clock reads jumps forward; timers do not move.
+    /// What the clock reads jumps forward; timers do not move. There is one
+    /// clock, so every replica, worker and client sees the jump.
     ClockJump {
         ms: u64,
+    },
+    /// `step` happens at scheduler replica `replica` rather than the first:
+    /// the workers it adds connect there, its client calls there, that
+    /// replica dies or starts, or that replica alone loses the store. A run
+    /// refuses it on any other step.
+    On {
+        replica: usize,
+        step: Box<Self>,
+    },
+    /// The worker's connection closes and it reconnects to `replica`.
+    MoveWorker {
+        worker: usize,
+        replica: usize,
+    },
+    /// Client `op`'s stream closes and it re-subscribes at `replica`.
+    MoveClient {
+        op: String,
+        replica: usize,
     },
 }
 
@@ -150,11 +194,68 @@ impl Step {
         }
     }
 
-    const fn needs_redis(&self) -> bool {
+    pub fn move_client(op: &str, replica: usize) -> Self {
+        Self::MoveClient {
+            op: op.to_string(),
+            replica,
+        }
+    }
+
+    /// This step, at scheduler replica `replica`.
+    #[must_use]
+    pub fn on(self, replica: usize) -> Self {
+        Self::On {
+            replica,
+            step: Box::new(match self {
+                Self::On { step, .. } => *step,
+                step => step,
+            }),
+        }
+    }
+
+    /// The replica the step names, if it names one, and the step itself.
+    fn at_replica(&self) -> (Option<usize>, &Self) {
+        let (mut replica, mut step) = (None, self);
+        while let Self::On {
+            replica: on,
+            step: inner,
+        } = step
+        {
+            replica = Some(*on);
+            step = inner;
+        }
+        (replica, step)
+    }
+
+    /// Whether `.on(replica)` means something for this step.
+    const fn takes_a_replica(&self) -> bool {
         matches!(
             self,
+            Self::Execute { .. }
+                | Self::ExecuteSame { .. }
+                | Self::AddWorkers { .. }
+                | Self::SchedulerRestart
+                | Self::SchedulerDown
+                | Self::SchedulerStop
+                | Self::SchedulerUp
+                | Self::RedisPartition { .. }
+                | Self::RedisSilent { .. }
+        )
+    }
+
+    fn is_submit(&self) -> bool {
+        matches!(
+            self.at_replica().1,
+            Self::Execute { .. } | Self::ExecuteSame { .. }
+        )
+    }
+
+    fn needs_redis(&self) -> bool {
+        matches!(
+            self.at_replica().1,
             Self::RedisFailover { .. }
                 | Self::RedisPartition { .. }
+                | Self::RedisSilent { .. }
                 | Self::RedisFail { .. }
                 | Self::RedisEvict { .. }
                 | Self::RedisLatency { .. }
@@ -190,12 +291,14 @@ impl Step {
                 spec.max_inflight
             ),
             Self::KillWorker { worker } => format!("Step::KillWorker {{ worker: {worker} }}"),
+            Self::StopWorker { worker } => format!("Step::StopWorker {{ worker: {worker} }}"),
             Self::CutWorker { worker } => format!("Step::CutWorker {{ worker: {worker} }}"),
             Self::SetLink { worker, link } => {
                 format!("Step::SetLink {{ worker: {worker}, link: Link::{link:?} }}")
             }
             Self::SchedulerRestart => "Step::SchedulerRestart".to_string(),
             Self::SchedulerDown => "Step::SchedulerDown".to_string(),
+            Self::SchedulerStop => "Step::SchedulerStop".to_string(),
             Self::SchedulerUp => "Step::SchedulerUp".to_string(),
             Self::RedisFailover { readonly_writes } => {
                 format!("Step::RedisFailover {{ readonly_writes: {readonly_writes} }}")
@@ -203,6 +306,7 @@ impl Step {
             Self::RedisPartition { partitioned } => {
                 format!("Step::RedisPartition {{ partitioned: {partitioned} }}")
             }
+            Self::RedisSilent { silent } => format!("Step::RedisSilent {{ silent: {silent} }}"),
             Self::RedisFail {
                 command,
                 fault,
@@ -211,6 +315,11 @@ impl Step {
             Self::RedisEvict { prefix } => format!("Step::redis_evict({prefix:?})"),
             Self::RedisLatency { ms } => format!("Step::RedisLatency {{ ms: {ms:?} }}"),
             Self::ClockJump { ms } => format!("Step::ClockJump {{ ms: {ms} }}"),
+            Self::On { replica, step } => format!("{}.on({replica})", step.to_code()),
+            Self::MoveWorker { worker, replica } => {
+                format!("Step::MoveWorker {{ worker: {worker}, replica: {replica} }}")
+            }
+            Self::MoveClient { op, replica } => format!("Step::move_client({op:?}, {replica})"),
         }
     }
 }
@@ -259,6 +368,7 @@ pub struct Scenario {
     expect: BTreeMap<Backend, Expect>,
     ordered: bool,
     command_bound: Option<u64>,
+    execution_budget: Option<u64>,
     /// The backends are known to end operations differently until this
     /// item closes.
     disagree: Option<&'static str>,
@@ -286,6 +396,7 @@ impl Scenario {
             expect: BTreeMap::new(),
             ordered: false,
             command_bound: None,
+            execution_budget: None,
             disagree: None,
         }
     }
@@ -380,10 +491,21 @@ impl Scenario {
 
     /// The I11 bound on store commands between two matching passes,
     /// measured from one second after the last `Execute` step, so it reads
-    /// the steady cost rather than the submissions.
+    /// the steady cost rather than the submissions. It counts every command
+    /// sent between the two passes, keepalives, lease renewals and sweeps
+    /// included, not only the pass's own reads; with replicas, each one's
+    /// between two of its own passes.
     #[must_use]
     pub const fn command_bound(mut self, bound: u64) -> Self {
         self.command_bound = Some(bound);
+        self
+    }
+
+    /// The most executions one action may get (I7), in place of the
+    /// scheduler's retry budgets: 1 says nothing runs twice.
+    #[must_use]
+    pub const fn execution_budget(mut self, executions: u64) -> Self {
+        self.execution_budget = Some(executions);
         self
     }
 
@@ -544,8 +666,32 @@ impl Scenario {
         }
     }
 
+    /// Refuses what the runner would otherwise ignore or run as something
+    /// else.
+    fn check_input(&self, backend: Backend) -> Result<(), Error> {
+        if let Backend::Replicas(count @ 0..=1) = backend {
+            return Err(make_input_err!(
+                "{}: Backend::Replicas({count}) needs at least two; FakeRedis is one",
+                self.name
+            ));
+        }
+        for (at, step) in &self.steps {
+            if let (Some(replica), inner) = step.at_replica()
+                && !inner.takes_a_replica()
+            {
+                return Err(make_input_err!(
+                    "{}: {} at {at} ms names replica {replica}, which that step does not use",
+                    self.name,
+                    step.to_code()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Runs on one backend without checking expectations.
     pub fn run_on(&self, backend: Backend) -> Result<Report, Error> {
+        self.check_input(backend)?;
         let scenario = self.clone();
         #[expect(
             clippy::disallowed_methods,
@@ -583,7 +729,7 @@ impl Scenario {
         let clock = SimClock::start();
         // See `clock`: on the fake Redis the runtime must never idle, and
         // time steps by hand.
-        let awake = (backend == Backend::FakeRedis).then(|| {
+        let _awake = (backend != Backend::Memory).then(|| {
             nativelink_util::spawn!("sim_keep_awake", async {
                 loop {
                     tokio::task::yield_now().await;
@@ -595,6 +741,7 @@ impl Scenario {
         let clock = match world.redis() {
             Some(redis) => {
                 let redis = redis.clone();
+                // Every replica's commands: the fake counts them together.
                 clock.stepped(Arc::new(move || redis.commands_total()))
             }
             None => clock,
@@ -603,7 +750,7 @@ impl Scenario {
         steps.sort_by_key(|(at, _)| *at);
         if let Some(last_submit) = steps
             .iter()
-            .filter(|(_, s)| matches!(s, Step::Execute { .. } | Step::ExecuteSame { .. }))
+            .filter(|(_, s)| s.is_submit())
             .map(|(at, _)| *at)
             .max()
         {
@@ -617,7 +764,7 @@ impl Scenario {
             }
             // Silences are the periods a link is silent: a second silence
             // while silent changes nothing, and any other setting ends it.
-            if let Step::SetLink { worker, link } = &step {
+            if let Step::SetLink { worker, link } = step.at_replica().1 {
                 let name = crate::world::worker_name(*worker);
                 let open = silences
                     .iter_mut()
@@ -653,7 +800,9 @@ impl Scenario {
                     _ => None,
                 })
                 .collect(),
-            dispatch_budget: dispatch_budget(spec),
+            dispatch_budget: self
+                .execution_budget
+                .unwrap_or_else(|| dispatch_budget(spec)),
             abandon_bound_ms: abandon_bound_ms(spec),
             evict_bound_ms: evict_bound_ms(spec),
             silences,
@@ -662,9 +811,9 @@ impl Scenario {
             max_commands_per_pass: world.max_commands_per_pass(),
         };
         let passes = world.passes();
+        let store_conflicts = world.store_conflicts();
+        world.shutdown();
         let records = trace.records();
-        drop(awake);
-        world.shutdown().await;
         let violations = check(&records, &facts);
         Ok(Report {
             backend,
@@ -672,6 +821,7 @@ impl Scenario {
             facts,
             violations,
             passes,
+            store_conflicts,
         })
     }
 }
@@ -726,20 +876,26 @@ const fn evict_bound_ms(spec: &SimpleSpec) -> u64 {
 
 async fn apply(world: &mut World, step: &Step) -> Result<(), Error> {
     let fault = |what: String| Event::Fault { what };
+    let (on, step) = step.at_replica();
+    let replica = on.unwrap_or(0);
     match step {
-        Step::Execute { op, action } => world.execute(op, action).await?,
+        Step::Execute { op, action } => world.execute(replica, op, action).await?,
         Step::ExecuteSame { op, of } => {
             let action = world
                 .action_of(of)
                 .ok_or_else(|| make_err!(Code::InvalidArgument, "No client named {of}"))?;
-            world.execute(op, &action).await?;
+            world.execute(replica, op, &action).await?;
         }
         Step::ClientGone { op } => world.client_gone(op),
         Step::ClientAway { op, for_ms, via } => {
             world.client_away(op, Duration::from_millis(*for_ms), *via);
         }
-        Step::AddWorkers { count, spec } => world.add_workers(*count, spec),
+        Step::AddWorkers { count, spec } => world.add_workers(replica, *count, spec)?,
         Step::KillWorker { worker } => world.kill_worker(*worker),
+        Step::StopWorker { worker } => {
+            world.trace().record(fault(format!("stop w{worker}")));
+            world.stop_worker(*worker);
+        }
         Step::CutWorker { worker } => {
             world.trace().record(fault(format!("cut w{worker}")));
             world.cut_worker(*worker);
@@ -751,11 +907,15 @@ async fn apply(world: &mut World, step: &Step) -> Result<(), Error> {
             world.set_link(*worker, *link);
         }
         Step::SchedulerRestart => {
-            world.scheduler_down();
-            world.scheduler_up().await?;
+            world.scheduler_down(replica)?;
+            world.scheduler_up(replica).await?;
         }
-        Step::SchedulerDown => world.scheduler_down(),
-        Step::SchedulerUp => world.scheduler_up().await?,
+        Step::SchedulerDown => world.scheduler_down(replica)?,
+        Step::SchedulerStop => {
+            world.trace().record(fault(format!("stop r{replica}")));
+            world.scheduler_stop(replica).await?;
+        }
+        Step::SchedulerUp => world.scheduler_up(replica).await?,
         Step::RedisFailover { readonly_writes } => {
             world
                 .trace()
@@ -763,10 +923,26 @@ async fn apply(world: &mut World, step: &Step) -> Result<(), Error> {
             redis(world)?.failover(*readonly_writes);
         }
         Step::RedisPartition { partitioned } => {
+            // Named for one replica, only that one loses the store.
+            if let Some(replica) = on {
+                world.trace().record(fault(format!(
+                    "redis partition={partitioned} for r{replica}"
+                )));
+                redis(world)?;
+                world.partition_replica(replica, *partitioned)?;
+            } else {
+                world
+                    .trace()
+                    .record(fault(format!("redis partition={partitioned}")));
+                redis(world)?.partition(*partitioned);
+            }
+        }
+        Step::RedisSilent { silent } => {
             world
                 .trace()
-                .record(fault(format!("redis partition={partitioned}")));
-            redis(world)?.partition(*partitioned);
+                .record(fault(format!("redis silent={silent} for r{replica}")));
+            redis(world)?;
+            world.silence_replica(replica, *silent)?;
         }
         Step::RedisFail {
             command,
@@ -793,6 +969,22 @@ async fn apply(world: &mut World, step: &Step) -> Result<(), Error> {
         Step::ClockJump { ms } => {
             SimClock::jump(Duration::from_millis(*ms));
             world.trace().record(Event::ClockJump { ms: *ms });
+        }
+        Step::MoveWorker { worker, replica } => {
+            world
+                .trace()
+                .record(fault(format!("move w{worker} to r{replica}")));
+            world.move_worker(*worker, *replica)?;
+        }
+        Step::MoveClient { op, replica } => {
+            world
+                .trace()
+                .record(fault(format!("move {op} to r{replica}")));
+            world.move_client(op, *replica)?;
+        }
+        // `at_replica` unwraps every level.
+        Step::On { .. } => {
+            return Err(make_err!(Code::Internal, "A step still wrapped: {step:?}"));
         }
     }
     Ok(())
@@ -822,8 +1014,13 @@ pub struct Report {
     pub records: Vec<Record>,
     pub facts: Facts,
     pub violations: Vec<Violation>,
-    /// Matching passes the scheduler ran.
+    /// Matching passes the scheduler ran, every replica's together.
     pub passes: u64,
+    /// Versioned store writes refused because another writer changed the
+    /// record first, as when two replicas assign the same action. Which
+    /// replica writes first within a tick differs from run to run on the
+    /// fake Redis, and so does this count: read it as a bound.
+    pub store_conflicts: u64,
 }
 
 impl Report {

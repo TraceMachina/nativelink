@@ -1988,6 +1988,14 @@ pub static TELEMETRY_METRICS: LazyLock<TelemetryMetrics> = LazyLock::new(|| {
             .with_unit("By")
             .build(),
 
+        refused_events: meter
+            .u64_counter("telemetry.spool.refused.events")
+            .with_description(
+                "Build events the telemetry spool refused because it had stopped at shutdown; the producer is told, so it does not acknowledge them as stored",
+            )
+            .with_unit("{event}")
+            .build(),
+
         lost_events: meter
             .u64_counter("telemetry.spool.lost.events")
             .with_description(
@@ -2035,6 +2043,8 @@ pub struct TelemetryMetrics {
     pub truncated_events: metrics::Counter<u64>,
     /// Bytes of build events dropped at a full spool.
     pub truncated_bytes: metrics::Counter<u64>,
+    /// Build events refused by a spool that had stopped.
+    pub refused_events: metrics::Counter<u64>,
     /// Build events lost with a segment that was given up.
     pub lost_events: metrics::Counter<u64>,
     /// Bytes of build events lost with a segment that was given up.
@@ -2057,6 +2067,12 @@ pub fn record_spool_held(bytes_delta: i64, records_delta: i64) {
 pub fn record_spool_truncated(events: u64, bytes: u64) {
     TELEMETRY_METRICS.truncated_events.add(events, &[]);
     TELEMETRY_METRICS.truncated_bytes.add(bytes, &[]);
+}
+
+/// Records a build event refused because the spool had stopped, at
+/// shutdown. Not a loss by itself: the producer was told.
+pub fn record_spool_refused() {
+    TELEMETRY_METRICS.refused_events.add(1, &[]);
 }
 
 /// Records the build events of a segment that was given up. Unlike events

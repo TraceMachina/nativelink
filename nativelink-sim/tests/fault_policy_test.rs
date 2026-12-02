@@ -23,11 +23,11 @@ use nativelink_config::stores::RedisSpec;
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
 use nativelink_redis_tester::{FakeRedisBackend, Fault};
-use nativelink_scheduler::awaited_action_db::AwaitedActionDb;
+use nativelink_scheduler::awaited_action_db::{AwaitedActionDb, AwaitedActionSubscriber};
 use nativelink_scheduler::store_awaited_action_db::StoreAwaitedActionDb;
 use nativelink_store::redis_store::{RedisStore, RedisSubscriptionManager};
 use nativelink_util::action_messages::{
-    ActionInfo, ActionUniqueKey, ActionUniqueQualifier, OperationId,
+    ActionInfo, ActionResult, ActionStage, ActionUniqueKey, ActionUniqueQualifier, OperationId,
 };
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
@@ -53,14 +53,11 @@ fn action(seed: u8) -> Arc<ActionInfo> {
     })
 }
 
-async fn setup() -> Result<
-    (
-        FakeRedisBackend<RedisSubscriptionManager>,
-        impl AwaitedActionDb,
-    ),
-    Error,
-> {
-    let fake: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
+/// A client of `fake` through a listener of its own, and that listener's
+/// port.
+async fn connect(
+    fake: FakeRedisBackend<RedisSubscriptionManager>,
+) -> Result<(u16, impl AwaitedActionDb), Error> {
     let port = fake.clone().run().await;
     let store = RedisStore::new_standard(RedisSpec {
         addresses: vec![format!("redis://127.0.0.1:{port}")],
@@ -68,7 +65,7 @@ async fn setup() -> Result<
         ..Default::default()
     })
     .await?;
-    fake.set_subscription_manager(store.subscription_manager().await?);
+    fake.add_subscriber(port, store.subscription_manager().await?);
     let db = StoreAwaitedActionDb::new(
         store,
         Arc::new(Notify::new()),
@@ -79,6 +76,18 @@ async fn setup() -> Result<
         false,
     )
     .await?;
+    Ok((port, db))
+}
+
+async fn setup() -> Result<
+    (
+        FakeRedisBackend<RedisSubscriptionManager>,
+        impl AwaitedActionDb,
+    ),
+    Error,
+> {
+    let fake: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
+    let (_, db) = connect(fake.clone()).await?;
     Ok((fake, db))
 }
 
@@ -149,19 +158,120 @@ async fn a_partition_fails_the_client_and_healing_restores_it() -> Result<(), Er
         "a write through a partition must not succeed"
     );
     fake.partition(false);
-    let after = tokio::time::timeout(Duration::from_mins(1), async {
+    assert!(
+        recovers(&db, 3).await,
+        "the client did not recover after the partition"
+    );
+    Ok(())
+}
+
+/// Whether a write through `db` succeeds within a minute of trying.
+async fn recovers<Db: AwaitedActionDb>(db: &Db, seed: u8) -> bool {
+    tokio::time::timeout(Duration::from_mins(1), async {
         loop {
-            if add(&db, 3).await.is_ok() {
+            if add(db, seed).await.is_ok() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
-    .await;
+    .await
+    .is_ok()
+}
+
+// Several clients of one fake, each through a listener of its own, as
+// scheduler replicas on one Redis are.
+
+#[nativelink_test]
+async fn each_listener_counts_its_own_commands() -> Result<(), Error> {
+    let fake = FakeRedisBackend::new();
+    let (first_port, first) = connect(fake.clone()).await?;
+    let (second_port, _second) = connect(fake.clone()).await?;
+    let first_before = fake.commands_from(first_port);
+    let second_before = fake.commands_from(second_port);
+    add(&first, 1).await?;
+    assert!(fake.commands_from(first_port) > first_before);
+    assert_eq!(fake.commands_from(second_port), second_before);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_retired_listener_cuts_off_its_client_alone_until_restored() -> Result<(), Error> {
+    let fake = FakeRedisBackend::new();
+    let (first_port, first) = connect(fake.clone()).await?;
+    let (_, second) = connect(fake.clone()).await?;
+    add(&first, 1).await?;
+    fake.retire_listener(first_port);
+    let during = tokio::time::timeout(Duration::from_mins(1), add(&first, 2)).await;
     assert!(
-        after.is_ok(),
-        "the client did not recover after the partition"
+        !matches!(during, Ok(Ok(()))),
+        "a write through a retired listener must not succeed"
     );
+    add(&second, 3).await?;
+    fake.restore_listener(first_port);
+    assert!(
+        recovers(&first, 4).await,
+        "the client did not recover after its listener was restored"
+    );
+    Ok(())
+}
+
+/// Where a retired listener fails its client at once, a silent one leaves
+/// it waiting, and runs nothing it sends.
+#[nativelink_test]
+async fn a_silent_listener_leaves_its_client_waiting_until_restored() -> Result<(), Error> {
+    let fake = FakeRedisBackend::new();
+    let (first_port, first) = connect(fake.clone()).await?;
+    let (_, second) = connect(fake.clone()).await?;
+    add(&first, 1).await?;
+    fake.silence_listener(first_port);
+    let commands = fake.commands_from(first_port);
+    let during = tokio::time::timeout(Duration::from_millis(500), add(&first, 2)).await;
+    assert!(
+        during.is_err(),
+        "a write through a silent listener ended: {during:?}"
+    );
+    assert_eq!(fake.commands_from(first_port), commands);
+    add(&second, 3).await?;
+    fake.restore_listener(first_port);
+    assert!(
+        recovers(&first, 4).await,
+        "the client did not recover after its listener was restored"
+    );
+    Ok(())
+}
+
+/// A conflict is a versioned write from a copy of the record another
+/// writer has since replaced.
+#[nativelink_test]
+async fn a_write_that_lost_a_race_is_counted() -> Result<(), Error> {
+    let fake = FakeRedisBackend::new();
+    let (_, first) = connect(fake.clone()).await?;
+    let (_, second) = connect(fake.clone()).await?;
+    let written = first
+        .add_action(
+            OperationId::from("client-1"),
+            action(1),
+            Duration::from_mins(1),
+        )
+        .await?;
+    let read = second
+        .get_awaited_action_by_id(&OperationId::from("client-1"))
+        .await?
+        .expect("the other client's action is in the store");
+    assert_eq!(fake.version_conflicts(), 0);
+    let complete = |mut awaited: nativelink_scheduler::awaited_action_db::AwaitedAction| {
+        let mut state = awaited.state().as_ref().clone();
+        state.stage = ActionStage::Completed(ActionResult::default());
+        awaited.worker_set_state(Arc::new(state), SystemTime::now());
+        awaited
+    };
+    let stale = read.borrow().await?;
+    first
+        .update_awaited_action(complete(written.borrow().await?))
+        .await?;
+    drop(second.update_awaited_action(complete(stale)).await);
+    assert_eq!(fake.version_conflicts(), 1);
     Ok(())
 }
 

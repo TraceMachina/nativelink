@@ -17,6 +17,9 @@
 // a few steps short of it on the sanitizer toolchain.
 #![recursion_limit = "256"]
 
+#[cfg(any(target_family = "unix", windows))]
+use core::time::Duration;
+
 use clap::Parser;
 use futures::future::try_join_all;
 use mimalloc::MiMalloc;
@@ -32,6 +35,8 @@ use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::store_trait::{
     DEFAULT_DIGEST_SIZE_HEALTH_CHECK_CFG, set_default_digest_size_health_check,
 };
+#[cfg(any(target_family = "unix", windows))]
+use nativelink_util::telemetry::flush_metrics;
 use nativelink_util::telemetry::{init_stderr_tracing, init_tracing};
 use tokio::select;
 #[cfg(target_family = "unix")]
@@ -48,6 +53,12 @@ static GLOBAL: MiMalloc = MiMalloc;
 /// Broadcast Channel Capacity
 /// Note: The actual capacity may be greater than the provided capacity.
 const BROADCAST_CAPACITY: usize = 1;
+
+/// How long the exit waits for the last metrics to be exported: what is
+/// left of a Kubernetes pod's default 30 s after the telemetry spool's 20 s
+/// flush, less room for the exit itself.
+#[cfg(any(target_family = "unix", windows))]
+const METRICS_FLUSH_LIMIT: Duration = Duration::from_secs(3);
 
 fn install_default_rustls_crypto_provider() {
     drop(tokio_rustls::rustls::crypto::ring::default_provider().install_default());
@@ -130,7 +141,8 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     // The OTLP exporters need to run in a Tokio context
     // Do this first so all the other logging works
     #[expect(clippy::disallowed_methods, reason = "tracing init on main runtime")]
-    runtime.block_on(async { tokio::spawn(async { init_tracing().await }).await? })?;
+    let meter_provider =
+        runtime.block_on(async { tokio::spawn(async { init_tracing().await }).await? })?;
 
     // Parse after tracing is up, so the parser's warnings are logged.
     let mut cfg = CasConfig::try_from_json5_file(&args.config_file)?;
@@ -172,7 +184,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
 
     // Not used on platforms without a signal handler
     #[cfg(not(any(target_family = "unix", windows)))]
-    drop(scheduler_shutdown_rx);
+    drop((scheduler_shutdown_rx, meter_provider));
 
     // SIGINT takes the SIGTERM path: a worker stopped from a terminal
     // drains like one stopped by its supervisor. A second SIGINT during
@@ -196,6 +208,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
             .await
             .expect("Failed to receive scheduler shutdown");
         let () = shutdown_guard.wait_for(Priority::P0).await;
+        flush_metrics(&meter_provider, METRICS_FLUSH_LIMIT).await;
         warn!("Successfully shut down nativelink.");
         std::process::exit(exit_code);
     });
@@ -228,6 +241,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
             .await
             .expect("Failed to receive scheduler shutdown");
         let () = shutdown_guard.wait_for(Priority::P0).await;
+        flush_metrics(&meter_provider, METRICS_FLUSH_LIMIT).await;
         warn!("Successfully shut down nativelink.");
         std::process::exit(exit_code);
     });

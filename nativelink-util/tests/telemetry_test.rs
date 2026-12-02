@@ -17,6 +17,7 @@ use core::future::Future;
 use core::net::SocketAddr;
 use core::pin::Pin;
 use core::task::{Context as TaskContext, Poll};
+use core::time::Duration;
 use std::collections::HashSet;
 use std::env;
 use std::sync::{Arc, Mutex};
@@ -28,7 +29,9 @@ use axum::{Router, middleware};
 use ginepro::{LoadBalancedChannel, LookupService, ServiceDefinition};
 use hyper::{Request, Response, StatusCode, Uri};
 use nativelink_macro::nativelink_test;
-use nativelink_util::telemetry::{ClientHeaders, NL_OTEL_ENDPOINT, maybe_load_balanced_channel};
+use nativelink_util::telemetry::{
+    ClientHeaders, NL_OTEL_ENDPOINT, flush_metrics, maybe_load_balanced_channel,
+};
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry::{Context, KeyValue, global};
@@ -38,7 +41,10 @@ use opentelemetry_proto::tonic::collector::metrics::v1::{
     ExportMetricsServiceRequest, ExportMetricsServiceResponse,
 };
 use opentelemetry_proto::tonic::metrics::v1::metric;
-use opentelemetry_sdk::metrics::SdkMeterProvider;
+use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::metrics::data::ResourceMetrics;
+use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
+use opentelemetry_sdk::metrics::{SdkMeterProvider, Temporality};
 use serial_test::serial;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::body::Body;
@@ -490,4 +496,91 @@ async fn metrics_are_tracked_with_otel_endpoint() -> Result<(), Box<dyn core::er
         "Metric export with {NL_OTEL_ENDPOINT} must deliver the expected OTLP payload"
     );
     Ok(())
+}
+
+/// A metrics exporter inside the process: it keeps the names of what it is
+/// sent, and each export takes a permit of `gate` for good, so a test can
+/// hold one back.
+#[derive(Clone, Debug)]
+struct GatedExporter {
+    exported: Arc<Mutex<Vec<String>>>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+impl PushMetricExporter for GatedExporter {
+    async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
+        let names: Vec<_> = metrics
+            .scope_metrics()
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .map(|metric| metric.name().to_string())
+            .collect();
+        self.gate.acquire().await.unwrap().forget();
+        self.exported.lock().unwrap().extend(names);
+        Ok(())
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn temporality(&self) -> Temporality {
+        Temporality::Cumulative
+    }
+}
+
+// What is counted just before exit leaves the process then, not at the
+// next periodic export, which the exit never reaches; and an exporter that
+// does not answer holds the exit for the limit only.
+#[nativelink_test(start_paused = true)]
+async fn metrics_are_exported_before_exit_within_a_limit() {
+    const LIMIT: Duration = Duration::from_secs(3);
+    let exporter = GatedExporter {
+        exported: Arc::default(),
+        gate: Arc::new(tokio::sync::Semaphore::new(1)),
+    };
+    let meter_provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter.clone())
+        .build();
+    let lost = meter_provider
+        .meter("nativelink")
+        .u64_counter("telemetry.spool.lost.events")
+        .build();
+    lost.add(3, &[]);
+    flush_metrics(&meter_provider, LIMIT).await;
+    assert_eq!(
+        *exporter.exported.lock().unwrap(),
+        vec!["telemetry.spool.lost.events"]
+    );
+
+    // No permit is left, so this export is held.
+    lost.add(1, &[]);
+    let began = tokio::time::Instant::now();
+    let flush = tokio::spawn({
+        let meter_provider = meter_provider.clone();
+        async move { flush_metrics(&meter_provider, LIMIT).await }
+    });
+    // The flush waits on the blocking pool, which keeps the paused clock
+    // still until the test moves it.
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    let early = flush.is_finished();
+    tokio::time::advance(LIMIT).await;
+    for _ in 0..1000 {
+        if flush.is_finished() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let (finished, elapsed) = (flush.is_finished(), began.elapsed());
+    // Let the held export through before asserting, so a failure does not
+    // leave the runtime waiting on the blocked thread.
+    exporter.gate.add_permits(16);
+    assert!(!early, "the flush returned before its export did");
+    assert!(finished, "the flush outlasted its limit");
+    assert_eq!(elapsed, LIMIT);
 }

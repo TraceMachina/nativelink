@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use core::default::Default;
+use core::time::Duration;
 use std::collections::HashMap;
 use std::env;
 use std::io::IsTerminal;
@@ -39,9 +40,10 @@ use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_semantic_conventions::attribute::ENDUSER_ID;
 use prost::Message;
+use tokio::time::timeout;
 use tonic::transport::{Certificate, ClientTlsConfig, Identity};
-use tracing::debug;
 use tracing::metadata::LevelFilter;
+use tracing::{debug, warn};
 use tracing_opentelemetry::{MetricsLayer, layer};
 use tracing_subscriber::filter::Directive;
 use tracing_subscriber::prelude::__tracing_subscriber_SubscriberExt;
@@ -51,6 +53,7 @@ use uuid::Uuid;
 
 use crate::metrics::record_rpc_served;
 use crate::origin_event::{BAZEL_METADATA_KEY, request_metadata_to_baggage};
+use crate::spawn_blocking;
 
 /// The OTLP "service.name" field for all nativelink services.
 const NATIVELINK_SERVICE_NAME: &str = "nativelink";
@@ -127,13 +130,14 @@ pub fn init_stderr_tracing() {
     drop(registry().with(layer).try_init());
 }
 
-/// Initialize tracing with OpenTelemetry support.
+/// Initialize tracing with OpenTelemetry support. Returns the meter
+/// provider, for [`flush_metrics`] before the process exits.
 ///
 /// # Errors
 ///
 /// Returns `Err` if logging was already initialized or if the exporters can't
 /// be initialized.
-pub async fn init_tracing() -> Result<(), Error> {
+pub async fn init_tracing() -> Result<SdkMeterProvider, Error> {
     static INITIALIZED: OnceLock<()> = OnceLock::new();
 
     if INITIALIZED.get().is_some() {
@@ -214,7 +218,7 @@ pub async fn init_tracing() -> Result<(), Error> {
 
     global::set_meter_provider(meter_provider.clone());
 
-    let otlp_metrics_layer = MetricsLayer::new(meter_provider).with_filter(otlp_filter());
+    let otlp_metrics_layer = MetricsLayer::new(meter_provider.clone()).with_filter(otlp_filter());
 
     registry()
         .with(tracing_stdout_layer())
@@ -225,7 +229,25 @@ pub async fn init_tracing() -> Result<(), Error> {
 
     INITIALIZED.set(()).unwrap_or(());
 
-    Ok(())
+    Ok(meter_provider)
+}
+
+/// Exports what the metrics hold now, waiting at most `limit`. The periodic
+/// exporter sends once a minute and `process::exit` runs no destructor, so
+/// without this what was counted during shutdown never leaves the process.
+pub async fn flush_metrics(meter_provider: &SdkMeterProvider, limit: Duration) {
+    let meter_provider = meter_provider.clone();
+    // The SDK's flush blocks its thread until the exporter answers.
+    let flush = spawn_blocking!("flush_metrics", move || meter_provider.force_flush());
+    match timeout(limit, flush).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(err))) => warn!(?err, "Could not export metrics before exit"),
+        Ok(Err(err)) => warn!(?err, "Exporting metrics before exit panicked"),
+        Err(_) => warn!(
+            limit_ms = limit.as_millis(),
+            "Metrics were not exported before exit within the limit"
+        ),
+    }
 }
 
 /// Environment variable pointing OTLP exporters at a load-balanced endpoint.

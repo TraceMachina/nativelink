@@ -24,6 +24,9 @@
 //! to the next timer, a connect timeout included; there the runner keeps
 //! the runtime busy and steps time itself, holding each step until the
 //! store stops answering.
+//!
+//! Either way the runner waits in rounds, and a round is one trip through
+//! the run queue: every task that was runnable when it began has run once.
 
 use core::cell::Cell;
 use core::future::Future;
@@ -31,6 +34,7 @@ use core::time::Duration;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nativelink_util::background_spawn;
 use nativelink_util::instant_wrapper::InstantWrapper;
 use tokio::time::Instant;
 
@@ -46,7 +50,7 @@ thread_local! {
 /// How far one manual step moves the clock.
 pub const STEP: Duration = Duration::from_millis(10);
 
-/// The most rounds of yields a step waits for a busy store to go quiet.
+/// The most rounds a step waits for a busy store to go quiet.
 const MAX_QUIET_ROUNDS: usize = 1_000;
 
 /// Rounds in a row without a store command before a busy step ends. A command
@@ -107,11 +111,15 @@ impl SimClock {
         UNIX_EPOCH + EPOCH_OFFSET + Self::elapsed()
     }
 
-    /// Lets every runnable task run without moving time.
+    /// One round: every task that is runnable now runs once, and time does
+    /// not move. The runtime is single-threaded and takes tasks from its
+    /// run queue first in, first out, so a task spawned now is behind all of
+    /// them, and when it has run so have they. What they woke is the next
+    /// round's. Yielding does not give this: the runner polls the caller
+    /// again after every `event_interval` tasks, which a scenario sets to
+    /// one.
     pub async fn yield_all() {
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        drop(background_spawn!("sim_round", async {}).await);
     }
 
     /// Lets `by` of virtual time pass: timer by timer, each as soon as

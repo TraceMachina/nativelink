@@ -14,8 +14,8 @@
 
 use core::fmt;
 use core::time::Duration;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use nativelink_util::background_spawn;
@@ -79,6 +79,10 @@ struct FaultPolicy {
     counts: HashMap<String, u64>,
     /// Commands received since the start; never reset.
     total: u64,
+    /// The same, by the port of the listener they came through.
+    per_listener: HashMap<u16, u64>,
+    /// Versioned writes refused because the record had changed.
+    version_conflicts: u64,
     /// Connections are closed and new ones refused while set.
     partitioned: bool,
     /// Bumped to close every open connection once.
@@ -87,15 +91,23 @@ struct FaultPolicy {
     latency: Option<Duration>,
     /// Ports whose listener is gone: its connections close and it accepts
     /// no more, as when the process that held them dies.
-    retired: std::collections::HashSet<u16>,
+    retired: HashSet<u16>,
+    /// Ports whose connections take commands and answer none.
+    silent: HashSet<u16>,
 }
 
 impl FaultPolicy {
     /// The reply that replaces the command's, whether the command still
     /// runs, and whether the connection then closes instead of replying.
-    fn on_command(&mut self, command: &str, key: Option<&str>) -> Option<(String, bool, bool)> {
+    fn on_command(
+        &mut self,
+        port: u16,
+        command: &str,
+        key: Option<&str>,
+    ) -> Option<(String, bool, bool)> {
         *self.counts.entry(command.to_string()).or_default() += 1;
         self.total += 1;
+        *self.per_listener.entry(port).or_default() += 1;
         let index = self.rules.iter().position(|rule| {
             (rule.command == "*" || rule.command == command)
                 && rule
@@ -149,6 +161,9 @@ pub trait SubscriptionManagerNotify {
     fn notify_for_test(&self, value: String);
 }
 
+/// Subscribers, each with the port of the listener it connected through.
+type Subscribers<S> = Vec<(u16, Arc<S>)>;
+
 pub struct FakeRedisBackend<S: SubscriptionManagerNotify> {
     /// Contains a list of all of the Redis keys -> fields.
     pub table: Arc<Mutex<HashMap<String, HashMap<String, Value>>>>,
@@ -162,6 +177,11 @@ pub struct FakeRedisBackend<S: SubscriptionManagerNotify> {
     /// so a paused runtime (the simulator's) expires keys as it advances.
     clock: Arc<Mutex<FakeClock>>,
     subscription_manager: Arc<Mutex<Option<Arc<S>>>>,
+    /// Further subscribers, in the order they were added. Each hears every
+    /// `PUBLISH` while its listener is up, always in that order: the first
+    /// client added hears first, and a client added again after a restart
+    /// hears last.
+    subscribers: Arc<Mutex<Subscribers<S>>>,
     faults: Arc<Mutex<FaultPolicy>>,
 }
 
@@ -174,6 +194,7 @@ impl<S: SubscriptionManagerNotify> Clone for FakeRedisBackend<S> {
             deadlines: self.deadlines.clone(),
             clock: self.clock.clone(),
             subscription_manager: self.subscription_manager.clone(),
+            subscribers: self.subscribers.clone(),
             faults: self.faults.clone(),
         }
     }
@@ -201,6 +222,7 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
             deadlines: Arc::new(Mutex::new(HashMap::new())),
             clock: Arc::new(Mutex::new(tokio_clock())),
             subscription_manager: Arc::new(Mutex::new(None)),
+            subscribers: Arc::new(Mutex::new(Vec::new())),
             faults: Arc::new(Mutex::new(FaultPolicy::default())),
         }
     }
@@ -316,9 +338,33 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
     }
 
     /// Closes every connection made through `port`'s listener and refuses
-    /// new ones there; the data and the other listeners stay.
+    /// new ones there; the data and the other listeners stay. A connection
+    /// closes when its client next sends, so a command fails at once, as
+    /// across a partition that resets connections.
     pub fn retire_listener(&self, port: u16) {
         self.faults.lock().unwrap().retired.insert(port);
+    }
+
+    /// Leaves every connection through `port`'s listener open, new ones
+    /// included, reading what its client sends and running and answering
+    /// none of it, as across a partition that drops packets: a command
+    /// waits for the client's own timeout. Its subscriber hears no publish.
+    pub fn silence_listener(&self, port: u16) {
+        self.faults.lock().unwrap().silent.insert(port);
+    }
+
+    /// Serves `port`'s listener again after `retire_listener` or
+    /// `silence_listener`: with either, a partition of the one client that
+    /// uses it. A connection that went silent closes when its client next
+    /// sends, since the replies it never sent would shift every later one;
+    /// its client reconnects.
+    // shortcut: what a silent connection read is dropped, where TCP would
+    // deliver it late once the network heals; deliver it if a scenario
+    // needs late writes.
+    pub fn restore_listener(&self, port: u16) {
+        let mut faults = self.faults.lock().unwrap();
+        faults.retired.remove(&port);
+        faults.silent.remove(&port);
     }
 
     /// Closes every open connection once; new ones are accepted.
@@ -350,6 +396,24 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
         self.faults.lock().unwrap().total
     }
 
+    /// Commands received through `port`'s listener since the fake started:
+    /// one client's share when each client has a listener of its own.
+    pub fn commands_from(&self, port: u16) -> u64 {
+        self.faults
+            .lock()
+            .unwrap()
+            .per_listener
+            .get(&port)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Versioned writes refused since the fake started because the record
+    /// was no longer at the version the writer read: races a writer lost.
+    pub fn version_conflicts(&self) -> u64 {
+        self.faults.lock().unwrap().version_conflicts
+    }
+
     pub fn reset_command_counts(&self) {
         self.faults.lock().unwrap().counts.clear();
     }
@@ -359,6 +423,17 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
             .lock()
             .unwrap()
             .replace(subscription_manager);
+    }
+
+    /// Adds the subscriber of a client that connected through `port`'s
+    /// listener, for a fake that several clients share. A publish notifies
+    /// subscribers in the order they were added, so in the simulator replica
+    /// 0 hears first until it restarts.
+    pub fn add_subscriber(&self, port: u16, subscription_manager: Arc<S>) {
+        self.subscribers
+            .lock()
+            .unwrap()
+            .push((port, subscription_manager));
     }
 
     async fn dynamic_fake_redis(self, listener: TcpListener, listener_ready_tx: Sender<()>) {
@@ -406,11 +481,11 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                 } else {
                     key
                 };
-                let fault = self
-                    .faults
-                    .lock()
-                    .unwrap()
-                    .on_command(&cmd.to_ascii_uppercase(), key);
+                let fault =
+                    self.faults
+                        .lock()
+                        .unwrap()
+                        .on_command(port, &cmd.to_ascii_uppercase(), key);
                 if let Some((reply, false, _)) = &fault {
                     output.push_str(reply);
                     if buf_index == buf.len() {
@@ -443,18 +518,35 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                     }
 
                     "PUBLISH" => {
-                        if let Some(subscription_manager) =
-                            self.subscription_manager.lock().unwrap().as_ref()
+                        let mut receivers: Vec<Arc<S>> = self
+                            .subscription_manager
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .cloned()
+                            .collect();
                         {
-                            subscription_manager.notify_for_test(
-                                str::from_utf8(args[1].as_bytes().expect("Notification not bytes"))
-                                    .expect("Notification not UTF-8")
-                                    .into(),
+                            let faults = self.faults.lock().unwrap();
+                            receivers.extend(
+                                self.subscribers
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .filter(|(port, _)| {
+                                        !faults.retired.contains(port)
+                                            && !faults.silent.contains(port)
+                                    })
+                                    .map(|(_, subscriber)| subscriber.clone()),
                             );
-                            Value::Int(1)
-                        } else {
-                            Value::Int(0)
                         }
+                        let message: String =
+                            str::from_utf8(args[1].as_bytes().expect("Notification not bytes"))
+                                .expect("Notification not UTF-8")
+                                .into();
+                        for receiver in &receivers {
+                            receiver.notify_for_test(message.clone());
+                        }
+                        Value::Int(i64::try_from(receivers.len()).unwrap_or(i64::MAX))
                     }
 
                     "FT.AGGREGATE" => {
@@ -686,6 +778,7 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                             }
                         };
                         if let Some(r) = ret {
+                            self.faults.lock().unwrap().version_conflicts += 1;
                             r
                         } else {
                             // The script deletes the key before it writes, which
@@ -817,11 +910,12 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                 // Bytes read but not yet a whole command: a command can span
                 // two reads.
                 let mut pending: Vec<u8> = Vec::new();
+                let mut went_silent = false;
                 loop {
                     let Ok(read) = stream.read(&mut buf).await else {
                         return;
                     };
-                    {
+                    let silent = {
                         let faults = faults.lock().unwrap();
                         if read == 0
                             || faults.generation != generation
@@ -829,6 +923,14 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                         {
                             return;
                         }
+                        faults.silent.contains(&port)
+                    };
+                    if silent {
+                        went_silent = true;
+                        continue;
+                    }
+                    if went_silent {
+                        return;
                     }
                     pending.extend_from_slice(&buf[..read]);
                     let complete = complete_frames_len(&pending);

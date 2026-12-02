@@ -598,7 +598,10 @@ pub struct BepConfig {
     /// `telemetry.spool.truncated.events` metric and recorded in the next
     /// segment, so a build never fails or waits for telemetry and a reader
     /// can tell which builds are incomplete. Events held in memory are lost
-    /// if the process is killed.
+    /// if the process is killed. On a clean shutdown what is held is
+    /// written first; an event that arrives once the spool has stopped is
+    /// refused with `UNAVAILABLE` (unless `store` takes it), and the client
+    /// sends it again, to another server.
     ///
     /// Every `experimental_bep` of one process must name the same `segments`.
     ///
@@ -618,8 +621,11 @@ pub struct BepSegmentsConfig {
     ///
     /// Must be a cloud object store (`experimental_cloud_object_store`: S3
     /// and S3 compatible, GCS or Azure Blob), where a key may contain `/`.
-    /// A `filesystem` store cannot hold such a key and is refused at
-    /// startup.
+    /// A store that cannot hold such a key is refused at startup, named here
+    /// or anywhere beneath the store named here (as the fast or slow side of
+    /// a `fast_slow`, behind a `ref_store`, and so on): `filesystem` (no `/`
+    /// in a key), `verify` and `size_partitioning` (digest keys only), and
+    /// the existence caches (they write under a digest of the key).
     /// The store name referenced in the `stores` map in the main config.
     #[serde(deserialize_with = "convert_string_with_shellexpand")]
     pub store: StoreRefName,
@@ -747,6 +753,15 @@ pub struct ServicesConfig {
     /// Experimental - Build Event Protocol (BEP) configuration. This is
     /// the service that will consume build events from the client and
     /// publish them to a store for processing by an external service.
+    ///
+    /// On shutdown, a listener that serves this stops taking connections
+    /// and sends GOAWAY on those it has, so clients open their next streams
+    /// on another server; streams already open are served until the
+    /// process exits. Put build events on a listener of their own if the
+    /// other services on it should keep their connections until then. A
+    /// listener that also serves `worker_api` is left open, so that workers
+    /// can report back while they drain, and its build event clients are
+    /// not sent away.
     pub experimental_bep: Option<BepConfig>,
 
     /// This is the service for any administrative tasks.
@@ -2156,6 +2171,7 @@ impl CasConfig {
             }
         }
         config.validate_single_use_worker()?;
+        config.check_segment_stores()?;
         config.bound_existence_cache_ttls();
         config.apply_zstd_grpc_store_defaults();
         Ok(config)
@@ -2224,6 +2240,62 @@ impl CasConfig {
             .flatten()
             .any(|ac| !ac.read_only);
         has_shared_worker && action_cache_accepts_client_writes
+    }
+
+    /// A segment is written under a string key with `/` in it. A store that
+    /// cannot hold one is refused here wherever it sits in the segment
+    /// store's composition, following `ref_store` names: left to run, every
+    /// write would fail or land where no reader looks, and every build's
+    /// events would be lost for as long as the process lives.
+    fn check_segment_stores(&self) -> Result<(), Error> {
+        let named = |name: &str| {
+            self.stores
+                .iter()
+                .find(|store| store.name == name)
+                .map(|store| &store.spec)
+        };
+        let segment_stores = self.servers.iter().filter_map(|server| {
+            server
+                .services
+                .as_ref()?
+                .experimental_bep
+                .as_ref()?
+                .segments
+                .as_ref()
+        });
+        for segments in segment_stores {
+            let mut seen = vec![segments.store.as_str()];
+            let mut pending: Vec<_> = named(&segments.store).into_iter().collect();
+            while let Some(spec) = pending.pop() {
+                let cannot = match spec {
+                    StoreSpec::Filesystem(_) => {
+                        "a filesystem store, which cannot hold a key with '/' in it"
+                    }
+                    StoreSpec::Verify(_) | StoreSpec::SizePartitioning(_) => {
+                        "a verify or size_partitioning store, which takes digest keys only"
+                    }
+                    StoreSpec::ExistenceCache(_) | StoreSpec::OntapS3ExistenceCache(_) => {
+                        "an existence cache, which writes under a digest of the key, where no reader looks"
+                    }
+                    StoreSpec::RefStore(reference) => {
+                        if !seen.contains(&reference.name.as_str()) {
+                            seen.push(&reference.name);
+                            pending.extend(named(&reference.name));
+                        }
+                        continue;
+                    }
+                    _ => {
+                        pending.extend(spec.children());
+                        continue;
+                    }
+                };
+                return Err(make_input_err!(
+                    "'segments.store': '{}' is or is built over {cannot}, so it cannot hold a segment. Name a cloud object store (experimental_cloud_object_store: S3 and S3 compatible, GCS or Azure Blob)",
+                    segments.store
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn validate_single_use_worker(&self) -> Result<(), Error> {

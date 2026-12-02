@@ -175,6 +175,13 @@ pub enum Event {
     },
     SchedulerUp,
     SchedulerDown,
+    /// One of several scheduler replicas started, or died.
+    ReplicaUp {
+        replica: usize,
+    },
+    ReplicaDown {
+        replica: usize,
+    },
     /// What the clock reads jumped forward; timers did not move.
     ClockJump {
         ms: u64,
@@ -237,6 +244,8 @@ impl fmt::Display for Event {
             Self::Fault { what } => write!(f, "fault {what}"),
             Self::SchedulerUp => write!(f, "scheduler-up"),
             Self::SchedulerDown => write!(f, "scheduler-down"),
+            Self::ReplicaUp { replica } => write!(f, "replica-up r{replica}"),
+            Self::ReplicaDown { replica } => write!(f, "replica-down r{replica}"),
             Self::ClockJump { ms } => write!(f, "clock-jump +{ms}ms"),
             Self::Ledger {
                 scheduler_executing,

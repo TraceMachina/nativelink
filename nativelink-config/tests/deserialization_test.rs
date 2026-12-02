@@ -958,3 +958,100 @@ fn bep_config_refuses_a_key_it_does_not_know() {
     .expect_err("a misspelt segments block was ignored");
     assert!(err.to_string().contains("segmets"), "{err}");
 }
+
+/// A segment key has '/' in it, which a filesystem store cannot hold. The
+/// config is refused at load wherever one sits beneath the segment store,
+/// and a cycle of `ref_store` names ends the search.
+#[test]
+fn a_filesystem_segment_store_is_refused_at_load_wherever_it_sits() {
+    use nativelink_config::cas_server::CasConfig;
+    use nativelink_error::Code;
+
+    let load = |segments: &str, others: &str| {
+        CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [ {{ name: "SEGMENTS", {segments} }}, {others} ],
+                servers: [{{
+                    name: "bep",
+                    listener: {{ http: {{ socket_address: "0.0.0.0:50081" }} }},
+                    services: {{ experimental_bep: {{ segments: {{ store: "SEGMENTS" }} }} }},
+                }}],
+            }}"#
+        ))
+    };
+    let disk = r#"{ filesystem: { content_path: "/tmp/content", temp_path: "/tmp/temp" } }"#;
+    let refused = [
+        load(&disk[1..disk.len() - 1], ""),
+        load(
+            &format!("fast_slow: {{ fast: {disk}, slow: {{ memory: {{}} }} }}"),
+            "",
+        ),
+        load(
+            r#"ref_store: { name: "WRAPPED" }"#,
+            &format!(
+                r#"{{ name: "WRAPPED", compression: {{ compression_algorithm: {{ lz4: {{}} }}, backend: {{ ref_store: {{ name: "DISK" }} }} }} }}, {{ name: "DISK", {} }}"#,
+                &disk[1..disk.len() - 1]
+            ),
+        ),
+    ];
+    for result in refused {
+        let err = result.expect_err("a filesystem segment store was accepted");
+        assert_eq!(err.code, Code::InvalidArgument);
+        assert!(
+            err.to_string()
+                .contains("'segments.store': 'SEGMENTS' is or is built over a filesystem store"),
+            "{err}"
+        );
+    }
+
+    load(
+        "fast_slow: { fast: { memory: {} }, slow: { memory: {} } }",
+        "",
+    )
+    .unwrap();
+    load(
+        r#"ref_store: { name: "A" }"#,
+        r#"{ name: "A", ref_store: { name: "SEGMENTS" } }"#,
+    )
+    .unwrap();
+}
+
+/// Stores that refuse a string key, or move it, cannot hold a segment
+/// either: a verify or size partitioning store refuses every one, and an
+/// existence cache writes under a digest of it, where no reader looks.
+#[test]
+fn a_segment_store_that_cannot_hold_a_string_key_is_refused_at_load() {
+    use nativelink_config::cas_server::CasConfig;
+    use nativelink_error::Code;
+
+    let load = |segments: &str| {
+        CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [ {{ name: "SEGMENTS", {segments} }} ],
+                servers: [{{
+                    name: "bep",
+                    listener: {{ http: {{ socket_address: "0.0.0.0:50081" }} }},
+                    services: {{ experimental_bep: {{ segments: {{ store: "SEGMENTS" }} }} }},
+                }}],
+            }}"#
+        ))
+    };
+    for (spec, why) in [
+        (
+            "verify: { backend: { memory: {} }, verify_size: true }",
+            "takes digest keys only",
+        ),
+        (
+            "size_partitioning: { size: 1024, lower_store: { memory: {} }, upper_store: { memory: {} } }",
+            "takes digest keys only",
+        ),
+        (
+            "fast_slow: { fast: { memory: {} }, slow: { existence_cache: { backend: { memory: {} } } } }",
+            "writes under a digest of the key",
+        ),
+    ] {
+        let err = load(spec).expect_err(spec);
+        assert_eq!(err.code, Code::InvalidArgument);
+        assert!(err.to_string().contains(why), "{spec}: {err}");
+    }
+}

@@ -36,7 +36,7 @@ use nativelink_util::origin_event_publisher::OriginEventPublisher;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::store_trait::{RemoveCallback, Store, StoreDriver, StoreKey, UploadSizeInfo};
 use nativelink_util::telemetry_spool::{
-    SegmentPointer, SegmentPointers, SpoolLimits, TelemetrySpool,
+    Refused, SegmentPointer, SegmentPointers, SpoolLimits, TelemetrySpool,
 };
 use nativelink_util::{background_spawn, default_health_status_indicator};
 use opentelemetry::metrics::{
@@ -322,6 +322,11 @@ async fn telemetry_delivery_metrics_are_recorded() {
     assert_eq!(recorded.get("telemetry.spool.lost.bytes", ""), held);
     assert_eq!(recorded.get("telemetry.spool.records", ""), 0);
     assert_eq!(recorded.get("telemetry.spool.bytes", ""), 0);
+
+    // Refused once stopped: not a drop for room, and not marked.
+    assert_eq!(spool.try_push(event(100)), Err(Refused::Closed));
+    assert_eq!(recorded.get("telemetry.spool.refused.events", ""), 1);
+    assert_eq!(recorded.get("telemetry.spool.truncated.events", ""), 2);
 
     // A stored segment that was never announced.
     store.fail.store(false, Ordering::SeqCst);

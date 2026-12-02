@@ -25,7 +25,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use hyper::body::Frame;
 use nativelink_config::cas_server::{BepConfig, BepSegmentsConfig};
-use nativelink_config::stores::{FilesystemSpec, MemorySpec, StoreSpec};
+use nativelink_config::stores::{MemorySpec, StoreSpec};
 use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
@@ -754,6 +754,81 @@ async fn a_clean_shutdown_in_the_middle_of_a_build_stores_what_was_acknowledged(
     );
 }
 
+/// Starts the binary's SIGTERM sequence, and returns once the spool has
+/// stopped taking events.
+async fn stop_taking_events(service: &Service) -> JoinHandle<ShutdownGuard> {
+    let shutdown_tx = service.shutdown_tx.clone();
+    let exit = background_spawn!("binary_exit", async move {
+        let mut binary_guard = ShutdownGuard::default();
+        shutdown_tx.send(binary_guard.clone()).unwrap();
+        binary_guard.wait_for(Priority::P0).await;
+        binary_guard
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    exit
+}
+
+// On a server that serves only build events nothing else holds the exit, so
+// the spool stops at once on SIGTERM while streams carry on. An event that
+// arrives after it would be acknowledged and never stored; the client is
+// told to send it again instead, and does so to another server.
+#[nativelink_test(start_paused = true)]
+async fn an_event_after_the_spool_stops_is_refused_for_the_client_to_send_again() {
+    let service = serve(Behaviour::Sleep(Duration::from_secs(2)), SMALL);
+    assert_eq!(
+        upload(&service.server, "a", 1..=3, 64).await.unwrap(),
+        vec![1, 2, 3]
+    );
+    let exit = stop_taking_events(&service).await;
+    assert!(
+        !exit.is_finished(),
+        "the last segment is still being written"
+    );
+
+    let status = upload(&service.server, "a", 4..=6, 64).await.unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    let status = service
+        .server
+        .publish_lifecycle_event(Request::new(lifecycle_event("a", 2)))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+
+    let _binary_guard = timeout(LONG, exit).await.unwrap().unwrap();
+    // `process::exit` runs here: every event acknowledged is stored.
+    let records = service.segments.records();
+    assert_eq!(stored_tool_events(&records, "a"), vec![1, 2, 3]);
+    assert!(markers(&records).is_empty());
+}
+
+// With the key store as well, the key store still holds an event the
+// stopped spool refuses, so it is acknowledged as before.
+#[nativelink_test(start_paused = true)]
+async fn an_event_after_the_spool_stops_is_still_written_to_the_key_store() {
+    let segments = ScriptedStore::new(Behaviour::Sleep(Duration::from_secs(2)));
+    let keys = ScriptedStore::new(Behaviour::Store);
+    let service = serve_on(&segments, Some(&keys), SMALL);
+    let exit = stop_taking_events(&service).await;
+
+    assert_eq!(
+        upload(&service.server, "a", 1..=2, 64).await.unwrap(),
+        vec![1, 2]
+    );
+    let mut written: Vec<_> = keys
+        .written
+        .lock()
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect();
+    written.sort();
+    assert_eq!(
+        written,
+        vec!["BepEvent:be:build:a:1", "BepEvent:be:build:a:2"]
+    );
+    drop(timeout(LONG, exit).await.unwrap().unwrap());
+    assert!(segments.records().is_empty());
+}
+
 // Both destinations configured, as while a reader of segments is compared
 // with the reader of keys: both are written, the acknowledgement waits for
 // the key store as before, and the segment store still cannot fail a build.
@@ -920,46 +995,6 @@ async fn segments_and_the_spool_are_given_together() {
         Some(spool),
     )
     .unwrap();
-}
-
-// A store that can never take a segment key is refused when the process
-// starts, not retried for as long as it runs.
-#[nativelink_test]
-async fn a_filesystem_segment_store_is_refused_at_startup() {
-    let store_manager = memory_store_manager(&[]).await;
-    let directory = tempfile::tempdir().unwrap();
-    let path = |name: &str| directory.path().join(name).to_str().unwrap().to_string();
-    let filesystem = store_factory(
-        &StoreSpec::Filesystem(FilesystemSpec {
-            content_path: path("content"),
-            temp_path: path("temp"),
-            ..Default::default()
-        }),
-        &store_manager,
-        None,
-    )
-    .await
-    .unwrap();
-    store_manager.add_store("on_disk", filesystem).unwrap();
-
-    let err = segment_spool(
-        &BepSegmentsConfig {
-            store: "on_disk".to_string(),
-            pointers: None,
-        },
-        &store_manager,
-    )
-    .unwrap_err();
-    assert_eq!(err.code, Code::InvalidArgument);
-    let message = err.to_string();
-    assert!(
-        message.contains("'segments.store': 'on_disk' is a filesystem store"),
-        "{message}"
-    );
-    assert!(
-        message.contains("experimental_cloud_object_store"),
-        "{message}"
-    );
 }
 
 #[nativelink_test]

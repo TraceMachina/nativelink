@@ -16,7 +16,9 @@
 //! catches what it claims (each invariant fires on a trace altered to break
 //! it).
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
+use std::sync::Arc;
 
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
@@ -24,6 +26,7 @@ use nativelink_sim::{
     Action, Backend, Event, Expect, Invariant, Record, Report, Scenario, SimClock, Stage, Step,
     WorkerSpec, check, verdict,
 };
+use nativelink_util::background_spawn;
 
 #[nativelink_test(start_paused = true)]
 async fn advance_moves_the_clock_by_exactly_that() -> Result<(), Error> {
@@ -60,6 +63,25 @@ async fn busy_tasks_do_not_move_the_clock() -> Result<(), Error> {
     for _ in 0..1_000_000 {
         tokio::task::yield_now().await;
     }
+    assert_eq!(SimClock::now_ms(), 0);
+    Ok(())
+}
+
+/// A round runs every task that is runnable, however many there are, so a
+/// step of the clock never leaves work behind it.
+#[nativelink_test(start_paused = true)]
+async fn a_round_runs_every_runnable_task_once() -> Result<(), Error> {
+    const TASKS: usize = 5_000;
+    SimClock::start();
+    let ran = Arc::new(AtomicUsize::new(0));
+    for _ in 0..TASKS {
+        let ran = ran.clone();
+        drop(background_spawn!("runnable", async move {
+            ran.fetch_add(1, Ordering::AcqRel);
+        }));
+    }
+    SimClock::yield_all().await;
+    assert_eq!(ran.load(Ordering::Acquire), TASKS);
     assert_eq!(SimClock::now_ms(), 0);
     Ok(())
 }
@@ -109,6 +131,103 @@ fn fake_redis_verdict_and_outcomes_repeat_in_ten_runs() -> Result<(), Error> {
             "run {run}"
         );
         assert_eq!(first.outcomes(), again.outcomes(), "run {run}");
+    }
+    Ok(())
+}
+
+/// Three replicas with a worker each and work on all of them when the first
+/// dies; its worker and its clients go to the second.
+fn busy_replicas() -> Scenario {
+    let mut scenario = Scenario::new("busy-replicas", 7)
+        .at(500, Step::SchedulerDown.on(0))
+        .at(
+            700,
+            Step::MoveWorker {
+                worker: 0,
+                replica: 1,
+            },
+        )
+        .settle(Duration::from_mins(2));
+    for replica in 0..3 {
+        scenario = scenario.at(
+            0,
+            Step::add_workers(1, WorkerSpec::default().max_inflight(2)).on(replica),
+        );
+    }
+    for i in 0..7u32 {
+        let op = format!("c{i}");
+        let replica = i as usize % 3;
+        scenario = scenario.at(
+            100 + u64::from(i) * 20,
+            Step::execute(&op, Action::new(i).run_ms(800 + u64::from(i) * 300)).on(replica),
+        );
+        if replica == 0 {
+            scenario = scenario.at(500, Step::move_client(&op, 1));
+        }
+    }
+    scenario
+}
+
+/// Several replicas match one queue over a socket each, so which of them
+/// places an action can differ from run to run; the verdict and how every
+/// operation ends must not.
+#[test]
+fn replicas_verdict_and_outcomes_repeat_in_ten_runs() -> Result<(), Error> {
+    let scenario = busy_replicas();
+    let first = scenario.run_on(Backend::Replicas(3))?;
+    assert!(first.violations.is_empty(), "{:?}", first.violations);
+    assert!(
+        first.outcomes().values().all(Option::is_some),
+        "{:?}",
+        first.outcomes()
+    );
+    for run in 1..10 {
+        let again = scenario.run_on(Backend::Replicas(3))?;
+        assert_eq!(
+            verdict(&first.violations),
+            verdict(&again.violations),
+            "run {run}"
+        );
+        assert_eq!(first.outcomes(), again.outcomes(), "run {run}");
+    }
+    Ok(())
+}
+
+/// A replica dies and its client is moved to a peer at the same moment. The
+/// client sees its stream end one way in every run: it comes back after
+/// its retry delay, not at once in some runs and a second later in others.
+/// The round the runner takes after each step is what orders the two: the
+/// client has seen the death before it is moved.
+#[test]
+fn a_client_moved_as_its_replica_dies_comes_back_the_same_way_every_run() -> Result<(), Error> {
+    let scenario = Scenario::new("client-moves-as-its-replica-dies", 7)
+        .backends(&[Backend::Replicas(2)])
+        .at(0, Step::add_workers(1, WorkerSpec::default()).on(1))
+        .at(100, Step::execute("c1", Action::new(1).run_ms(5_000)))
+        .at(1_000, Step::SchedulerDown.on(0))
+        .at(1_000, Step::move_client("c1", 1));
+    // Whole seconds from the stream ending to the next stage the client
+    // sees, by the end's code.
+    let comes_back = |report: &Report| -> Vec<(i32, u64)> {
+        let mut out = Vec::new();
+        let mut ended = None;
+        for r in &report.records {
+            match r.event {
+                Event::ClientReconnect { code, .. } => ended = Some((code, r.at_ms)),
+                Event::ClientStage { .. } => {
+                    if let Some((code, at)) = ended.take() {
+                        out.push((code, (r.at_ms - at) / 1_000));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    };
+    let first = comes_back(&scenario.run()?[0]);
+    assert_eq!(first.len(), 1, "{first:?}");
+    for run in 1..10 {
+        assert_eq!(comes_back(&scenario.run()?[0]), first, "run {run}");
     }
     Ok(())
 }
@@ -310,9 +429,41 @@ fn each_invariant_fires_on_its_mutation() -> Result<(), Error> {
     assert!(fires(&records, &facts, Invariant::I10), "I10");
 
     // I11: more commands between two passes than the bound.
-    let mut tight = facts;
+    let mut tight = facts.clone();
     tight.command_bound = Some(1);
     tight.max_commands_per_pass = 2;
     assert!(fires(&base, &tight, Invariant::I11), "I11");
+
+    // I12: a second worker starts an action the first still runs.
+    assert!(!fires(&base, &facts, Invariant::I12), "I12 on the real run");
+    let mut records = base;
+    let i = position(
+        &records,
+        |e| matches!(e, Event::ExecStart { action, .. } if action == "a2"),
+    );
+    let mut second = records[i].clone();
+    let Event::ExecStart { worker, .. } = &mut second.event else {
+        unreachable!("the position of an ExecStart");
+    };
+    let first = worker.clone();
+    *worker = if first == "w2" {
+        "w1".into()
+    } else {
+        "w2".into()
+    };
+    records.insert(i + 1, second);
+    assert!(fires(&records, &facts, Invariant::I12), "I12");
+    // The same once the scheduler was told the first is gone.
+    records.insert(
+        i + 1,
+        Record {
+            at_ms: records[i].at_ms,
+            event: Event::WorkerDisconnected { worker: first },
+        },
+    );
+    assert!(
+        !fires(&records, &facts, Invariant::I12),
+        "I12 with the first worker's stream closed"
+    );
     Ok(())
 }

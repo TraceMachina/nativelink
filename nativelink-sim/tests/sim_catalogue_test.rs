@@ -692,7 +692,11 @@ fn slow_store_burst(latency_ms: u64, workers: u32, per_worker: u32) -> Scenario 
             },
         )
         .at(34_000, Step::RedisLatency { ms: None })
-        .settle(Duration::from_mins(2))
+        // Long enough for the executing sweep. At the longest latency an
+        // assignment can land after its reply timed out, so the action is
+        // executing on a worker that was never sent it, until the sweep
+        // requeues it as a lost result one and a half to two minutes later.
+        .settle(Duration::from_mins(5))
 }
 
 /// One row for each way the burst can be shaped: every worker with a single

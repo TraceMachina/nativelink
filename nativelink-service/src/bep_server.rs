@@ -30,11 +30,10 @@ use nativelink_proto::google::devtools::build::v1::{
     PublishBuildToolEventStreamRequest, PublishBuildToolEventStreamResponse,
     PublishLifecycleEventRequest, StreamId,
 };
-use nativelink_store::filesystem_store::FilesystemStore;
 use nativelink_store::redis_store::segment_pointers;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::store_trait::{Store, StoreKey, StoreLike};
-use nativelink_util::telemetry_spool::{Sealer, SpoolLimits, TelemetrySpool};
+use nativelink_util::telemetry_spool::{Refused, Sealer, SpoolLimits, TelemetrySpool};
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::Context;
 use opentelemetry_semantic_conventions::attribute::ENDUSER_ID;
@@ -78,14 +77,7 @@ pub fn segment_spool(
             config.store
         )
     })?;
-    // Refused here, at startup: left to run, every write would fail and
-    // every build's events would be dropped for as long as the process lives.
-    if store.downcast_ref::<FilesystemStore>(None).is_some() {
-        return Err(make_input_err!(
-            "'segments.store': '{}' is a filesystem store, which cannot hold a segment: the key has '/' in it. Name a cloud object store (experimental_cloud_object_store: S3 and S3 compatible, GCS or Azure Blob)",
-            config.store
-        ));
-    }
+    // A filesystem store anywhere beneath it was refused with the config.
     let pointers = config
         .pointers
         .as_ref()
@@ -110,24 +102,36 @@ pub fn segment_spool(
     ))
 }
 
-/// Hands an event to the spool. Never waits and never fails: an event there
-/// is no room for is dropped and noted, and the client is acknowledged
-/// either way.
+/// Hands an event to the spool without waiting. An event there is no room
+/// for is dropped and noted, and acknowledged. Once the spool has stopped,
+/// at shutdown, an event is acknowledged only when the key store takes it:
+/// otherwise the client is told to send it again, which it does to another
+/// server.
 fn spool_event(
     spool: &TelemetrySpool,
     event: BepEvent,
     stream_id: &StreamId,
     sequence_number: i64,
     lifecycle: bool,
-) {
-    if let Err(bytes) = spool.try_push(segment_record::Body::Bep(event)) {
-        spool.truncated(
-            &stream_id.build_id,
-            &stream_id.invocation_id,
-            lifecycle,
-            sequence_number,
-            bytes,
-        );
+    with_key_store: bool,
+) -> Result<(), Error> {
+    match spool.try_push(segment_record::Body::Bep(event)) {
+        Ok(()) => Ok(()),
+        Err(Refused::Full(bytes)) => {
+            spool.truncated(
+                &stream_id.build_id,
+                &stream_id.invocation_id,
+                lifecycle,
+                sequence_number,
+                bytes,
+            );
+            Ok(())
+        }
+        Err(Refused::Closed) if with_key_store => Ok(()),
+        Err(Refused::Closed) => Err(make_err!(
+            Code::Unavailable,
+            "This server is shutting down and no longer stores build events; send them again"
+        )),
     }
 }
 
@@ -206,7 +210,7 @@ impl BepServer {
             // Acknowledged from the spool: nothing below this is on the
             // client's path.
             if let Some(spool) = self.spool.as_ref() {
-                spool_event(spool, bep_event, &stream_id, sequence_number, true);
+                spool_event(spool, bep_event, &stream_id, sequence_number, true, false)?;
             }
             return Ok(Response::new(()));
         };
@@ -215,7 +219,7 @@ impl BepServer {
             .encode(&mut buf)
             .err_tip(|| "Could not encode PublishLifecycleEventRequest proto")?;
         if let Some(spool) = self.spool.as_ref() {
-            spool_event(spool, bep_event, &stream_id, sequence_number, true);
+            spool_event(spool, bep_event, &stream_id, sequence_number, true, true)?;
         }
 
         let data = buf.freeze();
@@ -295,7 +299,14 @@ impl BepServer {
                 None
             };
             if let Some(spool) = spool {
-                spool_event(spool, bep_event, &stream_id, sequence_number, false);
+                spool_event(
+                    spool,
+                    bep_event,
+                    &stream_id,
+                    sequence_number,
+                    false,
+                    with_key_write,
+                )?;
             }
 
             Ok((

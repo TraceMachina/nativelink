@@ -15,12 +15,14 @@
 //! A bounded queue of telemetry records in memory, drained into segment
 //! files on an object store.
 //!
-//! The producer side never waits and never fails: [`TelemetrySpool::try_push`]
-//! takes the record's bytes from one byte budget shared by every producer, or
-//! says there was no room. The caller reports what it dropped with
-//! [`TelemetrySpool::truncated`], and the loss is written into the next
-//! segment as a `Truncated` record, so a reader can tell a build with missing
-//! events from a complete one.
+//! The producer side never waits: [`TelemetrySpool::try_push`] takes the
+//! record's bytes from one byte budget shared by every producer, or says
+//! there was no room, or, once the sealer has stopped at shutdown, that
+//! nothing will store the record. The caller reports a record dropped for
+//! room with [`TelemetrySpool::truncated`], and the loss is written into the
+//! next segment as a `Truncated` record, so a reader can tell a build with
+//! missing events from a complete one. A record refused at shutdown has no
+//! marker, so the caller must not acknowledge it as stored.
 //!
 //! Invariants kept here:
 //! - Nothing a producer calls touches the store, the network or a blocking
@@ -59,12 +61,12 @@ use parking_lot::Mutex;
 use prost::Message;
 use rand::RngCore;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
-use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::{error, info, warn};
 
 use crate::metrics::{
     record_pointer_dropped, record_segment, record_spool_held, record_spool_lost,
-    record_spool_truncated,
+    record_spool_refused, record_spool_truncated,
 };
 use crate::shutdown_guard::{Priority, ShutdownGuard};
 use crate::spawn_blocking;
@@ -92,9 +94,6 @@ const POINTER_TIMEOUT: Duration = Duration::from_secs(5);
 /// process to exit, so what could not be written in time is given up and
 /// counted here instead of being cut off by the kill.
 const SHUTDOWN_FLUSH_LIMIT: Duration = Duration::from_secs(20);
-/// Past the limit the loops give up by themselves; this is how long one that
-/// has not returned is waited for before the guard is released regardless.
-const SHUTDOWN_FLUSH_BACKSTOP: Duration = Duration::from_secs(1);
 /// The wait after the first failed attempt; it doubles with each further
 /// failure, up to the second value.
 const FIRST_BACKOFF: Duration = Duration::from_millis(100);
@@ -158,6 +157,17 @@ pub struct SegmentPointer {
 #[async_trait]
 pub trait SegmentPointers: Send + Sync + 'static {
     async fn announce(&self, pointer: &SegmentPointer) -> Result<(), Error>;
+}
+
+/// Why [`TelemetrySpool::try_push`] did not take a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// No room: the record's encoded size, for [`TelemetrySpool::truncated`].
+    Full(u64),
+    /// The sealer has stopped taking records, at shutdown. Nothing will
+    /// store this one and no marker can say it was dropped, so it must not
+    /// be acknowledged as stored.
+    Closed,
 }
 
 #[derive(Debug)]
@@ -261,26 +271,34 @@ impl TelemetrySpool {
         (Self { shared, tx }, sealer)
     }
 
-    /// Queues a record without waiting. `Err` carries the encoded size of a
-    /// record there was no room for; the caller says what it was with
-    /// [`Self::truncated`].
-    pub fn try_push(&self, body: segment_record::Body) -> Result<(), u64> {
+    /// Queues a record without waiting. For a record there was no room for,
+    /// the caller says what it was with [`Self::truncated`].
+    pub fn try_push(&self, body: segment_record::Body) -> Result<(), Refused> {
         let record = SegmentRecord {
             body: Some(body),
             received_unix_nanos: unix_nanos_now(),
         };
         let len = record.encoded_len();
-        let dropped = Err(u64::try_from(len).unwrap_or(u64::MAX));
+        // Once stopped, a record is refused as closed whether or not there
+        // was room: a marker for it would never be sealed.
+        let dropped = || {
+            if self.tx.is_closed() {
+                record_spool_refused();
+                Err(Refused::Closed)
+            } else {
+                Err(Refused::Full(u64::try_from(len).unwrap_or(u64::MAX)))
+            }
+        };
         let Ok(charged) = u32::try_from(len.saturating_add(RECORD_OVERHEAD)) else {
-            return dropped;
+            return dropped();
         };
         // More than the whole budget fails here too, at once.
         let Ok(permit) = self.shared.budget.clone().try_acquire_many_owned(charged) else {
-            return dropped;
+            return dropped();
         };
         let mut encoded = BytesMut::with_capacity(len + prost::length_delimiter_len(len));
         if record.encode_length_delimited(&mut encoded).is_err() {
-            return dropped;
+            return dropped();
         }
         let spooled = Spooled::Record {
             encoded: encoded.freeze(),
@@ -290,7 +308,8 @@ impl TelemetrySpool {
         };
         // Fails once the sealer has stopped taking records, at shutdown.
         if self.tx.send(spooled).is_err() {
-            return dropped;
+            record_spool_refused();
+            return Err(Refused::Closed);
         }
         record_spool_held(i64::from(charged), 1);
         Ok(())
@@ -481,9 +500,9 @@ fn backoff(failures: u32) -> Duration {
 
 impl Sealer {
     /// Runs until every [`TelemetrySpool`] handle is gone, or until shutdown:
-    /// then it writes what it holds, one attempt a segment, once the services
-    /// that produce records have finished, and holds its shutdown guard
-    /// until that is done.
+    /// then it writes what it holds, within one time limit, once the
+    /// services that produce records have finished, and holds its shutdown
+    /// guard until that is done.
     pub fn run(
         self,
         shutdown_tx: &broadcast::Sender<ShutdownGuard>,
@@ -542,18 +561,12 @@ impl Sealer {
         };
         info!(
             limit_s = SHUTDOWN_FLUSH_LIMIT.as_secs(),
-            "Telemetry spool is writing what it holds before shutdown"
+            "Telemetry spool is writing what it holds before shutdown; records pushed from now on are refused"
         );
         let flush_by = Instant::now() + SHUTDOWN_FLUSH_LIMIT;
         stop_tx.send_modify(|stop| *stop = Some(flush_by));
-        if timeout_at(flush_by + SHUTDOWN_FLUSH_BACKSTOP, &mut work)
-            .await
-            .is_err()
-        {
-            error!(
-                "Telemetry spool did not finish its shutdown flush; what it still held is lost and was not counted"
-            );
-        }
+        // Every wait in the three loops ends at `flush_by`, so this does too.
+        work.await;
         drop(guard);
     }
 
@@ -565,14 +578,14 @@ impl Sealer {
                 biased;
                 _ = stop.begun() => break,
                 () = sleep_until(seal_at.unwrap_or_else(Instant::now)), if seal_at.is_some() => {
-                    self.seal(&sealed_tx).await;
+                    self.seal(&sealed_tx, &stop).await;
                 }
                 received = self.rx.recv_many(&mut batch, BATCH) => {
                     if received == 0 {
                         break;
                     }
                     for spooled in batch.drain(..) {
-                        self.append(spooled, &sealed_tx).await;
+                        self.append(spooled, &sealed_tx, &stop).await;
                     }
                 }
             }
@@ -581,13 +594,15 @@ impl Sealer {
         // here on is refused and counts the drop, instead of handing over a
         // record that nothing will read.
         self.rx.close();
-        while let Ok(spooled) = self.rx.try_recv() {
-            self.append(spooled, &sealed_tx).await;
+        // Not `try_recv`: that says empty while a send is counted and not yet
+        // queued, and the producer of that record is told it was taken.
+        while let Some(spooled) = self.rx.recv().await {
+            self.append(spooled, &sealed_tx, &stop).await;
         }
-        self.seal(&sealed_tx).await;
+        self.seal(&sealed_tx, &stop).await;
     }
 
-    async fn append(&mut self, spooled: Spooled, sealed_tx: &mpsc::Sender<Sealed>) {
+    async fn append(&mut self, spooled: Spooled, sealed_tx: &mpsc::Sender<Sealed>, stop: &Stop) {
         let Spooled::Record {
             encoded,
             received_unix_nanos,
@@ -603,7 +618,7 @@ impl Sealer {
         if self.open.count > 0
             && self.open.records.len() + encoded.len() > self.limits.segment_bytes
         {
-            self.seal(sealed_tx).await;
+            self.seal(sealed_tx, stop).await;
         }
         self.open
             .seal_at
@@ -616,13 +631,13 @@ impl Sealer {
             None => self.open.permit = Some(permit),
         }
         if self.open.records.len() >= self.limits.segment_bytes {
-            self.seal(sealed_tx).await;
+            self.seal(sealed_tx, stop).await;
         }
     }
 
     /// Turns the open segment, with a marker for every stream that lost
     /// events since the last seal, into a file and queues it for the store.
-    async fn seal(&mut self, sealed_tx: &mpsc::Sender<Sealed>) {
+    async fn seal(&mut self, sealed_tx: &mpsc::Sender<Sealed>, stop: &Stop) {
         let markers = core::mem::take(&mut *self.shared.truncated.lock());
         let mut open = core::mem::take(&mut self.open);
         if open.count == 0 && markers.is_empty() {
@@ -653,13 +668,6 @@ impl Sealer {
         self.next_number += 1;
         let records = open.records.freeze();
         let build_info = info.clone();
-        let built = spawn_blocking!("seal_telemetry_segment", move || encode_segment(
-            &build_info,
-            &records
-        ))
-        .await
-        .map_err(|e| make_err!(Code::Internal, "Sealing a telemetry segment panicked: {e}"))
-        .and_then(|built| built);
         // Dropping this, on any path, returns its records' bytes to the budget.
         let mut sealed = Sealed {
             info,
@@ -667,6 +675,23 @@ impl Sealer {
             charged_records: open.charged_records,
             charged_bytes: open.charged_bytes,
             _permit: open.permit,
+        };
+        let encoding = spawn_blocking!("seal_telemetry_segment", move || encode_segment(
+            &build_info,
+            &records
+        ));
+        let mut stop = stop.clone();
+        // Not waited for past the flush's limit: a busy blocking pool would
+        // otherwise hold the exit with nothing counted.
+        let built = tokio::select! {
+            biased;
+            () = stop.out_of_time() => Err(make_err!(
+                Code::DeadlineExceeded,
+                "Sealing a telemetry segment was cut off by the shutdown flush limit"
+            )),
+            encoded = encoding => encoded
+                .map_err(|e| make_err!(Code::Internal, "Sealing a telemetry segment panicked: {e}"))
+                .and_then(|encoded| encoded),
         };
         match built {
             Ok(file) => sealed.file = file,
@@ -687,23 +712,22 @@ impl Sealer {
 
 /// Writes segments in the order they were sealed, one at a time. A segment
 /// is never given up while the process runs: its write is tried again, and
-/// the budget it holds makes producers drop meanwhile. At shutdown each gets
-/// one attempt until one fails or the flush runs out of time; the rest are
-/// given up and counted.
+/// the budget it holds makes producers drop meanwhile. At shutdown it is
+/// tried at once, then with the same waits until the flush runs out of time;
+/// what is not stored by then is given up and counted.
 async fn upload_loop(
     store: Store,
     mut sealed_rx: mpsc::Receiver<Sealed>,
     pointer_tx: Option<mpsc::Sender<SegmentPointer>>,
     mut stop: Stop,
 ) {
-    // Whether the last write failed: at shutdown such a store is not tried again.
-    let mut store_failed = false;
     while let Some(sealed) = sealed_rx.recv().await {
         let key = sealed.info.key();
         let mut failures = 0u32;
         let stored = loop {
-            if let Some(flush_by) = stop.flush_by()
-                && (store_failed || Instant::now() >= flush_by)
+            if stop
+                .flush_by()
+                .is_some_and(|flush_by| Instant::now() >= flush_by)
             {
                 break false;
             }
@@ -724,14 +748,12 @@ async fn upload_loop(
             };
             match result {
                 Ok(()) => {
-                    if store_failed {
+                    if failures > 0 {
                         info!(%key, failures, "Telemetry segment store is taking writes again");
                     }
-                    store_failed = false;
                     break true;
                 }
                 Err(err) => {
-                    store_failed = true;
                     failures = failures.saturating_add(1);
                     record_segment("write_failed");
                     if failures >= ERROR_AFTER_FAILURES {
@@ -739,12 +761,15 @@ async fn upload_loop(
                     } else {
                         warn!(%key, failures, ?err, "Could not write a telemetry segment, trying again");
                     }
-                    if stop.flush_by().is_some() {
-                        break false;
-                    }
-                    tokio::select! {
-                        () = sleep(backoff(failures)) => {}
-                        _ = stop.begun() => {}
+                    if let Some(flush_by) = stop.flush_by() {
+                        sleep_until((Instant::now() + backoff(failures)).min(flush_by)).await;
+                    } else {
+                        // Cut short when shutdown begins: a store that is back
+                        // is tried at once.
+                        tokio::select! {
+                            () = sleep(backoff(failures)) => {}
+                            _ = stop.begun() => {}
+                        }
                     }
                 }
             }
