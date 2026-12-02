@@ -44,10 +44,11 @@ use nativelink_util::{background_spawn, tls_utils};
 use parking_lot::Mutex;
 use tokio::select;
 use tokio::sync::watch;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tonic::{Request, Streaming};
 use tracing::{error, info, warn};
 
+use crate::awaited_action_db::CLIENT_KEEPALIVE_DURATION;
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
 use crate::worker::ADOPTION_WINDOW;
 
@@ -125,7 +126,15 @@ pub struct GrpcScheduler {
     /// How long a stream that ended before its operation did is subscribed
     /// to again by the operation's name; see `Resubscribe`.
     resubscribe_for: Duration,
+    /// How long one call to the upstream may go unanswered before it is
+    /// given up and tried again.
+    answer_within: Duration,
 }
+
+/// Room for what an Execute's answer waits on (reads from the CAS, a journal
+/// write of up to the lease's renewal), yet half the default client timeout,
+/// so the next try still reaches the operation before it is retired.
+const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 
 /// What subscribes again to an operation whose upstream stream ended before
 /// the operation did, as a scheduler that steps down or fails over ends it:
@@ -150,9 +159,12 @@ impl Resubscribe {
         client: &watch::Sender<Arc<ActionState>>,
     ) -> Option<Result<Streaming<Operation>, Error>> {
         let deadline = tokio::time::Instant::now() + self.within;
+        // An unanswered try must not hold the client past its lease on the new
+        // leader: one keepalive per try, and at most half the window.
+        let answer_within = CLIENT_KEEPALIVE_DURATION.min(self.within / 2);
         let mut not_leader = 0;
         while tokio::time::Instant::now() < deadline && !client.is_closed() {
-            let attempt = async {
+            let attempt = timeout(answer_within, async {
                 let channel = self
                     .connection_manager
                     .connection(format!("resubscribe: {name}"))
@@ -166,10 +178,19 @@ impl Resubscribe {
                     .await
                     .map(tonic::Response::into_inner)
                     .map_err(Error::from)
-            }
-            .await;
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(make_err!(
+                    Code::DeadlineExceeded,
+                    "No answer to WaitExecution within {answer_within:?}"
+                ))
+            });
             match attempt {
-                Ok(stream) => return Some(Ok(stream)),
+                Ok(stream) => {
+                    info!(name, "Subscribed again to an upstream operation");
+                    return Some(Ok(stream));
+                }
                 Err(err) if err.code == Code::NotFound => return Some(Err(err)),
                 // A standby: the next connection may reach the leader.
                 Err(err) if is_not_leader(&err) && not_leader < NOT_LEADER_RETRIES => {
@@ -220,7 +241,16 @@ impl GrpcScheduler {
                 .map(|name| name.to_lowercase())
                 .collect(),
             resubscribe_for: ADOPTION_WINDOW,
+            answer_within: ANSWER_WITHIN,
         })
+    }
+
+    /// Gives up a call the upstream has not answered within `bound` rather
+    /// than `ANSWER_WITHIN`.
+    #[must_use]
+    pub const fn with_answer_bound(mut self, bound: Duration) -> Self {
+        self.answer_within = bound;
+        self
     }
 
     /// Subscribes again for `within` rather than the adoption window; zero
@@ -250,6 +280,18 @@ impl GrpcScheduler {
         R: Send,
         I: Send + Clone,
     {
+        // A call never answered would hold its client for good.
+        let answer_within = self.answer_within;
+        let request = move |input| async move {
+            timeout(answer_within, request(input))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(make_err!(
+                        Code::DeadlineExceeded,
+                        "No answer from the upstream scheduler within {answer_within:?}"
+                    ))
+                })
+        };
         self.retrier
             .retry(unfold(input, move |input| async move {
                 let mut result = request(input.clone()).await;

@@ -329,7 +329,9 @@ pub struct SimpleSpec {
     /// scheduler completes it with `FailedPrecondition`. A lost worker is
     /// usually not the action's fault, so these do not spend
     /// `max_job_retries`; the cap only stops an action that takes a worker
-    /// down every time it runs.
+    /// down every time it runs. A kill at a worker's memory bound within
+    /// the action's reservation has a budget of its own, this many or 10
+    /// when this is less.
     /// Default: 10
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub max_worker_loss_retries: usize,

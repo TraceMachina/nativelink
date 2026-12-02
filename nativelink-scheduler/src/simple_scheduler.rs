@@ -896,6 +896,9 @@ impl SimpleScheduler {
             Sent,
             /// Another scheduler assigned the action first; nothing was sent.
             LostRace,
+            /// No client has listened for nearly all of the action's lease;
+            /// nothing was sent.
+            Withheld,
         }
 
         /// Hands a matched action to its worker. `Ok(Dispatch::Sent)` means
@@ -930,26 +933,21 @@ impl SimpleScheduler {
                     action_state.client_operation_id.clone()
                 };
 
-                // Tell the matching engine that the operation is being assigned to a worker.
-                let assign_result = matching_engine_state_manager
-                    .assign_operation(&operation_id, Ok(&worker_id))
+                // Its client lease would kill it on the worker within seconds.
+                if matching_engine_state_manager
+                    .withhold_unwatched(&operation_id)
                     .await
-                    .err_tip(|| "Failed to assign operation in do_try_match");
-                if let Err(err) = assign_result {
-                    if err.code == Code::Aborted {
-                        // If the operation was aborted, it means that the operation was
-                        // cancelled due to another operation being assigned to the worker.
-                        return Ok(Dispatch::LostRace);
-                    }
-                    // Any other error is a real error.
-                    return Err(err);
+                    .err_tip(|| "Failed to judge an operation's client lease in do_try_match")?
+                {
+                    return Ok(Dispatch::Withheld);
                 }
 
                 let mut action_info = action_info;
                 // The start event's place in the queue is taken before the
-                // worker is told. Later events of this attempt name the
-                // start event as their parent, so its id is only given out
-                // once it is known that the event will not be dropped.
+                // assignment, which stores its id for a scheduler that adopts
+                // the attempt. Later events of this attempt name the start
+                // event as their parent, so its id is only given out once it
+                // is known that the event will not be dropped.
                 let scheduler_start_execute_event = maybe_origin_event_tx
                     .and_then(|tx| reserve_origin_event(tx, KIND_SCHEDULER_START_EXECUTE))
                     .map(|place| {
@@ -962,6 +960,25 @@ impl SimpleScheduler {
                         action_info.scheduler_start_execute_event_id = Some(event_id.clone());
                         (place, event_id, event)
                     });
+
+                // Tell the matching engine that the operation is being assigned to a worker.
+                let assign_result = matching_engine_state_manager
+                    .assign_operation_started(
+                        &operation_id,
+                        &worker_id,
+                        action_info.scheduler_start_execute_event_id.as_deref(),
+                    )
+                    .await
+                    .err_tip(|| "Failed to assign operation in do_try_match");
+                if let Err(err) = assign_result {
+                    if err.code == Code::Aborted {
+                        // If the operation was aborted, it means that the operation was
+                        // cancelled due to another operation being assigned to the worker.
+                        return Ok(Dispatch::LostRace);
+                    }
+                    // Any other error is a real error.
+                    return Err(err);
+                }
 
                 debug!(%worker_id, %operation_id, ?action_info, "Notifying worker of operation");
                 let dispatched_at = now_fn()
@@ -1109,6 +1126,7 @@ impl SimpleScheduler {
                 .await
                 {
                     Ok(Dispatch::Sent) => placement.dispatched += 1,
+                    Ok(Dispatch::Withheld) => {}
                     Ok(Dispatch::LostRace) => {
                         placement.lost_race += 1;
                         contended.insert(shape);

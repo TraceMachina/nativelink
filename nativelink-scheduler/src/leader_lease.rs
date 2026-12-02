@@ -17,7 +17,8 @@
 //! primary has applied the renewal. How many replicas have it is measured,
 //! and a renewal none has is counted, but it confirms all the same: losing
 //! a replica never stops scheduling. A standby tries to take the lease
-//! every `renew`. A leader that goes `gate - renew` without a renewal the
+//! every second while another holds it, and every `renew` after a try that
+//! failed. A leader that goes `gate - renew` without a renewal the
 //! primary applied, whose write the store refuses, or that sees positive
 //! evidence the primary is no longer the master steps down. Replicas or
 //! sentinels that are missing or out of reach are no such evidence.
@@ -43,8 +44,8 @@ use crate::worker::ADOPTION_WINDOW;
 /// The lease's numbers, from the worker timeout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeaseTiming {
-    /// How often the lease is renewed, or tried for; also one attempt's
-    /// deadline, the count of replicas included.
+    /// How often the lease is renewed, or tried for after a try that
+    /// failed; also one attempt's deadline, the count of replicas included.
     pub renew: Duration,
     /// How long after the send of the last confirmed renewal the leader
     /// writes nothing and yields nothing to a worker.
@@ -198,6 +199,10 @@ pub trait LeaderDuties: Send + Sync {
     async fn step_down(&self, reason: &str);
 }
 
+/// How soon a standby that found the lease another's tries again, so a
+/// released or expired lease is taken within it rather than a renewal on.
+const STANDBY_POLL: Duration = Duration::from_secs(1);
+
 /// How often a leader whose renewals no replica acknowledges says so.
 const UNREPLICATED_WARN_EVERY: Duration = Duration::from_mins(1);
 
@@ -342,6 +347,7 @@ pub async fn run_lease(
                     leadership.observe(Some(Arc::from(answer.value)));
                     leadership.set_role(Role::Standby);
                     token = new_token(&instance);
+                    tick.reset_after(STANDBY_POLL.min(timing.renew));
                 }
                 // The reply was lost or late: the same token goes again.
                 Ok(Err(err)) => warn!(?err, "Could not try for the scheduler lease"),

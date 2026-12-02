@@ -473,6 +473,45 @@ async fn a_lease_another_holds_leaves_this_process_standing_by() -> Result<(), E
     Ok(())
 }
 
+/// A standby asks again within a second of finding the lease another's,
+/// not a renewal later: it takes a released lease within a second of the
+/// release, and an expired one within a second of the expiry.
+#[nativelink_test(start_paused = true)]
+async fn a_standby_takes_a_released_or_expired_lease_within_a_second() -> Result<(), Error> {
+    let step = Duration::from_millis(100);
+    for released in [true, false] {
+        let log = Log::default();
+        let lease = FakeLease::new(&log);
+        let expires = Instant::now() + timing().renew + step * 3;
+        lease.state.lock().held = Some((
+            "pod-b/1 7 10.0.0.6:9090".to_string(),
+            if released {
+                Instant::now() + Duration::from_hours(1)
+            } else {
+                expires
+            },
+        ));
+        let running = start(lease, log);
+        run_for(step).await;
+        assert_eq!(running.leadership.role(), Role::Standby);
+        let freed = if released {
+            running.lease.state.lock().held = None;
+            Instant::now()
+        } else {
+            expires
+        };
+        while running.leadership.role() != Role::Leader {
+            assert!(
+                Instant::now() <= freed + Duration::from_secs(1) + step,
+                "released {released}: still standing by {:?} after the lease was free",
+                Instant::now() - freed
+            );
+            run_for(step).await;
+        }
+    }
+    Ok(())
+}
+
 /// A renewal no replica acknowledges still moves the gate: the primary
 /// applied it, and losing the replicas must not stop scheduling. The leader
 /// leads on long past `gate - renew`, and says so once a minute.
@@ -737,7 +776,11 @@ async fn journaled_on(
         Some(journal),
     );
     Ok(if leads {
-        db.with_leader_lease(leadership, Arc::new(StoreLeaderLease::new(store)))
+        db.with_leader_lease(
+            leadership,
+            Arc::new(StoreLeaderLease::new(store)),
+            timing().hold,
+        )
     } else {
         db
     })
@@ -1617,8 +1660,7 @@ async fn the_handed_out_worker_scheduler_refuses_on_a_standby_and_steps_down_on_
     assert_eq!(leader.leadership().role(), Role::Standby);
     assert_eq!(fake.string("sl_"), None, "the lease was left to expire");
     while rx.recv().await.is_some() {}
-    // The standby's next poll, a renewal away on tokio's clock, finds the
-    // lease free.
+    // The standby's next poll, a second away, finds the lease free.
     let mut roles = standby.leadership().watch_role();
     tokio::time::timeout(
         timing().renew * 2,

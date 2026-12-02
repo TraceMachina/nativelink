@@ -485,7 +485,11 @@ impl World {
                     Some(journal),
                 );
                 let db = if leased {
-                    db.with_leader_lease(leadership, Arc::new(StoreLeaderLease::new(store)))
+                    db.with_leader_lease(
+                        leadership,
+                        Arc::new(StoreLeaderLease::new(store)),
+                        timing.hold,
+                    )
                 } else {
                     db
                 };

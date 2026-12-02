@@ -920,6 +920,7 @@ fn bep_config_loads_with_and_without_segments() {
         Some(BepSegmentsConfig {
             store: "TELEMETRY_SEGMENTS".to_string(),
             pointers: None,
+            spool_directory: None,
         })
     );
 
@@ -934,6 +935,15 @@ fn bep_config_loads_with_and_without_segments() {
     assert_eq!(
         both.segments.unwrap().pointers.as_deref(),
         Some("TELEMETRY_REDIS")
+    );
+
+    let spooled: BepConfig = serde_json5::from_str(
+        r#"{ segments: { store: "TELEMETRY_SEGMENTS", spool_directory: "/var/spool/nativelink" } }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        spooled.segments.unwrap().spool_directory.as_deref(),
+        Some("/var/spool/nativelink")
     );
 
     // A misspelt key in the block is an error, not a silently ignored one.

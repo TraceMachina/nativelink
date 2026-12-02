@@ -740,12 +740,25 @@ async fn grpc_scheduler_ends_the_client_stream_however_the_upstream_ends() -> Re
 
 /// An upstream that refuses its first calls as unavailable, as one that is
 /// restarting does, then answers with an operation queued and completed.
+/// The calls before those it never answers at all.
 struct RefusingUpstream {
     refusals_left: AtomicUsize,
+    unanswered_left: AtomicUsize,
     action_digest: DigestInfo,
 }
 
 impl RefusingUpstream {
+    async fn maybe_never_answer(&self) {
+        let unanswered =
+            self.unanswered_left
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                });
+        if unanswered.is_ok() {
+            future::pending::<()>().await;
+        }
+    }
+
     fn answer(&self) -> Result<Response<OperationStream>, Status> {
         let refused = self
             .refusals_left
@@ -783,6 +796,7 @@ impl Execution for RefusingUpstream {
         &self,
         _request: Request<ExecuteRequest>,
     ) -> Result<Response<Self::ExecuteStream>, Status> {
+        self.maybe_never_answer().await;
         self.answer()
     }
 
@@ -790,6 +804,7 @@ impl Execution for RefusingUpstream {
         &self,
         _request: Request<WaitExecutionRequest>,
     ) -> Result<Response<Self::WaitExecutionStream>, Status> {
+        self.maybe_never_answer().await;
         self.answer()
     }
 }
@@ -845,6 +860,7 @@ async fn grpc_scheduler_asks_an_upstream_that_refused_again_within_its_retries()
             let port = serve_execution(
                 RefusingUpstream {
                     refusals_left: AtomicUsize::new(refusals),
+                    unanswered_left: AtomicUsize::new(0),
                     action_digest,
                 },
                 Arc::default(),
@@ -927,6 +943,119 @@ async fn grpc_scheduler_asks_an_upstream_that_refused_again_within_its_retries()
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// The upstream never answers the first call, as one stuck on its way in a
+/// failover. The forwarding scheduler gives it up and calls again, so the
+/// client's Execute, or its own `WaitExecution`, is answered and not left
+/// waiting for good.
+#[nativelink_test]
+async fn a_call_the_upstream_never_answers_is_made_again() -> Result<(), Error> {
+    let store_manager = Arc::new(StoreManager::new());
+    store_manager.add_store(
+        "main_cas",
+        store_factory(
+            &StoreSpec::Memory(MemorySpec::default()),
+            &store_manager,
+            None,
+        )
+        .await?,
+    )?;
+    let cas_store = store_manager.get_store("main_cas").unwrap();
+    let command_digest = serialize_and_upload_message(
+        &Command::default(),
+        cas_store.as_pin(),
+        &mut DigestHasherFunc::Sha256.hasher(),
+    )
+    .await?;
+    let action_digest = serialize_and_upload_message(
+        &Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(command_digest.into()),
+            ..Default::default()
+        },
+        cas_store.as_pin(),
+        &mut DigestHasherFunc::Sha256.hasher(),
+    )
+    .await?;
+
+    for wait_execution in [false, true] {
+        let port = serve_execution(
+            RefusingUpstream {
+                refusals_left: AtomicUsize::new(0),
+                unanswered_left: AtomicUsize::new(1),
+                action_digest,
+            },
+            Arc::default(),
+        )
+        .await?;
+        let scheduler = Arc::new(
+            GrpcScheduler::new_with_jitter(
+                &GrpcSpec {
+                    endpoint: GrpcEndpoint {
+                        address: format!("http://127.0.0.1:{port}"),
+                        tls_config: None,
+                        concurrency_limit: None,
+                        connect_timeout_s: 0,
+                        tcp_keepalive_s: 0,
+                        http2_keepalive_interval_s: 0,
+                        http2_keepalive_timeout_s: 0,
+                    },
+                    retry: Retry {
+                        max_retries: 1,
+                        delay: 0.0,
+                        ..Retry::default()
+                    },
+                    max_concurrent_requests: 0,
+                    connections_per_endpoint: 0,
+                    forward_headers: vec![],
+                },
+                Arc::new(|delay| delay),
+            )?
+            .with_answer_bound(Duration::from_millis(500)),
+        );
+        let front = make_execution_server(&store_manager, scheduler)?;
+        let answered = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut operations = if wait_execution {
+                front
+                    .wait_execution(Request::new(WaitExecutionRequest {
+                        name: format!("{INSTANCE_NAME}/{INSTANCE_NAME}/{UPSTREAM_OPERATION_ID}"),
+                    }))
+                    .await?
+                    .into_inner()
+                    .boxed()
+            } else {
+                front
+                    .execute(Request::new(ExecuteRequest {
+                        instance_name: INSTANCE_NAME.to_string(),
+                        digest_function: digest_function::Value::Sha256.into(),
+                        action_digest: Some(action_digest.into()),
+                        ..Default::default()
+                    }))
+                    .await?
+                    .into_inner()
+                    .boxed()
+            };
+            let mut done = false;
+            while let Some(operation) = operations.next().await {
+                done = operation?.done;
+            }
+            Ok::<_, Status>(done)
+        })
+        .await
+        .map_err(|_| {
+            make_err!(
+                Code::DeadlineExceeded,
+                "wait_execution {wait_execution}: the client was left waiting"
+            )
+        })?;
+        assert_eq!(
+            answered.map_err(|status| status.code()),
+            Ok(true),
+            "wait_execution {wait_execution}"
+        );
     }
     Ok(())
 }
@@ -1022,17 +1151,30 @@ async fn a_standby_answer_is_retried_at_once_on_a_new_connection() -> Result<(),
     Ok(())
 }
 
+/// How the new leader answers `WaitExecution` once it leads.
+#[derive(Clone, Copy)]
+enum NewLeader {
+    /// With the operation's end.
+    Knows,
+    /// It does not know the operation, as after a partition whose side
+    /// kept it is resynced away.
+    Lost,
+    /// Its first call is never answered, as one stuck on the way during the
+    /// failover's storm of reconnects; the calls after it are answered.
+    MissesFirstCall,
+}
+
 /// An upstream that fails over mid-operation: its `Execute` stream ends as
 /// not the leader once the operation executes, every call is answered not
 /// the leader until `leader_from`, as through a crash failover, and then
-/// the new leader answers `WaitExecution` with the operation's end.
+/// the new leader answers `WaitExecution` as `new_leader` says.
 struct FailoverUpstream {
     action_digest: DigestInfo,
     leader_from: tokio::time::Instant,
     waits: Arc<core::sync::atomic::AtomicU32>,
-    /// The new leader does not know the operation, as after a partition
-    /// whose side kept it is resynced away.
-    lost: bool,
+    new_leader: NewLeader,
+    /// Calls the new leader has had.
+    led: core::sync::atomic::AtomicU32,
 }
 
 impl FailoverUpstream {
@@ -1073,8 +1215,11 @@ impl Execution for FailoverUpstream {
         if tokio::time::Instant::now() < self.leader_from {
             return Err(not_leader().into());
         }
-        if self.lost {
-            return Err(Status::not_found("No such operation"));
+        let first = self.led.fetch_add(1, Ordering::AcqRel) == 0;
+        match self.new_leader {
+            NewLeader::Lost => return Err(Status::not_found("No such operation")),
+            NewLeader::MissesFirstCall if first => future::pending().await,
+            _ => {}
         }
         let operations = vec![
             Ok(self.operation(ActionStage::Executing)),
@@ -1086,11 +1231,10 @@ impl Execution for FailoverUpstream {
 
 /// The operation's end on a client stream that a failover cuts, after
 /// `LEADERLESS` with no leader, and how many times the forwarding
-/// scheduler asked the upstream for it again; `lost` has the new leader not
-/// know it.
-async fn through_a_failover(lost: bool) -> Result<(Result<bool, Status>, u32), Error> {
+/// scheduler asked the upstream for it again.
+async fn through_a_failover(new_leader: NewLeader) -> Result<(Result<bool, Status>, u32), Error> {
     const LEADERLESS: Duration = Duration::from_millis(300);
-    const WINDOW: Duration = Duration::from_secs(2);
+    const WINDOW: Duration = Duration::from_secs(6);
     let store_manager = Arc::new(StoreManager::new());
     store_manager.add_store(
         "main_cas",
@@ -1123,7 +1267,8 @@ async fn through_a_failover(lost: bool) -> Result<(Result<bool, Status>, u32), E
         action_digest,
         leader_from: tokio::time::Instant::now() + LEADERLESS,
         waits: waits.clone(),
-        lost,
+        new_leader,
+        led: core::sync::atomic::AtomicU32::new(0),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -1170,16 +1315,16 @@ async fn through_a_failover(lost: bool) -> Result<(Result<bool, Status>, u32), E
         }))
         .await?
         .into_inner();
-    let mut done = false;
-    while let Some(operation) = client_stream.next().await {
-        match operation {
-            Ok(operation) => done = operation.done,
-            Err(status) => {
-                return Ok((Err(status), waits.load(Ordering::Acquire)));
-            }
+    let read = tokio::time::timeout(WINDOW * 2, async {
+        let mut done = false;
+        while let Some(operation) = client_stream.next().await {
+            done = operation?.done;
         }
-    }
-    Ok((Ok(done), waits.load(Ordering::Acquire)))
+        Ok::<_, Status>(done)
+    })
+    .await
+    .map_err(|_| make_err!(Code::DeadlineExceeded, "the client was left waiting"))?;
+    Ok((read, waits.load(Ordering::Acquire)))
 }
 
 /// The upstream's stream ends with a step-down while the operation runs,
@@ -1191,7 +1336,7 @@ async fn through_a_failover(lost: bool) -> Result<(Result<bool, Status>, u32), E
 /// connections' own timers while a call is in flight.
 #[nativelink_test]
 async fn a_stream_cut_by_a_failover_still_delivers_the_result() -> Result<(), Error> {
-    let (done, waits) = through_a_failover(false).await?;
+    let (done, waits) = through_a_failover(NewLeader::Knows).await?;
     assert_eq!(
         done.map_err(|status| status.code()),
         Ok(true),
@@ -1210,7 +1355,22 @@ async fn a_stream_cut_by_a_failover_still_delivers_the_result() -> Result<(), Er
 /// on which it would only wait for the lost operation once more.
 #[nativelink_test]
 async fn an_operation_the_new_leader_lost_ends_the_stream_not_found() -> Result<(), Error> {
-    let (done, _) = through_a_failover(true).await?;
+    let (done, _) = through_a_failover(NewLeader::Lost).await?;
     assert_eq!(done.map_err(|status| status.code()), Err(Code::NotFound));
+    Ok(())
+}
+
+/// The first call to subscribe again on the new leader is never answered.
+/// The forwarding scheduler gives up on it and calls again: left waiting,
+/// it would never reach the leader, which retires the operation as one no
+/// client watches while the client still waits for it.
+#[nativelink_test]
+async fn a_resubscription_never_answered_is_made_again() -> Result<(), Error> {
+    let (done, _) = through_a_failover(NewLeader::MissesFirstCall).await?;
+    assert_eq!(
+        done.map_err(|status| status.code()),
+        Ok(true),
+        "the client never got its result"
+    );
     Ok(())
 }

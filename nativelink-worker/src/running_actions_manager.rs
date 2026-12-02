@@ -56,7 +56,8 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     ActionResourceUsage, HistoricalExecuteResponse, Reservation, ResourceOutcome, StartExecute,
 };
 use nativelink_store::ac_utils::{
-    ESTIMATED_DIGEST_SIZE, compute_buf_digest, get_and_decode_digest, serialize_and_upload_message,
+    ESTIMATED_DIGEST_SIZE, compute_buf_digest, get_and_decode_digest, message_to_digest,
+    serialize_and_upload_message,
 };
 use nativelink_store::cas_utils::is_zero_digest;
 use nativelink_store::fast_slow_store::FastSlowStore;
@@ -70,7 +71,7 @@ use nativelink_util::common::{DigestInfo, fs};
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use nativelink_util::metrics::{INPUT_MOUNT_METRICS, record_input_relink, record_prepare_retry};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
-use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo, blob_presence};
+use nativelink_util::store_trait::{Store, StoreDriver, StoreLike, UploadSizeInfo, blob_presence};
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn, spawn_blocking};
 use parking_lot::Mutex;
@@ -137,6 +138,8 @@ struct Uploads {
     action: Arc<Semaphore>,
     worker: Arc<Semaphore>,
     backlog: Arc<UploadBacklog>,
+    /// When `max_upload_timeout` ends the upload; retries stop short of it.
+    deadline: Option<Instant>,
 }
 
 /// An action's output bytes the upload has reached and not yet sent,
@@ -235,13 +238,19 @@ const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Whether an action the kernel killed at a limit above its leaf is sent
 /// back with a larger reservation: the kernel picks the largest task, so
-/// one with no reservation, or over its line at its last sample, is the
-/// likely cause. One within its reservation is requeued as it was.
-pub const fn bound_kill_escalates(memory_reservation: Option<(u64, u64)>, last_kb: u64) -> bool {
-    match memory_reservation {
-        Some((_, limit_kb)) => last_kb > limit_kb,
-        None => true,
-    }
+/// one with no reservation, over its line at its last sample, or `alone`
+/// under the bound is the cause. One within its reservation beside others
+/// is requeued as it was.
+pub const fn bound_kill_escalates(
+    memory_reservation: Option<(u64, u64)>,
+    last_kb: u64,
+    alone: bool,
+) -> bool {
+    alone
+        || match memory_reservation {
+            Some((_, limit_kb)) => last_kb > limit_kb,
+            None => true,
+        }
 }
 
 /// Classifies how an action ended. A kill the worker sent names itself; a
@@ -2515,6 +2524,118 @@ fn is_executable(metadata: &std::fs::Metadata, _full_path: &impl AsRef<Path>) ->
 
 type DigestUploader = Arc<tokio::sync::OnceCell<()>>;
 
+/// Runs `upload` again while it fails with a transient store error and
+/// `deadline` leaves room for another attempt, pausing as an input fetch
+/// does. Each call starts from a fresh source: a store that streams the
+/// upload on cannot replay what it already read, so one it gave up on (a
+/// CAS out of transfer budget answers `Unavailable`) is only saved by
+/// starting over here; failing it would run the whole action again.
+async fn retry_upload<F, Fut>(
+    digest: &DigestInfo,
+    deadline: Option<Instant>,
+    mut upload: F,
+) -> Result<(), Error>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
+    let started = Instant::now();
+    let mut attempt: u32 = 1;
+    loop {
+        let err = match upload().await {
+            Err(err) if is_transient_fetch_error(&err) => err,
+            result => return result,
+        };
+        let pause = prepare_retry_pause(attempt, digest);
+        if deadline.is_some_and(|deadline| Instant::now() + pause >= deadline) {
+            return Err(err
+                .append(format!(
+                    "Upload of {digest} failed {attempt} time(s) over {}s; the next retry would start after max_upload_timeout",
+                    started.elapsed().as_secs()
+                ))
+                .append(STORE_UNREACHABLE_ERROR_TIP));
+        }
+        warn!(
+            ?digest,
+            attempt,
+            wait_ms = pause.as_millis(),
+            error = %err,
+            "upload_results: upload failed, retrying"
+        );
+        tokio::time::sleep(pause).await;
+        attempt += 1;
+    }
+}
+
+/// Uploads the file at `path`, whose digest is `digest`, starting from
+/// `file`. A failed attempt took the open file with it, so a retry opens
+/// the file again.
+async fn upload_whole_file(
+    store: Pin<&dyn StoreDriver>,
+    path: &Path,
+    file: fs::FileSlot,
+    digest: DigestInfo,
+    deadline: Option<Instant>,
+) -> Result<(), Error> {
+    let mut file = Some(file);
+    retry_upload(&digest, deadline, move || {
+        let file = file.take();
+        async move {
+            let file = match file {
+                Some(file) => file,
+                None => fs::open_file(path, 0, u64::MAX)
+                    .await
+                    .err_tip(|| format!("Could not open file {}", path.display()))?
+                    .into_inner(),
+            };
+            store
+                .update_with_whole_file(
+                    digest.into(),
+                    path.into(),
+                    file,
+                    UploadSizeInfo::ExactSize(digest.size_bytes()),
+                )
+                .await
+                .map(|_slot| ())
+        }
+    })
+    .await
+}
+
+/// Uploads `data`, whose digest is `digest`, retrying as `retry_upload` does.
+async fn upload_bytes(
+    store: Pin<&dyn StoreDriver>,
+    digest: DigestInfo,
+    data: Bytes,
+    deadline: Option<Instant>,
+) -> Result<(), Error> {
+    retry_upload(&digest, deadline, move || {
+        store.update_oneshot(digest.into(), data.clone())
+    })
+    .await
+}
+
+/// `serialize_and_upload_message`, retrying the upload.
+async fn upload_message(
+    message: &impl Message,
+    cas_store: Pin<&impl StoreLike>,
+    hasher: DigestHasherFunc,
+    deadline: Option<Instant>,
+) -> Result<DigestInfo, Error> {
+    let mut buffer = BytesMut::with_capacity(message.encoded_len());
+    let digest = message_to_digest(message, &mut buffer, &mut hasher.hasher())
+        .err_tip(|| "In upload_message")?;
+    upload_bytes(
+        cas_store.as_store_driver_pin(),
+        digest,
+        buffer.freeze(),
+        deadline,
+    )
+    .await
+    .err_tip(|| "In upload_message")?;
+    Ok(digest)
+}
+
 async fn upload_file(
     cas_store: Pin<&impl StoreLike>,
     full_path: impl AsRef<Path> + Debug + Send + Sync,
@@ -2582,17 +2703,15 @@ async fn upload_file(
             // https://github.com/rust-lang/rust/issues/92096
             // or a similar issue if we try to use the non-store driver function, so we
             // are using the store driver function here.
-            let store_key_for_upload = store_key.clone();
             let file_upload_start = std::time::Instant::now();
-            let upload_result = cas_store
-                .update_with_whole_file(
-                    store_key_for_upload,
-                    full_path.as_ref().into(),
-                    file,
-                    UploadSizeInfo::ExactSize(digest.size_bytes()),
-                )
-                .await
-                .map(|_slot| ());
+            let upload_result = upload_whole_file(
+                cas_store,
+                full_path.as_ref(),
+                file,
+                digest,
+                uploads.deadline,
+            )
+            .await;
             trace!(
                 ?digest,
                 upload_elapsed_ms = file_upload_start.elapsed().as_millis(),
@@ -2895,6 +3014,7 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                     .err_tip(|| format!("Error running file_type() on {entry:?}"))?;
                 if file_type.is_dir() {
                     let full_dir_path = full_dir_path.clone();
+                    let deadline = uploads.deadline;
                     dir_futures.push(
                         upload_directory(
                             cas_store,
@@ -2904,7 +3024,7 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                             digest_uploaders.clone(),
                             uploads.clone(),
                         )
-                        .and_then(|(dir, all_dirs)| async move {
+                        .and_then(move |(dir, all_dirs)| async move {
                             let directory_name = full_path
                                 .file_name()
                                 .err_tip(|| {
@@ -2920,10 +3040,9 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                                 })?
                                 .to_string();
 
-                            let digest =
-                                serialize_and_upload_message(&dir, cas_store, &mut hasher.hasher())
-                                    .await
-                                    .err_tip(|| format!("for {}", full_path.display()))?;
+                            let digest = upload_message(&dir, cas_store, hasher, deadline)
+                                .await
+                                .err_tip(|| format!("for {}", full_path.display()))?;
 
                             Result::<(DirectoryNode, VecDeque<Directory>), Error>::Ok((
                                 DirectoryNode {
@@ -3304,12 +3423,12 @@ async fn upload_captured_output(
     output: CapturedOutput,
     hasher: DigestHasherFunc,
     what: &str,
+    deadline: Option<Instant>,
 ) -> Result<DigestInfo, Error> {
     match output {
         CapturedOutput::Memory(data) => {
             let digest = compute_buf_digest(&data, &mut hasher.hasher());
-            cas_store
-                .update_oneshot(digest, data)
+            upload_bytes(cas_store.as_store_driver_pin(), digest, data, deadline)
                 .await
                 .err_tip(|| format!("Uploading {what}"))?;
             Ok(digest)
@@ -3323,15 +3442,15 @@ async fn upload_captured_output(
                 .digest_for_file(&path, file.into_inner(), Some(len))
                 .await
                 .err_tip(|| format!("Failed to hash {what} spill file {}", path.display()))?;
-            cas_store
-                .update_with_whole_file(
-                    digest,
-                    path.clone().into_os_string(),
-                    file,
-                    UploadSizeInfo::ExactSize(len),
-                )
-                .await
-                .err_tip(|| format!("Uploading {what} from {}", path.display()))?;
+            upload_whole_file(
+                cas_store.as_store_driver_pin(),
+                &path,
+                file,
+                digest,
+                deadline,
+            )
+            .await
+            .err_tip(|| format!("Uploading {what} from {}", path.display()))?;
             Ok(digest)
         }
     }
@@ -4367,10 +4486,7 @@ impl RunningActionImpl {
                     .get(&memory.property_name)?
                     .parse::<u64>()
                     .ok()?;
-                (reserved_kb > 0).then(|| {
-                    let limit_kb = reserved_kb.saturating_mul(100 + memory.headroom_percent) / 100;
-                    (reserved_kb, limit_kb)
-                })
+                (reserved_kb > 0).then(|| (reserved_kb, memory.limit_kb(reserved_kb)))
             });
 
         // The join runs before the namespace hook below: hooks run in the
@@ -4806,13 +4922,20 @@ impl RunningActionImpl {
                         // Memory is still growing; no grace here.
                         hard_kill(&mut child_process_guard, &self.memory_watch, "memory reservation").await;
                         let (reserved_kb, limit_kb) = memory_reservation.unwrap_or((0, 0));
-                        let (property, headroom) = self
+                        let (property, line) = self
                             .running_actions_manager
                             .execution_configuration
                             .resource_enforcement
                             .as_ref()
                             .and_then(|e| e.memory.as_ref())
-                            .map_or(("", 0), |m| (m.property_name.as_str(), m.headroom_percent));
+                            .map_or(("", String::new()), |m| {
+                                let line = if m.reserves_whole_worker(reserved_kb) {
+                                    "all this worker gives its actions".to_string()
+                                } else {
+                                    format!("with {}% headroom", m.headroom_percent)
+                                };
+                                (m.property_name.as_str(), line)
+                            });
                         warn!(
                             operation_id = ?self.operation_id,
                             reserved_kb,
@@ -4825,7 +4948,7 @@ impl RunningActionImpl {
                             Code::FailedPrecondition,
                             format!(
                                 "Action exceeded its memory reservation: reserved {reserved_kb} KiB ({property}), \
-                                 limit {limit_kb} KiB with {headroom}% headroom, observed {observed_kb} KiB. \
+                                 limit {limit_kb} KiB {line}, observed {observed_kb} KiB. \
                                  Raise the reservation or shrink the action."
                             ),
                         )));
@@ -4937,21 +5060,27 @@ impl RunningActionImpl {
                         None => SampledResourceUsage::default(),
                     };
                     // Read before the leaf goes back: what its counters say
-                    // the kernel did to the action.
+                    // the kernel did to the action, and for a kill at the
+                    // bound whether another leaf shared it, as it was then.
                     #[cfg(target_os = "linux")]
-                    let leaf_end = match self.memory_watch.leaf_start() {
-                        Some((leaf, start)) => crate::blocking::off_runtime("leaf_end", move || {
-                            crate::cgroup_leaf::read_counters(&crate::cgroup_leaf::RealFs, &leaf)
-                                .ok()
-                                .map(|end| crate::cgroup_leaf::leaf_end(start, end))
-                        })
-                        .await
-                        .ok()
-                        .flatten(),
-                        None => None,
+                    let (leaf_end, alone_at_the_bound) = match self.memory_watch.leaf_start() {
+                        Some((leaf, start)) => {
+                            let pool = self.running_actions_manager.execution_configuration.cgroup_leaves.clone();
+                            crate::blocking::off_runtime("leaf_end", move || {
+                                let end = crate::cgroup_leaf::read_counters(&crate::cgroup_leaf::RealFs, &leaf)
+                                    .ok()
+                                    .map(|end| crate::cgroup_leaf::leaf_end(start, end));
+                                let alone = end == Some(crate::cgroup_leaf::LeafEnd::AboveTheLeaf)
+                                    && pool.is_some_and(|pool| !pool.another_leaf_populated(&leaf));
+                                (end, alone)
+                            })
+                            .await
+                            .unwrap_or((None, false))
+                        }
+                        None => (None, false),
                     };
                     #[cfg(not(target_os = "linux"))]
-                    let leaf_end: Option<crate::cgroup_leaf::LeafEnd> = None;
+                    let (leaf_end, alone_at_the_bound): (Option<crate::cgroup_leaf::LeafEnd>, bool) = (None, false);
                     let processes_ended = self.memory_watch.release_leaf().await;
                     self.processes_ended.store(processes_ended, Ordering::Relaxed);
 
@@ -4984,12 +5113,20 @@ impl RunningActionImpl {
                         // A straggler killed after the action exited is not the action's end.
                         (None, Some(crate::cgroup_leaf::LeafEnd::AboveTheLeaf)) if signal == Some(SIGKILL_NUMBER) => {
                             self.metrics().cgroup_bound_kills.inc();
-                            if bound_kill_escalates(memory_reservation, sampled_usage.last_memory_kb) {
-                                kernel_kill = Some(format!(
-                                    "Action was killed by the kernel when the worker's actions together reached their memory bound, \
-                                     holding {} KiB, past its reservation or with none: out of memory.",
-                                    sampled_usage.last_memory_kb,
-                                ));
+                            if bound_kill_escalates(memory_reservation, sampled_usage.last_memory_kb, alone_at_the_bound) {
+                                kernel_kill = Some(if alone_at_the_bound {
+                                    format!(
+                                        "Action was killed by the kernel at the memory bound of the worker's actions, \
+                                         running alone under it, its sampled peak {} KiB: out of memory.",
+                                        sampled_usage.peak_memory_kb,
+                                    )
+                                } else {
+                                    format!(
+                                        "Action was killed by the kernel when the worker's actions together reached their memory bound, \
+                                         holding {} KiB, past its reservation or with none: out of memory.",
+                                        sampled_usage.last_memory_kb,
+                                    )
+                                });
                                 (ResourceOutcome::KilledMemory, true)
                             } else {
                                 bound_kill_within_reservation = true;
@@ -5202,6 +5339,7 @@ impl RunningActionImpl {
             action: Arc::new(Semaphore::new(ACTION_UPLOAD_CONCURRENCY)),
             worker: self.running_actions_manager.uploads.clone(),
             backlog: self.upload_backlog.clone(),
+            deadline: Instant::now().checked_add(self.running_actions_manager.max_upload_timeout),
         };
         for entry in output_paths {
             let full_path = OsString::from(if command_proto.working_directory.is_empty() {
@@ -5215,6 +5353,7 @@ impl RunningActionImpl {
             let work_directory = &self.work_directory;
             let digest_uploaders = digest_uploaders.clone();
             let uploads = uploads.clone();
+            let deadline = uploads.deadline;
             output_path_futures.push(
                 async move {
                     let metadata = {
@@ -5273,13 +5412,10 @@ impl RunningActionImpl {
                                     root: Some(root_dir),
                                     children: children.into(),
                                 };
-                                let tree_digest = serialize_and_upload_message(
-                                    &tree,
-                                    cas_store.as_pin(),
-                                    &mut hasher.hasher(),
-                                )
-                                .await
-                                .err_tip(|| format!("While processing {entry}"))?;
+                                let tree_digest =
+                                    upload_message(&tree, cas_store.as_pin(), hasher, deadline)
+                                        .await
+                                        .err_tip(|| format!("While processing {entry}"))?;
                                 Ok(DirectoryInfo {
                                     path: entry,
                                     tree_digest,
@@ -5320,10 +5456,11 @@ impl RunningActionImpl {
                                                     root: Some(root_dir),
                                                     children: children.into(),
                                                 };
-                                                let tree_digest = serialize_and_upload_message(
+                                                let tree_digest = upload_message(
                                                     &tree,
                                                     cas_store.as_pin(),
-                                                    &mut hasher.hasher(),
+                                                    hasher,
+                                                    deadline,
                                                 )
                                                 .await
                                                 .err_tip(|| format!("While processing {entry}"))?;
@@ -5473,6 +5610,7 @@ impl RunningActionImpl {
                 data,
                 hasher,
                 "stdout",
+                uploads.deadline,
             ))
             .await?;
             debug!(
@@ -5494,6 +5632,7 @@ impl RunningActionImpl {
                 data,
                 hasher,
                 "stderr",
+                uploads.deadline,
             ))
             .await?;
             debug!(
@@ -5970,9 +6109,6 @@ pub struct PressureKill {
     pub full_avg10_percent: u64,
     /// For this long without a break.
     pub after: Duration,
-    /// The largest memory reservation the worker advertises; an action
-    /// holding it is never the victim. `None` falls back to the cgroup limit.
-    pub largest_reservation_kb: Option<u64>,
 }
 
 /// The reservation a memory ceiling is built from.
@@ -5982,6 +6118,34 @@ pub struct MemoryLimit {
     pub property_name: String,
     /// Percent above the reservation the action may reach.
     pub headroom_percent: u64,
+    /// The largest memory reservation the worker advertises. An action
+    /// holding it has the worker to itself: it is never a pressure kill's
+    /// victim and is held to `whole_worker_limit_kb`. `None` falls back to
+    /// the cgroup limit for the pressure kill.
+    pub largest_reservation_kb: Option<u64>,
+    /// What the worker gives its actions, the line of the actions' cgroup
+    /// bound: its limit less the reserve it keeps.
+    pub whole_worker_limit_kb: Option<u64>,
+}
+
+impl MemoryLimit {
+    /// Whether `reserved_kb` is the whole worker.
+    pub const fn reserves_whole_worker(&self, reserved_kb: u64) -> bool {
+        matches!(self.largest_reservation_kb, Some(largest_kb) if largest_kb > 0 && reserved_kb >= largest_kb)
+    }
+
+    /// The line an action reserving `reserved_kb` is killed at: its
+    /// reservation plus headroom, or what the worker gives its actions for
+    /// one that reserves the whole worker, so the sampler agrees with the
+    /// actions' bound and the container rather than killing a steady fill
+    /// that they hold.
+    pub fn limit_kb(&self, reserved_kb: u64) -> u64 {
+        let line_kb = reserved_kb.saturating_mul(100 + self.headroom_percent) / 100;
+        match self.whole_worker_limit_kb {
+            Some(whole_kb) if self.reserves_whole_worker(reserved_kb) => whole_kb.max(line_kb),
+            _ => line_kb,
+        }
+    }
 }
 
 impl ResourceEnforcement {
@@ -5993,6 +6157,8 @@ impl ResourceEnforcement {
             MemoryEnforcement::Soft => Some(MemoryLimit {
                 property_name: config.memory_property_name.clone(),
                 headroom_percent: config.memory_headroom_percent,
+                largest_reservation_kb: None,
+                whole_worker_limit_kb: None,
             }),
         };
         let disk_property_name =
@@ -6009,7 +6175,6 @@ impl ResourceEnforcement {
         let pressure_kill = (config.memory_pressure_kill_percent > 0).then(|| PressureKill {
             full_avg10_percent: config.memory_pressure_kill_percent.min(100),
             after: Duration::from_secs(config.memory_pressure_kill_after_s.max(1)),
-            largest_reservation_kb: None,
         });
         if pressure_kill.is_some() && memory.is_none() {
             info!("memory: none turns the memory pressure kill off too; it needs memory: soft");
@@ -7288,8 +7453,12 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
                 reserved_kb: action.memory_watch.reserved_memory_kb(),
                 kill_requested: action.memory_watch.kill_requested(),
             }),
-            policy
-                .largest_reservation_kb
+            manager
+                .execution_configuration
+                .resource_enforcement
+                .as_ref()
+                .and_then(|enforcement| enforcement.memory.as_ref())
+                .and_then(|memory| memory.largest_reservation_kb)
                 .or(manager.pod_memory_limit_kb),
         ) else {
             warn!(

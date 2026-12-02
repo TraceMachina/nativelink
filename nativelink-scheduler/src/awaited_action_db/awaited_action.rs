@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::time::Duration;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -132,6 +133,15 @@ pub struct AwaitedAction {
     #[metric(help = "How many times the AwaitedAction timed out on a worker and was queued again")]
     pub timeouts: usize,
 
+    /// Requeues after the worker's memory bound for its actions killed this
+    /// one within its reservation while others ran beside it: the worker's
+    /// limit, not the action's doing, so not an attempt. Bounded apart, so a
+    /// culprit the sampler kept missing still ends. Absent in older records,
+    /// and left out while zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[metric(help = "How many times the AwaitedAction was killed at its worker's memory bound")]
+    pub bound_kills: usize,
+
     /// Workers this action failed or timed out on, most recent last; a
     /// retry prefers any other worker while one can take it. Absent in
     /// older records, and left out while empty.
@@ -144,6 +154,20 @@ pub struct AwaitedAction {
     /// while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     avoid_node_names: Vec<String>,
+
+    /// The id of the origin event that started the current attempt, so a
+    /// scheduler that adopts the attempt names it as the parent of the
+    /// attempt's later events. Set with the assignment and cleared when the
+    /// action is queued again. Absent in older records, and left out while
+    /// unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_event_id: Option<String>,
+
+    /// Set on an operation a new leader replayed, until a client comes
+    /// back to it: before then its clients are not taken for gone, as they
+    /// may still be on the last leader. This process's only.
+    #[serde(skip)]
+    adopted_until: Option<SystemTime>,
 }
 
 /// Most workers an action remembers failing on.
@@ -199,6 +223,7 @@ impl AwaitedAction {
             disk_escalations: 0,
             store_losses: 0,
             timeouts: 0,
+            bound_kills: 0,
             avoid_worker_ids: Vec::new(),
             avoid_node_names: Vec::new(),
             last_worker_updated_timestamp: now,
@@ -206,6 +231,8 @@ impl AwaitedAction {
             maybe_origin_metadata,
             worker_id: None,
             state: action_state,
+            start_event_id: None,
+            adopted_until: None,
         }
     }
 
@@ -227,6 +254,15 @@ impl AwaitedAction {
 
     pub const fn operation_id(&self) -> &OperationId {
         &self.operation_id
+    }
+
+    /// See the field.
+    pub fn start_event_id(&self) -> Option<&str> {
+        self.start_event_id.as_deref()
+    }
+
+    pub fn set_start_event_id(&mut self, start_event_id: Option<String>) {
+        self.start_event_id = start_event_id;
     }
 
     /// The key this action is ordered by. Computed from the action info
@@ -305,6 +341,20 @@ impl AwaitedAction {
 
     pub(crate) const fn update_client_keep_alive(&mut self, now: SystemTime) {
         self.last_client_keepalive_timestamp = now;
+        self.adopted_until = None;
+    }
+
+    /// Replayed by a new leader: its clients are not taken for gone before
+    /// `until` unless one comes back first.
+    pub(crate) const fn adopt_until(&mut self, until: SystemTime) {
+        self.adopted_until = Some(until);
+    }
+
+    /// When this operation's clients count as gone: `timeout` after the
+    /// last keepalive, and not before its adoption ends.
+    pub(crate) fn client_lease_end(&self, timeout: Duration) -> SystemTime {
+        let end = self.last_client_keepalive_timestamp + timeout;
+        self.adopted_until.map_or(end, |until| end.max(until))
     }
 
     /// Replaces the action's info, for an escalated reservation. The sort

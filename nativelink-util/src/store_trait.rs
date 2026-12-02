@@ -128,25 +128,34 @@ pub async fn slow_update_store_with_file<S: StoreDriver + ?Sized>(
         .update(digest.into(), rx, upload_size)
         .map(|r| r.err_tip(|| "Could not upload data to store in upload_file_to_store"));
     let read_data_fut = async move {
-        loop {
-            let mut buf = BytesMut::with_capacity(fs::DEFAULT_READ_BUFF_SIZE);
-            let read = file
-                .read_buf(&mut buf)
-                .await
-                .err_tip(|| "Failed to read in upload_file_to_store")?;
-            if read == 0 {
-                break;
+        let result = async {
+            loop {
+                let mut buf = BytesMut::with_capacity(fs::DEFAULT_READ_BUFF_SIZE);
+                let read = file
+                    .read_buf(&mut buf)
+                    .await
+                    .err_tip(|| "Failed to read in upload_file_to_store")?;
+                if read == 0 {
+                    break;
+                }
+                tx.send(buf.freeze())
+                    .await
+                    .err_tip(|| "Failed to send in upload_file_to_store")?;
             }
-            tx.send(buf.freeze())
-                .await
-                .err_tip(|| "Failed to send in upload_file_to_store")?;
+            tx.send_eof()
+                .err_tip(|| "Could not send EOF to store in upload_file_to_store")
         }
-        tx.send_eof()
-            .err_tip(|| "Could not send EOF to store in upload_file_to_store")
+        .await;
+        (result, tx.is_pipe_broken())
     };
     tokio::pin!(read_data_fut);
-    let (update_res, read_res) = tokio::join!(update_fut, read_data_fut);
-    read_res.merge(update_res)
+    let (update_res, (read_res, forwarding_failed)) = tokio::join!(update_fut, read_data_fut);
+    match (update_res, read_res) {
+        // A failed send follows from the store giving up, so its code (one
+        // that may say to retry) is what the caller sees.
+        (Err(update_err), Err(read_err)) if forwarding_failed => Err(update_err.merge(read_err)),
+        (update_res, read_res) => read_res.merge(update_res),
+    }
 }
 
 /// What a `has` answer means for the blob `digest` names. A copy of any

@@ -27,14 +27,21 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use mock_instant::thread_local::MockClock;
 use nativelink_config::schedulers::{PropertyType, SimpleSpec, WorkerAllocationStrategy};
+use nativelink_config::stores::EvictionPolicy;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
+use nativelink_proto::com::github::trace_machina::nativelink::events::{
+    OriginEvent, RequestEvent, ResponseEvent, event, request_event, response_event,
+};
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    ConnectionResult, UpdateForWorker, update_for_worker,
+    ActionAttemptEnded, ConnectionResult, UpdateForWorker, update_for_worker,
 };
 use nativelink_redis_tester::FakeRedisBackend;
 use nativelink_scheduler::api_worker_scheduler::ApiWorkerScheduler;
+use nativelink_scheduler::journal::{JournalSink, Replayed, SnapshotSource};
+use nativelink_scheduler::leader_lease::{LeaderLease, LeaseTiming};
+use nativelink_scheduler::memory_awaited_action_db::{MemoryAwaitedActionDb, OperationIdFn};
 use nativelink_scheduler::platform_property_manager::PlatformPropertyManager;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::{
@@ -47,13 +54,15 @@ use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, OperationId, WorkerId,
 };
 use nativelink_util::common::DigestInfo;
-use nativelink_util::leadership::{is_not_leader, not_leader};
+use nativelink_util::instant_wrapper::MockInstantWrapped;
+use nativelink_util::leadership::{Leadership, Role, is_not_leader, not_leader};
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ClientStateManager, OperationFilter, UpdateOperationType, WorkerStateManager,
 };
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use nativelink_util::shutdown_guard::ShutdownGuard;
+use nativelink_util::store_trait::LeaseAnswer;
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
 use tokio::sync::{Notify, Semaphore, mpsc};
@@ -1341,11 +1350,11 @@ impl WorkerStateManager for ListedStore {
         &self,
         operation_id: &OperationId,
         worker_id: &WorkerId,
-    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>)>, Error> {
+    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>, Option<String>)>, Error> {
         Ok(self
             .is_executing_on_worker(operation_id, worker_id)
             .await?
-            .then(|| (plain_action().inner, None)))
+            .then(|| (plain_action().inner, None, None)))
     }
 
     async fn executing_by_worker(&self) -> Result<HashMap<WorkerId, Vec<OperationId>>, Error> {
@@ -1427,10 +1436,10 @@ impl WorkerStateManager for RacingStore {
         &self,
         _operation_id: &OperationId,
         _worker_id: &WorkerId,
-    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>)>, Error> {
+    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>, Option<String>)>, Error> {
         self.reading.notify_one();
         self.answer.acquire().await.expect("never closed").forget();
-        Ok(Some((plain_action().inner, None)))
+        Ok(Some((plain_action().inner, None, None)))
     }
 }
 
@@ -1567,7 +1576,7 @@ impl WorkerStateManager for ToggledStore {
         &self,
         _operation_id: &OperationId,
         _worker_id: &WorkerId,
-    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>)>, Error> {
+    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>, Option<String>)>, Error> {
         let origin = OriginMetadata {
             identity: "someone".to_string(),
             bazel_metadata: None,
@@ -1575,7 +1584,7 @@ impl WorkerStateManager for ToggledStore {
         Ok(self
             .executing
             .load(Ordering::Acquire)
-            .then(|| (plain_action().inner, Some(origin))))
+            .then(|| (plain_action().inner, Some(origin), None)))
     }
 }
 
@@ -1671,10 +1680,10 @@ impl WorkerStateManager for SlowStore {
         &self,
         _operation_id: &OperationId,
         _worker_id: &WorkerId,
-    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>)>, Error> {
+    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>, Option<String>)>, Error> {
         self.reading.notify_one();
         self.answer.acquire().await.expect("never closed").forget();
-        Ok(Some((plain_action().inner, None)))
+        Ok(Some((plain_action().inner, None, None)))
     }
 }
 
@@ -1711,5 +1720,321 @@ async fn adoption_reads_the_store_outside_the_worker_lock() -> Result<(), Error>
             .await
             .is_some()
     );
+    Ok(())
+}
+
+/// A journal two schedulers share, as a leader and its successor do
+/// through the store: what one writes, the other replays when it takes
+/// over.
+#[derive(Debug, Default)]
+struct SharedJournal(Mutex<Vec<String>>);
+
+#[async_trait]
+impl JournalSink for SharedJournal {
+    fn push(&self, lines: Vec<String>) -> u64 {
+        let mut kept = self.0.lock();
+        kept.extend(lines);
+        kept.len() as u64
+    }
+
+    async fn durable(&self, _ticket: u64) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn read(&self) -> Result<Replayed, Error> {
+        let mut replayed = Replayed::default();
+        for line in self.0.lock().iter() {
+            replayed.apply(line);
+        }
+        Ok(replayed)
+    }
+
+    fn begin(&self, _source: Arc<dyn SnapshotSource>) {}
+}
+
+/// A scheduler that takes over `journal`, publishing its origin events to
+/// `events`.
+async fn replica(
+    journal: &Arc<SharedJournal>,
+    events: mpsc::Sender<OriginEvent>,
+) -> Result<Arc<SimpleScheduler>, Error> {
+    let spec = spec();
+    let task_change_notify = Arc::new(Notify::new());
+    let now: fn() -> MockInstantWrapped = MockInstantWrapped::default;
+    let db = MemoryAwaitedActionDb::new_with_journal(
+        &EvictionPolicy {
+            max_seconds: spec.retain_completed_for_s,
+            ..Default::default()
+        },
+        task_change_notify.clone(),
+        now,
+        OperationIdFn::default(),
+        Some(journal.clone()),
+    );
+    db.take_over().await?;
+    let (scheduler, _) = SimpleScheduler::new_with_callback(
+        &spec,
+        db,
+        || async move {},
+        task_change_notify,
+        MockInstantWrapped::default,
+        Some(events),
+    );
+    Ok(scheduler)
+}
+
+/// The next origin event that ends an attempt, and its parent's id.
+async fn next_attempt_end(
+    events: &mut mpsc::Receiver<OriginEvent>,
+) -> (ActionAttemptEnded, String) {
+    loop {
+        let event = on_the_mock_clock(events.recv(), Duration::from_secs(10))
+            .await
+            .flatten()
+            .expect("an attempt's end is published");
+        if let Some(event::Event::Response(ResponseEvent {
+            event: Some(response_event::Event::ActionAttemptEnded(ended)),
+        })) = event.event.and_then(|event| event.event)
+        {
+            return (ended, event.parent_event_id);
+        }
+    }
+}
+
+/// A worker running an attempt reconnects to the scheduler that took over
+/// from the one that started it. The attempt's end, published by the new
+/// leader, names the start event the old leader published, as the ends of
+/// an attempt that never saw a failover do.
+#[nativelink_test]
+async fn an_attempt_adopted_after_a_failover_ends_under_its_start_event() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let journal = Arc::new(SharedJournal::default());
+    let (events_tx, mut leader_events) = mpsc::channel(64);
+    let leader = replica(&journal, events_tx).await?;
+    let (worker, mut rx) = keeper(1, &[], NOW_TIME);
+    connect(&leader, worker, &mut rx).await?;
+    let _client = submit(&leader, 1).await?;
+    let operation_id = dispatched(&leader, &mut rx, 1).await?.remove(0);
+    let start_event_id = loop {
+        let event = leader_events.recv().await.expect("the start is published");
+        if matches!(
+            event.event.as_ref().and_then(|event| event.event.as_ref()),
+            Some(event::Event::Request(RequestEvent {
+                event: Some(request_event::Event::SchedulerStartExecute(_)),
+            }))
+        ) {
+            break event.event_id;
+        }
+    };
+
+    let (events_tx, mut successor_events) = mpsc::channel(64);
+    let successor = replica(&journal, events_tx).await?;
+    let (worker, mut rx) = keeper(2, core::slice::from_ref(&operation_id), NOW_TIME + 1);
+    connect(&successor, worker, &mut rx).await?;
+    successor
+        .update_action(
+            &worker_id(),
+            &operation_id,
+            UpdateOperationType::UpdateWithError(make_err!(
+                Code::DeadlineExceeded,
+                "ran past its deadline"
+            )),
+        )
+        .await?;
+    let (ended, parent_event_id) = next_attempt_end(&mut successor_events).await;
+    assert_eq!(ended.operation_id, operation_id.to_string());
+    assert_eq!(parent_event_id, start_event_id);
+    Ok(())
+}
+
+/// A lease no one else contends for, as each side of a partition that cut
+/// the store's primary off with the leader sees its own primary.
+struct Uncontended;
+
+#[async_trait]
+impl LeaderLease for Uncontended {
+    async fn acquire(
+        &self,
+        token: &str,
+        _ttl: Duration,
+        _admin_address: &str,
+        _confirm_within: Duration,
+    ) -> Result<LeaseAnswer, Error> {
+        Ok(LeaseAnswer {
+            value: token.to_string(),
+            ours: true,
+            replicas: 1,
+        })
+    }
+
+    async fn renew(
+        &self,
+        _value: &str,
+        _ttl: Duration,
+        _confirm_within: Duration,
+    ) -> Result<Option<i64>, Error> {
+        Ok(Some(1))
+    }
+
+    async fn release(&self, _value: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+const CLIENT_TIMEOUT_S: u64 = 60;
+
+/// A scheduler that takes the lease on `journal` and leads, having
+/// replayed what is there, with the client timeout and record retention
+/// at their defaults.
+async fn leading_on(journal: &Arc<SharedJournal>) -> Result<Arc<SimpleScheduler>, Error> {
+    let spec = SimpleSpec {
+        worker_timeout_s: WORKER_TIMEOUT_S,
+        client_action_timeout_s: CLIENT_TIMEOUT_S,
+        retain_completed_for_s: 60,
+        ..Default::default()
+    };
+    let task_change_notify = Arc::new(Notify::new());
+    let now: fn() -> MockInstantWrapped = MockInstantWrapped::default;
+    let db = MemoryAwaitedActionDb::new_with_journal(
+        &EvictionPolicy {
+            max_seconds: spec.retain_completed_for_s,
+            ..Default::default()
+        },
+        task_change_notify.clone(),
+        now,
+        OperationIdFn::default(),
+        Some(journal.clone()),
+    )
+    .with_leader_lease(
+        Leadership::shared(),
+        Arc::new(Uncontended),
+        LeaseTiming::for_worker_timeout(WORKER_TIMEOUT).hold,
+    );
+    let (scheduler, _) = SimpleScheduler::new_with_callback(
+        &spec,
+        db,
+        || async move {},
+        task_change_notify,
+        MockInstantWrapped::default,
+        None,
+    );
+    let mut roles = scheduler.leadership().watch_role();
+    on_the_mock_clock(
+        roles.wait_for(|role| *role == Role::Leader),
+        Duration::from_secs(1),
+    )
+    .await
+    .ok_or_else(|| make_err!(Code::DeadlineExceeded, "never led"))?
+    .map_err(|err| make_err!(Code::Internal, "{err}"))?;
+    Ok(scheduler)
+}
+
+fn now_s() -> u64 {
+    MockClock::time().as_secs()
+}
+
+/// Lets `seconds` pass second by second, `workers` heartbeating and the
+/// wheel firing what came due.
+async fn pass(
+    scheduler: &SimpleScheduler,
+    workers: &[&WorkerId],
+    seconds: u64,
+) -> Result<(), Error> {
+    for _ in 0..seconds {
+        MockClock::advance(Duration::from_secs(1));
+        for worker_id in workers {
+            scheduler
+                .worker_keep_alive_received(worker_id, now_s(), None)
+                .await?;
+        }
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        scheduler.fire_liveness_for_test().await;
+    }
+    Ok(())
+}
+
+/// The stage a client that comes back to `scheduler` finds its operation in.
+async fn asked_late(scheduler: &SimpleScheduler, client: &str) -> Result<ActionStage, Error> {
+    let found = scheduler
+        .filter_operations(OperationFilter {
+            client_operation_id: Some(operation(client)),
+            ..Default::default()
+        })
+        .await?
+        .next()
+        .await
+        .err_tip(|| format!("{client} came back to nothing"))?;
+    Ok(found.as_state().await?.0.stage.clone())
+}
+
+/// A new leader takes over while the clients are still on the last one,
+/// as across a partition. Past the client timeout and the retention of
+/// client entries, what it adopted is kept for them: a running action is
+/// not stopped, a client that asks late finds its operation, and a queued
+/// one is not run, as its client may have its result already. Once the
+/// takeover hold ends, what no client came back to is retired.
+#[nativelink_test]
+async fn a_new_leader_keeps_what_it_adopted_for_absent_clients_until_its_hold_ends()
+-> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let journal = Arc::new(SharedJournal::default());
+    let last = leading_on(&journal).await?;
+    let (worker, mut rx) = keeper(1, &[], now_s());
+    connect(&last, worker, &mut rx).await?;
+    // Never polled here: their clients stay on the last leader.
+    let _running_for = [submit(&last, 1).await?, submit(&last, 2).await?];
+    let running = dispatched(&last, &mut rx, 2).await?;
+    let _queued_for = submit(&last, 3).await?;
+
+    let next = leading_on(&journal).await?;
+    last.leadership().stop();
+    let (worker, mut rx) = keeper(2, &running, now_s());
+    connect(&next, worker, &mut rx).await?;
+    pass(&next, &[&worker_id()], CLIENT_TIMEOUT_S + 1).await?;
+    assert_eq!(killed(&sent(&mut rx)), Vec::<OperationId>::new());
+    assert_eq!(asked_late(&next, "client-1").await?, ActionStage::Executing);
+    let idle = WorkerId("pool-1-0193a1f2".to_string());
+    let (worker, mut idle_rx) = worker_named(&idle.0, now_s());
+    connect(&next, worker, &mut idle_rx).await?;
+    assert_eq!(sent_after_a_pass(&next, &mut idle_rx).await?, None);
+    assert_eq!(asked_late(&next, "client-3").await?, ActionStage::Queued);
+
+    let hold = LeaseTiming::for_worker_timeout(WORKER_TIMEOUT)
+        .hold
+        .as_secs();
+    pass(&next, &[&worker_id(), &idle], hold - CLIENT_TIMEOUT_S).await?;
+    assert_eq!(
+        killed(&sent(&mut rx)).len(),
+        1,
+        "the action no client came back to runs on"
+    );
+    Ok(())
+}
+
+/// A deposed leader dispatched an operation after the next leader replayed
+/// it as queued, as across a partition. The worker running it reconnects
+/// to the next leader and keeps it: it is not told to stop it and the
+/// operation is not run a second time.
+#[nativelink_test]
+async fn a_worker_keeps_what_a_deposed_leader_dispatched_after_the_takeover() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let journal = Arc::new(SharedJournal::default());
+    let last = leading_on(&journal).await?;
+    let _client = submit(&last, 1).await?;
+    let next = leading_on(&journal).await?;
+    let (worker, mut rx) = keeper(1, &[], now_s());
+    connect(&last, worker, &mut rx).await?;
+    let running = dispatched(&last, &mut rx, 1).await?;
+    last.leadership().stop();
+
+    let (worker, mut rx) = keeper(2, &running, now_s());
+    connect(&next, worker, &mut rx).await?;
+    assert_eq!(killed(&sent(&mut rx)), Vec::<OperationId>::new());
+    assert_eq!(stage(&next, &running[0]).await?, ActionStage::Executing);
+    let (idle, mut idle_rx) = worker_named("pool-1-0193a1f2", now_s());
+    connect(&next, idle, &mut idle_rx).await?;
+    assert_eq!(sent_after_a_pass(&next, &mut idle_rx).await?, None);
     Ok(())
 }

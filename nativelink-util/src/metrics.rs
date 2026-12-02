@@ -1305,6 +1305,22 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("{action}")
             .build(),
 
+        upload_releases: meter
+            .u64_counter("scheduler.upload.releases")
+            .with_description(
+                "Actions whose memory and CPU went back to their worker's free room when the worker showed every process of the action had ended, while its outputs uploaded",
+            )
+            .with_unit("{action}")
+            .build(),
+
+        upload_release_dispatches: meter
+            .u64_counter("scheduler.upload.release_dispatches")
+            .with_description(
+                "Actions sent to a worker while another of its actions uploaded with its memory and CPU given back: new work in the room the release made",
+            )
+            .with_unit("{action}")
+            .build(),
+
         parked_dispatched: meter
             .u64_counter("scheduler.matching.parked_dispatched")
             .with_description(
@@ -1333,6 +1349,14 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
                 "Operations the queue listed whose record was gone on read, by site; non-zero means the scheduler's store is losing records, usually to eviction",
             )
             .with_unit("{operation}")
+            .build(),
+
+        lease_sentinels_unreached: meter
+            .u64_counter("scheduler.lease.sentinels_unreached")
+            .with_description(
+                "Checks of the scheduler lease's primary that reached no majority of the sentinels it knows; the leader goes on leading, and a promotion beyond the sentinels out of reach is not seen until they answer",
+            )
+            .with_unit("{check}")
             .build(),
 
         lease_unreplicated_renewals: meter
@@ -1533,6 +1557,11 @@ pub struct SchedulerOtlpMetrics {
     pub executing_oldest_age: metrics::Gauge<f64>,
     /// Queued actions retired for having no client.
     pub queue_retired: metrics::Counter<u64>,
+    /// Actions whose memory and CPU were given back at the end of their
+    /// processes, while their outputs uploaded.
+    pub upload_releases: metrics::Counter<u64>,
+    /// Actions sent to a worker that had such a release outstanding.
+    pub upload_release_dispatches: metrics::Counter<u64>,
     /// Actions a pass parked for want of room and dispatched when room
     /// opened before the pass ended, ahead of the newer actions it was reading.
     pub parked_dispatched: metrics::Counter<u64>,
@@ -1543,6 +1572,8 @@ pub struct SchedulerOtlpMetrics {
     pub held_workers: metrics::Gauge<u64>,
     /// Listed operations whose record was gone on read, by site.
     pub awaited_action_orphans: metrics::Counter<u64>,
+    /// Lease master checks that reached no majority of the sentinels.
+    pub lease_sentinels_unreached: metrics::Counter<u64>,
     /// Lease writes the primary applied and no replica acknowledged in time.
     pub lease_unreplicated_renewals: metrics::Counter<u64>,
     /// Transitions answered before their journal record was durable.
@@ -1756,6 +1787,17 @@ pub fn record_queue_retired(count: u64) {
     }
 }
 
+/// Records an action's memory and CPU given back at the end of its
+/// processes, while its outputs upload.
+pub fn record_upload_release() {
+    SCHEDULER_METRICS.upload_releases.add(1, &[]);
+}
+
+/// Records an action sent to a worker with an upload release outstanding.
+pub fn record_upload_release_dispatch() {
+    SCHEDULER_METRICS.upload_release_dispatches.add(1, &[]);
+}
+
 /// Records parked actions a pass sent to a worker onto room that opened
 /// mid-pass: confirmed sends, not attempts. A dispatch that failed or lost
 /// the assignment race to another scheduler is not counted.
@@ -1801,6 +1843,12 @@ pub fn record_awaited_action_orphan(site: &'static str) {
     SCHEDULER_METRICS
         .awaited_action_orphans
         .add(1, &[KeyValue::new("site", site)]);
+}
+
+/// Records a check of the scheduler lease's primary that reached no
+/// majority of the sentinels it knows.
+pub fn record_lease_sentinels_unreached() {
+    SCHEDULER_METRICS.lease_sentinels_unreached.add(1, &[]);
 }
 
 /// Records a take or renewal of the scheduler lease that no replica of the
@@ -1945,6 +1993,21 @@ pub static STORE_METRICS: LazyLock<StoreMetrics> = LazyLock::new(|| {
             .with_description("Transfers that found the transfer byte budget short, by outcome: served after waiting, timed_out, or refused as larger than the whole budget")
             .with_unit("{request}")
             .build(),
+
+        room_wait_duration: meter
+            .f64_histogram("store.room_wait.duration")
+            .with_description("How long a write into a filesystem store waited for evicted files still being removed to make room under max_bytes, in seconds; only writes that waited")
+            .with_unit("s")
+            .with_boundaries(vec![
+                0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+            ])
+            .build(),
+
+        room_wait_timeouts: meter
+            .u64_counter("store.room_wait.timeouts")
+            .with_description("Writes into a filesystem store that waited the whole bound for evicted files to be removed and went on over max_bytes")
+            .with_unit("{write}")
+            .build(),
     }
 });
 
@@ -1961,6 +2024,10 @@ pub struct StoreMetrics {
     pub object_request_waits: metrics::Counter<u64>,
     /// Transfers that waited for, or were refused, a transfer budget charge.
     pub transfer_waits: metrics::Counter<u64>,
+    /// Writes that waited for evicted files to make room, by how long.
+    pub room_wait_duration: metrics::Histogram<f64>,
+    /// Writes that waited the whole bound and went on over the budget.
+    pub room_wait_timeouts: metrics::Counter<u64>,
 }
 
 /// Records the read limit an object store's permit pool settled on.
@@ -1983,6 +2050,15 @@ pub fn record_object_store_request_wait(provider: &'static str) {
     STORE_METRICS
         .object_request_waits
         .add(1, &[KeyValue::new(STORE_OBJECT_PROVIDER, provider)]);
+}
+
+/// Records a write that waited for evicted files to make room, and whether
+/// it waited the whole bound.
+pub fn record_room_wait(waited_secs: f64, timed_out: bool) {
+    STORE_METRICS.room_wait_duration.record(waited_secs, &[]);
+    if timed_out {
+        STORE_METRICS.room_wait_timeouts.add(1, &[]);
+    }
 }
 
 /// Records a transfer that waited for the transfer budget, or was refused.
@@ -2294,10 +2370,18 @@ pub static TELEMETRY_METRICS: LazyLock<TelemetryMetrics> = LazyLock::new(|| {
             .with_unit("By")
             .build(),
 
+        unpersisted_events: meter
+            .u64_counter("telemetry.spool.unpersisted.events")
+            .with_description(
+                "Build events in segments sealed without a whole copy in the spool directory, because a write failed or the directory was full: a kill before the segment is stored loses them",
+            )
+            .with_unit("{event}")
+            .build(),
+
         segments: meter
             .u64_counter("telemetry.segments")
             .with_description(
-                "Telemetry segments by result: written to the segment store (stored), one failed write attempt (write_failed), or given up with their records (lost)",
+                "Telemetry segments by result: written to the segment store (stored), one failed write attempt (write_failed), given up with their records (lost), or found in the spool directory, left by an earlier start (recovered)",
             )
             .with_unit("{segment}")
             .build(),
@@ -2331,6 +2415,8 @@ pub struct TelemetryMetrics {
     pub lost_events: metrics::Counter<u64>,
     /// Bytes of build events lost with a segment that was given up.
     pub lost_bytes: metrics::Counter<u64>,
+    /// Build events of segments with no whole copy in the spool directory.
+    pub unpersisted_events: metrics::Counter<u64>,
     /// Segments, by result.
     pub segments: metrics::Counter<u64>,
     /// Stored segments that were not announced.
@@ -2364,8 +2450,14 @@ pub fn record_spool_lost(events: u64, bytes: u64) {
     TELEMETRY_METRICS.lost_bytes.add(bytes, &[]);
 }
 
+/// Records the build events of a segment sealed with no whole copy in the
+/// spool directory: held in memory only until it is stored.
+pub fn record_spool_unpersisted(events: u64) {
+    TELEMETRY_METRICS.unpersisted_events.add(events, &[]);
+}
+
 /// Records what became of a telemetry segment: `stored`, `write_failed`
-/// (one attempt) or `lost`.
+/// (one attempt), `lost` or `recovered`.
 pub fn record_segment(result: &'static str) {
     TELEMETRY_METRICS
         .segments

@@ -136,12 +136,14 @@ pub trait HealthStatusIndicator: Sync + Send + Unpin {
     async fn check_health(&self, _namespace: Cow<'static, str>) -> HealthStatus;
 }
 
+/// Each indicator, with whether its failure fails the verdict.
 type HealthRegistryBuilderState =
-    Arc<Mutex<HashMap<Cow<'static, str>, Arc<dyn HealthStatusIndicator>>>>;
+    Arc<Mutex<HashMap<Cow<'static, str>, (Arc<dyn HealthStatusIndicator>, bool)>>>;
 
 pub struct HealthRegistryBuilder {
     namespace: Cow<'static, str>,
     state: HealthRegistryBuilderState,
+    decides: bool,
 }
 
 impl Debug for HealthRegistryBuilder {
@@ -161,13 +163,16 @@ impl HealthRegistryBuilder {
         Self {
             namespace: format!("/{namespace}").into(),
             state: Arc::new(Mutex::new(HashMap::new())),
+            decides: true,
         }
     }
 
     /// Register a health status indicator at current namespace.
     pub fn register_indicator(&mut self, indicator: Arc<dyn HealthStatusIndicator>) {
         let name = format!("{}/{}", self.namespace, indicator.get_name());
-        self.state.lock().insert(name.into(), indicator);
+        self.state
+            .lock()
+            .insert(name.into(), (indicator, self.decides));
     }
 
     /// Create a sub builder for a namespace.
@@ -176,20 +181,38 @@ impl HealthRegistryBuilder {
         Self {
             namespace: format!("{}/{}", self.namespace, namespace).into(),
             state: self.state.clone(),
+            decides: self.decides,
+        }
+    }
+
+    /// As [`Self::sub_builder`], for components whose failure fails no
+    /// request, such as a cache tier. A failure or timeout is still checked,
+    /// counted and reported with its message, but as a warning, so it never
+    /// makes the process unhealthy or unready.
+    #[must_use]
+    pub fn advisory_sub_builder(&mut self, namespace: &str) -> Self {
+        Self {
+            decides: false,
+            ..self.sub_builder(namespace)
         }
     }
 
     /// Finalize the production of the health registry.
     pub fn build(&mut self) -> HealthRegistry {
         HealthRegistry {
-            indicators: self.state.lock().clone().into_iter().collect(),
+            indicators: self
+                .state
+                .lock()
+                .iter()
+                .map(|(name, (indicator, decides))| (name.clone(), indicator.clone(), *decides))
+                .collect(),
         }
     }
 }
 
 #[derive(Default, Clone)]
 pub struct HealthRegistry {
-    indicators: Vec<(Cow<'static, str>, Arc<dyn HealthStatusIndicator>)>,
+    indicators: Vec<(Cow<'static, str>, Arc<dyn HealthStatusIndicator>, bool)>,
 }
 
 impl Debug for HealthRegistry {
@@ -200,7 +223,7 @@ impl Debug for HealthRegistry {
                 &self
                     .indicators
                     .iter()
-                    .map(|(name, _)| name)
+                    .map(|(name, ..)| name)
                     .collect::<Vec<_>>(),
             )
             .finish()
@@ -234,7 +257,7 @@ impl HealthStatusReporter for HealthRegistry {
         let local_timeout_limit = *timeout_limit;
         Box::pin(
             futures::stream::iter(self.indicators.iter().map(
-                move |(namespace, indicator)| async move {
+                move |(namespace, indicator, decides)| async move {
                     let status_res = timeout(
                         local_timeout_limit,
                         indicator.check_health(namespace.clone()),
@@ -246,6 +269,22 @@ impl HealthStatusReporter for HealthRegistry {
                         HealthStatus::Timeout { struct_name }
                     });
                     record_health_check(namespace, status.metric_label());
+                    let status = match status {
+                        HealthStatus::Failed {
+                            struct_name,
+                            message,
+                        } if !decides => HealthStatus::Warning {
+                            struct_name,
+                            message,
+                        },
+                        HealthStatus::Timeout { struct_name } if !decides => {
+                            HealthStatus::Warning {
+                                struct_name,
+                                message: "Timeout during health check".into(),
+                            }
+                        }
+                        status => status,
+                    };
                     HealthStatusDescription {
                         namespace: namespace.clone(),
                         status,

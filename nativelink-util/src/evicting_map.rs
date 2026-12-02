@@ -39,7 +39,7 @@ use tracing::{debug, info, warn};
 
 use crate::background_spawn;
 use crate::instant_wrapper::InstantWrapper;
-use crate::metrics::{record_cache_entries_delta, saturating_i64};
+use crate::metrics::{record_cache_entries_delta, record_room_wait, saturating_i64};
 use crate::metrics_utils::{Counter, CounterWithTime};
 
 /// How many evicted entries' `unref` a map's evictor runs at once.
@@ -971,17 +971,24 @@ where
         if max_bytes == 0 {
             return;
         }
-        let deadline = tokio::time::Instant::now() + timeout;
+        let started = tokio::time::Instant::now();
+        let deadline = started + timeout;
+        let mut waited = false;
         loop {
             let mut notified = core::pin::pin!(self.cleanup_progress.notified());
             notified.as_mut().enable();
             let indexed_bytes = self.state.bytes();
             let cleanup_bytes = self.state.cleanup_bytes.load(Ordering::SeqCst);
             if cleanup_bytes == 0 || indexed_bytes + cleanup_bytes < max_bytes {
+                if waited {
+                    record_room_wait(started.elapsed().as_secs_f64(), false);
+                }
                 return;
             }
+            waited = true;
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 self.state.room_wait_timeouts.inc();
+                record_room_wait(started.elapsed().as_secs_f64(), true);
                 warn!(
                     cleanup_bytes,
                     max_bytes,

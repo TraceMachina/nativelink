@@ -5800,6 +5800,10 @@ exit 0
         until: Option<tokio::time::Instant>,
         code: Code,
         reads: AtomicU64,
+        /// Uploads of the flaky digest still to refuse, with `code`. A
+        /// refused upload takes the first chunk and gives up, as a CAS out
+        /// of transfer budget does, so what it read is gone.
+        refused_updates: AtomicU64,
     }
 
     #[cfg(target_family = "unix")]
@@ -5817,6 +5821,7 @@ exit 0
                 until: None,
                 code,
                 reads: AtomicU64::new(0),
+                refused_updates: AtomicU64::new(0),
             })
         }
 
@@ -5835,6 +5840,7 @@ exit 0
                 until: Some(until),
                 code,
                 reads: AtomicU64::new(0),
+                refused_updates: AtomicU64::new(0),
             })
         }
 
@@ -5847,6 +5853,15 @@ exit 0
         /// digest the setup only knows once it has uploaded it.
         fn retarget(&self, digest: DigestInfo) {
             *self.fail_on.lock().unwrap() = digest;
+        }
+
+        /// Refuses the next `times` uploads of the flaky digest.
+        fn refuse_updates(&self, times: u64) {
+            self.refused_updates.store(times, Ordering::SeqCst);
+        }
+
+        fn refusals_left(&self) -> u64 {
+            self.refused_updates.load(Ordering::SeqCst)
         }
     }
 
@@ -5880,9 +5895,20 @@ exit 0
         async fn update(
             self: Pin<&Self>,
             key: StoreKey<'_>,
-            reader: DropCloserReadHalf,
+            mut reader: DropCloserReadHalf,
             size_info: UploadSizeInfo,
         ) -> Result<u64, Error> {
+            if key == StoreKey::Digest(*self.fail_on.lock().unwrap())
+                && self
+                    .refused_updates
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                drop(reader.recv().await);
+                return Err(make_err!(self.code, "flaky store refused an upload"));
+            }
             self.inner
                 .as_store_driver_pin()
                 .update(key, reader, size_info)
@@ -6716,6 +6742,154 @@ exit 0
         Ok(())
     }
 
+    /// Runs `script` declaring `outputs` on a manager whose slow store
+    /// refuses the first `refusals` uploads of `digest` with `code`, then
+    /// uploads its results. Returns the result and the store.
+    #[cfg(target_family = "unix")]
+    async fn upload_against_refusals(
+        script: &str,
+        outputs: &[&str],
+        digest: DigestInfo,
+        refusals: u64,
+        code: Code,
+        max_upload_timeout: Duration,
+    ) -> Result<(Result<ActionResult, Error>, Arc<FlakyStore>), Error> {
+        let flaky = FlakyStore::new(MemoryStore::new(&MemorySpec::default()), digest, 0, code);
+        let (running_actions_manager, cas_store) =
+            manager_over(Store::new(flaky.clone()), max_upload_timeout).await?;
+        let action = executed_action(
+            &running_actions_manager,
+            &cas_store,
+            script.to_string(),
+            outputs,
+        )
+        .await?;
+        flaky.refuse_updates(refusals);
+        let result = match action.clone().upload_results().await {
+            Ok(action) => action.get_finished_result().await,
+            Err(err) => Err(err),
+        };
+        action.cleanup().await?;
+        Ok((result, flaky))
+    }
+
+    /// One MiB of zeros: many chunks, so a refusal leaves most of it unread.
+    #[cfg(target_family = "unix")]
+    const REFUSED_FILE_SIZE: usize = 1 << 20;
+
+    #[cfg(target_family = "unix")]
+    fn refused_file_digest() -> DigestInfo {
+        compute_buf_digest(
+            &vec![0u8; REFUSED_FILE_SIZE],
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+    }
+
+    /// An output the CAS took part of and then refused, as one out of
+    /// transfer budget does with `Unavailable`, is sent again whole from
+    /// the file, and the action completes once instead of failing to the
+    /// scheduler to be run again.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn an_output_the_cas_refused_is_uploaded_again_from_the_file()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let digest = refused_file_digest();
+        let (result, flaky) = upload_against_refusals(
+            &format!("head -c {REFUSED_FILE_SIZE} /dev/zero > out.bin"),
+            &["out.bin"],
+            digest,
+            2,
+            Code::Unavailable,
+            Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+        )
+        .await?;
+        let result = result?;
+        assert_eq!(flaky.refusals_left(), 0, "both refusals were met");
+        assert_eq!(result.output_files.len(), 1, "{result:?}");
+        assert_eq!(result.output_files[0].digest, digest);
+        let stored = flaky.inner.get_part_unchunked(digest, 0, None).await?;
+        assert!(
+            stored.len() == REFUSED_FILE_SIZE && stored.iter().all(|byte| *byte == 0),
+            "the retry sent the whole file"
+        );
+        Ok(())
+    }
+
+    /// Captured output is sent again the same way.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn captured_output_the_cas_refused_is_uploaded_again()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const STDOUT: &[u8] = b"refused once\n";
+        let digest = compute_buf_digest(STDOUT, &mut DigestHasherFunc::Sha256.hasher());
+        let (result, flaky) = upload_against_refusals(
+            "echo refused once",
+            &[],
+            digest,
+            1,
+            Code::Unavailable,
+            Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+        )
+        .await?;
+        let result = result?;
+        assert_eq!(flaky.refusals_left(), 0, "the refusal was met");
+        assert_eq!(result.stdout_digest, digest);
+        assert_eq!(
+            flaky.inner.get_part_unchunked(digest, 0, None).await?,
+            Bytes::from_static(STDOUT)
+        );
+        Ok(())
+    }
+
+    /// An upload the CAS refuses for good is not sent again, and fails with
+    /// the store's code, not that of the pipe the refusal broke.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn an_upload_refused_for_good_fails_with_the_stores_code()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (result, flaky) = upload_against_refusals(
+            &format!("head -c {REFUSED_FILE_SIZE} /dev/zero > out.bin"),
+            &["out.bin"],
+            refused_file_digest(),
+            1,
+            Code::InvalidArgument,
+            Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+        )
+        .await?;
+        let err = result.expect_err("a second attempt would have been taken");
+        assert_eq!(err.code, Code::InvalidArgument, "{err:?}");
+        assert_eq!(flaky.refusals_left(), 0);
+        Ok(())
+    }
+
+    /// A CAS that keeps refusing is tried again only while
+    /// `max_upload_timeout` leaves room for another attempt. The upload then
+    /// fails with the store's code, before the timeout would, saying the
+    /// worker could not reach its store.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn an_upload_refused_until_the_upload_timeout_fails_short_of_it()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (result, flaky) = upload_against_refusals(
+            &format!("head -c {REFUSED_FILE_SIZE} /dev/zero > out.bin"),
+            &["out.bin"],
+            refused_file_digest(),
+            u64::MAX,
+            Code::Unavailable,
+            Duration::from_secs(3),
+        )
+        .await?;
+        let err = result.expect_err("every attempt is refused");
+        assert_eq!(err.code, Code::Unavailable, "{err:?}");
+        assert!(err.to_string().contains("max_upload_timeout"), "{err:?}");
+        assert!(
+            err.to_string().contains(STORE_UNREACHABLE_ERROR_TIP),
+            "{err:?}"
+        );
+        assert!(u64::MAX - flaky.refusals_left() >= 2, "it was retried");
+        Ok(())
+    }
+
     /// A manager whose uploads to the slow store wait at a gate, with its
     /// CAS. The gate is the slow store: the manager insists on a filesystem
     /// fast store, and an upload is not done until both sides have it.
@@ -6728,6 +6902,22 @@ exit 0
         ),
         Error,
     > {
+        let gated = GatedStore::new(MemoryStore::new(&MemorySpec::default()));
+        let (running_actions_manager, cas_store) = manager_over(
+            Store::new(gated.clone()),
+            Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+        )
+        .await?;
+        Ok((running_actions_manager, gated, cas_store))
+    }
+
+    /// A manager whose CAS has a filesystem fast store over `slow`, with
+    /// that CAS.
+    #[cfg(target_family = "unix")]
+    async fn manager_over(
+        slow: Store,
+        max_upload_timeout: Duration,
+    ) -> Result<(Arc<RunningActionsManagerImpl>, Arc<FastSlowStore>), Error> {
         let fast_config = FilesystemSpec {
             content_path: make_temp_path("content_path"),
             temp_path: make_temp_path("temp_path"),
@@ -6735,7 +6925,6 @@ exit 0
             ..Default::default()
         };
         let fast_store: Arc<FilesystemStore> = FilesystemStore::new(&fast_config).await?;
-        let gated = GatedStore::new(MemoryStore::new(&MemorySpec::default()));
         let cas_store = FastSlowStore::new(
             &FastSlowSpec {
                 fast: StoreSpec::Filesystem(fast_config),
@@ -6747,7 +6936,7 @@ exit 0
                 leader_inactivity_timeout_s: 0,
             },
             Store::new(fast_store),
-            Store::new(gated.clone()),
+            slow,
         );
         let root_action_directory = make_temp_path("root_action_directory");
         fs::create_dir_all(&root_action_directory).await?;
@@ -6763,7 +6952,7 @@ exit 0
                     ..Default::default()
                 },
                 max_action_timeout: Duration::MAX,
-                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_upload_timeout,
                 max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
                 max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
                 max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
@@ -6775,7 +6964,7 @@ exit 0
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
             })?);
-        Ok((running_actions_manager, gated, cas_store))
+        Ok((running_actions_manager, cas_store))
     }
 
     /// Runs `script` under `sh` as an action declaring `outputs`, through
@@ -8410,6 +8599,8 @@ exit 0
                         memory: Some(MemoryLimit {
                             property_name: "memory_kb".to_string(),
                             headroom_percent: 20,
+                            largest_reservation_kb: None,
+                            whole_worker_limit_kb: None,
                         }),
                         disk_property_name: None,
                         disk_soft: false,
@@ -8534,6 +8725,116 @@ exit 0
             "the reservation travels with the measurement: {usage:?}"
         );
         // No wall time assertion: the gross-overrun kill lands within a millisecond.
+        Ok(())
+    }
+
+    /// Runs `script` reserving `reserved_kb` on a worker whose largest
+    /// reservation is that and which gives its actions `whole_worker_kb`.
+    #[cfg(target_family = "unix")]
+    async fn run_reserving_the_whole_worker(
+        script: &str,
+        reserved_kb: u64,
+        whole_worker_kb: u64,
+    ) -> Result<(ActionResult, ActionResourceUsage), Box<dyn core::error::Error>> {
+        let (_, _, cas_store, _ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        let manager = enforcing_manager(
+            &root_action_directory,
+            &cas_store,
+            ExecutionConfiguration {
+                resource_enforcement: Some(ResourceEnforcement {
+                    memory: Some(MemoryLimit {
+                        property_name: "memory_kb".to_string(),
+                        headroom_percent: 20,
+                        largest_reservation_kb: Some(reserved_kb),
+                        whole_worker_limit_kb: Some(whole_worker_kb),
+                    }),
+                    disk_property_name: None,
+                    disk_soft: false,
+                    disk_headroom_percent: 20,
+                    pressure_kill: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let command = Command {
+            arguments: vec!["sh".to_string(), "-c".to_string(), script.to_string()],
+            working_directory: ".".to_string(),
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".to_string(),
+                value: env::var("PATH").unwrap(),
+            }],
+            ..Default::default()
+        };
+        let action_digest = upload_action(&cas_store, &command).await?;
+        let action = manager
+            .create_and_add_action(
+                "foo_worker_id".to_string(),
+                dispatch_with_properties(action_digest, &[("memory_kb", reserved_kb.to_string())]),
+            )
+            .await?;
+        let result = run_action(action.clone()).await?;
+        let usage = action
+            .resource_usage()
+            .expect("usage is reported for every executed action");
+        Ok((result, usage))
+    }
+
+    /// An action that reserves the whole worker is held to what the worker
+    /// gives its actions, not its reservation plus headroom: a steady 60 MB
+    /// against 20000 KiB reserved (a 24000 KiB line) runs to its end, as the
+    /// actions' bound and the container would let it.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn an_action_reserving_the_whole_worker_runs_past_its_headroom()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (result, usage) = run_reserving_the_whole_worker(
+            "s=$(head -c 60000000 /dev/zero | tr '\\0' a); sleep 3; echo $s | head -c 1",
+            20_000,
+            4_000_000,
+        )
+        .await?;
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        assert_eq!(
+            usage.outcome,
+            ResourceOutcome::Completed as i32,
+            "{usage:?}"
+        );
+        Ok(())
+    }
+
+    /// Past what the worker gives its actions it is still a memory kill,
+    /// which the scheduler ends as one no worker can run, before the
+    /// container's own limit takes the worker with it.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn an_action_reserving_the_whole_worker_is_killed_past_the_worker_line()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let started = std::time::Instant::now();
+        let (result, usage) = run_reserving_the_whole_worker(
+            "s=$(head -c 60000000 /dev/zero | tr '\\0' a); sleep 30; echo $s | head -c 1",
+            20_000,
+            40_000,
+        )
+        .await?;
+        assert_eq!(
+            usage.outcome,
+            ResourceOutcome::KilledMemory as i32,
+            "{usage:?}"
+        );
+        let err = result.error.expect("a memory kill fails the action");
+        assert_eq!(err.code, Code::FailedPrecondition, "{err}");
+        assert!(
+            err.to_string()
+                .contains("limit 40000 KiB all this worker gives its actions"),
+            "{err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "killed before its sleep ended"
+        );
         Ok(())
     }
 
@@ -12819,6 +13120,8 @@ done
                         memory: Some(MemoryLimit {
                             property_name: "memory_kb".to_string(),
                             headroom_percent: 20,
+                            largest_reservation_kb: None,
+                            whole_worker_limit_kb: None,
                         }),
                         disk_property_name: None,
                         disk_soft: false,
@@ -12828,7 +13131,6 @@ done
                         pressure_kill: Some(PressureKill {
                             full_avg10_percent: 100,
                             after: Duration::from_hours(1),
-                            largest_reservation_kb: None,
                         }),
                     }),
                     ..Default::default()
@@ -13446,6 +13748,8 @@ done
                         memory: Some(MemoryLimit {
                             property_name: "memory_kb".to_string(),
                             headroom_percent: 20,
+                            largest_reservation_kb: None,
+                            whole_worker_limit_kb: None,
                         }),
                         disk_property_name: Some("disk_kb".to_string()),
                         disk_soft: true,
@@ -13629,6 +13933,8 @@ done
                     memory: Some(MemoryLimit {
                         property_name: "memory_kb".to_string(),
                         headroom_percent: 20,
+                        largest_reservation_kb: None,
+                        whole_worker_limit_kb: None,
                     }),
                     disk_property_name: None,
                     disk_soft: false,
@@ -13934,19 +14240,65 @@ done
         Ok(())
     }
 
+    /// An action alone under the bound filled it itself, within its
+    /// reservation or not: its kill there is a memory kill, which the
+    /// scheduler escalates, or ends as one no worker can run.
     #[cfg(target_os = "linux")]
     #[nativelink_test]
-    async fn an_action_within_its_reservation_killed_by_the_bound_is_aborted()
+    async fn an_action_alone_under_the_bound_killed_there_is_a_memory_kill()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let Some(pool) = leaf_pool("bound-alone", Some(100 * 1024 * 1024)) else {
+            return Ok(());
+        };
+        // 200000 KiB reserved: its own lines are far above the 100 MiB bound.
+        let (result, usage) = run_in_leaves(pool, HOG, Some("200000"), false).await?;
+        assert_eq!(
+            usage.outcome,
+            ResourceOutcome::KilledMemory as i32,
+            "{result:?} {usage:?}"
+        );
+        Ok(())
+    }
+
+    /// One killed at the bound within its reservation while another action
+    /// runs beside it is that one's victim: aborted, not escalated.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn an_action_within_its_reservation_killed_by_the_bound_beside_another_is_aborted()
     -> Result<(), Box<dyn core::error::Error>> {
         use nativelink_util::action_messages::BOUND_KILL_ERROR_TIP;
         let Some(pool) = leaf_pool("bound-held", Some(100 * 1024 * 1024)) else {
             return Ok(());
         };
-        // 200000 KiB reserved: its own lines are far above the 100 MiB bound.
-        let err = run_in_leaves(pool, HOG, Some("200000"), false)
-            .await
-            .expect_err("a bound kill within the reservation ends the attempt");
-        assert!(err.to_string().contains(BOUND_KILL_ERROR_TIP), "{err}");
+        let started = format!("/tmp/bound-held-started-{}", std::process::id());
+        let marker = format!("/tmp/bound-held-{}", std::process::id());
+        // Small, and never the kernel's pick.
+        let neighbour =
+            format!("{UNKILLABLE}; touch {started}; while [ ! -e {marker} ]; do sleep 0.05; done");
+        let beside = async {
+            run_in_leaves(pool.clone(), &neighbour, None, false)
+                .await
+                .map(|(result, _)| result.exit_code)
+                .map_err(|err| err.to_string())
+        };
+        let held = async {
+            while !Path::new(&started).exists() {
+                tokio::task::yield_now().await;
+            }
+            // 200000 KiB reserved: its own lines are far above the 100 MiB bound.
+            let held = run_in_leaves(pool.clone(), HOG, Some("200000"), false)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string());
+            std::fs::write(&marker, b"").expect("the marker is written");
+            held
+        };
+        let (beside, held) = futures::join!(beside, held);
+        drop(std::fs::remove_file(&marker));
+        drop(std::fs::remove_file(&started));
+        assert_eq!(beside?, 0, "the neighbour ran to its end");
+        let err = held.expect_err("a bound kill within the reservation ends the attempt");
+        assert!(err.contains(BOUND_KILL_ERROR_TIP), "{err}");
         Ok(())
     }
 

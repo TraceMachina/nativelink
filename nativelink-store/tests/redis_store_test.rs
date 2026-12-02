@@ -3326,6 +3326,76 @@ async fn callback_for_eviction_good() -> Result<(), Error> {
     Ok(())
 }
 
+/// A Redis whose config rolls after the store started (an upgrade) gains
+/// key events later. The store notices, and says so once per change.
+#[nativelink_test]
+async fn keyspace_events_enabled_after_start_are_noticed_once() -> Result<(), Error> {
+    fn keyspace_events(responses: &mut HashMap<String, String>, events: &[u8]) {
+        add_to_response(
+            responses,
+            redis::cmd("CONFIG")
+                .arg("GET")
+                .arg("notify-keyspace-events"),
+            vec![Value::Map(vec![(
+                Value::BulkString(b"notify-keyspace-events".into()),
+                Value::BulkString(events.into()),
+            )])],
+        );
+    }
+    let mut responses = add_lua_version_script(fake_redis_stream());
+    keyspace_events(&mut responses, b"");
+    add_to_response(
+        &mut responses,
+        redis::cmd("PSUBSCRIBE").arg("__key*__:*"),
+        vec![Value::Nil],
+    );
+    let responses = Arc::new(std::sync::Mutex::new(responses));
+    let redis_port = make_fake_redis_with_shared_responses(responses.clone()).await;
+    let spec = RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{redis_port}/")],
+        mode: RedisMode::Standard,
+        ..Default::default()
+    };
+    let mut raw_store = Arc::into_inner(RedisStore::new_standard(spec).await?).unwrap();
+    raw_store.set_keyspace_events_recheck(Duration::from_millis(20));
+    let store = Arc::new(raw_store);
+    store
+        .clone()
+        .register_remove_callback(Arc::new(LoggingRemoveCallback {}))?;
+
+    let not_enabled = "notify-keyspace-events not enabled for Redis";
+    let changed = "notify-keyspace-events changed notify_keyspace_events=\"KA\"";
+    let count = |line: &str| {
+        let n = core::cell::Cell::new(0);
+        logs_assert(|lines: &[&str]| {
+            n.set(lines.iter().filter(|l| l.contains(line)).count());
+            Ok(())
+        });
+        n.get()
+    };
+    timeout(Duration::from_secs(5), async {
+        while count(not_enabled) == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    // Several rechecks of an unchanged config log nothing more.
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(count(not_enabled), 1);
+
+    keyspace_events(&mut responses.lock().unwrap(), b"KA");
+    timeout(Duration::from_secs(5), async {
+        while count(changed) == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(count(changed), 1);
+    assert_eq!(count(not_enabled), 1);
+    Ok(())
+}
+
 // Repro for a fail-silent one-shot init bug: `register_remove_callback`
 // returns Ok(()) immediately and performs the CONFIG GET + PSUBSCRIBE lazily
 // inside a `background_spawn` via `OnceCell::get_or_try_init`. If that init

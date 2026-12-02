@@ -655,6 +655,22 @@ pub struct BepSegmentsConfig {
     /// Default: unset (segments are not announced).
     #[serde(default, deserialize_with = "convert_optional_string_with_shellexpand")]
     pub pointers: Option<StoreRefName>,
+
+    /// A directory the spool also writes each segment's records to, one
+    /// file per segment, until the segment is stored. A process that starts
+    /// on it stores what an earlier start left there, so a killed process
+    /// loses only the records it had not yet taken off its queue. Nothing
+    /// is synced: the files survive a killed process, not a lost machine.
+    ///
+    /// It must belong to this process alone: in Kubernetes, an `emptyDir`,
+    /// which outlives a container restart but not the pod. It holds no more
+    /// than the spool does in memory. Past that, or when a write fails,
+    /// records are held in memory only and counted in
+    /// `telemetry.spool.unpersisted.events`; a build never waits for it.
+    ///
+    /// Default: unset (the spool is in memory only).
+    #[serde(default, deserialize_with = "convert_optional_string_with_shellexpand")]
+    pub spool_directory: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
@@ -1291,10 +1307,11 @@ pub struct ResourceEnforcementConfig {
     /// instead of the whole container at its limit. The worker takes its
     /// cgroup over at start: its own processes move to a `worker` child and
     /// the actions share an `actions` child bounded below the worker's
-    /// limit. That needs a writable cgroup v2 hierarchy (a privileged
-    /// container) and a cgroup holding no process but the worker and its
-    /// parents. Where the worker cannot take it, it logs why and measures
-    /// actions by sampling their processes, as it does with this off.
+    /// limit by `capacity.overhead_memory_kb`, at most 512 MiB of it. That
+    /// needs a writable cgroup v2 hierarchy (a privileged container) and a
+    /// cgroup holding no process but the worker and its parents. Where the
+    /// worker cannot take it, it logs why and measures actions by sampling
+    /// their processes, as it does with this off.
     /// Default: false
     #[serde(default)]
     pub cgroup_leaves: bool,
@@ -2376,6 +2393,52 @@ impl CasConfig {
                 pending.extend(spec.children_mut());
             }
         }
+    }
+
+    /// The Redis entries of `stores` that are only ever a cache tier: each
+    /// is reached only as the fast side of a `fast_slow` whose slow side
+    /// takes writes and keeps a durable copy, and is named nowhere outside
+    /// `stores`. Such a store failing fails no request, so its health does
+    /// not decide the process's. Any other string in the config equal to the
+    /// name counts as a use, which errs on that side.
+    #[must_use]
+    pub fn cache_tier_stores(&self) -> HashSet<String> {
+        let Ok(mut rest) = serde_json::to_value(self) else {
+            return HashSet::new();
+        };
+        if let Some(fields) = rest.as_object_mut() {
+            fields.remove("stores");
+        }
+        let rest = rest.to_string();
+        let (mut cached, mut uncached) = (HashSet::new(), HashSet::new());
+        for store in &self.stores {
+            let mut pending = vec![(&store.spec, false)];
+            while let Some((spec, covered)) = pending.pop() {
+                match spec {
+                    StoreSpec::RefStore(reference) if covered => {
+                        cached.insert(reference.name.as_str());
+                    }
+                    StoreSpec::RefStore(reference) => {
+                        uncached.insert(reference.name.as_str());
+                    }
+                    StoreSpec::FastSlow(fast_slow) => {
+                        let fast_covered = covered
+                            || crate::store_warnings::covers_its_fast_side(&self.stores, fast_slow);
+                        pending.push((&fast_slow.fast, fast_covered));
+                        pending.push((&fast_slow.slow, covered));
+                    }
+                    _ => pending.extend(spec.children().into_iter().map(|child| (child, covered))),
+                }
+            }
+        }
+        self.stores
+            .iter()
+            .filter(|store| matches!(store.spec, StoreSpec::RedisStore(_)))
+            .map(|store| store.name.as_str())
+            .filter(|name| cached.contains(name) && !uncached.contains(name))
+            .filter(|name| !rest.contains(&serde_json::Value::from(*name).to_string()))
+            .map(str::to_string)
+            .collect()
     }
 
     /// Map each instance name served by an Action Cache service to whether

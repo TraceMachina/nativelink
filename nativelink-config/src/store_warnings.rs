@@ -82,6 +82,19 @@ fn durable(stores: &[StoreConfig], spec: &StoreSpec, seen: &mut BTreeSet<String>
     }
 }
 
+/// Whether a `fast_slow`'s slow side takes its writes and keeps a durable
+/// copy of them, so its fast side is only ever a cache.
+pub(crate) fn covers_its_fast_side(
+    stores: &[StoreConfig],
+    fast_slow: &crate::stores::FastSlowSpec,
+) -> bool {
+    let slow_takes_writes = !matches!(
+        fast_slow.slow_direction,
+        crate::stores::StoreDirection::ReadOnly | crate::stores::StoreDirection::Get
+    );
+    slow_takes_writes && durable(stores, &fast_slow.slow, &mut BTreeSet::new())
+}
+
 /// The Redis stores a tree reaches, each with whether it sits as the fast
 /// side of a `fast_slow` over a durable slow side that takes writes.
 fn redis_in<'a>(
@@ -102,17 +115,11 @@ fn redis_in<'a>(
             }
         }
         StoreSpec::FastSlow(fast_slow) => {
-            let slow_takes_writes = !matches!(
-                fast_slow.slow_direction,
-                crate::stores::StoreDirection::ReadOnly | crate::stores::StoreDirection::Get
-            );
-            let over_durable =
-                slow_takes_writes && durable(stores, &fast_slow.slow, &mut BTreeSet::new());
             redis_in(
                 stores,
                 &fast_slow.fast,
                 name,
-                covered || over_durable,
+                covered || covers_its_fast_side(stores, fast_slow),
                 seen,
                 found,
             );

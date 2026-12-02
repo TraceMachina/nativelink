@@ -158,14 +158,14 @@ impl WorkerStateManager for MockWorkerStateManager {
         &self,
         operation_id: &OperationId,
         _worker_id: &WorkerId,
-    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>)>, Error> {
+    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>, Option<String>)>, Error> {
         Ok(self
             .executing
             .lock()
             .unwrap()
             .get(operation_id)
             .cloned()
-            .map(|action| (action, None)))
+            .map(|action| (action, None, None)))
     }
 }
 

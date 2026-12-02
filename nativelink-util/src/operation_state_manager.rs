@@ -260,15 +260,29 @@ pub trait WorkerStateManager: Sync + Send + MetricsComponent {
         worker_id: &WorkerId,
     ) -> Result<bool, Error>;
 
-    /// The action of an operation that is executing on this worker, and
-    /// who asked for it, for a worker that reconnects still running it.
+    /// The action of an operation that is executing on this worker, who
+    /// asked for it, and the id of the event that started the attempt, for
+    /// a worker that reconnects still running it.
     /// `None` under the conditions `is_executing_on_worker` is false, and
     /// from an implementation that does not keep the action.
     async fn executing_action(
         &self,
         _operation_id: &OperationId,
         _worker_id: &WorkerId,
-    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>)>, Error> {
+    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>, Option<String>)>, Error> {
+        Ok(None)
+    }
+
+    /// For a worker that reconnects running an operation the store has
+    /// queued, as one a deposed leader dispatched after the takeover: the
+    /// operation is assigned to the worker and answered as
+    /// `executing_action` answers. `None` when it is not queued, or another
+    /// assignment won.
+    async fn claim_queued_action(
+        &self,
+        _operation_id: &OperationId,
+        _worker_id: &WorkerId,
+    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>, Option<String>)>, Error> {
         Ok(None)
     }
 
@@ -295,6 +309,18 @@ pub trait MatchingEngineStateManager: Sync + Send + MetricsComponent {
         worker_id_or_reason_for_unassign: Result<&WorkerId, Error>,
     ) -> Result<(), Error>;
 
+    /// Assigns an operation to a worker, storing with the assignment the
+    /// id of the origin event that starts the attempt, for a scheduler that
+    /// adopts the attempt later. One that keeps no record ignores the id.
+    async fn assign_operation_started(
+        &self,
+        operation_id: &OperationId,
+        worker_id: &WorkerId,
+        _start_event_id: Option<&str>,
+    ) -> Result<(), Error> {
+        self.assign_operation(operation_id, Ok(worker_id)).await
+    }
+
     /// Completes a queued operation with `err`, without retrying it. Does
     /// nothing if the operation is no longer queued. Returns whether the
     /// operation was completed by this call.
@@ -303,4 +329,14 @@ pub trait MatchingEngineStateManager: Sync + Send + MetricsComponent {
         operation_id: &OperationId,
         err: Error,
     ) -> Result<bool, Error>;
+
+    /// Whether a queued operation is to be kept from a worker because no
+    /// client has listened for nearly all of its client lease. One whose
+    /// lease has lapsed is retired, as the lease would retire it; one in
+    /// the lease's last keepalive interval stays queued, for its client to
+    /// come back or the lease to retire it. False for an operation a
+    /// client still waits on.
+    async fn withhold_unwatched(&self, _operation_id: &OperationId) -> Result<bool, Error> {
+        Ok(false)
+    }
 }

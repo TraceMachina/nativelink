@@ -331,7 +331,11 @@ async fn simple_scheduler_factory(
                 OperationIdFn::default(),
                 Some(journal),
             )
-            .with_leader_lease(leadership, Arc::new(StoreLeaderLease::new(store)));
+            .with_leader_lease(
+                leadership,
+                Arc::new(StoreLeaderLease::new(store)),
+                timing.hold,
+            );
             let (action_scheduler, _) = SimpleScheduler::new_with_resource_sketch(
                 spec,
                 awaited_action_db,

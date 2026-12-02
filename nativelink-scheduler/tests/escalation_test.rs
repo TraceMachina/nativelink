@@ -41,7 +41,7 @@ use nativelink_util::operation_state_manager::{
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use pretty_assertions::assert_eq;
 use tokio::sync::{Notify, mpsc};
-use utils::scheduler_utils::make_base_action_info;
+use utils::scheduler_utils::{Backend, BackendScheduler, make_base_action_info, scheduler_on};
 
 mod utils {
     pub(crate) mod scheduler_utils;
@@ -824,5 +824,163 @@ async fn a_sampled_loss_escalates_with_the_threshold_off() -> Result<(), Error> 
     rx = lose_worker(&scheduler, worker_scheduler.as_ref(), 1_000_000).await?;
     let (_, memory) = next_dispatch(&mut rx).await;
     assert_eq!(memory, 2_600, "the report alone escalates");
+    Ok(())
+}
+
+/// Both ways a worker ends an action over its reservation reach the
+/// scheduler as the same kill, and both escalate, with the live memory
+/// veto on and on either backend: killed in its cgroup leaf, after the
+/// worker saw every process of the action end and the action's memory was
+/// released for its upload; and killed by the sampler, with no leaf to
+/// say the processes ended. The figures are a `set -m` job's, 4 GiB
+/// reserved on a worker of about 18 GiB.
+#[nativelink_test]
+async fn a_kill_in_its_leaf_or_by_the_sampler_escalates() -> Result<(), Error> {
+    const RESERVED_KB: u64 = 4_194_304;
+    for backend in Backend::ALL {
+        for (processes_ended, peak_kb) in [(true, 6_153_763), (false, 6_476_740)] {
+            let case = format!("{backend:?}, processes_ended {processes_ended}");
+            MockClock::set_time(Duration::from_secs(NOW_TIME));
+            let spec = SimpleSpec {
+                supported_platform_properties: Some(HashMap::from([
+                    ("memory_kb".to_string(), PropertyType::Minimum),
+                    ("cpu_count".to_string(), PropertyType::Minimum),
+                ])),
+                memory_escalation: Some(MemoryEscalationSpec {
+                    property: "memory_kb".to_string(),
+                    percent: 200,
+                    max_kb: 0,
+                    ladder_kb: vec![],
+                    cpu_property: "cpu_count".to_string(),
+                    max_steps: 8,
+                    escalate_after_worker_losses: 2,
+                }),
+                live_memory_veto: Some("memory_kb".to_string()),
+                ..SimpleSpec::default()
+            };
+            let BackendScheduler {
+                scheduler,
+                worker_scheduler,
+                fake_redis: _fake_redis,
+                ..
+            } = scheduler_on(backend, &spec).await?;
+            let (tx, mut rx) = mpsc::channel(64);
+            scheduler
+                .add_worker(Worker::new(
+                    WorkerId(WORKER.to_string()),
+                    PlatformProperties::new(HashMap::from([
+                        (
+                            "memory_kb".to_string(),
+                            PlatformPropertyValue::Minimum(19_223_893),
+                        ),
+                        (
+                            "cpu_count".to_string(),
+                            PlatformPropertyValue::Minimum(6000),
+                        ),
+                    ])),
+                    tx,
+                    NOW_TIME,
+                    6,
+                ))
+                .await?;
+            drop(rx.recv().await);
+            let base = make_base_action_info(
+                UNIX_EPOCH + MockClock::time(),
+                DigestInfo::new([11; 32], 512),
+            );
+            let _listener = scheduler
+                .add_action(
+                    OperationId::default(),
+                    Arc::new(ActionInfo {
+                        platform_properties: HashMap::from([(
+                            "memory_kb".to_string(),
+                            RESERVED_KB.to_string(),
+                        )]),
+                        ..(*base).clone()
+                    }),
+                )
+                .await?;
+            scheduler.do_try_match_for_test().await?;
+            let (first, memory) = next_dispatch(&mut rx).await;
+            assert_eq!(memory, RESERVED_KB, "{case}");
+            let worker_id = WorkerId(WORKER.to_string());
+            let operation_id = OperationId::from(first.operation_id.as_str());
+            worker_scheduler
+                .worker_dispatch_accepted(&worker_id, &operation_id)
+                .await?;
+            if processes_ended {
+                scheduler
+                    .update_action(
+                        &worker_id,
+                        &operation_id,
+                        UpdateOperationType::ExecutionComplete {
+                            processes_ended: true,
+                        },
+                    )
+                    .await?;
+            }
+            report_memory_kill_at(
+                worker_scheduler.as_ref(),
+                &first.operation_id,
+                RESERVED_KB,
+                peak_kb,
+            )
+            .await?;
+            scheduler.do_try_match_for_test().await?;
+            let (second, memory) = next_dispatch(&mut rx).await;
+            assert_eq!(second.operation_id, first.operation_id, "{case}");
+            assert_eq!(memory, peak_kb * 2, "{case}: double the peak");
+        }
+    }
+    Ok(())
+}
+
+/// Without `memory_escalation` a memory kill fails the action, and the
+/// client is told the scheduler's configuration made it final, beside the
+/// worker's own words.
+#[nativelink_test]
+async fn a_kill_without_a_policy_says_the_scheduler_does_not_escalate() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let task_change_notify = Arc::new(Notify::new());
+    let (scheduler, worker_scheduler) = SimpleScheduler::new_with_callback(
+        &SimpleSpec {
+            supported_platform_properties: Some(HashMap::from([(
+                "memory_kb".to_string(),
+                PropertyType::Minimum,
+            )])),
+            ..SimpleSpec::default()
+        },
+        memory_awaited_action_db_factory(0, &task_change_notify, MockInstantWrapped::default),
+        || async move {},
+        task_change_notify,
+        MockInstantWrapped::default,
+        None,
+    );
+    let mut rx = add_worker(&scheduler, 5_000).await?;
+    let base = make_base_action_info(
+        UNIX_EPOCH + MockClock::time(),
+        DigestInfo::new([12; 32], 512),
+    );
+    let mut listener = scheduler
+        .add_action(
+            OperationId::default(),
+            Arc::new(ActionInfo {
+                platform_properties: HashMap::from([("memory_kb".to_string(), "2000".to_string())]),
+                ..(*base).clone()
+            }),
+        )
+        .await?;
+    tokio::task::yield_now().await;
+    let (dispatch, _) = next_dispatch(&mut rx).await;
+    report_memory_kill(worker_scheduler.as_ref(), &dispatch.operation_id, 2_000).await?;
+
+    let err = wait_for_completion(&mut listener)
+        .await
+        .error
+        .expect("the action fails");
+    assert_eq!(err.code, Code::FailedPrecondition, "{err}");
+    let message = err.to_string();
+    assert!(message.contains("no memory_escalation"), "{message}");
+    assert!(message.contains("memory reservation"), "{message}");
     Ok(())
 }

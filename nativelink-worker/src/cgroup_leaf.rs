@@ -131,9 +131,21 @@ pub struct Takeover<'a> {
     pub own: &'a Path,
     /// This process and its parents: the only processes it may move.
     pub ours: &'a HashSet<u32>,
-    /// The worker's own share of a memory limit in KiB; never more than
+    /// The worker's own share of a memory limit in KiB. The actions' bound
+    /// keeps back at most [`WORKER_RESERVE_KB`] of it, and never more than
     /// half of the limit.
     pub overhead_kb: u64,
+}
+
+/// The most the actions' bound keeps back for the worker process. The
+/// configured overhead sizes what the worker advertises; held back whole
+/// here too, it killed an action the container could hold.
+pub const WORKER_RESERVE_KB: u64 = 512 * 1024;
+
+/// What the actions together may hold of a worker limited to `limit_kb`,
+/// with `overhead_kb` its configured share.
+pub fn actions_bound_kb(limit_kb: u64, overhead_kb: u64) -> u64 {
+    limit_kb.saturating_sub(overhead_kb.min(WORKER_RESERVE_KB).min(limit_kb / 2))
 }
 
 const WORKER: &str = "worker";
@@ -234,10 +246,7 @@ pub fn delegate(fs: &impl CgroupFs, takeover: &Takeover<'_>) -> Result<Delegated
     let read = |path: &Path| fs.read(path).ok();
     let bound_kb = crate::capacity::find_limit(&root, takeover.mount_root, "memory.max", read)
         .and_then(|(_, value)| value.trim().parse::<u64>().ok())
-        .map(|limit_bytes| {
-            let limit_kb = limit_bytes / 1024;
-            limit_kb.saturating_sub(takeover.overhead_kb.min(limit_kb / 2))
-        });
+        .map(|limit_bytes| actions_bound_kb(limit_bytes / 1024, takeover.overhead_kb));
     if let Some(bound_kb) = bound_kb {
         fs.write(
             &actions.join("memory.max"),
@@ -615,6 +624,19 @@ impl<F: CgroupFs> LeafPool<F> {
 
     pub fn free_len(&self) -> usize {
         self.free.lock().len()
+    }
+
+    /// Whether a leaf other than `leaf` holds a process: another action or
+    /// a pooled process under the same bound. What cannot be read counts as
+    /// one. Blocking.
+    pub fn another_leaf_populated(&self, leaf: &Path) -> bool {
+        crate::blocking::enter();
+        let Ok(leaves) = self.fs.list_dirs(&self.actions) else {
+            return true;
+        };
+        leaves
+            .iter()
+            .any(|other| other != leaf && !is_empty(&self.fs, other))
     }
 
     /// The cgroup holding every action's leaf.

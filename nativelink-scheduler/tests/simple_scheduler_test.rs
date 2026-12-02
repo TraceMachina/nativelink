@@ -51,9 +51,10 @@ use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_store::redis_store::RedisSubscriptionManager;
 use nativelink_util::action_messages::{
-    ActionInfo, ActionResult, ActionStage, ActionState, ActionUniqueQualifier, DirectoryInfo,
-    ExecutionMetadata, FileInfo, INTERNAL_ERROR_EXIT_CODE, MISSING_INPUT_ERROR_TIP, NameOrPath,
-    OperationId, STORE_UNREACHABLE_ERROR_TIP, SymlinkInfo, WorkerId,
+    ActionInfo, ActionResult, ActionStage, ActionState, ActionUniqueQualifier,
+    BOUND_KILL_ERROR_TIP, DirectoryInfo, ExecutionMetadata, FileInfo, INTERNAL_ERROR_EXIT_CODE,
+    MISSING_INPUT_ERROR_TIP, NameOrPath, OperationId, STORE_UNREACHABLE_ERROR_TIP, SymlinkInfo,
+    WorkerId,
 };
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
@@ -1558,6 +1559,11 @@ async fn matching_engine_fails_sends_abort() -> Result<(), Error> {
             .get_awaited_action_by_id
             .send(Ok(Some(MockAwaitedActionSubscriber {})))
             .unwrap();
+        // First as the pass reads the client's lease before assigning.
+        senders
+            .get_by_operation_id
+            .send(Ok(Some(MockAwaitedActionSubscriber {})))
+            .unwrap();
         senders
             .get_by_operation_id
             .send(Ok(Some(MockAwaitedActionSubscriber {})))
@@ -1604,6 +1610,11 @@ async fn matching_engine_fails_sends_abort() -> Result<(), Error> {
 
         senders
             .get_awaited_action_by_id
+            .send(Ok(Some(MockAwaitedActionSubscriber {})))
+            .unwrap();
+        // First as the pass reads the client's lease before assigning.
+        senders
+            .get_by_operation_id
             .send(Ok(Some(MockAwaitedActionSubscriber {})))
             .unwrap();
         senders
@@ -2903,6 +2914,122 @@ async fn store_unavailable_errors_spend_the_worker_loss_budget_test() -> Result<
                 err.to_string().contains(
                     "could not reach its store 3 times, more than max_worker_loss_retries (2)"
                 ),
+                "{err}"
+            );
+        }
+        stage => panic!("Expected Completed, got : {stage:?}"),
+    }
+
+    Ok(())
+}
+
+/// What a worker reports when its bound on all its actions' memory killed
+/// one within its reservation while others ran beside it.
+fn bound_kill() -> Error {
+    make_err!(
+        Code::Aborted,
+        "Action was killed within its memory reservation"
+    )
+    .append(BOUND_KILL_ERROR_TIP)
+}
+
+/// A kill at the worker's memory bound within the reservation is the
+/// worker's limit, not the action's failure: it does not spend
+/// `max_job_retries`. Its own budget, no smaller than the worker-loss one,
+/// ends an action killed there every time, and says so.
+#[nativelink_test]
+async fn bound_kills_spend_their_own_budget_test() -> Result<(), Error> {
+    const BOUND_KILL_RETRIES: usize = 10;
+    let worker_id = WorkerId("worker_id".to_string());
+
+    let task_change_notify = Arc::new(Notify::new());
+    let (scheduler, _worker_scheduler) = SimpleScheduler::new_with_callback(
+        &SimpleSpec {
+            max_job_retries: 1,
+            max_worker_loss_retries: 2,
+            ..Default::default()
+        },
+        memory_awaited_action_db_factory(
+            0,
+            &task_change_notify.clone(),
+            MockInstantWrapped::default,
+        ),
+        || async move {},
+        task_change_notify,
+        MockInstantWrapped::default,
+        None,
+    );
+    let action_digest = DigestInfo::new([98u8; 32], 512);
+
+    let mut rx_from_worker =
+        setup_new_worker(&scheduler, worker_id.clone(), PlatformProperties::default()).await?;
+    let mut action_listener = setup_action(
+        &scheduler,
+        action_digest,
+        HashMap::new(),
+        make_system_time(1),
+    )
+    .await?;
+    let operation_id = match rx_from_worker.recv().await.unwrap().update {
+        Some(update_for_worker::Update::StartAction(exec)) => {
+            OperationId::from(exec.operation_id.as_str())
+        }
+        v => panic!("Expected StartAction, got : {v:?}"),
+    };
+    assert_eq!(
+        action_listener.changed().await.unwrap().0.stage,
+        ActionStage::Executing
+    );
+
+    // Each requeues the action, past both max_job_retries and the
+    // worker-loss budget; none is an attempt.
+    for _ in 0..BOUND_KILL_RETRIES {
+        drop(
+            scheduler
+                .update_action(
+                    &worker_id,
+                    &operation_id,
+                    UpdateOperationType::UpdateWithError(bound_kill()),
+                )
+                .await,
+        );
+        assert_eq!(
+            action_listener.changed().await.unwrap().0.stage,
+            ActionStage::Queued
+        );
+        rx_from_worker =
+            setup_new_worker(&scheduler, worker_id.clone(), PlatformProperties::default()).await?;
+        // At once: the worker that killed it is not avoided.
+        let offered = tokio::time::timeout(Duration::from_secs(5), rx_from_worker.recv())
+            .await
+            .expect("the retry goes back to the worker at once");
+        match offered.unwrap().update {
+            Some(update_for_worker::Update::StartAction(_)) => {}
+            v => panic!("Expected StartAction, got : {v:?}"),
+        }
+        assert_eq!(
+            action_listener.changed().await.unwrap().0.stage,
+            ActionStage::Executing
+        );
+    }
+
+    drop(
+        scheduler
+            .update_action(
+                &worker_id,
+                &operation_id,
+                UpdateOperationType::UpdateWithError(bound_kill()),
+            )
+            .await,
+    );
+    let (action_state, _maybe_origin_metadata) = action_listener.changed().await.unwrap();
+    match &action_state.stage {
+        ActionStage::Completed(result) => {
+            let err = result.error.as_ref().expect("the cancel carries an error");
+            assert_eq!(err.code, Code::FailedPrecondition, "{err}");
+            assert!(
+                err.to_string()
+                    .contains("killed at its worker's memory bound 11 times, more than 10"),
                 "{err}"
             );
         }

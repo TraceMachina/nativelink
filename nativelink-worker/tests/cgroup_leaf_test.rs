@@ -25,6 +25,8 @@ use nativelink_worker::cgroup_leaf::{
 use nativelink_worker::running_actions_manager::bound_kill_escalates;
 
 const GIB_KB: u64 = 1024 * 1024;
+/// What the actions' bound keeps back for the worker at most.
+const RESERVE_KB: u64 = 512 * 1024;
 
 /// A cgroup tree in a temporary directory: every call goes to the real
 /// filesystem, writes are recorded, and a write or `mkdir` can be made to
@@ -158,14 +160,40 @@ fn delegation_moves_every_process_and_bounds_the_actions() {
     let delegated = take(&fs, &mount_root, &own, &[1, 7, 0]).unwrap();
     assert_eq!(delegated.root, own);
     assert_eq!(delegated.actions, own.join("actions"));
-    assert_eq!(delegated.bound_kb, Some(6 * GIB_KB));
+    assert_eq!(delegated.bound_kb, Some(8 * GIB_KB - RESERVE_KB));
     assert_eq!(fs.written("worker/cgroup.procs"), ["1", "7"]);
     assert_eq!(fs.written("container/cgroup.subtree_control"), ["+memory"]);
     assert_eq!(fs.written("actions/cgroup.subtree_control"), ["+memory"]);
     assert_eq!(
         fs.written("actions/memory.max"),
-        [(6 * GIB_KB * 1024).to_string()]
+        [((8 * GIB_KB - RESERVE_KB) * 1024).to_string()]
     );
+}
+
+/// The bound keeps back a small reserve for the worker process, not the
+/// whole overhead the advertised memory is sized by: an action alone at the
+/// worker's whole reservation with its headroom (22 GiB of a 24 GiB
+/// container advertising 2 GiB less) fits under it, as it fits the
+/// container without leaves. An overhead below the reserve is kept whole.
+#[test]
+fn the_bound_keeps_back_a_small_reserve_not_the_whole_overhead() {
+    let bound_with = |overhead_kb: u64| {
+        let (_dir, mount_root, own) = container(&[1]);
+        std::fs::write(own.join("memory.max"), (24 * GIB_KB * 1024).to_string()).unwrap();
+        delegate(
+            &FakeFs::new(),
+            &Takeover {
+                mount_root: &mount_root,
+                own: &own,
+                ours: &HashSet::from([1]),
+                overhead_kb,
+            },
+        )
+        .unwrap()
+        .bound_kb
+    };
+    assert_eq!(bound_with(2 * GIB_KB), Some(24 * GIB_KB - RESERVE_KB));
+    assert_eq!(bound_with(256 * 1024), Some(24 * GIB_KB - 256 * 1024));
 }
 
 #[test]
@@ -179,7 +207,7 @@ fn a_limit_above_the_cgroup_bounds_the_actions() {
     .unwrap();
     let fs = FakeFs::new();
     let delegated = take(&fs, &mount_root, &own, &[1]).unwrap();
-    assert_eq!(delegated.bound_kb, Some(2 * GIB_KB));
+    assert_eq!(delegated.bound_kb, Some(4 * GIB_KB - RESERVE_KB));
 }
 
 #[test]
@@ -398,10 +426,40 @@ fn the_bounds_own_oom_count_tells_a_refusal_there_from_a_kill() {
 
 #[test]
 fn a_bound_kill_escalates_the_unreserved_and_those_over_their_line() {
-    assert!(bound_kill_escalates(None, 0));
-    assert!(bound_kill_escalates(Some((1000, 1200)), 1300));
-    assert!(!bound_kill_escalates(Some((1000, 1200)), 1100));
-    assert!(!bound_kill_escalates(Some((1000, 1200)), 0));
+    assert!(bound_kill_escalates(None, 0, false));
+    assert!(bound_kill_escalates(Some((1000, 1200)), 1300, false));
+    assert!(!bound_kill_escalates(Some((1000, 1200)), 1100, false));
+    assert!(!bound_kill_escalates(Some((1000, 1200)), 0, false));
+}
+
+/// An action alone under the bound filled it itself, whatever its last
+/// sample read: a fill that fast is between samples.
+#[test]
+fn a_bound_kill_of_an_action_alone_there_escalates() {
+    assert!(bound_kill_escalates(Some((1000, 1200)), 0, true));
+    assert!(bound_kill_escalates(Some((1000, 1200)), 1100, true));
+}
+
+#[test]
+fn a_leaf_beside_a_populated_one_is_not_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let actions = dir.path().join("actions");
+    cgroup(&actions, &[], Some("max"));
+    let pool = LeafPool::new(FakeFs::new(), actions);
+    let (ours, _) = pool.take(None).unwrap();
+    let (other, _) = pool.take(None).unwrap();
+    std::fs::write(ours.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+    assert!(
+        !pool.another_leaf_populated(&ours),
+        "an idle leaf holds no one"
+    );
+    std::fs::write(other.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+    assert!(pool.another_leaf_populated(&ours));
+    std::fs::remove_file(other.join("cgroup.events")).unwrap();
+    assert!(
+        pool.another_leaf_populated(&ours),
+        "a leaf it cannot read may hold one"
+    );
 }
 
 #[test]

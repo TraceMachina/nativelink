@@ -491,11 +491,13 @@ impl FastSlowStore {
     /// A cache tier failed: counted, logged at most once per
     /// [`CACHE_WARNING_INTERVAL`], and not passed on. One that was only slow
     /// is busy, not failing (a Redis whose client permits are all held by
-    /// transfers paced by slow clients): the call misses it, and the
-    /// cool-off is left for errors the cache returns itself.
+    /// transfers paced by slow clients): the call misses it, it counts as a
+    /// `timeout` rather than an `error`, and the cool-off is left for errors
+    /// the cache returns itself or for a hung cache's streak of slow waits.
     fn cache_failed(&self, op: &'static str, err: &Error) {
         let now = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let cool_off_starts = if cache_was_slow(err) {
+            record_store_tier_read("fast", "timeout");
             self.slow_streak_reached(now)
         } else {
             record_store_tier_read("fast", "error");
@@ -913,7 +915,10 @@ impl FastSlowStore {
             .has(key.borrow())
             .await
             .err_tip(|| "While querying in populate_fast_store")?;
-        if maybe_size_info.is_some() {
+        // A copy of another length than its digest names is fetched again.
+        if maybe_size_info
+            .is_some_and(|size| Self::digest_size_bytes(&key).is_none_or(|n| n == size))
+        {
             return Ok(());
         }
 

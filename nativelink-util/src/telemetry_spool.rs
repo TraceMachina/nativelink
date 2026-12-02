@@ -34,20 +34,32 @@
 //! - Records pushed in order by one producer are written in that order.
 //! - A segment key is written with one content: a retry sends the same bytes.
 //!
-//! Nothing is kept across a restart. On shutdown the sealer seals and writes
-//! what is held, and keeps the process alive while it does by holding its
-//! shutdown guard one priority below the binary's. That flush has one time
-//! limit; what a slow or failing store has not taken by then is given up and
-//! counted. What is given up, and what a killed process held, is lost without
-//! a `Truncated` record: a reader sees a gap in a stream's sequence numbers.
+//! On shutdown the sealer seals and writes what is held, and keeps the
+//! process alive while it does by holding its shutdown guard one priority
+//! below the binary's. That flush has one time limit; what a slow or failing
+//! store has not taken by then is given up and counted. What is given up,
+//! and what a killed process held, is lost without a `Truncated` record: a
+//! reader sees a gap in a stream's sequence numbers.
+//!
+//! With a spool directory ([`Sealer::with_directory`]) the sealer also
+//! writes each segment's records to a file there as it takes them, and
+//! removes the file once the segment is stored. The next start on that
+//! directory stores the files an earlier start left, under that start's boot
+//! id and numbers and with the same bytes, so a killed process loses only
+//! what was still queued for the sealer. Without one, nothing is kept across
+//! a restart.
 //!
 //! Cost: a push is one semaphore operation, one encode and one channel send,
 //! independent of how many records are held. Sealing is linear in the
 //! segment's bytes, once per segment, on the blocking pool.
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -66,7 +78,7 @@ use tracing::{error, info, warn};
 
 use crate::metrics::{
     record_pointer_dropped, record_segment, record_spool_held, record_spool_lost,
-    record_spool_refused, record_spool_truncated,
+    record_spool_refused, record_spool_truncated, record_spool_unpersisted,
 };
 use crate::shutdown_guard::{Priority, ShutdownGuard};
 use crate::spawn_blocking;
@@ -112,6 +124,8 @@ const MAX_TRACKED_ID_LEN: usize = 128;
 const MAX_PENDING_POINTERS: usize = 1024;
 /// A Kubernetes pod name is at most this long.
 const MAX_POD_LEN: usize = 253;
+/// A segment's file in the spool directory is `<boot id>-<number>` and this.
+const SPOOL_FILE_SUFFIX: &str = ".rec";
 
 /// The sizes of a spool. Constants in production; a test passes small ones.
 #[derive(Debug, Clone, Copy)]
@@ -281,6 +295,7 @@ impl TelemetrySpool {
             boot_id: rand::rng().next_u64(),
             next_number: 0,
             open: Open::default(),
+            dir: None,
         };
         (Self { shared, tx }, sealer)
     }
@@ -440,6 +455,14 @@ struct Open {
     last_received_unix_nanos: u64,
     permit: Option<OwnedSemaphorePermit>,
     seal_at: Option<Instant>,
+    /// Its file in the spool directory, how much of `records` the file
+    /// holds, and the bytes charged to the directory for it. Once a write
+    /// fails, or would take the directory past its bound, the segment is
+    /// held in memory only.
+    file: Option<fs::File>,
+    persisted: usize,
+    disk_bytes: u64,
+    unpersisted: bool,
 }
 
 impl Open {
@@ -462,6 +485,8 @@ struct Sealed {
     charged_records: i64,
     charged_bytes: i64,
     _permit: Option<OwnedSemaphorePermit>,
+    /// Its copy in the spool directory, removed once it is stored.
+    spooled: Option<SpoolFile>,
 }
 
 impl Sealed {
@@ -495,6 +520,298 @@ pub struct Sealer {
     boot_id: u64,
     next_number: u64,
     open: Open,
+    dir: Option<SpoolDir>,
+}
+
+/// Where each segment's records are also written until it is stored.
+#[derive(Debug, Clone)]
+struct SpoolDir {
+    path: PathBuf,
+    /// Bytes of the files in it that this process wrote or found.
+    bytes: Arc<AtomicU64>,
+    /// It holds no more than the spool does in memory.
+    limit: u64,
+}
+
+impl SpoolDir {
+    fn file(&self, boot_id: u64, number: u64) -> PathBuf {
+        self.path
+            .join(format!("{boot_id:016x}-{number:010}{SPOOL_FILE_SUFFIX}"))
+    }
+}
+
+/// The boot id and number in a spool file's name.
+fn parse_spool_file(name: &str) -> Option<(u64, u64)> {
+    let (boot_id, number) = name.strip_suffix(SPOOL_FILE_SUFFIX)?.split_once('-')?;
+    if boot_id.len() != 16 || number.len() != 10 {
+        return None;
+    }
+    Some((u64::from_str_radix(boot_id, 16).ok()?, number.parse().ok()?))
+}
+
+/// A segment's file in the spool directory.
+#[derive(Debug)]
+struct SpoolFile {
+    path: PathBuf,
+    bytes: u64,
+    dir_bytes: Arc<AtomicU64>,
+}
+
+impl SpoolFile {
+    async fn remove(self) {
+        let path = self.path.clone();
+        let removed = spawn_blocking!("telemetry_spool_remove", move || fs::remove_file(path))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|removed| match removed {
+                // Never made: the directory was missing or not one.
+                Err(err)
+                    if !matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                {
+                    Err(err.to_string())
+                }
+                _ => Ok(()),
+            });
+        match removed {
+            Ok(()) => {
+                self.dir_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+            }
+            Err(err) => {
+                warn!(path = %self.path.display(), err, "Could not remove a telemetry spool file; the next start stores its segment again");
+            }
+        }
+    }
+}
+
+/// Writes to `path` what `open` holds and its file does not. A failed
+/// write, or one past the directory's bound, leaves the segment in memory
+/// only. Producers never wait for this.
+async fn persist(dir: &SpoolDir, path: PathBuf, open: &mut Open, stop: &Stop) {
+    if open.unpersisted || open.persisted == open.records.len() {
+        return;
+    }
+    let chunk = Bytes::copy_from_slice(&open.records[open.persisted..]);
+    let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+    if dir
+        .bytes
+        .fetch_add(len, Ordering::Relaxed)
+        .saturating_add(len)
+        > dir.limit
+    {
+        dir.bytes.fetch_sub(len, Ordering::Relaxed);
+        open.unpersisted = true;
+        warn!(dir = %dir.path.display(), limit = dir.limit, "The telemetry spool directory is full; a segment is held in memory only until it is stored");
+        return;
+    }
+    open.disk_bytes += len;
+    let file = open.file.take();
+    let parent = dir.path.clone();
+    let write = spawn_blocking!("telemetry_spool_write", move || {
+        let mut file = if let Some(file) = file {
+            file
+        } else {
+            fs::create_dir_all(&parent)?;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?
+        };
+        file.write_all(&chunk).map(|()| file)
+    });
+    let mut stop = stop.clone();
+    // A disk that hangs does not hold the exit past the flush's limit.
+    let written = tokio::select! {
+        biased;
+        () = stop.out_of_time() => Err("cut off by the shutdown flush limit".to_string()),
+        written = write => written
+            .map_err(|e| e.to_string())
+            .and_then(|written| written.map_err(|e| e.to_string())),
+    };
+    match written {
+        Ok(file) => {
+            open.file = Some(file);
+            open.persisted = open.records.len();
+        }
+        Err(err) => {
+            open.unpersisted = true;
+            warn!(dir = %dir.path.display(), err, "Could not write a telemetry spool file; a segment is held in memory only until it is stored");
+        }
+    }
+}
+
+/// The spool files in `dir` that an earlier start left, by boot id and
+/// number, with their sizes.
+fn left_files(dir: &Path, own_boot_id: u64) -> std::io::Result<Vec<(u64, u64, PathBuf, u64)>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Some((boot_id, number)) = entry.file_name().to_str().and_then(parse_spool_file) else {
+            continue;
+        };
+        if boot_id != own_boot_id {
+            files.push((boot_id, number, entry.path(), entry.metadata()?.len()));
+        }
+    }
+    files.sort_by_key(|(boot_id, number, _, _)| (*boot_id, *number));
+    Ok(files)
+}
+
+/// The whole records at the start of a spool file, as their length, count
+/// and first and last receive times: a file cut short ends at its last
+/// whole record.
+fn whole_records(data: &[u8]) -> (usize, u64, u64, u64) {
+    let (mut at, mut count, mut first, mut last) = (0, 0, 0, 0);
+    while at < data.len() {
+        let mut rest = &data[at..];
+        let Ok(len) = prost::decode_length_delimiter(&mut rest) else {
+            break;
+        };
+        let start = data.len() - rest.len();
+        let Some(Ok(record)) = data
+            .get(start..start.saturating_add(len))
+            .map(SegmentRecord::decode)
+        else {
+            break;
+        };
+        if count == 0 {
+            first = record.received_unix_nanos;
+        }
+        last = record.received_unix_nanos;
+        count += 1;
+        at = start + len;
+    }
+    (at, count, first, last)
+}
+
+/// Stores the segments an earlier start left in the spool directory, as
+/// that start's. Each is charged to the budget while it waits for the store,
+/// and its file is removed once it is stored. At shutdown it takes no more;
+/// what is left stays for the next start.
+async fn recover(
+    dir: SpoolDir,
+    own_boot_id: u64,
+    pod: String,
+    shared: Arc<Shared>,
+    sealed_tx: mpsc::Sender<Sealed>,
+    mut stop: Stop,
+) {
+    let path = dir.path.clone();
+    let files = match spawn_blocking!("telemetry_spool_list", move || left_files(
+        &path,
+        own_boot_id
+    ))
+    .await
+    {
+        Ok(Ok(files)) => files,
+        Ok(Err(err)) if err.kind() == ErrorKind::NotFound => return,
+        Ok(Err(err)) => {
+            warn!(dir = %dir.path.display(), ?err, "Could not list the telemetry spool directory; what an earlier start left there is not stored");
+            return;
+        }
+        Err(err) => {
+            warn!(?err, "Listing the telemetry spool directory panicked");
+            return;
+        }
+    };
+    let found: u64 = files.iter().map(|(_, _, _, bytes)| bytes).sum();
+    dir.bytes.fetch_add(found, Ordering::Relaxed);
+    for (boot_id, number, path, bytes) in files {
+        if stop.flush_by().is_some() {
+            return;
+        }
+        let spooled = SpoolFile {
+            path: path.clone(),
+            bytes,
+            dir_bytes: dir.bytes.clone(),
+        };
+        let read = spawn_blocking!("telemetry_spool_read", move || {
+            fs::read(path).map(|mut data| {
+                let (len, count, first, last) = whole_records(&data);
+                data.truncate(len);
+                (data, count, first, last)
+            })
+        })
+        .await;
+        let (records, count, first, last) = match read {
+            Ok(Ok(read)) => read,
+            Ok(Err(err)) => {
+                warn!(path = %spooled.path.display(), ?err, "Could not read a telemetry spool file an earlier start left");
+                continue;
+            }
+            Err(err) => {
+                warn!(?err, "Reading a telemetry spool file panicked");
+                continue;
+            }
+        };
+        if count == 0 {
+            spooled.remove().await;
+            continue;
+        }
+        let charged = u32::try_from(
+            records
+                .len()
+                .saturating_add(
+                    usize::try_from(count)
+                        .unwrap_or(usize::MAX)
+                        .saturating_mul(RECORD_OVERHEAD),
+                )
+                .min(shared.spool_bytes),
+        )
+        .unwrap_or(u32::MAX);
+        let permit = tokio::select! {
+            biased;
+            _ = stop.begun() => return,
+            permit = shared.budget.clone().acquire_many_owned(charged) => match permit {
+                Ok(permit) => permit,
+                Err(_) => return,
+            },
+        };
+        let records_count = i64::try_from(count).unwrap_or(i64::MAX);
+        record_spool_held(i64::from(charged), records_count);
+        let info = SegmentInfo {
+            pod: pod.clone(),
+            boot_id,
+            number,
+            records: count,
+            first_received_unix_nanos: first,
+            last_received_unix_nanos: last,
+        };
+        let mut sealed = Sealed {
+            info: info.clone(),
+            file: Bytes::new(),
+            charged_records: records_count,
+            charged_bytes: i64::from(charged),
+            _permit: Some(permit),
+            spooled: Some(spooled),
+        };
+        match spawn_blocking!("seal_telemetry_segment", move || encode_segment(
+            &info, &records
+        ))
+        .await
+        {
+            Ok(Ok(file)) => sealed.file = file,
+            Ok(Err(err)) => {
+                warn!(key = %sealed.info.key(), ?err, "Could not build a telemetry segment from a spool file an earlier start left");
+                continue;
+            }
+            Err(err) => {
+                warn!(
+                    ?err,
+                    "Building a telemetry segment from a spool file panicked"
+                );
+                continue;
+            }
+        }
+        record_segment("recovered");
+        info!(key = %sealed.info.key(), records = count, "Storing a telemetry segment an earlier start left in the spool directory");
+        tokio::select! {
+            biased;
+            _ = stop.begun() => return,
+            sent = sealed_tx.send(sealed) => if sent.is_err() {
+                return;
+            },
+        }
+    }
 }
 
 impl core::fmt::Debug for dyn SegmentPointers {
@@ -513,6 +830,19 @@ fn backoff(failures: u32) -> Duration {
 }
 
 impl Sealer {
+    /// Also writes each segment's records to a file in `path` until the
+    /// segment is stored, and stores the files an earlier start left there.
+    /// The directory must be this process's alone; it is made if missing.
+    #[must_use]
+    pub fn with_directory(mut self, path: PathBuf) -> Self {
+        self.dir = Some(SpoolDir {
+            path,
+            bytes: Arc::new(AtomicU64::new(0)),
+            limit: u64::try_from(self.limits.spool_bytes).unwrap_or(u64::MAX),
+        });
+        self
+    }
+
     /// Runs until every [`TelemetrySpool`] handle is gone, or until shutdown:
     /// then it writes what it holds, within one time limit, once the
     /// services that produce records have finished, and holds its shutdown
@@ -542,10 +872,26 @@ impl Sealer {
             spool_bytes = self.limits.spool_bytes,
             segment_bytes = self.limits.segment_bytes,
             seal_age_ms = self.limits.seal_age.as_millis(),
+            spool_directory = self.dir.as_ref().map_or_else(String::new, |dir| dir.path.display().to_string()),
             "Telemetry spool started"
         );
+        let recovery = self.dir.clone().map(|dir| {
+            recover(
+                dir,
+                self.boot_id,
+                self.pod.clone(),
+                self.shared.clone(),
+                sealed_tx.clone(),
+                stop.clone(),
+            )
+        });
         let work = async {
             tokio::join!(
+                async {
+                    if let Some(recovery) = recovery {
+                        recovery.await;
+                    }
+                },
                 self.seal_loop(sealed_tx, stop.clone()),
                 upload_loop(
                     store,
@@ -600,6 +946,10 @@ impl Sealer {
                     }
                     for spooled in batch.drain(..) {
                         self.append(spooled, &sealed_tx, &stop).await;
+                    }
+                    if let Some(dir) = &self.dir {
+                        let path = dir.file(self.boot_id, self.next_number);
+                        persist(dir, path, &mut self.open, &stop).await;
                     }
                 }
             }
@@ -671,6 +1021,30 @@ impl Sealer {
             };
             open.add(&marker.encode_length_delimited_to_vec(), now);
         }
+        // The file then holds exactly the segment's records, so one an
+        // earlier start left is stored with the bytes this start would have.
+        let spooled = match &self.dir {
+            Some(dir) => {
+                let path = dir.file(self.boot_id, self.next_number);
+                persist(dir, path.clone(), &mut open, stop).await;
+                drop(open.file.take());
+                let spooled = SpoolFile {
+                    path,
+                    bytes: open.disk_bytes,
+                    dir_bytes: dir.bytes.clone(),
+                };
+                if open.unpersisted {
+                    // Not whole, so not stored by a later start either: a
+                    // key is written with one content.
+                    spooled.remove().await;
+                    record_spool_unpersisted(u64::try_from(open.charged_records).unwrap_or(0));
+                    None
+                } else {
+                    Some(spooled)
+                }
+            }
+            None => None,
+        };
         let info = SegmentInfo {
             pod: self.pod.clone(),
             boot_id: self.boot_id,
@@ -689,6 +1063,7 @@ impl Sealer {
             charged_records: open.charged_records,
             charged_bytes: open.charged_bytes,
             _permit: open.permit,
+            spooled,
         };
         let encoding = spawn_blocking!("seal_telemetry_segment", move || encode_segment(
             &build_info,
@@ -735,7 +1110,7 @@ async fn upload_loop(
     pointer_tx: Option<mpsc::Sender<SegmentPointer>>,
     mut stop: Stop,
 ) {
-    while let Some(sealed) = sealed_rx.recv().await {
+    while let Some(mut sealed) = sealed_rx.recv().await {
         let key = sealed.info.key();
         let mut failures = 0u32;
         let stored = loop {
@@ -794,6 +1169,9 @@ async fn upload_loop(
             continue;
         }
         record_segment("stored");
+        if let Some(spooled) = sealed.spooled.take() {
+            spooled.remove().await;
+        }
         let Some(pointer_tx) = pointer_tx.as_ref() else {
             continue;
         };

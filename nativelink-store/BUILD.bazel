@@ -158,6 +158,7 @@ rust_test_suite(
         "tests/eviction_cost_test.rs",
         "tests/existence_store_test.rs",
         "tests/fast_slow_store_test.rs",
+        "tests/fast_slow_tier_metrics_test.rs",
         "tests/filesystem_store_test.rs",
         "tests/gcs_client_test.rs",
         "tests/gcs_store_test.rs",

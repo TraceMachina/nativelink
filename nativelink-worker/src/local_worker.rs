@@ -1274,6 +1274,14 @@ fn enforcement_config(config: &LocalWorkerConfig) -> ResourceEnforcementConfig {
     config.resource_enforcement.clone().unwrap_or_default()
 }
 
+/// The memory the worker keeps for itself, configured or by default.
+fn overhead_memory_kb(config: &LocalWorkerConfig) -> u64 {
+    config.capacity.as_ref().map_or_else(
+        || nativelink_config::cas_server::CapacityConfig::default().overhead_memory_kb,
+        |capacity| capacity.overhead_memory_kb,
+    )
+}
+
 /// The cgroup subtree the worker runs its actions in, when the
 /// configuration asks for one and the worker can take its cgroup over.
 #[cfg(target_os = "linux")]
@@ -1284,10 +1292,7 @@ async fn take_cgroup_over(
     if !enforcement_config(config).cgroup_leaves {
         return None;
     }
-    let overhead_kb = config.capacity.as_ref().map_or_else(
-        || nativelink_config::cas_server::CapacityConfig::default().overhead_memory_kb,
-        |capacity| capacity.overhead_memory_kb,
-    );
+    let overhead_kb = overhead_memory_kb(config);
     match crate::blocking::off_runtime("cgroup_takeover", move || {
         crate::cgroup_leaf::delegate_live(&crate::cgroup_leaf::RealFs, overhead_kb)
     })
@@ -1950,19 +1955,24 @@ pub async fn new_local_worker(
                 resource_enforcement: resource_enforcement(&config).map(
                     |mut resource_enforcement| {
                         let enforcement = enforcement_config(&config);
-                        if let Some(pressure_kill) = &mut resource_enforcement.pressure_kill {
-                            pressure_kill.largest_reservation_kb =
-                                crate::capacity::advertised_memory_kb(
-                                    config.capacity.as_ref(),
-                                    crate::capacity::advertised_memory_headroom_percent(&config),
-                                    // Read as the registration reads it.
-                                    observed.filter(|_| {
-                                        config.capacity.is_some()
-                                            || !config.advertise_above_cgroup_limits
-                                    }),
-                                    &config.platform_properties,
-                                    &enforcement.memory_property_name,
-                                );
+                        if let Some(memory) = &mut resource_enforcement.memory {
+                            memory.largest_reservation_kb = crate::capacity::advertised_memory_kb(
+                                config.capacity.as_ref(),
+                                crate::capacity::advertised_memory_headroom_percent(&config),
+                                // Read as the registration reads it.
+                                observed.filter(|_| {
+                                    config.capacity.is_some()
+                                        || !config.advertise_above_cgroup_limits
+                                }),
+                                &config.platform_properties,
+                                &enforcement.memory_property_name,
+                            );
+                            memory.whole_worker_limit_kb = observed.map(|observed| {
+                                crate::cgroup_leaf::actions_bound_kb(
+                                    observed.memory_kb,
+                                    overhead_memory_kb(&config),
+                                )
+                            });
                         }
                         resource_enforcement
                     },

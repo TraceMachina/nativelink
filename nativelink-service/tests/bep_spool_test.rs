@@ -243,6 +243,7 @@ fn serve_on(
             segments: Some(BepSegmentsConfig {
                 store: SEGMENT_STORE.to_string(),
                 pointers: None,
+                spool_directory: None,
             }),
         },
         &store_manager,
@@ -961,6 +962,7 @@ async fn segments_and_the_spool_are_given_together() {
     let segments = BepSegmentsConfig {
         store: SEGMENT_STORE.to_string(),
         pointers: None,
+        spool_directory: None,
     };
     // Configured, and no spool handed in: events would go nowhere.
     let err = BepServer::new(
@@ -1005,6 +1007,7 @@ async fn a_segments_block_naming_a_wrong_store_is_refused_by_name() {
         &BepSegmentsConfig {
             store: "missing".to_string(),
             pointers: None,
+            spool_directory: None,
         },
         &store_manager,
         SpoolLimits::default(),
@@ -1019,6 +1022,7 @@ async fn a_segments_block_naming_a_wrong_store_is_refused_by_name() {
         &BepSegmentsConfig {
             store: SEGMENT_STORE.to_string(),
             pointers: Some("missing".to_string()),
+            spool_directory: None,
         },
         &store_manager,
         SpoolLimits::default(),
@@ -1033,6 +1037,7 @@ async fn a_segments_block_naming_a_wrong_store_is_refused_by_name() {
         &BepSegmentsConfig {
             store: SEGMENT_STORE.to_string(),
             pointers: Some("not_redis".to_string()),
+            spool_directory: None,
         },
         &store_manager,
         SpoolLimits::default(),

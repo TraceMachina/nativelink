@@ -38,7 +38,9 @@ use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
 use nativelink_util::leadership::{Leadership, not_leader};
-use nativelink_util::metrics::{record_connection_acquired, record_connection_reconnect};
+use nativelink_util::metrics::{
+    record_connection_acquired, record_connection_reconnect, record_lease_sentinels_unreached,
+};
 use nativelink_util::store_trait::{
     BoolValue, LeaseAnswer, RemoveCallback, SchedulerCurrentVersionProvider,
     SchedulerIndexProvider, SchedulerStore, SchedulerStoreDataProvider, SchedulerStoreDecodeTo,
@@ -326,6 +328,28 @@ const SENTINEL_ANSWER_WITHIN: Duration = Duration::from_millis(500);
 /// command whose caller gives up first, so waiting for an error to
 /// re-resolve the master can wait forever.
 const MASTER_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often a store with remove callbacks reads `notify-keyspace-events`
+/// again, so a Redis that changes it after the store started (a rolling
+/// config change, a failover, a reconnect) is noticed.
+const KEYSPACE_EVENTS_RECHECK: Duration = Duration::from_secs(10);
+
+/// Logs an ERROR when `notify-keyspace-events` lacks what remove callbacks need.
+fn log_missing_keyspace_events(events_cfg: &str) {
+    if events_cfg.is_empty() {
+        error!("notify-keyspace-events not enabled for Redis, will fail to get remove callbacks");
+    } else if !events_cfg.contains('K') {
+        error!(
+            notify_keyspace_events = events_cfg,
+            "notify-keyspace-events does not contain 'K' so won't get keyspace events we need for eviction events"
+        );
+    } else if !events_cfg.contains('A') {
+        error!(
+            notify_keyspace_events = events_cfg,
+            "notify-keyspace-events does not contain 'A' so we won't get eviction events"
+        );
+    }
+}
 
 /// What a sentinel-mode store's connect and its master check share.
 #[derive(Debug, Default)]
@@ -826,6 +850,9 @@ where
     /// Have we done a subscribe for messages for `remove_callback` subscribes?
     has_remove_callback_subscribe: OnceCell<()>,
 
+    /// How often `notify-keyspace-events` is read again once subscribed.
+    keyspace_events_recheck: Duration,
+
     remove_callbacks: Arc<async_lock::Mutex<Vec<RemoveCallback>>>,
 
     /// Set by a scheduler on shared state: every scheduler write carries
@@ -842,6 +869,10 @@ where
 
     /// Set once the lack of sentinels to ask has been logged.
     said_no_sentinels: core::sync::atomic::AtomicBool,
+
+    /// Set while the lease's master checks reach no majority of the
+    /// sentinels, once that has been warned of.
+    said_sentinels_unreached: core::sync::atomic::AtomicBool,
 
     /// Set while a lease command waits for its answer: still set at the
     /// next one, the last was given up on by its caller, with no error the
@@ -999,11 +1030,13 @@ where
             health_check_timeout,
             key_ttl,
             has_remove_callback_subscribe: OnceCell::const_new(),
+            keyspace_events_recheck: KEYSPACE_EVENTS_RECHECK,
             remove_callbacks,
             leadership: OnceLock::new(),
             runs_flagged_scripts: OnceLock::new(),
             sentinels: None,
             said_no_sentinels: core::sync::atomic::AtomicBool::new(false),
+            said_sentinels_unreached: core::sync::atomic::AtomicBool::new(false),
             lease_in_flight: core::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -1138,6 +1171,12 @@ where
     // Only used by tests, because we need to make a real redis connection, then fix this to get fixed values
     pub fn replace_temp_name_generator(&mut self, replacement: fn() -> String) {
         self.temp_name_generator_fn = replacement;
+    }
+
+    /// Only used by tests, so a recheck of `notify-keyspace-events` comes
+    /// within the test's time.
+    pub const fn set_keyspace_events_recheck(&mut self, every: Duration) {
+        self.keyspace_events_recheck = every;
     }
 }
 
@@ -1540,6 +1579,48 @@ where
     C: ConnectionLike + Clone + Send + Sync + Unpin + 'static,
     M: RedisManager<C> + Unpin + Send + Sync + 'static,
 {
+    async fn keyspace_events_config(&self) -> Result<Vec<(String, String)>, Error> {
+        let mut client = self.get_client().await?;
+        redis::cmd("CONFIG")
+            .arg("GET")
+            .arg("notify-keyspace-events")
+            .query_async::<Vec<(String, String)>>(&mut client.connection_manager)
+            .await
+            .map_err(|e| Error::from(e).append("Parsing notify-keyspace-events"))
+    }
+
+    /// Reads `notify-keyspace-events` again every `keyspace_events_recheck`
+    /// while the store lives, and logs only when what it reads changes from
+    /// `seen`. The subscription stays either way: the events start reaching it
+    /// once Redis sends them.
+    fn watch_keyspace_events(self: &Arc<Self>, mut seen: Option<String>) {
+        let store = Arc::downgrade(self);
+        let every = self.keyspace_events_recheck;
+        background_spawn!("keyspace_events_watch", async move {
+            loop {
+                sleep(every).await;
+                let Some(store) = store.upgrade() else {
+                    return;
+                };
+                // A failed read is no news; the next one says what changed.
+                let Ok(cfg) = store.keyspace_events_config().await else {
+                    continue;
+                };
+                let Some((_, events_cfg)) = cfg.first() else {
+                    continue;
+                };
+                if seen.as_ref() != Some(events_cfg) {
+                    info!(
+                        notify_keyspace_events = events_cfg,
+                        "notify-keyspace-events changed"
+                    );
+                    log_missing_keyspace_events(events_cfg);
+                    seen = Some(events_cfg.clone());
+                }
+            }
+        });
+    }
+
     /// Stages an upload under `temp_key` and publishes it as `final_key`.
     ///
     /// The temp key is created with a lifetime before any byte lands, and
@@ -2476,22 +2557,13 @@ where
                         // The notify-keyspace-events check is advisory: we log
                         // misconfiguration loudly, but a failure to *read* the
                         // config must not block the subscription itself.
-                        let cfg_result = async {
-                            let mut client = local_self.get_client().await?;
-                            redis::cmd("CONFIG").arg("GET").arg("notify-keyspace-events").to_owned().query_async::<Vec<(String,String)>>(&mut client.connection_manager).await.map_err(|e| Error::from(e).append("Parsing notify-keyspace-events"))
-                        }.await;
+                        let cfg_result = local_self.keyspace_events_config().await;
                         match &cfg_result {
                             Ok(cfg) => {
                                 if cfg.len() != 1 {
                                     warn!(?cfg, "Got multiple items for CONFIG GET, expected one");
                                 } else if let Some((_, events_cfg)) = cfg.first() {
-                                    if events_cfg.is_empty() {
-                                        error!("notify-keyspace-events not enabled for Redis, will fail to get remove callbacks");
-                                    } else if !events_cfg.contains('K') {
-                                        error!(notify_keyspace_events=events_cfg, "notify-keyspace-events does not contain 'K' so won't get keyspace events we need for eviction events");
-                                    } else if !events_cfg.contains('A') {
-                                        error!(notify_keyspace_events=events_cfg, "notify-keyspace-events does not contain 'A' so we won't get eviction events");
-                                    }
+                                    log_missing_keyspace_events(events_cfg);
                                     // FIXME: Redis events spec appears unreliable, so we subscribe anyways
                                     // It should just need Ke as per https://redis.io/docs/latest/develop/pubsub/keyspace-notifications/
                                     // but I'm yet to get reliable eviction events out of that
@@ -2503,6 +2575,8 @@ where
                             }
                         }
                         local_self.connection_manager.psubscribe("__key*__:*").await?;
+                        let seen = cfg_result.ok().and_then(|cfg| cfg.first().map(|(_, events)| events.clone()));
+                        local_self.watch_keyspace_events(seen);
                         Ok::<(), Error>(())
                     })
                     .await;
@@ -3731,8 +3805,12 @@ where
 
     /// The master each sentinel that answers within `within` names, as
     /// `host:port`: the one the store was given first, then the others it
-    /// knows of, asked together.
-    async fn masters_sentinels_name(&self, sentinels: &Sentinels, within: Duration) -> Vec<String> {
+    /// knows of, asked together. And how many sentinels it knows of.
+    async fn masters_sentinels_name(
+        &self,
+        sentinels: &Sentinels,
+        within: Duration,
+    ) -> (Vec<String>, usize) {
         let ask = |url: String, peers: bool| async move {
             timeout(within, async {
                 let client = Client::open(url.as_str()).ok()?;
@@ -3769,6 +3847,11 @@ where
                 break;
             }
         }
+        let known = if named.is_empty() {
+            sentinels.urls.len()
+        } else {
+            1 + others.len()
+        };
         let others = others.iter().filter_map(|peer| {
             Some(format!(
                 "redis://{}{}:{}/?protocol=resp3",
@@ -3784,7 +3867,7 @@ where
                 .flatten()
                 .map(|(master, _)| master),
         );
-        named
+        (named, known)
     }
 
     /// How many replicas acknowledged the writes this connection sent,
@@ -4386,7 +4469,30 @@ where
             let Some(ours) = sentinels.state.lock().lease_dialed.clone() else {
                 return Ok(());
             };
-            let named = self.masters_sentinels_name(sentinels, within / 2).await;
+            let (named, known) = self.masters_sentinels_name(sentinels, within / 2).await;
+            // A side cut off with its primary sees only sentinels that still
+            // name it; stepping down on that would stop a lone primary too.
+            if named.len() * 2 <= known {
+                record_lease_sentinels_unreached();
+                if !self
+                    .said_sentinels_unreached
+                    .swap(true, core::sync::atomic::Ordering::Relaxed)
+                {
+                    warn!(
+                        answered = named.len(),
+                        known,
+                        "Leading on with no majority of the sentinels in reach; a promotion beyond them is not seen until they answer"
+                    );
+                }
+            } else if self
+                .said_sentinels_unreached
+                .swap(false, core::sync::atomic::Ordering::Relaxed)
+            {
+                info!(
+                    answered = named.len(),
+                    known, "A majority of the sentinels answers the scheduler lease's check again"
+                );
+            }
             let mut votes: HashMap<&str, usize> = HashMap::new();
             for master in named.iter().filter(|master| **master != ours) {
                 *votes.entry(master.as_str()).or_default() += 1;

@@ -47,8 +47,9 @@ use nativelink_util::leadership::{Leadership, is_not_leader, not_leader};
 use nativelink_util::metrics::{
     WorkerDisconnectReason, record_disk_floor_veto, record_dispatch_requeue,
     record_execution_cpu_time, record_execution_peak_memory, record_held_workers,
-    record_matching_worker_lock_wait, record_worker_connected, record_worker_disconnected,
-    record_worker_hold, record_worker_keepalive, record_worker_keepalive_gap, record_worker_state,
+    record_matching_worker_lock_wait, record_upload_release, record_upload_release_dispatch,
+    record_worker_connected, record_worker_disconnected, record_worker_hold,
+    record_worker_keepalive, record_worker_keepalive_gap, record_worker_state,
     record_worker_tripwire,
 };
 use nativelink_util::operation_state_manager::{
@@ -2175,7 +2176,10 @@ impl ApiWorkerSchedulerImpl {
             return (update, requeued);
         }
         let Some(policy) = &self.memory_escalation else {
-            return (update, false);
+            return (
+                self.kill_without_escalation(worker_id, operation_id, update),
+                false,
+            );
         };
         let UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(result)) = &update
         else {
@@ -2284,6 +2288,45 @@ impl ApiWorkerSchedulerImpl {
             }),
             true,
         )
+    }
+
+    /// A memory kill with no `memory_escalation` configured fails the
+    /// action. The client hears that it was the scheduler's configuration,
+    /// not the fleet, that made the kill final.
+    fn kill_without_escalation(
+        &self,
+        worker_id: &WorkerId,
+        operation_id: &OperationId,
+        update: UpdateOperationType,
+    ) -> UpdateOperationType {
+        let UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(result)) = &update
+        else {
+            return update;
+        };
+        let killed = self
+            .workers
+            .peek(worker_id)
+            .and_then(|worker| worker.running_action_infos.get(operation_id))
+            .and_then(|pending| pending.last_usage.as_ref())
+            .is_some_and(|usage| usage.outcome == ResourceOutcome::KilledMemory as i32);
+        if !killed {
+            return update;
+        }
+        warn!(
+            ?worker_id,
+            ?operation_id,
+            "Action killed for memory and the scheduler has no memory_escalation; failing it"
+        );
+        let unescalated = make_err!(
+            Code::FailedPrecondition,
+            "The scheduler has no memory_escalation configured, so a memory kill is not queued again with a larger reservation"
+        );
+        let mut failed = result.clone();
+        failed.error = Some(match result.error.clone() {
+            Some(worker_error) => unescalated.merge(worker_error),
+            None => unescalated,
+        });
+        UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(failed))
     }
 
     async fn update_action(
@@ -2410,6 +2453,7 @@ impl ApiWorkerSchedulerImpl {
                         released_at_exit(&self.live_memory_veto, &self.memory_escalation)
                     && worker.release_at_exit(operation_id, &names)
                 {
+                    record_upload_release();
                     debug!(%operation_id, ?worker_id, "Processes ended; memory and CPU released while the outputs upload");
                     self.capacity_changed();
                 }
@@ -2567,6 +2611,10 @@ impl ApiWorkerSchedulerImpl {
         self.lost_results.forget(&operation_id);
         let dispatched_disk_kb = self.live_disk_veto_kb(&action_info.platform_properties);
         if let Some(worker) = self.workers.get_mut(&worker_id) {
+            let into_released_room = worker
+                .running_action_infos
+                .values()
+                .any(|pending| pending.released.is_some());
             let notify_worker_result = worker.notify_update(WorkerUpdate::RunAction(Box::new((
                 operation_id.clone(),
                 action_info.clone(),
@@ -2576,6 +2624,9 @@ impl ApiWorkerSchedulerImpl {
                 && let Some(disk_kb) = dispatched_disk_kb
             {
                 worker.disk_since_load_kb = worker.disk_since_load_kb.saturating_add(disk_kb);
+            }
+            if notify_worker_result.is_ok() && into_released_room {
+                record_upload_release_dispatch();
             }
 
             if let Err(notify_worker_result) = notify_worker_result {
@@ -3822,7 +3873,8 @@ impl ApiWorkerScheduler {
     }
 
     /// Which of the operations a reconnecting worker says it still runs are
-    /// executing on it, each with its action, and when the worker's hold
+    /// executing on it, or within the takeover hold still queued and now
+    /// assigned to it, each with its action, and when the worker's hold
     /// here ended as the reads began, if it was held. A store that cannot be
     /// read is an error, not an answer: the worker connects again rather
     /// than be told to stop work that may still be its own.
@@ -3846,16 +3898,24 @@ impl ApiWorkerScheduler {
                 .map(|detached| detached.until);
             (inner.worker_state_manager.clone(), held_until)
         };
+        // Only then can a leader before this one have dispatched what the
+        // store still has queued.
+        let after_takeover = self.worker_registry.within_takeover_hold();
         // Owned, so the checks are not tied to the borrow of `reported`.
         let checks = reported.iter().cloned().map(|operation_id| {
             let worker_state_manager = worker_state_manager.clone();
             let platform_property_manager = self.platform_property_manager.clone();
             let worker_id = worker_id.clone();
             async move {
-                let Some((action_info, origin_metadata)) = worker_state_manager
+                let mut found = worker_state_manager
                     .executing_action(&operation_id, &worker_id)
-                    .await?
-                else {
+                    .await?;
+                if found.is_none() && after_takeover {
+                    found = worker_state_manager
+                        .claim_queued_action(&operation_id, &worker_id)
+                        .await?;
+                }
+                let Some((action_info, origin_metadata, start_event_id)) = found else {
                     return Ok(None);
                 };
                 let platform_properties = platform_property_manager
@@ -3866,7 +3926,7 @@ impl ApiWorkerScheduler {
                         inner: action_info,
                         platform_properties,
                         origin_metadata: origin_metadata.unwrap_or_default(),
-                        scheduler_start_execute_event_id: None,
+                        scheduler_start_execute_event_id: start_event_id,
                     },
                 )))
             }
@@ -3938,7 +3998,7 @@ impl ApiWorkerScheduler {
                 continue;
             }
             // The listing can be a few seconds old.
-            let Some((action_info, origin_metadata)) = worker_state_manager
+            let Some((action_info, origin_metadata, start_event_id)) = worker_state_manager
                 .executing_action(operation_id, worker_id)
                 .await?
             else {
@@ -3954,7 +4014,7 @@ impl ApiWorkerScheduler {
                         inner: action_info,
                         platform_properties,
                         origin_metadata: origin_metadata.unwrap_or_default(),
-                        scheduler_start_execute_event_id: None,
+                        scheduler_start_execute_event_id: start_event_id,
                     },
                     kill_requested_at: None,
                     dispatched_at: now,

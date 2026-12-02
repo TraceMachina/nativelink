@@ -27,8 +27,9 @@ use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::MetricsComponent;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::AttemptEndReason;
 use nativelink_util::action_messages::{
-    ActionInfo, ActionResult, ActionStage, ActionState, ActionUniqueQualifier, ExecutionMetadata,
-    LOST_RESULT_ERROR_TIP, OperationId, STORE_UNREACHABLE_ERROR_TIP, WorkerId,
+    ActionInfo, ActionResult, ActionStage, ActionState, ActionUniqueQualifier,
+    BOUND_KILL_ERROR_TIP, ExecutionMetadata, LOST_RESULT_ERROR_TIP, OperationId,
+    STORE_UNREACHABLE_ERROR_TIP, WorkerId,
 };
 use nativelink_util::instant_wrapper::InstantWrapper;
 use nativelink_util::leadership::is_not_leader;
@@ -467,6 +468,9 @@ pub struct RetryLimits {
 impl RetryLimits {
     /// Lost workers allowed by default; the action did nothing wrong.
     pub const DEFAULT_WORKER_LOSS_RETRIES: usize = 10;
+    /// Kills at a worker's memory bound within the reservation allowed, or
+    /// `max_worker_loss_retries` when that is more.
+    pub const BOUND_KILL_RETRIES: usize = Self::DEFAULT_WORKER_LOSS_RETRIES;
     /// Command timeouts tried again elsewhere by default: one second
     /// opinion, since a worker gone slow times out whatever it is given.
     pub const DEFAULT_TIMEOUT_RETRIES: usize = 1;
@@ -665,8 +669,7 @@ where
                 return Ok(None);
             }
             let now = (self.now_fn)().now();
-            let lease_end =
-                awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout;
+            let lease_end = awaited_action.client_lease_end(self.client_action_timeout);
             if lease_end >= now || !self.may_judge_elapsed(now) {
                 liveness.arm(
                     Due::Client(operation_id.clone()),
@@ -677,19 +680,11 @@ where
             let worker_id = matches!(awaited_action.state().stage, ActionStage::Executing)
                 .then(|| awaited_action.worker_id().cloned())
                 .flatten();
-            let mut state = awaited_action.state().as_ref().clone();
-            state.stage = ActionStage::Completed(ActionResult {
-                error: Some(make_err!(
-                    Code::DeadlineExceeded,
-                    "Operation timed out {} seconds of having no more clients listening",
-                    self.client_action_timeout.as_secs_f32(),
-                )),
-                ..ActionResult::default()
-            });
-            state.last_transition_timestamp = now;
-            let mut retired = awaited_action;
-            retired.worker_set_state(Arc::new(state), now);
-            match self.action_db.update_awaited_action(retired).await {
+            match self
+                .action_db
+                .update_awaited_action(self.retired_unwatched(awaited_action, now))
+                .await
+            {
                 Ok(()) => {
                     warn!(
                         %operation_id,
@@ -703,6 +698,125 @@ where
             }
         }
         Ok(None)
+    }
+
+    /// `awaited_action` completed with `DeadlineExceeded` at `now`: no
+    /// client has listened for the client timeout.
+    fn retired_unwatched(
+        &self,
+        mut awaited_action: AwaitedAction,
+        now: SystemTime,
+    ) -> AwaitedAction {
+        let mut state = awaited_action.state().as_ref().clone();
+        state.stage = ActionStage::Completed(ActionResult {
+            error: Some(make_err!(
+                Code::DeadlineExceeded,
+                "Operation timed out {} seconds of having no more clients listening",
+                self.client_action_timeout.as_secs_f32(),
+            )),
+            ..ActionResult::default()
+        });
+        state.last_transition_timestamp = now;
+        awaited_action.worker_set_state(Arc::new(state), now);
+        awaited_action
+    }
+
+    async fn inner_assign_operation(
+        &self,
+        operation_id: &OperationId,
+        worker_id_or_reason_for_unassign: Result<&WorkerId, Error>,
+        start_event_id: Option<&str>,
+    ) -> Result<(), Error> {
+        let (maybe_worker_id, update) = match worker_id_or_reason_for_unassign {
+            Ok(worker_id) => (
+                Some(worker_id),
+                UpdateOperationType::UpdateWithActionStage(ActionStage::Executing),
+            ),
+            Err(err) => (None, UpdateOperationType::UpdateWithError(err)),
+        };
+        let mut unknown_writes = Vec::new();
+        let result = self
+            .update_operation_noting_unknown_writes(
+                operation_id,
+                maybe_worker_id,
+                None,
+                update,
+                start_event_id,
+                &mut unknown_writes,
+            )
+            .await;
+        if let (Err(err), Some(worker_id)) = (&result, maybe_worker_id)
+            && !unknown_writes.is_empty()
+        {
+            self.undo_unknown_assignment(operation_id, worker_id, &unknown_writes, err)
+                .await;
+        }
+        if result.is_ok() && maybe_worker_id.is_some() {
+            self.arm_ceiling(operation_id).await;
+        }
+        result
+    }
+
+    /// See `MatchingEngineStateManager::withhold_unwatched`. When a build's
+    /// client goes, every lease of the build lapses within one keepalive
+    /// interval; an action sent to a worker in that interval is killed
+    /// there within seconds. An attached client refreshes every
+    /// `CLIENT_KEEPALIVE_DURATION`, so one silent for two of those and
+    /// within one of its lease's end is held back, not retired: its client
+    /// may still come back before the lease ends.
+    async fn inner_withhold_unwatched(&self, operation_id: &OperationId) -> Result<bool, Error> {
+        let Some(subscriber) = self
+            .action_db
+            .get_by_operation_id(operation_id)
+            .await
+            .err_tip(|| "In withhold_unwatched")?
+        else {
+            return Ok(false);
+        };
+        for attempt in 1..=MAX_UPDATE_RETRIES {
+            let Ok(awaited_action) = subscriber.borrow().await else {
+                return Ok(false);
+            };
+            if awaited_action.state().stage != ActionStage::Queued {
+                return Ok(false);
+            }
+            let now = (self.now_fn)().now();
+            let last_keepalive = awaited_action.last_client_keepalive_timestamp();
+            let lease_end = last_keepalive + self.client_action_timeout;
+            let lapsed = lease_end < now;
+            let lapsing = lease_end < now + CLIENT_KEEPALIVE_DURATION
+                && last_keepalive + CLIENT_KEEPALIVE_DURATION * 2 < now;
+            if !(lapsed || lapsing) || !self.may_judge_elapsed(now) {
+                return Ok(false);
+            }
+            if !lapsed {
+                debug!(%operation_id, "Queued operation's client is silent near its lease's end; not dispatching it");
+                return Ok(true);
+            }
+            // Adopted at the takeover: kept for a client still on the last
+            // leader, but not run for one that may have its result already.
+            if awaited_action.client_lease_end(self.client_action_timeout) >= now {
+                return Ok(true);
+            }
+            match self
+                .action_db
+                .update_awaited_action(self.retired_unwatched(awaited_action, now))
+                .await
+            {
+                Ok(()) => {
+                    warn!(
+                        %operation_id,
+                        timeout_secs = self.client_action_timeout.as_secs_f32(),
+                        "Operation timed out having no more clients listening"
+                    );
+                    record_queue_retired(1);
+                    return Ok(true);
+                }
+                Err(err) if err.code == Code::Aborted && attempt < MAX_UPDATE_RETRIES => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(false)
     }
 
     /// The ceiling an action is held to on a live worker: the configured
@@ -1238,8 +1352,7 @@ where
                 continue;
             }
             if !may_judge_elapsed
-                || awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout
-                    >= now
+                || awaited_action.client_lease_end(self.client_action_timeout) >= now
             {
                 continue;
             }
@@ -1261,8 +1374,7 @@ where
             // action, which is the outcome this sweep wants anyway. Leave it
             // for the next pass rather than fighting for it; so too a write
             // whose outcome is unknown, which may have retired it.
-            let lease_end =
-                new_awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout;
+            let lease_end = new_awaited_action.client_lease_end(self.client_action_timeout);
             let operation_id = new_awaited_action.operation_id().clone();
             match self
                 .action_db
@@ -1507,7 +1619,7 @@ where
         let now = (self.now_fn)().now();
 
         // Check if client has timed out
-        if awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout < now
+        if awaited_action.client_lease_end(self.client_action_timeout) < now
             && self.may_judge_elapsed(now)
         {
             // This may change if the version is out of date.
@@ -1560,8 +1672,7 @@ where
                     if maybe_reloaded_awaited_action
                         .as_ref()
                         .is_some_and(|awaited_action| {
-                            awaited_action.last_client_keepalive_timestamp()
-                                + self.client_action_timeout
+                            awaited_action.client_lease_end(self.client_action_timeout)
                                 >= (self.now_fn)().now()
                         })
                     {
@@ -1825,6 +1936,7 @@ where
             maybe_worker_id,
             worker_node,
             update,
+            None,
             &mut Vec::new(),
         )
         .await
@@ -1832,13 +1944,14 @@ where
 
     /// `inner_update_operation`, adding to `unknown_writes` the stamp of
     /// each write of the record that failed other than on its version, and
-    /// so may have landed.
+    /// so may have landed. An assignment stores `start_event_id` with it.
     async fn update_operation_noting_unknown_writes(
         &self,
         operation_id: &OperationId,
         maybe_worker_id: Option<&WorkerId>,
         worker_node: Option<&str>,
         update: UpdateOperationType,
+        start_event_id: Option<&str>,
         unknown_writes: &mut Vec<SystemTime>,
     ) -> Result<(), Error> {
         let update_type_str = match &update {
@@ -2041,8 +2154,15 @@ where
                     // back to that worker; avoiding it would make a lone
                     // worker wait out the fallback for its own lost result.
                     let lost_result = err.message_string().contains(LOST_RESULT_ERROR_TIP);
+                    // Nor a kill at the worker's memory bound within the
+                    // reservation, beside other actions: the worker's limit.
+                    let bound_kill = err.message_string().contains(BOUND_KILL_ERROR_TIP);
+                    let max_bound_kills =
+                        RetryLimits::BOUND_KILL_RETRIES.max(self.max_worker_loss_retries);
                     if store_unreachable {
                         awaited_action.store_losses += 1;
+                    } else if bound_kill {
+                        awaited_action.bound_kills += 1;
                     } else if !due_to_backpressure {
                         awaited_action.attempts += 1;
                     }
@@ -2060,6 +2180,21 @@ where
                                 "The worker running this action could not reach its store {} times, more than max_worker_loss_retries ({}); the store this action's inputs live on is down, not the action. {}",
                                 awaited_action.store_losses,
                                 self.max_worker_loss_retries,
+                                format!("for operation_id: {operation_id}, maybe_worker_id: {maybe_worker_id:?}"),
+                            ).merge(err.clone())),
+                            ..ActionResult::default()
+                        })
+                    } else if bound_kill && awaited_action.bound_kills > max_bound_kills {
+                        ActionStage::Completed(ActionResult {
+                            execution_metadata: ExecutionMetadata {
+                                worker: maybe_worker_id.map_or_else(String::default, ToString::to_string),
+                                ..ExecutionMetadata::default()
+                            },
+                            error: Some(make_err!(
+                                Code::FailedPrecondition,
+                                "This action was killed at its worker's memory bound {} times, more than {}, each time within its reservation while other actions ran beside it; one of them, or this action between samples, keeps outgrowing its reservation. {}",
+                                awaited_action.bound_kills,
+                                max_bound_kills,
                                 format!("for operation_id: {operation_id}, maybe_worker_id: {maybe_worker_id:?}"),
                             ).merge(err.clone())),
                             ..ActionResult::default()
@@ -2087,6 +2222,7 @@ where
                     } else {
                         if let Some(worker_id) = maybe_worker_id
                             && !store_unreachable
+                            && !bound_kill
                             && !due_to_backpressure
                             && !lost_result
                         {
@@ -2256,8 +2392,12 @@ where
                 // If the action is queued, we need to unset the worker id regardless of
                 // which worker sent the update.
                 awaited_action.set_worker_id(None, now);
+                awaited_action.set_start_event_id(None);
             } else {
                 awaited_action.set_worker_id(maybe_worker_id.cloned(), now);
+                if let Some(start_event_id) = start_event_id {
+                    awaited_action.set_start_event_id(Some(start_event_id.to_string()));
+                }
             }
             awaited_action.worker_set_state(
                 Arc::new(ActionState {
@@ -2384,6 +2524,7 @@ where
             }
             let now = (self.now_fn)().now();
             awaited_action.set_worker_id(None, now);
+            awaited_action.set_start_event_id(None);
             awaited_action.worker_set_state(
                 Arc::new(ActionState {
                     stage: ActionStage::Queued,
@@ -2693,7 +2834,7 @@ where
         &self,
         operation_id: &OperationId,
         worker_id: &WorkerId,
-    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>)>, Error> {
+    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>, Option<String>)>, Error> {
         let Some(subscriber) = self
             .action_db
             .get_by_operation_id(operation_id)
@@ -2718,9 +2859,41 @@ where
                 (
                     awaited_action.action_info().clone(),
                     awaited_action.maybe_origin_metadata().cloned(),
+                    awaited_action.start_event_id().map(str::to_string),
                 )
             }),
         )
+    }
+
+    async fn claim_queued_action(
+        &self,
+        operation_id: &OperationId,
+        worker_id: &WorkerId,
+    ) -> Result<Option<(Arc<ActionInfo>, Option<OriginMetadata>, Option<String>)>, Error> {
+        let Some(subscriber) = self
+            .action_db
+            .get_by_operation_id(operation_id)
+            .await
+            .err_tip(|| "In SimpleSchedulerStateManager::claim_queued_action")?
+        else {
+            return Ok(None);
+        };
+        match subscriber.borrow().await {
+            Ok(awaited_action) if awaited_action.state().stage == ActionStage::Queued => {}
+            Ok(_) => return Ok(None),
+            Err(err) if err.code == Code::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err).err_tip(|| "In SimpleSchedulerStateManager::claim_queued_action");
+            }
+        }
+        match self
+            .inner_assign_operation(operation_id, Ok(worker_id), None)
+            .await
+        {
+            Ok(()) => self.executing_action(operation_id, worker_id).await,
+            Err(err) if err.code == Code::Aborted => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     async fn executing_by_worker(&self) -> Result<HashMap<WorkerId, Vec<OperationId>>, Error> {
@@ -2784,33 +2957,18 @@ where
         operation_id: &OperationId,
         worker_id_or_reason_for_unassign: Result<&WorkerId, Error>,
     ) -> Result<(), Error> {
-        let (maybe_worker_id, update) = match worker_id_or_reason_for_unassign {
-            Ok(worker_id) => (
-                Some(worker_id),
-                UpdateOperationType::UpdateWithActionStage(ActionStage::Executing),
-            ),
-            Err(err) => (None, UpdateOperationType::UpdateWithError(err)),
-        };
-        let mut unknown_writes = Vec::new();
-        let result = self
-            .update_operation_noting_unknown_writes(
-                operation_id,
-                maybe_worker_id,
-                None,
-                update,
-                &mut unknown_writes,
-            )
-            .await;
-        if let (Err(err), Some(worker_id)) = (&result, maybe_worker_id)
-            && !unknown_writes.is_empty()
-        {
-            self.undo_unknown_assignment(operation_id, worker_id, &unknown_writes, err)
-                .await;
-        }
-        if result.is_ok() && maybe_worker_id.is_some() {
-            self.arm_ceiling(operation_id).await;
-        }
-        result
+        self.inner_assign_operation(operation_id, worker_id_or_reason_for_unassign, None)
+            .await
+    }
+
+    async fn assign_operation_started(
+        &self,
+        operation_id: &OperationId,
+        worker_id: &WorkerId,
+        start_event_id: Option<&str>,
+    ) -> Result<(), Error> {
+        self.inner_assign_operation(operation_id, Ok(worker_id), start_event_id)
+            .await
     }
 
     async fn fail_queued_operation(
@@ -2819,5 +2977,9 @@ where
         err: Error,
     ) -> Result<bool, Error> {
         self.inner_fail_queued_operation(operation_id, err).await
+    }
+
+    async fn withhold_unwatched(&self, operation_id: &OperationId) -> Result<bool, Error> {
+        self.inner_withhold_unwatched(operation_id).await
     }
 }

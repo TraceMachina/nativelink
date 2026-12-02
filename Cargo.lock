@@ -2964,6 +2964,7 @@ dependencies = [
  "nativelink-error",
  "nativelink-macro",
  "nativelink-proto",
+ "nativelink-redis-tester",
  "nativelink-scheduler",
  "nativelink-service",
  "nativelink-store",

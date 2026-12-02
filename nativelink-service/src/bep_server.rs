@@ -95,7 +95,11 @@ pub fn segment_spool(
         .transpose()?;
     // A pod's name, where there is one.
     let pod = std::env::var("HOSTNAME").unwrap_or_default();
-    Ok(TelemetrySpool::new(store, pointers, &pod, limits))
+    let (spool, mut sealer) = TelemetrySpool::new(store, pointers, &pod, limits);
+    if let Some(dir) = &config.spool_directory {
+        sealer = sealer.with_directory(dir.into());
+    }
+    Ok((spool, sealer))
 }
 
 /// Hands an event to the spool without waiting. An event there is no room

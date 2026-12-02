@@ -726,3 +726,38 @@ fn a_store_reaches_an_object_store_through_its_tree_and_ref_stores() {
     assert!(!store_reaches_object_store(&config.stores, "LOOP"));
     assert!(!store_reaches_object_store(&config.stores, "MISSING"));
 }
+
+/// A Redis is a cache tier, whose health does not decide the process's, only
+/// when it is never anything but the fast side over a durable store that
+/// takes writes: the chart's CAS small-blob Redis and the named form's, not
+/// the chart's AC Redis that is the Action Cache's only home, nor one a role
+/// names, nor one whose slow side keeps no copy or takes no writes.
+#[test]
+fn only_a_redis_over_a_durable_copy_is_a_cache_tier() {
+    let cas_redis = std::collections::HashSet::from(["CAS_REDIS_STORE".to_string()]);
+    assert_eq!(render("aws-redis").cache_tier_stores(), cas_redis);
+    let composed = named(&format!(
+        r#"{{ name: "CAS", cas_cloud: {{ object_store: {}, {DISK} {SMALL_BLOBS} }} }}"#,
+        aws("cas/", "")
+    ));
+    assert_eq!(composed.cache_tier_stores(), cas_redis);
+
+    let over = |slow: &str, cas_store: &str| {
+        load(&format!(
+            r#"{{ experimental_tree: true, stores: [{REDIS}
+                {{ name: "CAS", fast_slow: {{ fast: {{ ref_store: {{ name: "CAS_REDIS_STORE" }} }}, {slow} }} }} ],
+              servers: [{{ listener: {{ http: {{ socket_address: "0.0.0.0:0" }} }},
+                services: {{ cas: [{{ cas_store: "{cas_store}" }}] }} }}] }}"#
+        ))
+        .unwrap_or_else(|err| panic!("{err:?}"))
+        .cache_tier_stores()
+    };
+    let objects = format!(
+        "slow: {{ experimental_cloud_object_store: {} }}",
+        aws("cas/", "")
+    );
+    assert_eq!(over(&objects, "CAS"), cas_redis);
+    assert!(over(&objects, "CAS_REDIS_STORE").is_empty());
+    assert!(over("slow: { noop: {} }", "CAS").is_empty());
+    assert!(over(&format!("{objects}, slow_direction: \"read_only\""), "CAS").is_empty());
+}

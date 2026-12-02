@@ -20,6 +20,7 @@ use core::time::Duration;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use futures::StreamExt;
 use mock_instant::thread_local::MockClock;
 use nativelink_config::schedulers::SimpleSpec;
 use nativelink_error::{Code, Error, make_err};
@@ -36,7 +37,9 @@ use nativelink_util::action_messages::{ActionStage, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::leadership::Role;
-use nativelink_util::operation_state_manager::{ActionStateResult, ClientStateManager};
+use nativelink_util::operation_state_manager::{
+    ActionStateResult, ClientStateManager, OperationFilter,
+};
 use nativelink_util::platform_properties::PlatformProperties;
 use tokio::sync::{Notify, mpsc};
 use utils::scheduler_utils::{Backend, BackendScheduler, make_base_action_info, scheduler_on};
@@ -296,6 +299,71 @@ async fn the_abandoned_sweep_counts_only_what_the_wheel_missed() -> Result<(), E
             1
         );
         assert_eq!(wheel.backstops(), 1, "{case}: the wheel had lost it");
+    }
+    Ok(())
+}
+
+/// A queued action whose client has been silent for all but the last
+/// keepalive interval of its lease (every client of a build gone at once)
+/// is not sent to a worker, where the lease would kill it within seconds;
+/// the action behind it, whose client listens, is. It stays queued, and is
+/// sent once its client comes back.
+#[nativelink_test]
+async fn a_pass_holds_back_an_action_at_its_leases_end() -> Result<(), Error> {
+    for backend in Backend::ALL {
+        let case = format!("{backend:?}");
+        MockClock::set_time(Duration::from_secs(NOW_TIME));
+        let BackendScheduler {
+            scheduler,
+            fake_redis: _fake_redis,
+            ..
+        } = scheduler_on(backend, &spec()).await?;
+        let silent = unwatched_action(&scheduler).await?;
+        let silent_id = silent.as_state().await?.0.client_operation_id.clone();
+        MockClock::advance(Duration::from_secs(CLIENT_TIMEOUT_S - 5));
+        let live = scheduler
+            .add_action(
+                OperationId::default(),
+                make_base_action_info(
+                    UNIX_EPOCH + MockClock::time(),
+                    DigestInfo::new([8u8; 32], 512),
+                ),
+            )
+            .await?;
+
+        let (_worker_id, mut rx) = add_worker(&scheduler, "worker").await?;
+        scheduler.do_try_match_for_test().await?;
+        assert_eq!(
+            silent.as_state().await?.0.stage,
+            ActionStage::Queued,
+            "{case}: held back, not retired"
+        );
+        assert_eq!(
+            live.as_state().await?.0.stage,
+            ActionStage::Executing,
+            "{case}: the live one is sent"
+        );
+        assert_eq!(sent(&mut rx).0.len(), 1, "{case}: only the live one");
+
+        // Its client asks for it by name, as after a broken stream.
+        drop(
+            scheduler
+                .filter_operations(OperationFilter {
+                    client_operation_id: Some(silent_id),
+                    ..Default::default()
+                })
+                .await?
+                .next()
+                .await
+                .expect("found by name"),
+        );
+        scheduler.do_try_match_for_test().await?;
+        assert_eq!(
+            silent.as_state().await?.0.stage,
+            ActionStage::Executing,
+            "{case}: sent once its client is back"
+        );
+        assert_eq!(sent(&mut rx).0.len(), 1, "{case}");
     }
     Ok(())
 }

@@ -627,13 +627,17 @@ async fn construct_server(
         .filter(|name| store_reaches_object_store(&cfg.stores, name))
         .collect();
     let telemetry_only = telemetry_only_stores(&cfg);
+    let cache_tiers = cfg.cache_tier_stores();
     {
         let mut health_registry_lock = health_registry_builder.lock().await;
 
         for StoreConfig { name, spec } in cfg.stores {
             let health_component_name = format!("stores/{name}");
-            let mut health_register_store =
-                health_registry_lock.sub_builder(&health_component_name);
+            let mut health_register_store = if cache_tiers.contains(&name) {
+                health_registry_lock.advisory_sub_builder(&health_component_name)
+            } else {
+                health_registry_lock.sub_builder(&health_component_name)
+            };
             let store = match store_factory(&spec, &store_manager, Some(&mut health_register_store))
                 .await
             {
@@ -2318,6 +2322,85 @@ mod tests {
         let message = err.messages.join("\n");
         assert!(message.contains("BAD_CAS"), "{message}");
         assert!(message.contains("BAD_AC"), "{message}");
+        Ok(())
+    }
+
+    /// A Redis that is only a cache tier, the fast side of a `fast_slow`
+    /// over a durable store, is reported as a warning when it fails, and the
+    /// process stays healthy and ready. The same Redis as a CAS's only store
+    /// still makes the process unhealthy.
+    #[nativelink_test]
+    async fn a_failing_cache_tier_leaves_the_process_ready() -> Result<(), Error> {
+        use nativelink_redis_tester::{FakeRedisBackend, Fault};
+        use nativelink_store::redis_store::RedisSubscriptionManager;
+
+        let fake: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
+        let redis = fake.clone().run().await;
+        let dir = nativelink_util::common::make_temp_path("cache_tier");
+        let health_of = |cas_store: &'static str, paths: &'static [&'static str]| {
+            let fake = fake.clone();
+            let dir = dir.clone();
+            async move {
+                fake.clear_faults();
+                let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+                let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+                let port = get_ephemeral_port()?;
+                let config = CasConfig::try_from_json5_str(&format!(
+                    r#"{{
+                        experimental_tree: true,
+                        stores: [
+                            {{ name: "CACHE", redis_store: {{ addresses: ["redis://127.0.0.1:{redis}/"] }} }},
+                            {{ name: "CAS", fast_slow: {{
+                                fast: {{ ref_store: {{ name: "CACHE" }} }},
+                                slow: {{ filesystem: {{ content_path: "{dir}/content", temp_path: "{dir}/tmp" }} }},
+                            }} }},
+                        ],
+                        servers: [ {{
+                            listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                            services: {{ cas: [ {{ cas_store: "{cas_store}" }} ], health: {{}} }},
+                        }} ],
+                    }}"#
+                ))?;
+                let server = build_server(config, shutdown_tx, scheduler_shutdown_tx).await?;
+                fake.fail_commands("PING", None, Fault::Error("cache down".into()), None);
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .build()?;
+                let requests = async {
+                    let mut answers = Vec::new();
+                    for path in paths {
+                        let answer = client
+                            .get(format!("http://localhost:{port}{path}"))
+                            .send()
+                            .await?;
+                        answers.push((answer.status().as_u16(), answer.text().await?));
+                    }
+                    Ok::<_, Error>(answers)
+                };
+                select! {
+                    result = try_join_all(server.root_futures) => {
+                        result.and_then(|_| Err(make_err!(Code::Internal, "the server stopped")))
+                    }
+                    result = requests => result,
+                }
+            }
+        };
+
+        for (status, body) in health_of("CAS", &["/status", "/ready"]).await? {
+            assert_eq!(status, 200, "{body}");
+            assert!(
+                body.contains("Warning") && body.contains("cache down"),
+                "{body}"
+            );
+        }
+        let [(status, body)] = &health_of("CACHE", &["/status"]).await?[..] else {
+            panic!("one answer");
+        };
+        assert_eq!(*status, 503, "{body}");
+        assert!(
+            body.contains("Failed") && body.contains("cache down"),
+            "{body}"
+        );
         Ok(())
     }
 

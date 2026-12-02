@@ -1291,3 +1291,145 @@ async fn origin_events_are_sealed_into_segments_and_never_wait() {
     assert_eq!(began.elapsed(), Duration::ZERO);
     assert!(running.spool.held_bytes() <= SMALL.spool_bytes);
 }
+
+/// A spool that also writes to `dir`, as a process with a boot of its own
+/// would start it there.
+fn start_in(store: &Arc<ScriptedStore>, dir: &std::path::Path, limits: SpoolLimits) -> Running {
+    let (spool, sealer) = TelemetrySpool::new(Store::new(store.clone()), None, "gateway-0", limits);
+    let sealer = sealer.with_directory(dir.to_path_buf());
+    let (shutdown_tx, _) = broadcast::channel(1);
+    let sealer = background_spawn!("telemetry_sealer", sealer.run(&shutdown_tx));
+    Running {
+        spool,
+        store: store.clone(),
+        shutdown_tx,
+        sealer,
+    }
+}
+
+/// The files in `dir` and their sizes.
+fn spool_files(dir: &std::path::Path) -> Vec<(String, u64)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let name = entry.file_name().into_string().unwrap();
+                    (name, entry.metadata().unwrap().len())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files
+}
+
+/// Waits until `dir` holds `count` files that are not empty, or none when
+/// `count` is 0.
+async fn files_in(dir: &std::path::Path, count: usize) {
+    for _ in 0..10_000 {
+        let files = spool_files(dir);
+        if files.len() == count && files.iter().all(|(_, len)| *len > 0) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!(
+        "{} holds {:?}, not {count} files",
+        dir.display(),
+        spool_files(dir)
+    );
+}
+
+/// The process is killed: no seal, no flush, no shutdown.
+async fn kill(running: Running) {
+    running.sealer.abort();
+    drop(running.sealer.await);
+}
+
+const NEVER_SEALED_BY_AGE: SpoolLimits = SpoolLimits {
+    seal_age: LONG,
+    ..SMALL
+};
+
+// What a killed process held, sealed and waiting for the store or still in
+// the open segment, is stored by the next start on its directory, under the
+// killed start's numbers, and the files go once it is.
+#[nativelink_test(start_paused = true)]
+async fn a_killed_spool_leaves_its_records_for_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let killed = start_in(
+        &ScriptedStore::new(Behaviour::Hang),
+        dir.path(),
+        NEVER_SEALED_BY_AGE,
+    );
+    // One full segment waiting for the store, and part of the next.
+    for sequence in 1..=100 {
+        killed.spool.try_push(event("a", sequence, 100)).unwrap();
+    }
+    files_in(dir.path(), 2).await;
+    let left = spool_files(dir.path());
+    kill(killed).await;
+
+    let next = start_in(&ScriptedStore::new(Behaviour::Store), dir.path(), SMALL);
+    next.store.stored(2).await;
+    let segments = next.store.segments();
+    assert_eq!(
+        segments
+            .iter()
+            .map(|(info, _)| (info.pod.as_str(), info.number))
+            .collect::<Vec<_>>(),
+        vec![("gateway-0", 0), ("gateway-0", 1)]
+    );
+    assert_eq!(segments[0].0.boot_id, segments[1].0.boot_id);
+    assert!(
+        left[0]
+            .0
+            .starts_with(&format!("{:016x}-", segments[0].0.boot_id)),
+        "stored as the killed start's: {left:?}"
+    );
+    assert_eq!(
+        sequences(&next.store.records()),
+        (1..=100).collect::<Vec<_>>()
+    );
+    files_in(dir.path(), 0).await;
+    // The budget is given back as the writer moves on from the last one.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(next.spool.held_bytes(), 0);
+}
+
+// Without a directory a killed spool's records are gone, as before, and
+// nothing is written anywhere for a later start to find.
+#[nativelink_test(start_paused = true)]
+async fn without_a_directory_a_killed_spool_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let killed = start(Behaviour::Hang, NEVER_SEALED_BY_AGE);
+    for sequence in 1..=5 {
+        killed.spool.try_push(event("a", sequence, 100)).unwrap();
+    }
+    tokio::time::sleep(SMALL.seal_age).await;
+    kill(killed).await;
+
+    let next = start_in(&ScriptedStore::new(Behaviour::Store), dir.path(), SMALL);
+    tokio::time::sleep(SMALL.seal_age * 2).await;
+    assert!(next.store.written.lock().is_empty());
+    assert_eq!(spool_files(dir.path()), Vec::new());
+}
+
+// A directory that cannot be written leaves the spool in memory: records
+// are taken and stored as without one.
+#[nativelink_test(start_paused = true)]
+async fn a_directory_that_cannot_be_written_holds_nothing_up() {
+    let not_a_dir = tempfile::NamedTempFile::new().unwrap();
+    let running = start_in(
+        &ScriptedStore::new(Behaviour::Store),
+        not_a_dir.path(),
+        SMALL,
+    );
+    for sequence in 1..=5 {
+        running.spool.try_push(event("a", sequence, 100)).unwrap();
+    }
+    running.store.stored(1).await;
+    assert_eq!(sequences(&running.store.records()), vec![1, 2, 3, 4, 5]);
+    assert_eq!(running.spool.held_bytes(), 0);
+}

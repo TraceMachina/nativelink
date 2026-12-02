@@ -510,7 +510,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         }
     }
 
-    async fn load(&mut self, mut replayed: Replayed) {
+    async fn load(&mut self, mut replayed: Replayed, grace: Duration) {
         for tx in self.operation_id_to_awaited_action.values() {
             EXECUTION_METRICS.execution_active_count.add(
                 -1,
@@ -532,8 +532,12 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             census.seed(&replayed.take_facts(CENSUS_FACT).into_iter().collect());
         }
         let (operations, clients) = replayed.into_state();
+        let adopted_until = now.checked_add(grace).filter(|_| !grace.is_zero());
         for (operation_id, mut action) in operations {
             action.update_client_keep_alive(now);
+            if let Some(until) = adopted_until {
+                action.adopt_until(until);
+            }
             let stage = action.state().stage.clone();
             if let ActionUniqueQualifier::Cacheable(unique_key) =
                 &action.action_info().unique_qualifier
@@ -562,6 +566,14 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             self.operation_id_to_awaited_action
                 .insert(operation_id, watch::channel(action).0);
         }
+        // Each client's entry outlasts the grace too, dated ahead so it ages
+        // out at its end, not at the retention's.
+        let entry_ahead = i32::try_from(
+            grace
+                .as_secs()
+                .saturating_sub(u64::from(self.eviction_config.max_seconds)),
+        )
+        .unwrap_or(i32::MAX);
         for (client_operation_id, operation_id) in clients {
             *self
                 .connected_clients_for_operation_id
@@ -574,7 +586,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
                 self.action_event_tx.clone(),
             ));
             self.client_operation_to_awaited_action
-                .insert(client_operation_id, entry)
+                .insert_with_time(client_operation_id, entry, entry_ahead)
                 .await;
         }
     }
@@ -1221,6 +1233,7 @@ impl core::fmt::Debug for SharedLease {
 struct TakeOver<I: InstantWrapper, NowFn: Fn() -> I> {
     inner: Weak<Mutex<AwaitedActionDbImpl<I, NowFn>>>,
     tasks_change_notify: Arc<Notify>,
+    grace: Duration,
 }
 
 #[async_trait]
@@ -1240,7 +1253,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> StateR
         let partial = replayed.is_partial();
         let mut state = inner.lock().await;
         let now = (state.now_fn)().now();
-        state.load(replayed).await;
+        state.load(replayed, self.grace).await;
         pods.load(pod_records, partial, journal.clone(), now);
         // Under the lock, so no change lands between the two.
         journal.begin(Arc::new(StateSource {
@@ -1311,6 +1324,9 @@ pub struct MemoryAwaitedActionDb<I: InstantWrapper, NowFn: Fn() -> I> {
     /// The leadership and lease of the scheduler that leads on this
     /// state, when the state is shared.
     leader_lease: Option<SharedLease>,
+    /// How long an operation replayed on taking the lease keeps its
+    /// clients; see `with_leader_lease`.
+    takeover_grace: Duration,
     _handle_awaited_action_events: JoinHandleDropGuard<()>,
 }
 
@@ -1384,6 +1400,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static>
             census,
             journal,
             leader_lease: None,
+            takeover_grace: Duration::ZERO,
             _handle_awaited_action_events: spawn!("handle_awaited_action_events", async move {
                 let mut dropped_operation_ids = Vec::with_capacity(MAX_ACTION_EVENTS_RX_PER_CYCLE);
                 loop {
@@ -1409,19 +1426,27 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static>
 {
     /// Replaces the state with what the journal's records add up to.
     pub async fn load(&self, replayed: Replayed) {
-        self.inner.lock().await.load(replayed).await;
+        self.inner
+            .lock()
+            .await
+            .load(replayed, self.takeover_grace)
+            .await;
         self.tasks_change_notify.notify_one();
     }
 
     /// One scheduler at a time leads on this state: the one holding
-    /// `lease`, whose writes `leadership` fences.
+    /// `lease`, whose writes `leadership` fences. What it replays on taking
+    /// the lease keeps its clients for `takeover_grace`, the takeover hold,
+    /// unless one comes back sooner: they may still be on the last leader.
     #[must_use]
     pub fn with_leader_lease(
         mut self,
         leadership: Arc<Leadership>,
         lease: Arc<dyn LeaderLease>,
+        takeover_grace: Duration,
     ) -> Self {
         self.leader_lease = Some(SharedLease(leadership, lease));
+        self.takeover_grace = takeover_grace;
         self
     }
 
@@ -1435,6 +1460,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static>
         TakeOver {
             inner: Arc::downgrade(&self.inner),
             tasks_change_notify: self.tasks_change_notify.clone(),
+            grace: self.takeover_grace,
         }
     }
 

@@ -861,3 +861,70 @@ async fn a_refusal_of_an_earlier_terms_write_leaves_the_new_terms_gate_open() ->
     assert_eq!(leadership.token(), Some(next), "the new term's gate closed");
     Ok(())
 }
+
+/// A primary cut off with its leader from the other sentinels, as by a
+/// partition: the one sentinel in reach still names it, which is no
+/// evidence either way, so the check finds nothing and says the others are
+/// out of reach. Once they answer, naming the master they promoted, the
+/// primary is not the master.
+#[nativelink_test]
+async fn sentinels_out_of_reach_are_no_evidence_until_they_answer() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(1_000));
+    let (old, new) = (Fake::new(), Fake::new());
+    old.set_clock(MockClock::time);
+    let old_port = old.clone().run().await;
+    let new_port = new.clone().run().await;
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .await
+        .and_then(|listener| listener.local_addr())
+        .expect("a port to close")
+        .port();
+    let cut = [
+        Arc::new(AtomicU16::new(closed)),
+        Arc::new(AtomicU16::new(closed)),
+    ];
+    let mut peers = Vec::new();
+    for target in &cut {
+        let port = relay(target.clone()).await;
+        peers.push(Value::Map(vec![
+            (
+                Value::BulkString(b"ip".to_vec()),
+                Value::BulkString(b"127.0.0.1".to_vec()),
+            ),
+            (
+                Value::BulkString(b"port".to_vec()),
+                Value::BulkString(port.to_string().into_bytes()),
+            ),
+        ]));
+    }
+    let mut sentinel = sentinel_naming(old_port);
+    sentinel.remove("*3\r\n$8\r\nSENTINEL\r\n$9\r\nSENTINELS\r\n");
+    add_to_response(
+        &mut sentinel,
+        redis::cmd("SENTINEL").arg("SENTINELS").arg("master"),
+        vec![Value::Array(peers)],
+    );
+    let sentinel_port = make_fake_redis_with_responses(sentinel).await;
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
+        mode: RedisMode::Sentinel,
+        ..Default::default()
+    })
+    .await?;
+
+    store.check_lease_master(Duration::from_secs(1)).await?;
+    assert!(logs_contain(
+        "Leading on with no majority of the sentinels in reach"
+    ));
+
+    for target in &cut {
+        let port = make_fake_redis_with_responses(sentinel_naming(new_port)).await;
+        target.store(port, Ordering::Release);
+    }
+    let err = store
+        .check_lease_master(Duration::from_secs(1))
+        .await
+        .expect_err("the sentinels name another master");
+    assert!(is_not_the_master(&err), "{err:?}");
+    Ok(())
+}
