@@ -110,10 +110,11 @@ rust_binary(
 )
 
 # Configs outside nativelink-config, so its tests can check them too.
+# deployment-examples is its own package. The image build dockerignores that
+# tree, and a glob in this file is evaluated while loading the nativelink binary.
 filegroup(
-    name = "deployment_configs",
+    name = "checked_configs",
     srcs = glob([
-        "deployment-examples/**/*.json5",
         "integration_tests/**/*.json5",
         "kubernetes/**/*.json5",
     ]),
