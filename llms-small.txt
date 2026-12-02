@@ -726,9 +726,9 @@ here:
 
 You will get something out of NativeLink if any of these are true:
 
-## The three cases worth their own page
+## The four cases worth their own page
 
-Most people arrive with one of three problems. Each of these is the long-form
+Most people arrive with one of four problems. Each of these is the long-form
 version of a bullet above; read the one that's yours and skip the others.
 
 ## Common questions
@@ -918,6 +918,57 @@ not.
 
 Start with a shared cache, add remote workers when you have a toolchain that runs on
 them, and tell us about your build if you want help sizing a pool.
+
+# https://docs.nativelink.com/use-cases/robotics-autonomy-and-simulation
+
+**Robotics, autonomy and simulation**: For robotics and autonomous-vehicle teams: GPU-hungry simulation, synthetic data and evaluation runs that repeat the same work. NativeLink caches what has already run, routes the rest to the right GPU workers, and runs in your own infrastructure.
+
+**Who this is for:** robotics and autonomous-vehicle teams whose simulation,
+synthetic data and evaluation runs are slow, GPU-bound and repeated more often than
+anyone would like. **What you'll have at the end:** the pains these workloads hit,
+how NativeLink answers each one, and a worked example with Isaac Sim. **Time:**
+about ten minutes.
+
+## The pains of a robotics and autonomy stack
+
+**The simulation and evaluation loop is slow.** A change to a planner or a perception model
+should be checked against scenarios before it merges, and those runs take far
+longer than the compile that preceded them. The slowest scenarios decide when the
+answer arrives.
+
+## How NativeLink answers each one
+
+## Example: Omniverse and Isaac Sim with rules_omniverse
+
+[`rules_omniverse`](https://github.com/TraceMachina/rules_omniverse) is a Bazel
+ruleset for NVIDIA Omniverse that treats GPU work as ordinary build actions, with
+NativeLink as its reference GPU scheduler.
+
+## GPU-aware scheduling
+
+NativeLink routes GPU actions through platform properties, the same mechanism it
+uses for OS, CPU and memory.
+
+## Your data stays in your infrastructure
+
+You deploy NativeLink yourself, in your own cloud account or datacentre, on AWS,
+GCP, Azure or your own hardware. Your source, build artifacts and cache stay on the
+storage you configure. NativeLink does not phone home: it exports telemetry only to
+an OpenTelemetry collector you point it at with `NL_OTEL_ENDPOINT`
+,
+and sends none when that variable is unset.
+
+## Common questions
+
+Yes, as long as you are clear about what a hit means. A cache key is the hash of
+the declared inputs, so a hit means nothing you declared changed, not that a
+rerun would produce identical bytes. For runs that must sample fresh results, put
+the seed or run identifier in the inputs and each run gets its own key.
+
+## Next steps
+
+Start with a shared cache, add GPU workers when your simulation steps are declared
+build actions, and use the `rules_omniverse` example as a template.
 
 # https://docs.nativelink.com/getting-started
 
