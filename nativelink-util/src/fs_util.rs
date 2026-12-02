@@ -37,6 +37,28 @@ pub enum CloneMethod {
     Hardlink,
 }
 
+/// The total length of the regular files under `dir`, not following
+/// symlinks.
+pub async fn tree_file_bytes(dir: &Path) -> Result<u64, Error> {
+    let dir = dir.to_path_buf();
+    crate::spawn_blocking!("tree_file_bytes", move || {
+        let mut total = 0u64;
+        for entry in walkdir::WalkDir::new(&dir) {
+            let entry =
+                entry.map_err(|e| make_err!(Code::Internal, "Walking {}: {e}", dir.display()))?;
+            if entry.file_type().is_file() {
+                let meta = entry
+                    .metadata()
+                    .map_err(|e| make_err!(Code::Internal, "Walking {}: {e}", dir.display()))?;
+                total += meta.len();
+            }
+        }
+        Ok(total)
+    })
+    .await
+    .err_tip(|| "tree_file_bytes spawn_blocking join failed")?
+}
+
 /// Materializes an entire directory tree from source to destination using the
 /// fastest method the host filesystem supports.
 ///

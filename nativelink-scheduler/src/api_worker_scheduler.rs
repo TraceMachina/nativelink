@@ -24,7 +24,8 @@ use async_lock::Mutex;
 use futures::{StreamExt, future};
 use lru::LruCache;
 use nativelink_config::schedulers::{
-    MemoryEscalationSpec, ReservationHoldSpec, WorkerAllocationStrategy, WorkerOutcomeTripwireSpec,
+    BestFitScore, MemoryEscalationSpec, ReservationHoldSpec, ReservationShape,
+    WorkerAllocationStrategy, WorkerOutcomeTripwireSpec,
 };
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_metric::{
@@ -460,6 +461,54 @@ fn fit_leftover_permille(action: &PlatformProperties, worker: &Worker) -> u64 {
     leftover
 }
 
+/// How closely the action's shape matches what the worker has left, in
+/// millionths: the cosine of the two vectors over the action's `minimum`
+/// properties the worker advertises, each a share of the worker's total.
+/// 0 when either vector is empty.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a ranking: shares of a worker's totals need no exact integers"
+)]
+fn shape_fit_millionths(action: &PlatformProperties, worker: &Worker) -> u64 {
+    let (mut dot, mut need, mut left) = (0f64, 0f64, 0f64);
+    for (name, value) in &action.properties {
+        let PlatformPropertyValue::Minimum(needed) = value else {
+            continue;
+        };
+        let (
+            Some(PlatformPropertyValue::Minimum(available)),
+            Some(PlatformPropertyValue::Minimum(total)),
+        ) = (
+            worker.platform_properties.properties.get(name),
+            worker.total_platform_properties.properties.get(name),
+        )
+        else {
+            continue;
+        };
+        if *total == 0 {
+            continue;
+        }
+        let (needed, available) = (
+            *needed as f64 / *total as f64,
+            *available as f64 / *total as f64,
+        );
+        dot = needed.mul_add(available, dot);
+        need = needed.mul_add(needed, need);
+        left = available.mul_add(available, left);
+    }
+    if need == 0.0 || left == 0.0 {
+        return 0;
+    }
+    (dot / (need.sqrt() * left.sqrt()) * 1e6) as u64
+}
+
+/// Whether best fit ranks by shape where sizing goes by dimension and the
+/// configuration leaves `best_fit_score` unset: set from the simulator's
+/// comparison of the two rules.
+pub const SHAPE_FIT_UNDER_DIMENSION: bool = false;
+
 /// How many property shapes `static_verdicts` holds before it is emptied.
 const MAX_STATIC_VERDICTS: usize = 4096;
 
@@ -875,6 +924,15 @@ struct ApiWorkerSchedulerImpl {
     census: Arc<FleetCensus>,
     /// The census generation `static_verdicts` was judged against.
     census_generation: u64,
+
+    /// Whether the last memory escalation also reserves the largest
+    /// worker's whole CPU. Not when sizing goes by dimension: every action
+    /// carries a memory reservation there, so the whole memory alone keeps
+    /// it alone on the worker.
+    escalate_cpu: bool,
+
+    /// Whether best fit ranks by shape before leftover; see `BestFitScore`.
+    shape_fit: bool,
 }
 
 /// Whether an action could run on an idle worker, and if not, why.
@@ -1749,7 +1807,7 @@ impl ApiWorkerSchedulerImpl {
             // An action that asks for the worker's whole advertised memory
             // (the last escalation step) is not vetoed: a worker seldom
             // reports that much free, since its own process memory and
-            // active page cache still count as used, so the veto could
+            // the cache it cannot drop still count as used, so the veto could
             // hold it back indefinitely, and the ledger already keeps it
             // alone there. Nor is a worker that admits when idle and holds
             // nothing: it accepts whatever it reads free, so the veto would
@@ -1851,6 +1909,11 @@ impl ApiWorkerSchedulerImpl {
                     (
                         // More matching priority properties first.
                         usize::MAX - priority_matches(platform_properties, w),
+                        if self.shape_fit {
+                            u64::MAX - shape_fit_millionths(platform_properties, w)
+                        } else {
+                            0
+                        },
                         fit_leftover_permille(platform_properties, w),
                         w.running_action_infos.len(),
                     )
@@ -1989,6 +2052,17 @@ impl ApiWorkerSchedulerImpl {
             .unwrap_or((0, None))
     }
 
+    /// The ceiling an escalation grows toward: the largest memory, and that
+    /// worker's whole CPU unless escalation leaves CPU alone.
+    fn escalation_fleet(&self, policy: &MemoryEscalationSpec) -> (u64, Option<u64>) {
+        let cpu = if self.escalate_cpu {
+            policy.cpu_property.as_str()
+        } else {
+            ""
+        };
+        self.fleet_largest_worker(&policy.property, cpu)
+    }
+
     /// The reservation a lost worker's action would be requeued with, and
     /// whether the worker's own report showed it over its reservation
     /// (RFC-0018). The state manager decides whether to apply it. `None`
@@ -2067,6 +2141,8 @@ impl ApiWorkerSchedulerImpl {
     /// A result the worker says it ended for disk pressure is the worker's
     /// disk running short, not the action failing: it goes back to the queue
     /// reserving what it wrote, through the escalation path and its budget.
+    /// One it ended for writing past its own reservation was sized too
+    /// small, and goes back the same way, as a memory kill does.
     fn disk_pressure_requeue(
         &self,
         worker_id: &WorkerId,
@@ -2084,7 +2160,8 @@ impl ApiWorkerSchedulerImpl {
             .running_action_infos
             .get(operation_id)?;
         let usage = pending.last_usage.as_ref()?;
-        if usage.outcome != ResourceOutcome::KilledDiskPressure as i32 {
+        let over_reservation = usage.outcome == ResourceOutcome::KilledDisk as i32;
+        if !over_reservation && usage.outcome != ResourceOutcome::KilledDiskPressure as i32 {
             return None;
         }
         let reserved_kb = usage.reserved.map_or(0, |reserved| reserved.disk_kb);
@@ -2093,10 +2170,50 @@ impl ApiWorkerSchedulerImpl {
         let reason = result.error.clone().unwrap_or_else(|| {
             make_err!(
                 Code::ResourceExhausted,
-                "Action was ended for disk pressure at {} KiB written",
+                "Action was ended for disk at {} KiB written",
                 usage.peak_disk_kb
             )
         });
+        if over_reservation {
+            // With no worker advertising disk yet it waits in the queue for
+            // one, as any action reserving disk does.
+            if largest_kb > 0 && value > largest_kb {
+                warn!(
+                    ?worker_id,
+                    ?operation_id,
+                    reserved_kb,
+                    peak_disk_kb = usage.peak_disk_kb,
+                    largest_kb,
+                    "Action exceeded its disk reservation having written more than any worker advertises; failing it"
+                );
+                let mut failed = result.clone();
+                let no_worker = make_err!(
+                    Code::FailedPrecondition,
+                    "Action exceeded its disk reservation having written {value} KiB, more than any worker advertises ({largest_kb} KiB of {property}); no worker can run it. It needs a worker with more disk or to write less"
+                );
+                failed.error = Some(match result.error.clone() {
+                    Some(worker_error) => no_worker.merge(worker_error),
+                    None => no_worker,
+                });
+                return Some(UpdateOperationType::UpdateWithActionStage(
+                    ActionStage::Completed(failed),
+                ));
+            }
+            warn!(
+                ?worker_id,
+                ?operation_id,
+                reserved_kb,
+                peak_disk_kb = usage.peak_disk_kb,
+                "Action exceeded its disk reservation; requeuing it reserving what it wrote"
+            );
+            return Some(UpdateOperationType::UpdateWithEscalation(Escalation {
+                kind: EscalationKind::Disk,
+                property: property.clone(),
+                value,
+                reason,
+                cpu: None,
+            }));
+        }
         if largest_kb == 0 {
             // No worker advertises disk, so a reservation would match none:
             // the action goes back as it was, counted against the disk
@@ -2210,7 +2327,7 @@ impl ApiWorkerSchedulerImpl {
         // asked for: a kill sampled well past its reservation would
         // otherwise be given a size it was just observed to exceed.
         let base_kb = reserved_kb.max(usage.peak_memory_kb);
-        let fleet = self.fleet_largest_worker(&policy.property, &policy.cpu_property);
+        let fleet = self.escalation_fleet(policy);
         let (value, cpu, ceiling_kb) = match next_reservation(
             policy,
             &pending.action_info.platform_properties,
@@ -3018,7 +3135,7 @@ impl ApiWorkerSchedulerImpl {
         let fleet = self
             .memory_escalation
             .as_ref()
-            .map(|policy| self.fleet_largest_worker(&policy.property, &policy.cpu_property));
+            .map(|policy| self.escalation_fleet(policy));
         let Some(mut worker) = self.remove_worker(worker_id) else {
             return false;
         };
@@ -3169,7 +3286,7 @@ impl ApiWorkerSchedulerImpl {
         let fleet = self
             .memory_escalation
             .as_ref()
-            .map(|policy| self.fleet_largest_worker(&policy.property, &policy.cpu_property));
+            .map(|policy| self.escalation_fleet(policy));
         if let Some(mut worker) = self.remove_worker(worker_id) {
             self.census
                 .leave(worker_id, worker.last_update_timestamp.saturating_mul(1000));
@@ -3494,6 +3611,10 @@ impl ApiWorkerScheduler {
                 static_verdicts: HashMap::new(),
                 census: census.clone(),
                 census_generation: 0,
+                escalate_cpu: resource_sketch
+                    .as_ref()
+                    .is_none_or(|sketch| sketch.policy().shape != ReservationShape::Dimension),
+                shape_fit: false,
             }),
             platform_property_manager,
             worker_timeout_s,
@@ -3512,6 +3633,25 @@ impl ApiWorkerScheduler {
             liveness,
             census,
         })
+    }
+
+    /// How best fit ranks, from the scheduler's `best_fit_score`: unset is
+    /// leftover, or shape where sizing goes by dimension and
+    /// `SHAPE_FIT_UNDER_DIMENSION` says so. Called once, at construction.
+    pub fn set_best_fit_score(&self, score: Option<BestFitScore>) {
+        let by_dimension = self
+            .resource_sketch
+            .as_ref()
+            .is_some_and(|sketch| sketch.policy().shape == ReservationShape::Dimension);
+        let shape_fit = match score {
+            Some(BestFitScore::Shape) => true,
+            Some(BestFitScore::Leftover) => false,
+            None => by_dimension && SHAPE_FIT_UNDER_DIMENSION,
+        };
+        // Nothing else holds the lock before the scheduler is handed out.
+        if let Some(mut inner) = self.inner.try_lock() {
+            inner.shape_fit = shape_fit;
+        }
     }
 
     /// Every registration, connected or detached, for the admin view, with
@@ -4435,6 +4575,17 @@ impl WorkerScheduler for ApiWorkerScheduler {
                 peak_disk_kb: resource_usage.peak_disk_kb,
                 peak_gpu_memory_kb: resource_usage.peak_gpu_memory_kb,
                 killed_at_kb,
+                disk_killed_at_kb: matches!(
+                    outcome,
+                    ResourceOutcome::KilledDisk | ResourceOutcome::KilledDiskPressure
+                )
+                .then(|| {
+                    resource_usage
+                        .reserved
+                        .map_or(0, |reserved| reserved.disk_kb)
+                        .max(resource_usage.peak_disk_kb)
+                })
+                .filter(|kb| *kb > 0),
                 killed: !matches!(
                     outcome,
                     ResourceOutcome::Unknown | ResourceOutcome::Completed

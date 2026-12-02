@@ -119,6 +119,10 @@ pub struct SharedContext {
     pub temp_bytes: AtomicU64,
     #[metric(help = "Bytes of executable variants kept beside the content path")]
     pub executable_variant_bytes: AtomicU64,
+    #[metric(
+        help = "Files dropped to be fetched again because they were not their digest's length"
+    )]
+    pub short_copies_dropped: AtomicU64,
     #[metric(help = "Path to the configured temp path")]
     temp_path: String,
     #[metric(help = "Path to the configured content path")]
@@ -453,8 +457,9 @@ impl FileEntry for FileEntryImpl {
         offset: u64,
         length: u64,
     ) -> impl Future<Output = Result<Take<FileSlot>, Error>> + Send {
+        let data_size = self.data_size;
         self.get_file_path_locked(move |full_content_path| async move {
-            let file = fs::open_file(&full_content_path, offset, length)
+            let (file, on_disk) = fs::open_file_and_len(&full_content_path, offset, length)
                 .await
                 .err_tip(|| {
                     format!(
@@ -462,6 +467,14 @@ impl FileEntry for FileEntryImpl {
                         full_content_path.display()
                     )
                 })?;
+            // Cut on disk after it was indexed.
+            if on_disk != data_size {
+                return Err(make_err!(
+                    Code::DataLoss,
+                    "{} is {on_disk} bytes on disk, indexed at {data_size}",
+                    full_content_path.display()
+                ));
+            }
             Ok(file)
         })
     }
@@ -1476,6 +1489,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             active_drop_spawns: AtomicU64::new(0),
             temp_bytes: AtomicU64::new(0),
             executable_variant_bytes: AtomicU64::new(0),
+            short_copies_dropped: AtomicU64::new(0),
             temp_path: spec.temp_path.clone(),
             content_path: spec.content_path.clone(),
             // Only when enabled: otherwise surviving variants are deliberately
@@ -1899,18 +1913,23 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let mut temp_owned = variant_path.to_os_string();
         temp_owned.push(".tmp");
         let rename_fn = self.rename_fn;
+        let expected = digest.size_bytes();
 
         // All of this is blocking std::fs; run it off the async runtime. The
         // writable fd opened by `copy` is fully closed before the `rename`
         // publishes the inode, so no reachable hardlink of the variant ever has
         // an open writer.
-        spawn_blocking!(
+        let copied = spawn_blocking!(
             "filesystem_store_executable_variant",
-            move || -> Result<(), Error> {
+            move || -> Result<u64, Error> {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::copy(&src_path, &temp_owned).map_err(|e| {
+                let copied = std::fs::copy(&src_path, &temp_owned).map_err(|e| {
                     make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
                 })?;
+                if copied != expected {
+                    drop(std::fs::remove_file(&temp_owned));
+                    return Ok(copied);
+                }
                 std::fs::set_permissions(&temp_owned, std::fs::Permissions::from_mode(0o555))
                     .map_err(|e| {
                         make_err!(
@@ -1950,11 +1969,12 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 rename_fn(temp_owned.as_os_str(), variant_owned.as_os_str()).map_err(|e| {
                     make_err!(Code::Internal, "executable-variant rename failed: {e:?}")
                 })?;
-                Ok(())
+                Ok(copied)
             }
         )
         .await
-        .err_tip(|| "executable-variant spawn_blocking join failed")?
+        .err_tip(|| "executable-variant spawn_blocking join failed")??;
+        self.check_copy_length(digest, &file_entry, copied).await
     }
 
     pub async fn get_file_entry_for_digest(&self, digest: &DigestInfo) -> Result<Arc<Fe>, Error> {
@@ -1981,18 +2001,81 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         // Writes check their length, so an entry indexed short came from the
         // startup scan. Dropped here, not by the scan: an action cache keys
         // values of any length by digest.
-        if entry.data_size() != digest.size_bytes() {
-            warn!(%digest, data_size = entry.data_size(), "Dropping a file that is not its digest's length");
-            self.evicting_map
-                .remove_if(&key, |map_entry| Arc::ptr_eq(map_entry, &entry))
-                .await;
-            return Err(make_err!(
-                Code::NotFound,
-                "{digest} was {} bytes in filesystem store and was dropped",
-                entry.data_size()
-            ));
-        }
+        self.check_copy_length(digest, &entry, entry.data_size())
+            .await?;
         Ok(entry)
+    }
+
+    /// Drops `entry` when its copy, `on_disk` bytes long, is not its digest's
+    /// length, and returns the miss so the caller fetches it again.
+    pub async fn check_copy_length(
+        &self,
+        digest: &DigestInfo,
+        entry: &Arc<Fe>,
+        on_disk: u64,
+    ) -> Result<(), Error> {
+        if on_disk == digest.size_bytes() {
+            return Ok(());
+        }
+        let err = make_err!(Code::DataLoss, "{digest} is {on_disk} bytes");
+        Err(self
+            .drop_short_entry(&StoreKey::Digest(*digest), entry, err)
+            .await)
+    }
+
+    /// Drops `entry`, whose file is not the length it should be, so the next
+    /// use of `key` is a miss.
+    async fn drop_short_entry(
+        &self,
+        key: &StoreKey<'static>,
+        entry: &Arc<Fe>,
+        err: Error,
+    ) -> Error {
+        self.note_short_copy(key, entry.data_size(), &err);
+        self.evicting_map
+            .remove_if(key, |map_entry| Arc::ptr_eq(map_entry, entry))
+            .await;
+        let mut err = err;
+        err.code = Code::NotFound;
+        err.append("dropped from the filesystem store to be fetched again")
+    }
+
+    /// Deletes the executable variant of `digest`, found `on_disk` bytes long,
+    /// so the next use builds it again.
+    pub async fn drop_short_variant(&self, digest: &DigestInfo, on_disk: u64) {
+        let err = make_err!(
+            Code::DataLoss,
+            "the executable copy of {digest} is {on_disk} bytes"
+        );
+        self.note_short_copy(&StoreKey::Digest(*digest), digest.size_bytes(), &err);
+        #[cfg(unix)]
+        match fs::remove_file(self.executable_variant_path(digest)).await {
+            Ok(()) => saturating_sub(
+                &self.shared_context.executable_variant_bytes,
+                digest.size_bytes(),
+            ),
+            Err(err) if err.code == Code::NotFound => {}
+            Err(err) => warn!(%digest, ?err, "Failed to delete a short executable variant"),
+        }
+        // Without variants the link was the blob itself.
+        #[cfg(not(unix))]
+        self.evicting_map
+            .remove_if(&StoreKey::Digest(*digest), |_| true)
+            .await;
+    }
+
+    fn note_short_copy(&self, key: &StoreKey<'_>, data_size: u64, err: &Error) {
+        warn!(%key, data_size, ?err, "Dropping a file that is not its digest's length");
+        self.shared_context
+            .short_copies_dropped
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Files dropped because they were not their digest's length.
+    pub fn short_copies_dropped(&self) -> u64 {
+        self.shared_context
+            .short_copies_dropped
+            .load(Ordering::Relaxed)
     }
 
     async fn update_file(
@@ -2512,6 +2595,9 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
         let read_limit = length.unwrap_or(u64::MAX);
         let mut temp_file = match entry.read_file_part(offset, read_limit).await {
             Ok(file) => file,
+            Err(err) if err.code == Code::DataLoss => {
+                return Err(self.drop_short_entry(&owned_key, &entry, err).await);
+            }
             Err(err) => {
                 // If the file is not found, we need to remove it from the eviction map.
                 if err.code == Code::NotFound {

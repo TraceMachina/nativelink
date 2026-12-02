@@ -148,3 +148,78 @@ fn disk_filling_between_keepalives_ends_in_a_refusal_and_no_lost_action() -> Res
     }
     Ok(())
 }
+
+/// The scheduler's veto and the worker's guard decide from one figure, the
+/// free disk the worker reports: on a busy worker an action is sent exactly
+/// when the guard admits it, so a fresh report is never refused, and one
+/// kept back is not one the guard would have taken. Once the worker is idle
+/// both let it run alone, short of its reservation or not. Under the floor
+/// the scheduler sends an idle worker nothing until its report rises, while
+/// the guard would admit an action that runs alone: the one place the two
+/// rules differ, and the scheduler's is the one that applies.
+#[test]
+fn veto_and_guard_agree() -> Result<(), Error> {
+    const RESERVED_GIB: u64 = 5;
+    for free_kb in [GIB / 2, 3 * GIB, RESERVED_GIB * GIB, 50 * GIB] {
+        // The reservation is above the 1 GiB floor, so it alone decides.
+        let admits = free_kb >= RESERVED_GIB * GIB;
+        let scenario = Scenario::new("veto-and-guard", 3)
+            .spec(vetoes_on_disk)
+            .workers(
+                1,
+                WorkerSpec::default()
+                    .max_inflight(4)
+                    .property("disk_kb", &(100 * GIB).to_string())
+                    .free_disk_kb(free_kb),
+            )
+            .at(100, Step::execute("busy", Action::new(1).run_ms(15_000)))
+            .at(6_000, Step::execute("large", reserving(7, RESERVED_GIB)))
+            .at(
+                20_000,
+                Step::SetDisk {
+                    worker: 0,
+                    free_kb: 50 * GIB,
+                },
+            );
+        for report in scenario.run()? {
+            let refusals = report.count(
+                |event| matches!(event, Event::Result { action, ok: false, .. } if action == "a7"),
+            );
+            assert_eq!(
+                refusals,
+                0,
+                "{:?} at {free_kb} KiB free: refused\n{}",
+                report.backend,
+                report.trace()
+            );
+            // Sent while the other action ran, or only once it ended.
+            let busy_end = report
+                .records
+                .iter()
+                .find(|r| matches!(&r.event, Event::ExecEnd { action, .. } if action == "a1"))
+                .map(|r| r.at_ms)
+                .expect("the busy action ended");
+            let first_dispatch = report
+                .records
+                .iter()
+                .find(|r| matches!(&r.event, Event::Dispatch { action, .. } if action == "a7"))
+                .map(|r| r.at_ms)
+                .expect("the large action was sent");
+            assert_eq!(
+                first_dispatch < busy_end,
+                admits,
+                "{:?} at {free_kb} KiB free\n{}",
+                report.backend,
+                report.trace()
+            );
+            assert_eq!(
+                report.outcomes().get("large"),
+                Some(&Some(Outcome::Exited(0))),
+                "{:?}\n{}",
+                report.backend,
+                report.trace()
+            );
+        }
+    }
+    Ok(())
+}

@@ -32,7 +32,7 @@ use std::hash::DefaultHasher;
 use std::sync::Arc;
 
 use lru::LruCache;
-use nativelink_config::schedulers::SizeClassSpec;
+use nativelink_config::schedulers::{ReservationShape, SizeClassSpec};
 use nativelink_error::{Code, Error, make_err};
 use parking_lot::Mutex;
 
@@ -243,6 +243,12 @@ pub struct Entry {
     pub killed_at_kb: u64,
     /// When that kill was seen; the floor expires a window after it.
     pub killed_at_s: u64,
+    /// The largest disk an attempt was ended for disk at within the window,
+    /// for pressure or past its own reservation: the larger of its
+    /// reservation and what it wrote. The next disk reservation sits above it.
+    pub disk_killed_at_kb: u64,
+    /// When that was seen; the floor expires a window after it.
+    pub disk_killed_at_s: u64,
     /// Seconds since the Unix epoch of the last sample, for the window.
     pub last_seen_s: u64,
     /// The half-window `current` counts: `now_s / (window_s / 2)`; see
@@ -268,6 +274,10 @@ pub struct Observation {
     /// and the reservation is known. A kill at an unknown reservation
     /// records no floor: a floor of zero is no floor.
     pub killed_at_kb: Option<u64>,
+    /// The disk the attempt was ended for disk at, for pressure or past its
+    /// own reservation, when it was: the larger of its reservation and what
+    /// it wrote.
+    pub disk_killed_at_kb: Option<u64>,
     /// Any kill, for the probation rule.
     pub killed: bool,
     pub now_s: u64,
@@ -310,6 +320,7 @@ pub struct Policy {
     pub reserve_memory: bool,
     pub reserve_disk: bool,
     pub reserve_gpu_memory: bool,
+    pub shape: ReservationShape,
 }
 
 /// Reserve three quarters for snapshot encoding/loading and transient storage.
@@ -599,6 +610,22 @@ impl ResourceSketch {
         shape(&self.policy, entry)
     }
 
+    /// Under `ReservationShape::Dimension`, the least the cpu, memory and
+    /// disk of `entry`'s reservation may be brought down to when fitted to
+    /// the fleet: the measurement itself, memory above the reservation it
+    /// was killed at, and disk above where it was ended for disk pressure.
+    /// Only the headroom and the rounding above that can be given up.
+    pub fn least(&self, entry: &Entry) -> [u64; 3] {
+        let above = |killed_kb: u64| if killed_kb > 0 { killed_kb + 1 } else { 0 };
+        [
+            p95_capped(entry.cpu_p95_upper(), entry.max_cpu_millicores()),
+            p95_capped(entry.memory_p95_upper(), entry.max_memory_kb())
+                .max(above(entry.killed_at_kb)),
+            p95_capped(entry.disk_p95_upper(), entry.max_disk_kb())
+                .max(above(entry.disk_killed_at_kb)),
+        ]
+    }
+
     pub fn stats(&self) -> Stats {
         let mut stats = Stats::default();
         for shard in &self.shards {
@@ -681,16 +708,19 @@ impl ResourceSketch {
 
     /// Encode directly under one shard lock at a time. Reserve the output
     /// once, so map cloning and buffer growth cannot multiply peak memory.
+    /// In version 4 when no entry carries a disk floor, which a build that
+    /// reads no later version still loads, else in version 5.
     pub fn encode_snapshot(&self, now_s: u64) -> Vec<u8> {
+        self.encode_snapshot_as(SNAPSHOT_VERSION_WITHOUT_DISK_FLOOR, now_s)
+            .or_else(|| self.encode_snapshot_as(SNAPSHOT_VERSION, now_s))
+            .unwrap_or_default()
+    }
+
+    /// `None` when an entry carries what `version` cannot hold.
+    fn encode_snapshot_as(&self, version: u8, now_s: u64) -> Option<Vec<u8>> {
         let limit = self.snapshot_byte_limit();
         let mut bytes = Vec::with_capacity(usize::try_from(limit).unwrap_or(usize::MAX));
-        let header = Snapshot {
-            sampler_generation: SAMPLER_GENERATION,
-            written_at_s: now_s,
-            entries: Vec::new(),
-        }
-        .encode();
-        bytes.extend_from_slice(&header);
+        put_header(&mut bytes, version, SAMPLER_GENERATION, now_s, 0);
         let cutoff = now_s.saturating_sub(self.window_s());
         let mut count = 0u64;
         for shard in &self.shards {
@@ -698,14 +728,17 @@ impl ResourceSketch {
             for map in &inner.families {
                 for (key, entry) in map.iter().rev() {
                     if entry.seeded || entry.last_seen_s >= cutoff {
-                        encode_entry(&mut bytes, key, entry);
+                        if !fits(version, entry) {
+                            return None;
+                        }
+                        encode_entry(&mut bytes, key, entry, version);
                         count += 1;
                     }
                 }
             }
         }
         bytes[17..25].copy_from_slice(&count.to_le_bytes());
-        bytes
+        Some(bytes)
     }
 
     /// Conservative charged resident allocation, including unused hash slots.
@@ -858,6 +891,10 @@ impl Entry {
             self.killed_at_kb = 0;
             self.killed_at_s = 0;
         }
+        if self.disk_killed_at_kb > 0 && now_s.saturating_sub(self.disk_killed_at_s) > window_s {
+            self.disk_killed_at_kb = 0;
+            self.disk_killed_at_s = 0;
+        }
     }
 
     fn record(&mut self, observation: &Observation, window_s: u64) {
@@ -892,6 +929,13 @@ impl Entry {
         {
             self.killed_at_kb = killed_at_kb;
             self.killed_at_s = observation.now_s;
+        }
+        if let Some(disk_killed_at_kb) = observation.disk_killed_at_kb
+            && disk_killed_at_kb > 0
+            && disk_killed_at_kb >= self.disk_killed_at_kb
+        {
+            self.disk_killed_at_kb = disk_killed_at_kb;
+            self.disk_killed_at_s = observation.now_s;
         }
         self.seeded = false;
     }
@@ -940,6 +984,16 @@ const fn with_headroom(value: u64, headroom_percent: u64) -> u64 {
         return 0;
     }
     value.saturating_mul(100 + headroom_percent) / 100
+}
+
+/// `disk_kb` lifted above the disk an attempt was ended for disk pressure
+/// at, by the headroom a measurement gets, as memory is above its kill.
+const fn above_disk_kill(disk_kb: u64, entry: &Entry, headroom_percent: u64) -> u64 {
+    if entry.disk_killed_at_kb > 0 && disk_kb <= entry.disk_killed_at_kb {
+        with_headroom(entry.disk_killed_at_kb, headroom_percent) + 1
+    } else {
+        disk_kb
+    }
 }
 
 /// The first class on the ladder that holds the numbers on every dimension
@@ -991,7 +1045,106 @@ fn smallest_dominating_class(
     Some(top)
 }
 
+/// The least a dimension is reserved under `ReservationShape::Dimension`,
+/// in its own unit: 250 millicores, 256 MiB and 1 GiB.
+pub const CPU_FLOOR: u64 = 250;
+pub const MEMORY_FLOOR_KB: u64 = 256 << 10;
+pub const DISK_FLOOR_KB: u64 = 1 << 20;
+
+/// `value` rounded up to four significant binary digits (at most 12.5%
+/// more) and to at least `floor`, so a key's reservation is the same from
+/// run to run and a fleet's keys collapse to few distinct vectors.
+pub const fn round_up(value: u64, floor: u64) -> u64 {
+    let bits = u64::BITS - value.leading_zeros();
+    let rounded = if bits <= 4 {
+        value
+    } else {
+        let unit = 1u64 << (bits - 4);
+        value.div_ceil(unit).saturating_mul(unit)
+    };
+    if rounded < floor { floor } else { rounded }
+}
+
+/// The smallest GPU slice (a class naming `gpu_memory_kb`) holding
+/// `gpu_memory_kb`, as its device memory and share; past the largest the
+/// measured number stands, with no share.
+fn gpu_slice(classes: &[SizeClassSpec], gpu_memory_kb: u64) -> (u64, u64, Option<String>) {
+    classes
+        .iter()
+        .filter(|class| class.gpu_memory_kb >= gpu_memory_kb && class.gpu_memory_kb > 0)
+        .min_by_key(|class| class.gpu_memory_kb)
+        .map_or((gpu_memory_kb, 0, None), |slice| {
+            (
+                slice.gpu_memory_kb,
+                slice.gpu_count,
+                Some(slice.name.clone()),
+            )
+        })
+}
+
+/// Each dimension from its own samples; zero is a dimension with none. No
+/// class is consulted but a GPU slice.
+fn shape_by_dimension(policy: &Policy, entry: &Entry) -> Shaped {
+    let headroom = policy.headroom_percent;
+    let measured = |reserved: bool, upper: u64, max: u64, floor: u64| {
+        let value = with_headroom(p95_capped(upper, max), headroom);
+        if !reserved || value == 0 {
+            0
+        } else {
+            round_up(value, floor)
+        }
+    };
+    let mut memory_kb = with_headroom(
+        p95_capped(entry.memory_p95_upper(), entry.max_memory_kb()),
+        headroom,
+    );
+    if entry.killed_at_kb > 0 && memory_kb <= entry.killed_at_kb {
+        memory_kb = with_headroom(entry.killed_at_kb, headroom) + 1;
+    }
+    let disk_kb = above_disk_kill(
+        with_headroom(
+            p95_capped(entry.disk_p95_upper(), entry.max_disk_kb()),
+            headroom,
+        ),
+        entry,
+        headroom,
+    );
+    let (gpu_memory_kb, gpu_count, class) =
+        if policy.reserve_gpu_memory && entry.max_gpu_memory_kb() > 0 {
+            gpu_slice(
+                &policy.classes,
+                with_headroom(entry.max_gpu_memory_kb(), headroom),
+            )
+        } else {
+            (0, 0, None)
+        };
+    Shaped {
+        cpu_count: measured(
+            policy.reserve_cpu,
+            entry.cpu_p95_upper(),
+            entry.max_cpu_millicores(),
+            CPU_FLOOR,
+        ),
+        memory_kb: if policy.reserve_memory && memory_kb > 0 {
+            round_up(memory_kb, MEMORY_FLOOR_KB)
+        } else {
+            0
+        },
+        disk_kb: if policy.reserve_disk && disk_kb > 0 {
+            round_up(disk_kb, DISK_FLOOR_KB)
+        } else {
+            0
+        },
+        gpu_memory_kb,
+        gpu_count,
+        class,
+    }
+}
+
 fn shape(policy: &Policy, entry: &Entry) -> Shaped {
+    if policy.shape == ReservationShape::Dimension {
+        return shape_by_dimension(policy, entry);
+    }
     let headroom = policy.headroom_percent;
     let mut memory_kb = with_headroom(
         p95_capped(entry.memory_p95_upper(), entry.max_memory_kb()),
@@ -1010,8 +1163,12 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
         p95_capped(entry.cpu_p95_upper(), entry.max_cpu_millicores()),
         headroom,
     );
-    let mut disk_kb = with_headroom(
-        p95_capped(entry.disk_p95_upper(), entry.max_disk_kb()),
+    let mut disk_kb = above_disk_kill(
+        with_headroom(
+            p95_capped(entry.disk_p95_upper(), entry.max_disk_kb()),
+            headroom,
+        ),
+        entry,
         headroom,
     );
     // A number on a dimension the fleet does not reserve says nothing about
@@ -1055,7 +1212,8 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
             cpu = found.cpu_count;
         }
         if found.disk_kb > 0 {
-            disk_kb = found.disk_kb;
+            // Never a class's disk at or below a disk pressure kill.
+            disk_kb = above_disk_kill(found.disk_kb, entry, headroom);
         }
         if found.gpu_memory_kb > 0 {
             // A slice, chosen because the action held a device: the slice's
@@ -1086,30 +1244,42 @@ pub struct Snapshot {
 }
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"NLHS";
-/// Version 4 adds each half's device memory maximum. A version 3 snapshot
-/// still loads, with none: an upgrade must not cost a fleet the history it
-/// sizes by. An older build refuses a version 4 snapshot, as it would any
-/// version it does not know.
-const SNAPSHOT_VERSION: u8 = 4;
+/// Version 5 adds the disk pressure floor and version 4 each half's device
+/// memory maximum. Version 3 and 4 snapshots still load, without them: an
+/// upgrade must not cost a fleet the history it sizes by. An older build
+/// refuses a newer snapshot, as it would any version it does not know, and
+/// starts from its seed; so version 5 is written only when an entry carries
+/// a disk floor, and a rollback past it keeps the rest of the time.
+const SNAPSHOT_VERSION: u8 = 5;
+const SNAPSHOT_VERSION_WITHOUT_DISK_FLOOR: u8 = 4;
 const SNAPSHOT_VERSION_WITHOUT_GPU_MEMORY: u8 = 3;
 
 impl Snapshot {
     /// A compact binary form: histograms as their non-zero buckets, since
     /// most of the 25 are zero. No compression and no dependency; the budget
     /// bounds the size.
+    /// In version 4 when no entry carries a disk floor, else in version 5;
+    /// see [`ResourceSketch::encode_snapshot`].
     pub fn encode(&self) -> Vec<u8> {
+        let version = if self
+            .entries
+            .iter()
+            .all(|(_, entry)| fits(SNAPSHOT_VERSION_WITHOUT_DISK_FLOOR, entry))
+        {
+            SNAPSHOT_VERSION_WITHOUT_DISK_FLOOR
+        } else {
+            SNAPSHOT_VERSION
+        };
         let mut out = Vec::with_capacity(32 + self.entries.len() * 160);
-        out.extend_from_slice(SNAPSHOT_MAGIC);
-        out.push(SNAPSHOT_VERSION);
-        out.extend_from_slice(&self.sampler_generation.to_le_bytes());
-        out.extend_from_slice(&self.written_at_s.to_le_bytes());
-        out.extend_from_slice(
-            &u64::try_from(self.entries.len())
-                .unwrap_or(u64::MAX)
-                .to_le_bytes(),
+        put_header(
+            &mut out,
+            version,
+            self.sampler_generation,
+            self.written_at_s,
+            u64::try_from(self.entries.len()).unwrap_or(u64::MAX),
         );
         for (key, entry) in &self.entries {
-            encode_entry(&mut out, key, entry);
+            encode_entry(&mut out, key, entry, version);
         }
         out
     }
@@ -1127,10 +1297,10 @@ impl Snapshot {
             ));
         }
         let version = r.u8()?;
-        if version != SNAPSHOT_VERSION && version != SNAPSHOT_VERSION_WITHOUT_GPU_MEMORY {
+        if !(SNAPSHOT_VERSION_WITHOUT_GPU_MEMORY..=SNAPSHOT_VERSION).contains(&version) {
             return Err(make_err!(
                 Code::InvalidArgument,
-                "resource sketch snapshot: version {version}, this build reads {SNAPSHOT_VERSION_WITHOUT_GPU_MEMORY} and {SNAPSHOT_VERSION}"
+                "resource sketch snapshot: version {version}, this build reads {SNAPSHOT_VERSION_WITHOUT_GPU_MEMORY} to {SNAPSHOT_VERSION}"
             ));
         }
         Ok((r.u32()?, r.u64()?, version))
@@ -1185,6 +1355,12 @@ impl Snapshot {
             let previous = r.half(version)?;
             let killed_at_kb = r.u64()?;
             let killed_at_s = r.u64()?;
+            let (disk_killed_at_kb, disk_killed_at_s) =
+                if version > SNAPSHOT_VERSION_WITHOUT_DISK_FLOOR {
+                    (r.u64()?, r.u64()?)
+                } else {
+                    (0, 0)
+                };
             let last_seen_s = r.u64()?;
             let period = r.u64()?;
             let seeded = r.u8()? == 1;
@@ -1196,6 +1372,8 @@ impl Snapshot {
                     previous,
                     killed_at_kb,
                     killed_at_s,
+                    disk_killed_at_kb,
+                    disk_killed_at_s,
                     last_seen_s,
                     period,
                     seeded,
@@ -1215,6 +1393,19 @@ impl Snapshot {
             entries,
         })
     }
+}
+
+fn put_header(out: &mut Vec<u8>, version: u8, generation: u32, written_at_s: u64, count: u64) {
+    out.extend_from_slice(SNAPSHOT_MAGIC);
+    out.push(version);
+    out.extend_from_slice(&generation.to_le_bytes());
+    out.extend_from_slice(&written_at_s.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+}
+
+/// Whether `version` holds everything `entry` carries.
+const fn fits(version: u8, entry: &Entry) -> bool {
+    version > SNAPSHOT_VERSION_WITHOUT_DISK_FLOOR || entry.disk_killed_at_kb == 0
 }
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
@@ -1321,7 +1512,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn encode_entry(out: &mut Vec<u8>, key: &SketchKey, entry: &Entry) {
+fn encode_entry(out: &mut Vec<u8>, key: &SketchKey, entry: &Entry, version: u8) {
     match key {
         SketchKey::Target { target, mnemonic } => {
             out.push(0);
@@ -1357,12 +1548,15 @@ fn encode_entry(out: &mut Vec<u8>, key: &SketchKey, entry: &Entry) {
             out.extend_from_slice(&value.to_le_bytes());
         }
     }
-    for value in [
-        entry.killed_at_kb,
-        entry.killed_at_s,
-        entry.last_seen_s,
-        entry.period,
-    ] {
+    for value in [entry.killed_at_kb, entry.killed_at_s] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    if version > SNAPSHOT_VERSION_WITHOUT_DISK_FLOOR {
+        for value in [entry.disk_killed_at_kb, entry.disk_killed_at_s] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    for value in [entry.last_seen_s, entry.period] {
         out.extend_from_slice(&value.to_le_bytes());
     }
     out.push(u8::from(entry.seeded));

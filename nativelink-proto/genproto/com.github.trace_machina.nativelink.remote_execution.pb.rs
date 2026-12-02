@@ -19,8 +19,8 @@
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct WorkerLoad {
     /// / Memory the worker could still give an action, in KiB: the cgroup
-    /// / limit less its working set (current usage less the page cache the
-    /// / kernel can drop at once), or MemAvailable without a limit.
+    /// / limit less its working set (current usage less the clean page cache
+    /// / the kernel can reclaim), or MemAvailable without a limit.
     #[prost(uint64, tag = "1")]
     pub free_memory_kb: u64,
     /// / Disk the worker could give its next action, in KiB: the figure its

@@ -338,6 +338,90 @@ impl FleetCensus {
             })
     }
 
+    /// Among the shapes that could run an action as its client sent it, the
+    /// reservation names in `needs` aside: `None` when one holds every
+    /// number in `needs`, or when none could run it at all (nothing to fit
+    /// to); otherwise the most of `lowered` declared by a shape holding the
+    /// rest, or `None` when no shape holds the rest either.
+    pub fn cap_to_fit(
+        &self,
+        sent: &HashMap<String, String>,
+        needs: &[(&str, u64)],
+        lowered: &str,
+    ) -> Option<u64> {
+        let others: HashMap<String, String> = sent
+            .iter()
+            .filter(|(name, _)| !needs.iter().any(|(need, _)| need == name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        let Ok(others) = self.property_manager.make_platform_properties(others) else {
+            return None;
+        };
+        let declared = |entry: &Entry, name: &str| match entry.properties.properties.get(name) {
+            Some(PlatformPropertyValue::Minimum(declared)) => *declared,
+            _ => 0,
+        };
+        let holds = |entry: &Entry, skip: Option<&str>| {
+            needs.iter().all(|(name, need)| {
+                Some(*name) == skip || *need == 0 || declared(entry, name) >= *need
+            })
+        };
+        let state = self.state.read();
+        let mut best = None;
+        for entry in state
+            .shapes
+            .values()
+            .filter(|entry| others.is_satisfied_by(&entry.properties, false))
+        {
+            if holds(entry, None) {
+                return None;
+            }
+            let most = declared(entry, lowered);
+            if most > 0 && holds(entry, Some(lowered)) {
+                best = best.max(Some(most));
+            }
+        }
+        best
+    }
+
+    /// The most of `dimension` declared by a shape that could run an action
+    /// as its client sent it, the reservation names in `needs` aside, and
+    /// that holds the numbers `needs` gives the names in `holding`. `None`
+    /// when no shape could run it at all.
+    pub fn largest(
+        &self,
+        sent: &HashMap<String, String>,
+        needs: &[(&str, u64)],
+        holding: &[&str],
+        dimension: &str,
+    ) -> Option<u64> {
+        let others: HashMap<String, String> = sent
+            .iter()
+            .filter(|(name, _)| !needs.iter().any(|(need, _)| need == name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        let others = self
+            .property_manager
+            .make_platform_properties(others)
+            .ok()?;
+        let declared = |entry: &Entry, name: &str| match entry.properties.properties.get(name) {
+            Some(PlatformPropertyValue::Minimum(declared)) => *declared,
+            _ => 0,
+        };
+        let state = self.state.read();
+        state
+            .shapes
+            .values()
+            .filter(|entry| others.is_satisfied_by(&entry.properties, false))
+            .filter(|entry| {
+                needs.iter().all(|(name, need)| {
+                    !holding.contains(name) || *need == 0 || declared(entry, name) >= *need
+                })
+            })
+            .map(|entry| declared(entry, dimension))
+            .max()
+    }
+
     /// Why neither `connected` nor any shape here could run `action` even
     /// idle, or `None` when a shape could: the action waits for one.
     pub(crate) fn unsatisfiable(

@@ -71,7 +71,7 @@ mod tests {
         get_and_decode_digest, get_and_decode_unverified, serialize_and_upload_message,
     };
     use nativelink_store::fast_slow_store::FastSlowStore;
-    use nativelink_store::filesystem_store::FilesystemStore;
+    use nativelink_store::filesystem_store::{FileEntry, FilesystemStore};
     use nativelink_store::memory_store::MemoryStore;
     #[cfg(target_family = "unix")]
     use nativelink_util::action_messages::DirectoryInfo;
@@ -1286,6 +1286,102 @@ mod tests {
             fast_store.has(exec_digest).await?.is_some(),
             "the blob behind an orphaned variant must be indexed again"
         );
+        Ok(())
+    }
+
+    /// Cached inputs cut on disk after they were indexed keep their indexed
+    /// length. The next action gets whole copies of each: a plain file, an
+    /// executable whose blob and executable copy were both cut, and a file
+    /// that needs a private copy.
+    #[nativelink_test]
+    async fn download_to_directory_fetches_again_an_input_cut_after_it_was_indexed()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const PLAIN_CONTENT: &str = "plain input, whole";
+        const EXEC_CONTENT: &str = "#!/bin/sh\necho whole tool\n";
+        const STAMPED_CONTENT: &str = "stamped input, whole";
+
+        let content_path = make_temp_path("content_path");
+        let (fast_store, slow_store, cas_store, _ac_store) =
+            setup_stores_at(content_path.clone(), None).await?;
+        let plain_digest = DigestInfo::new([36u8; 32], PLAIN_CONTENT.len() as u64);
+        let exec_digest = DigestInfo::new([37u8; 32], EXEC_CONTENT.len() as u64);
+        let stamped_digest = DigestInfo::new([38u8; 32], STAMPED_CONTENT.len() as u64);
+        for (digest, content) in [
+            (plain_digest, PLAIN_CONTENT),
+            (exec_digest, EXEC_CONTENT),
+            (stamped_digest, STAMPED_CONTENT),
+        ] {
+            slow_store
+                .as_ref()
+                .update_oneshot(digest, content.into())
+                .await?;
+        }
+        let files = vec![
+            FileNode {
+                name: "plain.txt".to_string(),
+                digest: Some(plain_digest.into()),
+                ..Default::default()
+            },
+            FileNode {
+                name: "tool".to_string(),
+                digest: Some(exec_digest.into()),
+                is_executable: true,
+                ..Default::default()
+            },
+            FileNode {
+                name: "stamped.txt".to_string(),
+                digest: Some(stamped_digest.into()),
+                node_properties: Some(NodeProperties {
+                    unix_mode: Some(0o640),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+        stage_tree(&slow_store, &cas_store, &fast_store, files.clone()).await?;
+
+        for digest in [plain_digest, exec_digest, stamped_digest] {
+            let path = fast_store
+                .get_file_entry_for_digest(&digest)
+                .await?
+                .get_file_path_locked(|path| async move { Ok(path) })
+                .await?;
+            cut_file(&path, 4)?;
+        }
+        #[cfg(target_family = "unix")]
+        cut_file(format!("{content_path}.exec/d2/{exec_digest}"), 4)?;
+
+        let download_dir = stage_tree(&slow_store, &cas_store, &fast_store, files).await?;
+        for (name, content) in [
+            ("plain.txt", PLAIN_CONTENT),
+            ("tool", EXEC_CONTENT),
+            ("stamped.txt", STAMPED_CONTENT),
+        ] {
+            let staged = fs::read(format!("{download_dir}/{name}")).await?;
+            assert_eq!(from_utf8(&staged)?, content, "{name}");
+        }
+        // The executable drops its copy, then its blob when the copy is made
+        // again from it.
+        #[cfg(target_family = "unix")]
+        assert_eq!(fast_store.short_copies_dropped(), 4);
+        Ok(())
+    }
+
+    /// Cuts a store's read-only file to `len` bytes in place, as a full disk
+    /// or a crash can.
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "the test cuts the file"
+    )]
+    fn cut_file(path: impl AsRef<Path>, len: u64) -> Result<(), Error> {
+        let path = path.as_ref();
+        let mut perms = std::fs::metadata(path)?.permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(path, perms)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_len(len)?;
         Ok(())
     }
 

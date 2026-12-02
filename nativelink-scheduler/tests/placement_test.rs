@@ -18,7 +18,9 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use mock_instant::thread_local::MockClock;
-use nativelink_config::schedulers::{PropertyType, SimpleSpec, WorkerAllocationStrategy};
+use nativelink_config::schedulers::{
+    BestFitScore, PropertyType, SimpleSpec, WorkerAllocationStrategy,
+};
 use nativelink_error::{Error, ResultExt};
 use nativelink_macro::nativelink_test;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
@@ -241,5 +243,62 @@ async fn best_fit_prefers_the_worker_with_the_actions_priority_value() -> Result
         (0, 1),
         "no worker is north; the tightest fit takes it"
     );
+    Ok(())
+}
+
+fn shaped_worker(millicores: u64, memory_kb: u64) -> HashMap<String, PlatformPropertyValue> {
+    HashMap::from([
+        (
+            "cpu_count".to_string(),
+            PlatformPropertyValue::Minimum(millicores),
+        ),
+        (
+            "memory_kb".to_string(),
+            PlatformPropertyValue::Minimum(memory_kb),
+        ),
+    ])
+}
+
+/// Where a 0.5 core, 36 GiB action goes among a general 16-core, 42 GiB
+/// worker and a memory-optimised 8-core, 128 GiB one, under each score.
+async fn lopsided_placement(score: Option<BestFitScore>) -> Result<(usize, usize), Error> {
+    const GIB: u64 = 1 << 20;
+    let scheduler = make_scheduler_with_spec(&SimpleSpec {
+        supported_platform_properties: Some(HashMap::from([
+            ("cpu_count".to_string(), PropertyType::Minimum),
+            ("memory_kb".to_string(), PropertyType::Minimum),
+        ])),
+        allocation_strategy: WorkerAllocationStrategy::BestFit,
+        best_fit_score: score,
+        ..SimpleSpec::default()
+    });
+    let mut general =
+        add_worker_with_properties(&scheduler, "general", shaped_worker(15_000, 42 * GIB)).await?;
+    let mut memory =
+        add_worker_with_properties(&scheduler, "memory", shaped_worker(8000, 128 * GIB)).await?;
+    add_action_with_properties(
+        &scheduler,
+        1,
+        HashMap::from([
+            ("cpu_count".to_string(), "500".to_string()),
+            ("memory_kb".to_string(), (36 * GIB).to_string()),
+        ]),
+    )
+    .await?;
+    Ok((dispatched(&mut general), dispatched(&mut memory)))
+}
+
+/// The summed leftover puts the memory-heavy action on the general worker,
+/// stranding its cores beside 6 GiB; the shape score (0.73 there against
+/// 0.84) puts it on the memory-optimised one. Unset is the leftover.
+#[nativelink_test]
+async fn best_fit_by_shape_puts_a_lopsided_action_on_the_worker_of_its_shape() -> Result<(), Error>
+{
+    assert_eq!(lopsided_placement(None).await?, (1, 0));
+    assert_eq!(
+        lopsided_placement(Some(BestFitScore::Leftover)).await?,
+        (1, 0)
+    );
+    assert_eq!(lopsided_placement(Some(BestFitScore::Shape)).await?, (0, 1));
     Ok(())
 }

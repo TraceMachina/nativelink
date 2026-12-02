@@ -268,19 +268,20 @@ fn free_memory_is_limit_less_working_set_or_the_host_available() {
 
 /// Page cache the worker's own I/O built up does not count against it. The
 /// numbers are a 24 GiB worker that declined every 2 GiB action: 22.05 GiB
-/// charged, 17.39 GiB of it inactive file cache, 184.7 MiB anonymous.
+/// charged, 17.39 GiB of it inactive file cache and 3.21 GiB active, 184.7
+/// MiB anonymous.
 #[test]
 fn free_memory_leaves_out_inactive_page_cache() {
     let memory_stat = "anon 193671168\nfile 22119329792\nactive_file 3446669312\ninactive_file 18672467968\nslab_reclaimable 1352925184\nfile_dirty 0\nfile_writeback 0\n";
     assert_eq!(
         parse_memory_stat_reclaimable_kb(memory_stat),
-        Some(18_234_832)
+        Some(21_600_720)
     );
     let limit_kb = 25_769_803_776 / 1024;
     let current_kb = 23_680_266_240 / 1024;
     assert_eq!(
-        free_memory_kb_from(Some(limit_kb), Some(current_kb), Some(18_234_832), None),
-        Some(20_275_396)
+        free_memory_kb_from(Some(limit_kb), Some(current_kb), Some(21_600_720), None),
+        Some(23_641_284)
     );
     // Without the cache figure the old reading stands: under 2 GiB free.
     assert_eq!(
@@ -326,6 +327,44 @@ fn dirty_page_cache_is_not_reclaimable() {
     assert_eq!(
         parse_memory_stat_reclaimable_kb("inactive_file_extra 4096\n"),
         None
+    );
+}
+
+/// A busy worker's clean active cache is reclaimable too. The numbers are a
+/// busy 16-core pod under a 54 GiB limit: 4.3 GiB anonymous, 45 GiB of
+/// file cache of which 27 GiB active, a little of it dirty, written back or
+/// mapped. Counting only the inactive cache read it as under 23 GiB free;
+/// it had about 48.
+#[test]
+fn free_memory_counts_clean_active_cache() {
+    let mib: u64 = 1024 * 1024;
+    let memory_stat = format!(
+        "anon {}\nfile {}\nactive_file {}\ninactive_file {}\nfile_mapped {}\nfile_dirty {}\nfile_writeback {}\nshmem 0\n",
+        4403 * mib,
+        46_080 * mib,
+        27_648 * mib,
+        18_432 * mib,
+        512 * mib,
+        768 * mib,
+        256 * mib,
+    );
+    // 45 GiB of cache less 1.5 GiB dirty, written back or mapped.
+    assert_eq!(
+        parse_memory_stat_reclaimable_kb(&memory_stat),
+        Some(44_544 * 1024)
+    );
+    let limit_kb = 54 * 1024 * 1024;
+    let current_kb = (4403 + 46_080) * 1024;
+    assert_eq!(
+        free_memory_kb_from(Some(limit_kb), Some(current_kb), Some(44_544 * 1024), None),
+        Some((55_296 - 4403 - 1536) * 1024)
+    );
+    // Mapped pages are in use, whichever list they are on.
+    assert_eq!(
+        parse_memory_stat_reclaimable_kb(
+            "active_file 4096\ninactive_file 4096\nfile_mapped 6144\n"
+        ),
+        Some(2)
     );
 }
 

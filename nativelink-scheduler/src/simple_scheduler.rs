@@ -1630,6 +1630,7 @@ impl SimpleScheduler {
             maybe_origin_event_tx.clone(),
             resource_sketch,
         );
+        worker_scheduler.set_best_fit_score(spec.best_fit_score);
         if let Some(census) = worker_scheduler.census() {
             state_manager.set_census(census);
         }

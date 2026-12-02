@@ -1673,7 +1673,8 @@ struct PendingLink {
     digest: DigestInfo,
     executable: bool,
     /// Keeps the CAS blob's `FileEntry` alive until the link is made, so the
-    /// inode cannot be dropped out from under the batch. `None` for an
+    /// inode cannot be dropped out from under the batch, and names the entry
+    /// to drop if the file is short. `None` for an
     /// executable variant, which is a private file outside the entry map and so
     /// has no entry to hold.
     ///
@@ -1684,7 +1685,7 @@ struct PendingLink {
     /// active inputs, and a leased digest is not evicted, so an operator who
     /// still sees those repairs often is running the store at its ceiling and
     /// should raise the store's `max_bytes`.
-    _keepalive: Option<Arc<FileEntryImpl>>,
+    entry: Option<Arc<FileEntryImpl>>,
 }
 
 /// A file whose CAS blob has not been resolved to a path yet.
@@ -1855,12 +1856,35 @@ async fn materialize_links(
     links: Vec<PendingLink>,
     downloads: &Semaphore,
 ) -> Result<(), Error> {
-    let pairs = links
+    // A cached file can be cut on disk after it was indexed, so each source
+    // is checked against its digest before it joins the tree.
+    let lengths = fs::lengths_many(links.iter().map(|link| link.src.clone()).collect()).await?;
+    let mut evicted = Vec::new();
+    let mut whole = Vec::with_capacity(links.len());
+    for (link, length) in links.iter().zip(lengths) {
+        let Some(on_disk) = length.filter(|&n| n != link.digest.size_bytes()) else {
+            whole.push(link);
+            continue;
+        };
+        match &link.entry {
+            Some(entry) => drop(
+                filesystem_store
+                    .check_copy_length(&link.digest, entry, on_disk)
+                    .await,
+            ),
+            None => {
+                filesystem_store
+                    .drop_short_variant(&link.digest, on_disk)
+                    .await;
+            }
+        }
+        evicted.push(link);
+    }
+    let pairs = whole
         .iter()
         .map(|link| (link.src.clone(), link.dst.clone()))
         .collect();
-    let mut evicted = Vec::new();
-    for (link, result) in links.iter().zip(fs::hard_link_many(pairs).await?) {
+    for (link, result) in whole.into_iter().zip(fs::hard_link_many(pairs).await?) {
         let Err(err) = result else {
             continue;
         };
@@ -2036,7 +2060,7 @@ async fn resolve_plain_files(
                 dst: PathBuf::from(file.dst),
                 digest: file.digest,
                 executable: false,
-                _keepalive: Some(file_entry),
+                entry: Some(file_entry),
             })
         });
     }
@@ -2096,7 +2120,7 @@ async fn resolve_exec_files(
                 dst: PathBuf::from(file.dst),
                 digest: file.digest,
                 executable: true,
-                _keepalive: None,
+                entry: None,
             })
         });
     }
@@ -2340,26 +2364,36 @@ async fn materialize_inline_nodes(
                             // inode for every other action that hardlinked it
                             // (the #2347 corruption class). Copy the blob into a
                             // private inode, then stamp mode/mtime onto it below.
-                            let file_entry = filesystem_store
-                                .get_file_entry_for_digest(&digest)
-                                .await
-                                .err_tip(|| "During private copy")?;
-                            let src_path = file_entry
-                                .get_file_path_locked(|src| async move { Ok(src) })
-                                .await?;
-                            let spawned_dest = dest.clone();
-                            spawn_blocking!("download_to_directory_private_copy", move || {
-                                std::fs::copy(&src_path, &spawned_dest).map(|_| ()).map_err(|e| {
-                                    make_err!(
-                                        Code::Internal,
-                                        "Failed to copy CAS blob into a private inode at {spawned_dest}: {e:?}"
-                                    )
-                                })
-                            })
-                            .await
-                            .err_tip(|| {
-                                "Failed to launch spawn_blocking private copy in download_to_directory"
-                            })??;
+                            fetch_and_resolve(
+                                digest,
+                                || cas_store.populate_fast_store(digest.into()),
+                                || async {
+                                    let file_entry = filesystem_store
+                                        .get_file_entry_for_digest(&digest)
+                                        .await
+                                        .err_tip(|| "During private copy")?;
+                                    let src_path = file_entry
+                                        .get_file_path_locked(|src| async move { Ok(src) })
+                                        .await?;
+                                    let spawned_dest = dest.clone();
+                                    let copied = spawn_blocking!("download_to_directory_private_copy", move || {
+                                        std::fs::copy(&src_path, &spawned_dest).map_err(|e| {
+                                            make_err!(
+                                                Code::Internal,
+                                                "Failed to copy CAS blob into a private inode at {spawned_dest}: {e:?}"
+                                            )
+                                        })
+                                    })
+                                    .await
+                                    .err_tip(|| {
+                                        "Failed to launch spawn_blocking private copy in download_to_directory"
+                                    })??;
+                                    filesystem_store
+                                        .check_copy_length(&digest, &file_entry, copied)
+                                        .await
+                                },
+                            )
+                            .await?;
                         }
 
                         // Private-inode tail (zero-digest or private copy only):

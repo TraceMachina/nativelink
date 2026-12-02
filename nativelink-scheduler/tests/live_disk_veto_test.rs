@@ -18,24 +18,30 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use mock_instant::thread_local::MockClock;
-use nativelink_config::schedulers::{PropertyType, SimpleSpec};
+use nativelink_config::schedulers::{
+    ColdStartSpec, HistoricalResourceSpec, PropertyType, SimpleSpec,
+};
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ActionResourceUsage, Reservation, ResourceOutcome, UpdateForWorker, WorkerLoad,
     update_for_worker,
 };
+use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
+use nativelink_scheduler::historical_resource_scheduler::HistoricalResourceScheduler;
+use nativelink_scheduler::resource_sketch::SketchKey;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
+use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ClientStateManager, UpdateOperationType,
 };
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use pretty_assertions::assert_eq;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use utils::scheduler_utils::{Backend, BackendScheduler, make_base_action_info, scheduler_on};
 
 mod utils {
@@ -152,6 +158,17 @@ async fn add_action(
     settle(scheduler).await
 }
 
+/// Whether the action is still queued. A pass that sends an action takes it
+/// off the queue in the pass itself, before its batch lands and the worker
+/// hears, so this cannot miss a dispatch the way a quiet spell on the
+/// worker's channel can.
+async fn queued(listener: &dyn ActionStateResult) -> Result<bool, Error> {
+    Ok(matches!(
+        listener.as_state().await?.0.stage,
+        ActionStage::Queued
+    ))
+}
+
 /// Lets matching run to the end on either backend.
 async fn settle(scheduler: &SimpleScheduler) -> Result<(), Error> {
     for _ in 0..10 {
@@ -161,11 +178,26 @@ async fn settle(scheduler: &SimpleScheduler) -> Result<(), Error> {
     Ok(())
 }
 
-/// The dispatches a worker received since last asked: operation id and the
-/// disk each reserved.
-fn dispatches(rx: &mut mpsc::Receiver<UpdateForWorker>) -> Vec<(String, Option<u64>)> {
+/// The dispatches a worker receives from here, operation id and the disk
+/// each reserved: `expected` of them, waited for, then any more that come
+/// within a short quiet spell. On the journaled backend a pass, a background
+/// one too, tells its worker only once its batch has landed, so reading the
+/// channel straight after the pass can find it empty.
+async fn dispatches(
+    rx: &mut mpsc::Receiver<UpdateForWorker>,
+    expected: usize,
+) -> Vec<(String, Option<u64>)> {
     let mut seen = Vec::new();
-    while let Ok(msg) = rx.try_recv() {
+    let wait = tokio::time::timeout(Duration::from_secs(5), async {
+        while seen.len() < expected {
+            let Some(msg) = rx.recv().await else {
+                return;
+            };
+            seen.extend(started(msg));
+        }
+    });
+    drop(wait.await);
+    while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
         seen.extend(started(msg));
     }
     seen
@@ -186,24 +218,6 @@ fn started(msg: UpdateForWorker) -> Option<(String, Option<u64>)> {
     Some((start.operation_id, disk_kb))
 }
 
-/// The dispatches a worker receives, waiting for the first: on the journaled
-/// backend a pass, a background one too, tells its worker only once its
-/// batch has landed.
-async fn next_dispatches(rx: &mut mpsc::Receiver<UpdateForWorker>) -> Vec<(String, Option<u64>)> {
-    let mut seen = dispatches(rx);
-    let wait = tokio::time::timeout(Duration::from_secs(5), async {
-        while seen.is_empty() {
-            let Some(msg) = rx.recv().await else {
-                return;
-            };
-            seen.extend(started(msg));
-        }
-    });
-    drop(wait.await);
-    seen.extend(dispatches(rx));
-    seen
-}
-
 /// Two busy workers with the same advertisement; one reports little disk
 /// free. An action reserving more than that goes to the other.
 #[nativelink_test]
@@ -217,7 +231,10 @@ async fn a_worker_short_of_disk_is_skipped() -> Result<(), Error> {
         add_action(scheduler, &mut listeners, 1, Some(GIB)).await?;
         add_action(scheduler, &mut listeners, 2, Some(GIB)).await?;
         assert_eq!(
-            (dispatches(&mut full).len(), dispatches(&mut roomy).len()),
+            (
+                dispatches(&mut full, 1).await.len(),
+                dispatches(&mut roomy, 1).await.len()
+            ),
             (1, 1),
             "{backend:?}: one each, so both are busy"
         );
@@ -225,7 +242,10 @@ async fn a_worker_short_of_disk_is_skipped() -> Result<(), Error> {
         report_disk(scheduler, "roomy", 50 * GIB).await?;
         add_action(scheduler, &mut listeners, 3, Some(5 * GIB)).await?;
         assert_eq!(
-            (dispatches(&mut full).len(), dispatches(&mut roomy).len()),
+            (
+                dispatches(&mut full, 0).await.len(),
+                dispatches(&mut roomy, 1).await.len()
+            ),
             (0, 1),
             "{backend:?}: the worker reporting 2 GiB free must not get 5"
         );
@@ -247,14 +267,14 @@ async fn dispatches_between_keepalives_are_subtracted() -> Result<(), Error> {
         add_action(scheduler, &mut listeners, 2, Some(6 * GIB)).await?;
         add_action(scheduler, &mut listeners, 3, Some(6 * GIB)).await?;
         assert_eq!(
-            dispatches(&mut worker).len(),
+            dispatches(&mut worker, 2).await.len(),
             2,
             "{backend:?}: the first and one 6 GiB action; the second would be 12 of 10"
         );
         // The next report counts what was sent; the space is still there.
         report_disk(scheduler, "worker", 10 * GIB).await?;
         settle(scheduler).await?;
-        assert_eq!(dispatches(&mut worker).len(), 1, "{backend:?}");
+        assert_eq!(dispatches(&mut worker, 1).await.len(), 1, "{backend:?}");
     }
     Ok(())
 }
@@ -274,7 +294,10 @@ async fn a_full_worker_gets_no_unreserved_action() -> Result<(), Error> {
         add_action(scheduler, &mut listeners, 1, None).await?;
         add_action(scheduler, &mut listeners, 2, None).await?;
         assert_eq!(
-            (dispatches(&mut full).len(), dispatches(&mut roomy).len()),
+            (
+                dispatches(&mut full, 0).await.len(),
+                dispatches(&mut roomy, 2).await.len()
+            ),
             (0, 2),
             "{backend:?}"
         );
@@ -294,10 +317,19 @@ async fn a_large_action_reaches_an_idle_worker() -> Result<(), Error> {
         let mut worker = add_worker(scheduler, "worker").await?;
         report_disk(scheduler, "worker", 60 * GIB).await?;
         add_action(scheduler, &mut listeners, 1, Some(90 * GIB)).await?;
-        assert_eq!(dispatches(&mut worker).len(), 1, "{backend:?}: idle");
+        assert_eq!(
+            dispatches(&mut worker, 1).await.len(),
+            1,
+            "{backend:?}: idle"
+        );
         report_disk(scheduler, "worker", 5 * GIB).await?;
         add_action(scheduler, &mut listeners, 2, Some(9 * GIB)).await?;
-        assert_eq!(dispatches(&mut worker).len(), 0, "{backend:?}: busy");
+        assert!(queued(listeners[1].as_ref()).await?, "{backend:?}: busy");
+        assert_eq!(
+            dispatches(&mut worker, 0).await.len(),
+            0,
+            "{backend:?}: busy"
+        );
     }
     Ok(())
 }
@@ -313,7 +345,7 @@ async fn a_disk_pressure_kill_is_requeued_reserving_what_it_wrote() -> Result<()
         let mut worker = add_worker(scheduler, "worker").await?;
         report_disk(scheduler, "worker", 50 * GIB).await?;
         add_action(scheduler, &mut listeners, 1, Some(GIB)).await?;
-        let sent = dispatches(&mut worker);
+        let sent = dispatches(&mut worker, 1).await;
         assert_eq!(sent.len(), 1, "{backend:?}");
         let (operation_id, reserved_kb) = sent[0].clone();
         assert_eq!(reserved_kb, Some(GIB));
@@ -353,7 +385,7 @@ async fn a_disk_pressure_kill_is_requeued_reserving_what_it_wrote() -> Result<()
         tokio::task::yield_now().await;
         report_disk(scheduler, "worker", 50 * GIB).await?;
         settle(scheduler).await?;
-        let again = next_dispatches(&mut worker).await;
+        let again = dispatches(&mut worker, 1).await;
         assert_eq!(again.len(), 1, "{backend:?}: requeued and sent again");
         assert_eq!(
             again[0].1,
@@ -372,6 +404,25 @@ async fn report_disk_pressure_kill(
     reserved_kb: u64,
     peak_kb: u64,
 ) -> Result<(), Error> {
+    report_disk_kill(
+        on,
+        operation_id,
+        ResourceOutcome::KilledDiskPressure,
+        reserved_kb,
+        peak_kb,
+    )
+    .await
+}
+
+/// What a worker sends when it ended the action for disk, for pressure or
+/// past the action's own reservation: the usage report, then the result.
+async fn report_disk_kill(
+    on: &BackendScheduler,
+    operation_id: &str,
+    outcome: ResourceOutcome,
+    reserved_kb: u64,
+    peak_kb: u64,
+) -> Result<(), Error> {
     let worker_id = WorkerId("worker".to_string());
     let operation_id = OperationId::from(operation_id);
     on.worker_scheduler
@@ -381,7 +432,7 @@ async fn report_disk_pressure_kill(
             ActionResourceUsage {
                 peak_disk_kb: peak_kb,
                 sampled: true,
-                outcome: ResourceOutcome::KilledDiskPressure.into(),
+                outcome: outcome.into(),
                 enforced: true,
                 reserved: Some(Reservation {
                     disk_kb: reserved_kb,
@@ -391,21 +442,89 @@ async fn report_disk_pressure_kill(
             },
         )
         .await?;
+    let error = if outcome == ResourceOutcome::KilledDisk {
+        make_err!(
+            Code::FailedPrecondition,
+            "Action exceeded its disk reservation: reserved {reserved_kb} KiB (disk_kb), its own files came to {peak_kb} KiB"
+        )
+    } else {
+        make_err!(
+            Code::ResourceExhausted,
+            "Action was killed to keep the worker within its disk limit"
+        )
+    };
     on.worker_scheduler
         .update_action(
             &worker_id,
             &operation_id,
             UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(ActionResult {
                 exit_code: 9,
-                error: Some(make_err!(
-                    Code::ResourceExhausted,
-                    "Action was killed to keep the worker within its disk limit"
-                )),
+                error: Some(error),
                 ..ActionResult::default()
             })),
         )
         .await?;
     tokio::task::yield_now().await;
+    Ok(())
+}
+
+/// An action the worker ended for writing past its own disk reservation
+/// goes back to the queue reserving what it wrote, as a memory kill goes
+/// back larger, rather than failing the build.
+#[nativelink_test]
+async fn a_disk_reservation_kill_is_requeued_reserving_what_it_wrote() -> Result<(), Error> {
+    const WROTE_KB: u64 = 3_018_760;
+    for backend in Backend::ALL {
+        let on = make_scheduler_on(backend).await?;
+        let scheduler = on.scheduler.as_ref();
+        let mut listeners = Listeners::new();
+        let mut worker = add_worker(scheduler, "worker").await?;
+        report_disk(scheduler, "worker", 50 * GIB).await?;
+        add_action(scheduler, &mut listeners, 1, Some(GIB)).await?;
+        let sent = dispatches(&mut worker, 1).await;
+        assert_eq!(sent.len(), 1, "{backend:?}");
+        report_disk_kill(&on, &sent[0].0, ResourceOutcome::KilledDisk, GIB, WROTE_KB).await?;
+        report_disk(scheduler, "worker", 50 * GIB).await?;
+        settle(scheduler).await?;
+        let again = dispatches(&mut worker, 1).await;
+        assert_eq!(again.len(), 1, "{backend:?}: requeued and sent again");
+        assert_eq!(
+            again[0].1,
+            Some(WROTE_KB),
+            "{backend:?}: reserving what it wrote"
+        );
+    }
+    Ok(())
+}
+
+/// Written past every worker's advertised disk, the action fails at once,
+/// naming disk, rather than waiting for a worker that never comes.
+#[nativelink_test]
+async fn a_disk_reservation_kill_past_every_worker_fails_naming_disk() -> Result<(), Error> {
+    for backend in Backend::ALL {
+        let on = make_scheduler_on(backend).await?;
+        let scheduler = on.scheduler.as_ref();
+        let mut listeners = Listeners::new();
+        let mut worker = add_worker(scheduler, "worker").await?;
+        report_disk(scheduler, "worker", 50 * GIB).await?;
+        add_action(scheduler, &mut listeners, 1, Some(GIB)).await?;
+        let sent = dispatches(&mut worker, 1).await;
+        assert_eq!(sent.len(), 1, "{backend:?}");
+        report_disk_kill(
+            &on,
+            &sent[0].0,
+            ResourceOutcome::KilledDisk,
+            GIB,
+            WORKER_KB + 1,
+        )
+        .await?;
+        let result = completion(&mut listeners[0]).await;
+        let error = result.error.expect("failed").to_string();
+        assert!(
+            error.contains("more than any worker advertises") && error.contains("disk_kb"),
+            "{backend:?}: {error}"
+        );
+    }
     Ok(())
 }
 
@@ -434,12 +553,12 @@ async fn a_disk_pressure_kill_with_no_disk_advertised_goes_back_untried() -> Res
         let mut worker = add_worker_with(scheduler, "worker", HashMap::new()).await?;
         report_disk(scheduler, "worker", 50 * GIB).await?;
         add_action(scheduler, &mut listeners, 1, None).await?;
-        let sent = dispatches(&mut worker);
+        let sent = dispatches(&mut worker, 1).await;
         assert_eq!(sent.len(), 1, "{backend:?}");
         report_disk_pressure_kill(&on, &sent[0].0, 0, 3 * GIB).await?;
         report_disk(scheduler, "worker", 50 * GIB).await?;
         settle(scheduler).await?;
-        let again = next_dispatches(&mut worker).await;
+        let again = dispatches(&mut worker, 1).await;
         assert_eq!(again.len(), 1, "{backend:?}: requeued and sent again");
         assert_eq!(again[0].1, None, "{backend:?}: with no reservation added");
     }
@@ -459,11 +578,11 @@ async fn a_disk_pressure_kill_past_the_largest_worker_runs_alone_then_fails_nami
     let mut worker = add_worker(scheduler, "worker").await?;
     report_disk(scheduler, "worker", 50 * GIB).await?;
     add_action(scheduler, &mut listeners, 1, Some(GIB)).await?;
-    let sent = dispatches(&mut worker);
+    let sent = dispatches(&mut worker, 1).await;
     report_disk_pressure_kill(&on, &sent[0].0, GIB, 150 * GIB).await?;
     report_disk(scheduler, "worker", 50 * GIB).await?;
     settle(scheduler).await?;
-    let alone = dispatches(&mut worker);
+    let alone = dispatches(&mut worker, 1).await;
     assert_eq!(alone.len(), 1, "requeued once more");
     assert_eq!(
         alone[0].1,
@@ -493,14 +612,14 @@ async fn disk_pressure_requeues_have_a_budget_of_their_own() -> Result<(), Error
     add_action(scheduler, &mut listeners, 1, Some(GIB)).await?;
     let mut reserved_kb = GIB;
     for _ in 0..3 {
-        let sent = dispatches(&mut worker);
+        let sent = dispatches(&mut worker, 1).await;
         assert_eq!(sent.len(), 1);
         report_disk_pressure_kill(&on, &sent[0].0, reserved_kb, reserved_kb + GIB).await?;
         reserved_kb += GIB;
         report_disk(scheduler, "worker", 50 * GIB).await?;
         settle(scheduler).await?;
     }
-    let sent = dispatches(&mut worker);
+    let sent = dispatches(&mut worker, 1).await;
     assert_eq!(sent.len(), 1);
     report_disk_pressure_kill(&on, &sent[0].0, reserved_kb, reserved_kb + GIB).await?;
     let result = completion(&mut listeners[0]).await;
@@ -527,10 +646,10 @@ async fn an_action_asking_the_whole_advertisement_is_not_held_to_the_report() ->
         // Busy with an action that reserved no disk, so the ledger still has
         // the whole advertisement.
         add_action(scheduler, &mut listeners, 1, None).await?;
-        assert_eq!(dispatches(&mut worker).len(), 1, "{backend:?}");
+        assert_eq!(dispatches(&mut worker, 1).await.len(), 1, "{backend:?}");
         report_disk(scheduler, "worker", 5 * GIB).await?;
         add_action(scheduler, &mut listeners, 2, Some(WORKER_KB)).await?;
-        assert_eq!(dispatches(&mut worker).len(), 1, "{backend:?}");
+        assert_eq!(dispatches(&mut worker, 1).await.len(), 1, "{backend:?}");
     }
     Ok(())
 }
@@ -546,20 +665,18 @@ async fn a_disk_report_with_room_again_wakes_the_matcher() -> Result<(), Error> 
         let mut listeners = Listeners::new();
         let mut worker = add_worker(scheduler, "worker").await?;
         add_action(scheduler, &mut listeners, 1, None).await?;
-        assert_eq!(dispatches(&mut worker).len(), 1, "{backend:?}");
+        assert_eq!(dispatches(&mut worker, 1).await.len(), 1, "{backend:?}");
         report_disk(scheduler, "worker", 2 * GIB).await?;
         add_action(scheduler, &mut listeners, 2, Some(5 * GIB)).await?;
-        assert_eq!(dispatches(&mut worker).len(), 0, "{backend:?}: vetoed");
+        assert!(queued(listeners[1].as_ref()).await?, "{backend:?}: vetoed");
+        assert_eq!(
+            dispatches(&mut worker, 0).await.len(),
+            0,
+            "{backend:?}: vetoed"
+        );
         // The next keepalive has room; nothing else asks for a match.
         report_disk(scheduler, "worker", 50 * GIB).await?;
-        let mut sent = Vec::new();
-        for _ in 0..50 {
-            tokio::task::yield_now().await;
-            sent.extend(dispatches(&mut worker));
-            if !sent.is_empty() {
-                break;
-            }
-        }
+        let sent = dispatches(&mut worker, 1).await;
         assert_eq!(sent.len(), 1, "{backend:?}: the report woke the matcher");
     }
     Ok(())
@@ -577,14 +694,14 @@ async fn requeues_with_no_disk_advertised_spend_the_disk_budget() -> Result<(), 
     report_disk(scheduler, "worker", 50 * GIB).await?;
     add_action(scheduler, &mut listeners, 1, None).await?;
     for _ in 0..3 {
-        let sent = dispatches(&mut worker);
+        let sent = dispatches(&mut worker, 1).await;
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].1, None, "no reservation is added");
         report_disk_pressure_kill(&on, &sent[0].0, 0, 3 * GIB).await?;
         report_disk(scheduler, "worker", 50 * GIB).await?;
         settle(scheduler).await?;
     }
-    let sent = dispatches(&mut worker);
+    let sent = dispatches(&mut worker, 1).await;
     assert_eq!(sent.len(), 1);
     report_disk_pressure_kill(&on, &sent[0].0, 0, 3 * GIB).await?;
     let result = completion(&mut listeners[0]).await;
@@ -595,5 +712,73 @@ async fn requeues_with_no_disk_advertised_spend_the_disk_budget() -> Result<(), 
             .contains("ended for disk pressure 4 times"),
         "{error}"
     );
+    Ok(())
+}
+
+/// A disk kill, for pressure or past the action's own reservation, reaches
+/// the sketch of a `historical_resource` parent as a floor at the larger of
+/// what the action reserved and what it wrote, so its next reservation,
+/// from the sketch, sits above it.
+#[nativelink_test]
+async fn a_disk_kill_records_a_floor() -> Result<(), Error> {
+    for outcome in [
+        ResourceOutcome::KilledDiskPressure,
+        ResourceOutcome::KilledDisk,
+    ] {
+        a_disk_kill_records_a_floor_for(outcome).await?;
+    }
+    Ok(())
+}
+
+async fn a_disk_kill_records_a_floor_for(outcome: ResourceOutcome) -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let spec = SimpleSpec {
+        supported_platform_properties: Some(HashMap::from([(
+            "disk_kb".to_string(),
+            PropertyType::Minimum,
+        )])),
+        live_disk_veto: Some("disk_kb".to_string()),
+        ..SimpleSpec::default()
+    };
+    let sketch = Arc::new(HistoricalResourceScheduler::sketch_from_spec(
+        &HistoricalResourceSpec {
+            learn_from_workers: true,
+            cold_start: Some(ColdStartSpec {
+                disk_kb: GIB,
+                ..ColdStartSpec::default()
+            }),
+            ..serde_json::from_str(r#"{ "scheduler": { "simple": {} } }"#).unwrap()
+        },
+    ));
+    let task_change_notify = Arc::new(Notify::new());
+    let (scheduler, worker_scheduler) = SimpleScheduler::new_with_now_fn(
+        &spec,
+        memory_awaited_action_db_factory(0, &task_change_notify, MockInstantWrapped::default),
+        || async move {},
+        task_change_notify.clone(),
+        MockInstantWrapped::default,
+        None,
+        Some(sketch.clone()),
+    );
+    let on = BackendScheduler {
+        backend: Backend::Memory,
+        scheduler,
+        worker_scheduler,
+        task_change_notify,
+        fake_redis: None,
+    };
+    let mut listeners = Listeners::new();
+    let mut worker = add_worker(&on.scheduler, "worker").await?;
+    add_action(&on.scheduler, &mut listeners, 1, Some(GIB)).await?;
+    let sent = dispatches(&mut worker, 1).await;
+    report_disk_kill(&on, &sent[0].0, outcome, GIB, 3 * GIB).await?;
+    let command = make_base_action_info(UNIX_EPOCH, DigestInfo::new([1; 32], 512))
+        .command_digest
+        .to_string();
+    let entry = sketch
+        .lookup(&SketchKey::for_attempt(None, None, &command), NOW_TIME)
+        .expect("a kill is recorded at first sight");
+    assert_eq!(entry.disk_killed_at_kb, 3 * GIB, "{outcome:?}");
+    assert!(sketch.shape(&entry).disk_kb > 3 * GIB, "{outcome:?}");
     Ok(())
 }

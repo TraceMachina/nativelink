@@ -3337,8 +3337,8 @@ async fn a_configured_store_hashes_its_fills() -> Result<(), Error> {
     Ok(())
 }
 
-/// The filesystem tier answers for a size from its index, not from the file.
-/// A file shorter than its name used to be read to its end and served.
+/// The filesystem tier answers for a size from its index, not from the file,
+/// so a file cut on disk after it was indexed is seen only when it is read.
 #[cfg(target_family = "unix")]
 #[nativelink_test]
 async fn a_truncated_file_in_the_filesystem_tier_is_dropped_and_refilled() -> Result<(), Error> {
@@ -3389,14 +3389,10 @@ async fn a_truncated_file_in_the_filesystem_tier_is_dropped_and_refilled() -> Re
         "the index still vouches for the whole blob"
     );
 
-    let err = store.get_part_unchunked(digest, 0, None).await.unwrap_err();
-    assert_eq!(err.code, Code::DataLoss, "{err:?}");
-    assert!(
-        err.message_string().contains("134464 bytes short"),
-        "{err:?}"
-    );
-
-    // The failed read dropped the short file and refilled the tier.
+    // The read drops the short file and is served whole from the slow tier,
+    // which refills the fast one.
+    assert_eq!(store.get_part_unchunked(digest, 0, None).await?, content);
+    assert_eq!(filesystem.short_copies_dropped(), 1);
     assert_eq!(fast.get_part_unchunked(digest, 0, None).await?, content);
     assert_eq!(store.get_part_unchunked(digest, 0, None).await?, content);
     Ok(())

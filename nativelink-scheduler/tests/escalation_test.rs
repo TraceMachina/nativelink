@@ -18,7 +18,10 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use mock_instant::thread_local::MockClock;
-use nativelink_config::schedulers::{MemoryEscalationSpec, PropertyType, SimpleSpec};
+use nativelink_config::schedulers::{
+    ColdStartSpec, HistoricalResourceSpec, MemoryEscalationSpec, PropertyType, ReservationShape,
+    SimpleSpec,
+};
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_proto::build::bazel::remote::execution::v2::Digest;
@@ -27,6 +30,7 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     update_for_worker,
 };
 use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
+use nativelink_scheduler::historical_resource_scheduler::HistoricalResourceScheduler;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
@@ -982,5 +986,192 @@ async fn a_kill_without_a_policy_says_the_scheduler_does_not_escalate() -> Resul
     let message = err.to_string();
     assert!(message.contains("no memory_escalation"), "{message}");
     assert!(message.contains("memory reservation"), "{message}");
+    Ok(())
+}
+
+/// A scheduler reserving cpu, memory and disk, escalating memory by
+/// doubling, vetoing on disk, and sizing by `shape` (through the sketch
+/// its `historical_resource` parent hands down).
+fn make_sized_scheduler(
+    shape: ReservationShape,
+) -> (Arc<SimpleScheduler>, Arc<dyn WorkerScheduler>) {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let task_change_notify = Arc::new(Notify::new());
+    let spec = SimpleSpec {
+        supported_platform_properties: Some(
+            ["cpu_count", "memory_kb", "disk_kb"]
+                .into_iter()
+                .map(|name| (name.to_string(), PropertyType::Minimum))
+                .collect(),
+        ),
+        memory_escalation: Some(policy(vec![], 0)),
+        live_disk_veto: Some("disk_kb".to_string()),
+        max_job_retries: 5,
+        ..SimpleSpec::default()
+    };
+    let sketch = HistoricalResourceScheduler::sketch_from_spec(&HistoricalResourceSpec {
+        learn_from_workers: true,
+        shape,
+        cold_start: Some(ColdStartSpec {
+            cpu_count: 1000,
+            memory_kb: 2000,
+            disk_kb: 3000,
+        }),
+        ..serde_json::from_str(r#"{ "scheduler": { "simple": {} } }"#).unwrap()
+    });
+    SimpleScheduler::new_with_now_fn(
+        &spec,
+        memory_awaited_action_db_factory(0, &task_change_notify, MockInstantWrapped::default),
+        || async move {},
+        task_change_notify,
+        MockInstantWrapped::default,
+        None,
+        Some(Arc::new(sketch)),
+    )
+}
+
+/// A worker of 8 cores, 5,000 KiB of memory and 100 GiB of disk.
+async fn add_sized_worker(
+    scheduler: &SimpleScheduler,
+) -> Result<mpsc::Receiver<UpdateForWorker>, Error> {
+    let (tx, mut rx) = mpsc::channel(64);
+    let worker = Worker::new(
+        WorkerId(WORKER.to_string()),
+        PlatformProperties::new(HashMap::from([
+            (
+                "cpu_count".to_string(),
+                PlatformPropertyValue::Minimum(8000),
+            ),
+            (
+                "memory_kb".to_string(),
+                PlatformPropertyValue::Minimum(5000),
+            ),
+            (
+                "disk_kb".to_string(),
+                PlatformPropertyValue::Minimum(100 << 20),
+            ),
+        ])),
+        tx,
+        NOW_TIME,
+        4,
+    );
+    scheduler.add_worker(worker).await?;
+    tokio::task::yield_now().await;
+    assert!(matches!(
+        rx.recv().await.unwrap().update,
+        Some(update_for_worker::Update::ConnectionResult(_))
+    ));
+    Ok(rx)
+}
+
+/// The cpu, memory and disk a dispatch reserves.
+async fn next_sized_dispatch(rx: &mut mpsc::Receiver<UpdateForWorker>) -> (String, [u64; 3]) {
+    let (start, _) = next_dispatch(rx).await;
+    let value = |name: &str| {
+        start
+            .platform
+            .as_ref()
+            .and_then(|platform| platform.properties.iter().find(|p| p.name == name))
+            .and_then(|p| p.value.parse().ok())
+            .unwrap_or(0)
+    };
+    let reserved = [value("cpu_count"), value("memory_kb"), value("disk_kb")];
+    (start.operation_id, reserved)
+}
+
+async fn add_sized_action(
+    scheduler: &SimpleScheduler,
+    digest: u8,
+) -> Result<Box<dyn ActionStateResult>, Error> {
+    let base = make_base_action_info(
+        UNIX_EPOCH + MockClock::time(),
+        DigestInfo::new([digest; 32], 512),
+    );
+    let action_info = Arc::new(ActionInfo {
+        platform_properties: HashMap::from([
+            ("cpu_count".to_string(), "1000".to_string()),
+            ("memory_kb".to_string(), "2000".to_string()),
+            ("disk_kb".to_string(), "3000".to_string()),
+        ]),
+        ..(*base).clone()
+    });
+    let listener = scheduler
+        .add_action(OperationId::default(), action_info)
+        .await?;
+    tokio::task::yield_now().await;
+    Ok(listener)
+}
+
+/// Under `shape: dimension` a memory kill raises memory alone, up to the
+/// whole of the largest worker's memory; CPU and disk are as the action
+/// asked. Under `class` the last step also takes the worker's CPU.
+#[nativelink_test]
+async fn a_memory_kill_leaves_cpu_and_disk() -> Result<(), Error> {
+    for (shape, last_cpu) in [
+        (ReservationShape::Dimension, 1000),
+        (ReservationShape::Class, 8000),
+    ] {
+        let (scheduler, worker_scheduler) = make_sized_scheduler(shape);
+        let mut rx = add_sized_worker(&scheduler).await?;
+        let _listener = add_sized_action(&scheduler, 11).await?;
+        let (first, reserved) = next_sized_dispatch(&mut rx).await;
+        assert_eq!(reserved, [1000, 2000, 3000]);
+        report_memory_kill(worker_scheduler.as_ref(), &first, 2000).await?;
+        let (second, reserved) = next_sized_dispatch(&mut rx).await;
+        assert_eq!(reserved, [1000, 4800, 3000], "{shape:?}");
+        report_memory_kill(worker_scheduler.as_ref(), &second, 4800).await?;
+        let (_, reserved) = next_sized_dispatch(&mut rx).await;
+        assert_eq!(
+            reserved,
+            [last_cpu, 5000, 3000],
+            "{shape:?}: the whole memory"
+        );
+    }
+    Ok(())
+}
+
+/// A disk pressure kill raises disk to what the action wrote and leaves
+/// CPU and memory as they were.
+#[nativelink_test]
+async fn a_disk_kill_raises_disk() -> Result<(), Error> {
+    for shape in [ReservationShape::Dimension, ReservationShape::Class] {
+        let (scheduler, worker_scheduler) = make_sized_scheduler(shape);
+        let mut rx = add_sized_worker(&scheduler).await?;
+        let _listener = add_sized_action(&scheduler, 12).await?;
+        let (first, reserved) = next_sized_dispatch(&mut rx).await;
+        assert_eq!(reserved, [1000, 2000, 3000]);
+        let worker_id = WorkerId(WORKER.to_string());
+        let operation_id = OperationId::from(first.as_str());
+        worker_scheduler
+            .record_action_resource_usage(
+                &worker_id,
+                &operation_id,
+                ActionResourceUsage {
+                    peak_disk_kb: 9000,
+                    sampled: true,
+                    outcome: ResourceOutcome::KilledDiskPressure.into(),
+                    enforced: true,
+                    reserved: Some(Reservation {
+                        disk_kb: 3000,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        worker_scheduler
+            .update_action(
+                &worker_id,
+                &operation_id,
+                UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(ActionResult {
+                    exit_code: 9,
+                    error: Some(make_err!(Code::ResourceExhausted, "disk pressure")),
+                    ..ActionResult::default()
+                })),
+            )
+            .await?;
+        let (_, reserved) = next_sized_dispatch(&mut rx).await;
+        assert_eq!(reserved, [1000, 2000, 9000], "{shape:?}");
+    }
     Ok(())
 }

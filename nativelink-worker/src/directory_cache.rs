@@ -42,7 +42,9 @@ use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, default_digest_hasher_func};
 #[cfg(target_os = "macos")]
 use nativelink_util::fs_util::clone_file_pristine;
-use nativelink_util::fs_util::{CloneMethod, hardlink_directory_tree, set_dir_writable_recursive};
+use nativelink_util::fs_util::{
+    CloneMethod, hardlink_directory_tree, set_dir_writable_recursive, tree_file_bytes,
+};
 use nativelink_util::store_trait::{StoreKey, StoreLike};
 use prost::Message;
 use tokio::fs;
@@ -153,6 +155,9 @@ struct CachedDirectoryMetadata {
     /// bytes not owned by a descendant entry, so the sum over the map
     /// approximates unique materialized bytes.
     size: u64,
+    /// Bytes of the regular files in the tree as it was built, which a hit
+    /// checks, so a file cut on disk since is not handed out.
+    file_bytes: u64,
     /// Last access time (nanoseconds since the unix epoch) for LRU eviction.
     /// Atomic so cache hits can refresh it under the cache READ lock instead
     /// of serializing on the write lock.
@@ -188,6 +193,7 @@ impl Drop for EntryPin {
 pub struct PreparedDirectory {
     path: PathBuf,
     size: u64,
+    file_bytes: u64,
     pin: EntryPin,
 }
 
@@ -654,7 +660,7 @@ impl DirectoryCache {
     ) -> Result<PreparedDirectory, Error> {
         self.maybe_log_summary();
         acquire_digest(lease, &digest);
-        if let Some(prepared) = self.acquire_entry(&digest).await {
+        if let Some(prepared) = self.acquire_whole_entry(&digest).await? {
             nativelink_util::metrics::INPUT_MOUNT_METRICS
                 .cache_hits
                 .add(1, &[]);
@@ -668,16 +674,20 @@ impl DirectoryCache {
                 .clone()
         };
         let _guard = lock.lock().await;
-        let result = if let Some(prepared) = self.acquire_entry(&digest).await {
-            nativelink_util::metrics::INPUT_MOUNT_METRICS
-                .cache_hits
-                .add(1, &[]);
-            Ok(prepared)
-        } else {
-            nativelink_util::metrics::INPUT_MOUNT_METRICS
-                .cache_misses
-                .add(1, &[]);
-            self.construct_entry(digest, None, true, lease).await
+        let result = match self.acquire_whole_entry(&digest).await {
+            Ok(Some(prepared)) => {
+                nativelink_util::metrics::INPUT_MOUNT_METRICS
+                    .cache_hits
+                    .add(1, &[]);
+                Ok(prepared)
+            }
+            Ok(None) => {
+                nativelink_util::metrics::INPUT_MOUNT_METRICS
+                    .cache_misses
+                    .add(1, &[]);
+                self.construct_entry(digest, None, true, lease).await
+            }
+            Err(e) => Err(e),
         };
         self.forget_construction_lock(&digest).await;
         result
@@ -767,7 +777,8 @@ impl DirectoryCache {
             path: cache_path,
             size,
             pin,
-        }) = self.acquire_entry(digest).await
+            ..
+        }) = self.acquire_whole_entry(digest).await?
         else {
             return Ok(None);
         };
@@ -869,11 +880,14 @@ impl DirectoryCache {
         let protos = prefetched.as_ref().or(protos);
         let cache_path = self.allocate_entry_path(&digest);
         let mut entry_guard = ScratchGuard::new(cache_path.clone());
-        let size = match self
-            .construct_directory(digest, &cache_path, protos, lease)
-            .await
-        {
-            Ok(size) => size,
+        let built = async {
+            let size = self
+                .construct_directory(digest, &cache_path, protos, lease)
+                .await?;
+            Ok::<_, Error>((size, tree_file_bytes(&cache_path).await?))
+        };
+        let (size, file_bytes) = match built.await {
+            Ok(built) => built,
             Err(e) => {
                 entry_guard.disarm();
                 Self::remove_tree_best_effort(&cache_path).await;
@@ -902,6 +916,7 @@ impl DirectoryCache {
                 CachedDirectoryMetadata {
                     path: cache_path.clone(),
                     size,
+                    file_bytes,
                     last_access: AtomicU64::new(unix_nanos_now()),
                     ref_count,
                 },
@@ -924,6 +939,7 @@ impl DirectoryCache {
         Ok(PreparedDirectory {
             path: cache_path,
             size,
+            file_bytes,
             pin,
         })
     }
@@ -1045,10 +1061,43 @@ impl DirectoryCache {
         Some(PreparedDirectory {
             path: metadata.path.clone(),
             size: metadata.size,
+            file_bytes: metadata.file_bytes,
             pin: EntryPin {
                 ref_count: Arc::clone(&metadata.ref_count),
             },
         })
+    }
+
+    /// [`Self::acquire_entry`] for a tree whose files are still the length
+    /// they were built at. One with a file cut on disk since is dropped, so
+    /// the caller builds it again, unless another caller holds it.
+    async fn acquire_whole_entry(
+        &self,
+        digest: &DigestInfo,
+    ) -> Result<Option<PreparedDirectory>, Error> {
+        let Some(prepared) = self.acquire_entry(digest).await else {
+            return Ok(None);
+        };
+        let on_disk = tree_file_bytes(&prepared.path).await;
+        if on_disk
+            .as_ref()
+            .is_ok_and(|&bytes| bytes == prepared.file_bytes)
+        {
+            return Ok(Some(prepared));
+        }
+        warn!(
+            ?digest,
+            ?on_disk,
+            file_bytes = prepared.file_bytes,
+            "Dropping a cached directory whose files are not the length they were built at"
+        );
+        if self.invalidate_entry(digest, &prepared.pin).await {
+            return Ok(None);
+        }
+        Err(make_err!(
+            Code::DataLoss,
+            "The cached tree for {digest} has a file cut short and is in use"
+        ))
     }
 
     /// Removes an idle construction lock after the last caller finishes.
@@ -1442,20 +1491,33 @@ impl DirectoryCache {
         Fut: Future<Output = Result<T, Error>> + Send,
         F: FnOnce(std::ffi::OsString) -> Fut + Send,
     {
-        {
-            let _permit = self.acquire_fetch_permit().await?;
-            self.cas_store
-                .populate_fast_store(StoreKey::Digest(*digest))
+        // A blob cut on disk after it was indexed is dropped by the length
+        // check, and the second pass fetches it again.
+        let mut attempt = 1;
+        let entry = loop {
+            {
+                let _permit = self.acquire_fetch_permit().await?;
+                self.cas_store
+                    .populate_fast_store(StoreKey::Digest(*digest))
+                    .await
+                    .err_tip(|| format!("Failed to populate fast store for {digest}"))?;
+            }
+            let entry = filesystem_store
+                .get_file_entry_for_digest(digest)
                 .await
-                .err_tip(|| format!("Failed to populate fast store for {digest}"))?;
-        }
-
-        filesystem_store
-            .get_file_entry_for_digest(digest)
-            .await
-            .err_tip(|| format!("Resolving CAS file entry for {purpose}"))?
-            .get_file_path_locked(materialize)
-            .await
+                .err_tip(|| format!("Resolving CAS file entry for {purpose}"))?;
+            let on_disk = entry
+                .get_file_path_locked(|src| async move { Ok(fs::metadata(src).await?.len()) })
+                .await?;
+            match filesystem_store
+                .check_copy_length(digest, &entry, on_disk)
+                .await
+            {
+                Err(_) if attempt < 2 => attempt += 1,
+                result => break result.map(|()| entry)?,
+            }
+        };
+        entry.get_file_path_locked(materialize).await
     }
 
     /// Gives the executable `digest` its private `0o555` inode at `file_path`
@@ -2026,6 +2088,52 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(!tree.exists(), "the evicted tree is deleted");
+        Ok(())
+    }
+
+    /// An entry's plain file is a hardlink of the CAS blob, so cutting the
+    /// blob on disk cuts the entry too. The next hit builds the entry again
+    /// from a whole copy, for a hardlinked hit and for a mount.
+    #[nativelink_test]
+    async fn a_tree_with_a_file_cut_on_disk_is_built_again() -> Result<(), Error> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let (store, dir_digest) = setup_test_store(&temp_dir).await;
+        let cache = DirectoryCache::new(
+            DirectoryCacheConfig {
+                max_entries: 10,
+                max_size_bytes: 1024 * 1024,
+                cache_root: temp_dir.path().join("cache"),
+                ..Default::default()
+            },
+            store,
+        )
+        .await?;
+        let cut = async |built: &str| -> Result<(), Error> {
+            cache
+                .get_or_create(dir_digest, &temp_dir.path().join(built))
+                .await?;
+            let file = cache.entry_path(&dir_digest).await.join("test.txt");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&file)?
+                .set_len(5)?;
+            Ok(())
+        };
+
+        cut("built").await?;
+        let dest = temp_dir.path().join("dest");
+        assert!(!cache.get_or_create(dir_digest, &dest).await?);
+        assert_eq!(fs::read(dest.join("test.txt")).await?, b"Hello, World!");
+
+        cut("rebuilt").await?;
+        let mounted = cache.prepare_for_mount(dir_digest, None).await?;
+        assert_eq!(
+            fs::read(mounted.path().join("test.txt")).await?,
+            b"Hello, World!"
+        );
         Ok(())
     }
 

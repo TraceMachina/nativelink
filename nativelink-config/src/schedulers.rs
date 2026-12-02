@@ -95,6 +95,22 @@ pub enum WorkerAllocationStrategy {
     BestFit,
 }
 
+/// How `best_fit` ranks the workers an action fits.
+#[derive(Copy, Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub enum BestFitScore {
+    /// The smallest leftover summed over the action's `minimum` properties,
+    /// each as a share of what the worker advertises.
+    Leftover,
+    /// First how closely the action's shape matches what the worker has
+    /// left (the cosine of the two, each property as a share of what the
+    /// worker advertises), then the smallest leftover. An action large on
+    /// one dimension goes to the worker with the most of that dimension
+    /// left relative to the others, so a fleet of mixed shapes strands less.
+    Shape,
+}
+
 // Disabled by default: each log lists every queued and executing operation
 // from the scheduler's store, on every replica, which on a shared Redis is
 // a full index read per interval per replica.
@@ -339,6 +355,15 @@ pub struct SimpleSpec {
     /// The strategy used to assign workers jobs.
     #[serde(default)]
     pub allocation_strategy: WorkerAllocationStrategy,
+
+    /// How `best_fit` ranks the workers an action fits; ignored by the
+    /// other strategies. Unset is `leftover`, under a `historical_resource`
+    /// parent with `shape: dimension` too: on a simulated fleet of mixed
+    /// shapes `shape` spread a light load over more than twice the workers
+    /// and gained little under a heavy one.
+    /// Default: unset
+    #[serde(default)]
+    pub best_fit_score: Option<BestFitScore>,
 
     /// The name of a `minimum` platform property, usually `memory_kb`, that
     /// the scheduler compares against the free memory each worker reports
@@ -928,6 +953,31 @@ pub struct SizeClassSpec {
     pub gpu_memory_kb: u64,
 }
 
+/// How a measured action's reservation is built from what it used.
+#[derive(Deserialize, Serialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub enum ReservationShape {
+    /// The smallest class that holds every measured dimension, with every
+    /// dimension then set to the class's numbers.
+    #[default]
+    Class,
+    /// Each dimension from its own samples: the 95th percentile capped by
+    /// the maximum, plus `headroom_percent`, above its kill floor, rounded up
+    /// to four significant binary digits and to at least 250 (CPU), 256 MiB
+    /// (memory) and 1 GiB (disk). A dimension is reserved exactly when
+    /// `cold_start` gives it a value. Classes are starting points only: the
+    /// class a rule or a seed names fills a dimension until that dimension
+    /// has a sample, and the classes naming `gpu_memory_kb` stay the GPU's
+    /// slices. The headroom and the rounding never take a dimension past the
+    /// most a known worker shape declares, unless the measurement or a kill
+    /// already is. When no known shape holds the vector, CPU is lowered to
+    /// the most a shape holding the rest has; memory and disk never are. A
+    /// memory kill raises memory alone, by `memory_escalation.percent`.
+    /// Needs `learn_from_workers` and `cold_start.memory_kb`.
+    Dimension,
+}
+
 /// A class for actions whose timeout is at least `min_timeout_s`. Bazel's
 /// test sizes arrive as timeouts (short 60 s, moderate 300 s, long 900 s,
 /// eternal 3600 s), so this maps them to classes without a CAS fetch.
@@ -1025,9 +1075,10 @@ pub struct HistoricalResourceSpec {
     /// under the prefix if the store supports listing. Only one history is
     /// restored, never merged. Use a separate store prefix for each logical
     /// scheduler. Fallback scans at most 128 keys; retire old keys with a TTL.
-    /// Version 4 snapshots add device memory, and version 3 snapshots still
-    /// load, without any. Version 3 uses wide histogram counters; older snapshots are
-    /// skipped with a warning. Give the store eviction or a TTL for retired
+    /// Version 5 snapshots add the disk pressure floor and version 4 device
+    /// memory; version 3 and 4 snapshots still load, without them. Version 3
+    /// uses wide histogram counters; older snapshots are skipped with a
+    /// warning. Give the store eviction or a TTL for retired
     /// replica keys. It must support string keys; startup probes write/read.
     /// Ignored when `learn_from_workers` is false. Unset means memory only.
     #[serde(default)]
@@ -1150,6 +1201,15 @@ pub struct HistoricalResourceSpec {
     /// worker.
     #[serde(default)]
     pub cold_start: Option<ColdStartSpec>,
+
+    /// How a measured action's reservation is built; see
+    /// [`ReservationShape`]. `dimension` is refused at load without
+    /// `learn_from_workers`, without `cold_start.memory_kb` above zero,
+    /// with a class naming a dimension `cold_start` does not, and with a
+    /// `memory_escalation.ladder_kb` on the nested simple scheduler.
+    /// Default: `class`
+    #[serde(default)]
+    pub shape: ReservationShape,
 
     /// The nested scheduler to use after applying resource hints.
     pub scheduler: Box<SchedulerSpec>,

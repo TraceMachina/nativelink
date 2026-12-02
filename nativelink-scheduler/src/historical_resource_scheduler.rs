@@ -27,7 +27,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use nativelink_config::schedulers::{HistoricalResourceSpec, SizeClassSpec, TimeoutClassSpec};
+use nativelink_config::schedulers::{
+    HistoricalResourceSpec, ReservationShape, SchedulerSpec, SizeClassSpec, TimeoutClassSpec,
+};
 use nativelink_error::{Code, Error, ResultExt, make_input_err};
 use nativelink_metric::{
     MetricFieldData, MetricKind, MetricPublishKnownKindData, MetricsComponent, RootMetricsComponent,
@@ -297,11 +299,20 @@ struct Reserved {
 impl Reserved {
     fn from_spec(spec: &HistoricalResourceSpec) -> Self {
         let cold = spec.cold_start.unwrap_or_default();
+        let gpu_memory = spec.classes.iter().any(|c| c.gpu_memory_kb > 0);
+        if spec.shape == ReservationShape::Dimension {
+            // Stated, not inferred: what the cold start gives a value.
+            return Self {
+                cpu: cold.cpu_count > 0,
+                memory: cold.memory_kb > 0,
+                disk: cold.disk_kb > 0,
+                gpu_memory,
+            };
+        }
         let sized = !spec.classes.is_empty()
             || cold.cpu_count > 0
             || cold.memory_kb > 0
             || cold.disk_kb > 0;
-        let gpu_memory = spec.classes.iter().any(|c| c.gpu_memory_kb > 0);
         if !sized {
             return Self {
                 cpu: true,
@@ -465,6 +476,7 @@ pub struct HistoricalResourceScheduler {
     default_class: Option<String>,
     class_by_mnemonic: HashMap<String, String>,
     class_by_timeout: Vec<TimeoutClassSpec>,
+    shape: ReservationShape,
     scheduler: Option<Arc<dyn KnownPlatformPropertyProvider>>,
     known_properties: Mutex<HashMap<String, Vec<String>>>,
     sketch: Arc<ResourceSketch>,
@@ -503,6 +515,7 @@ impl HistoricalResourceScheduler {
                 reserve_memory: reserved.memory,
                 reserve_disk: reserved.disk,
                 reserve_gpu_memory: reserved.gpu_memory,
+                shape: spec.shape,
             },
             if spec.learn_from_workers {
                 Budget::from_bytes(spec.memory_budget_bytes)
@@ -551,6 +564,7 @@ impl HistoricalResourceScheduler {
             default_class: spec.default_class.clone(),
             class_by_mnemonic: spec.class_by_mnemonic.clone(),
             class_by_timeout: spec.class_by_timeout.clone(),
+            shape: spec.shape,
             scheduler: Some(scheduler),
             known_properties: Mutex::new(HashMap::new()),
             sketch,
@@ -1015,6 +1029,17 @@ impl HistoricalResourceScheduler {
         action_info: &ActionInfo,
         action_mnemonic: Option<&String>,
     ) -> Numbers {
+        self.rule_class(action_info, action_mnemonic)
+            .map_or(self.cold_start, Numbers::from)
+    }
+
+    /// The class the cold-start rules name for the action: by mnemonic,
+    /// else by timeout, else the default class.
+    fn rule_class(
+        &self,
+        action_info: &ActionInfo,
+        action_mnemonic: Option<&String>,
+    ) -> Option<&SizeClassSpec> {
         let by_mnemonic = action_mnemonic.and_then(|m| self.class_by_mnemonic.get(m));
         let by_timeout = if action_info.timeout.is_zero() {
             None
@@ -1031,7 +1056,176 @@ impl HistoricalResourceScheduler {
             .into_iter()
             .flatten()
             .find_map(|name| self.class(name))
-            .map_or(self.cold_start, Numbers::from)
+    }
+
+    /// Under `shape: dimension`: what each dimension was measured at, and
+    /// for each one that was not, its prior (the class a rule names, else
+    /// the cold start). The first raise the action's minimums, the second
+    /// fill only what the client left absent. With the source to record.
+    fn numbers_by_dimension(
+        &self,
+        action_info: &ActionInfo,
+        target_id: Option<&String>,
+        action_mnemonic: Option<&String>,
+    ) -> (Numbers, Numbers, &'static str) {
+        let (mut measured, least, source) = self
+            .hint_for_action(action_info, target_id, action_mnemonic)
+            .map_or_else(
+                || (Numbers::default(), [0; 3], "cold_start"),
+                |(entry, source)| {
+                    (
+                        Numbers::from(&self.sketch.shape(&entry)),
+                        self.sketch.least(&entry),
+                        source,
+                    )
+                },
+            );
+        let rule = self
+            .rule_class(action_info, action_mnemonic)
+            .map(Numbers::from)
+            .unwrap_or_default();
+        let prior_of = |measured: u64, rule: u64, cold: u64| match (measured, rule) {
+            (0, 0) => cold,
+            (0, rule) => rule,
+            _ => 0,
+        };
+        let mut prior = Numbers {
+            cpu_count: prior_of(
+                measured.cpu_count,
+                rule.cpu_count,
+                self.cold_start.cpu_count,
+            ),
+            memory_kb: prior_of(
+                measured.memory_kb,
+                rule.memory_kb,
+                self.cold_start.memory_kb,
+            ),
+            disk_kb: prior_of(measured.disk_kb, rule.disk_kb, self.cold_start.disk_kb),
+            gpu_count: prior_of(measured.gpu_count, rule.gpu_count, 0),
+            gpu_memory_kb: prior_of(measured.gpu_memory_kb, rule.gpu_memory_kb, 0),
+        };
+        let sent = &action_info.platform_properties;
+        measured = self.without_undeclared(sent, measured);
+        prior = self.without_undeclared(sent, prior);
+        self.clamp_to_fleet(sent, &mut measured, prior, least);
+        if let Some(cpu) = self.cpu_to_fit(sent, measured, prior) {
+            for number in [&mut measured.cpu_count, &mut prior.cpu_count] {
+                *number = (*number).min(cpu);
+            }
+        }
+        let source = if measured != Numbers::default() {
+            source
+        } else if prior != Numbers::default() {
+            "cold_start"
+        } else {
+            "none"
+        };
+        (measured, prior, source)
+    }
+
+    /// The CPU to lower the action to when no worker shape the census knows
+    /// holds it and one holds everything but its CPU; memory and disk are
+    /// never lowered, so an action too large on them is left for the
+    /// matcher to report with the property named.
+    fn cpu_to_fit(
+        &self,
+        sent: &HashMap<String, String>,
+        measured: Numbers,
+        prior: Numbers,
+    ) -> Option<u64> {
+        let census = self.census.as_ref()?;
+        census.cap_to_fit(
+            sent,
+            &self.needs(sent, measured, prior),
+            &self.cpu_property_name,
+        )
+    }
+
+    /// Brings a measured cpu, memory or disk down to the most any known
+    /// worker shape able to run the action declares, where the headroom and
+    /// the rounding alone took it past that: a measurement some worker holds
+    /// must not become one none does, since an action that never runs is
+    /// never measured again. Never below `least`, the measurement itself and
+    /// above a kill, so a need past every worker is left for the matcher to
+    /// name. A cold fleet, with no shapes, is left alone.
+    fn clamp_to_fleet(
+        &self,
+        sent: &HashMap<String, String>,
+        measured: &mut Numbers,
+        prior: Numbers,
+        least: [u64; 3],
+    ) {
+        let Some(census) = self.census.as_ref() else {
+            return;
+        };
+        let needs = self.needs(sent, *measured, prior);
+        let devices = [
+            self.gpu_property_name.as_str(),
+            self.gpu_memory_property_name.as_str(),
+        ];
+        for ((name, number), least) in [
+            (&self.cpu_property_name, &mut measured.cpu_count),
+            (&self.memory_property_name, &mut measured.memory_kb),
+            (&self.disk_property_name, &mut measured.disk_kb),
+        ]
+        .into_iter()
+        .zip(least)
+        {
+            if *number == 0 {
+                continue;
+            }
+            if let Some(most) = census.largest(sent, &needs, &devices, name)
+                && most >= least
+                && most < *number
+            {
+                *number = most;
+            }
+        }
+    }
+
+    /// What the action will carry on each reservation property: a
+    /// measurement raises a client's value, a prior only fills one it left
+    /// absent.
+    fn needs<'a>(
+        &'a self,
+        sent: &HashMap<String, String>,
+        measured: Numbers,
+        prior: Numbers,
+    ) -> [(&'a str, u64); 5] {
+        let need = |name: &str, measured: u64, prior: u64| {
+            let sent = sent.get(name).and_then(|value| value.parse::<u64>().ok());
+            measured.max(sent.unwrap_or(prior))
+        };
+        [
+            (
+                self.cpu_property_name.as_str(),
+                need(&self.cpu_property_name, measured.cpu_count, prior.cpu_count),
+            ),
+            (
+                self.memory_property_name.as_str(),
+                need(
+                    &self.memory_property_name,
+                    measured.memory_kb,
+                    prior.memory_kb,
+                ),
+            ),
+            (
+                self.disk_property_name.as_str(),
+                need(&self.disk_property_name, measured.disk_kb, prior.disk_kb),
+            ),
+            (
+                self.gpu_memory_property_name.as_str(),
+                need(
+                    &self.gpu_memory_property_name,
+                    measured.gpu_memory_kb,
+                    prior.gpu_memory_kb,
+                ),
+            ),
+            (
+                self.gpu_property_name.as_str(),
+                need(&self.gpu_property_name, measured.gpu_count, prior.gpu_count),
+            ),
+        ]
     }
 
     /// The cold-start rules and the default class must name classes on the
@@ -1073,6 +1267,52 @@ impl HistoricalResourceScheduler {
         if spec.window_days == 0 {
             return Err(make_input_err!(
                 "historical_resource.window_days must be above zero"
+            ));
+        }
+        if spec.shape == ReservationShape::Dimension {
+            Self::validate_dimension(spec)?;
+        }
+        Ok(())
+    }
+
+    /// `shape: dimension` reserves exactly what the cold start names, learns
+    /// every number, and escalates by percent.
+    fn validate_dimension(spec: &HistoricalResourceSpec) -> Result<(), Error> {
+        if !spec.learn_from_workers {
+            return Err(make_input_err!(
+                "historical_resource.shape dimension needs learn_from_workers: the hints file names classes, and sizing each dimension from its own samples needs samples"
+            ));
+        }
+        let cold = spec.cold_start.unwrap_or_default();
+        // Every action then carries memory, which is what lets the last
+        // memory escalation leave CPU alone.
+        if cold.memory_kb == 0 {
+            return Err(make_input_err!(
+                "historical_resource.shape dimension needs cold_start.memory_kb above zero: the dimensions reserved are those cold_start gives a value, and memory must be one"
+            ));
+        }
+        for class in &spec.classes {
+            for (dimension, named, reserved) in [
+                ("cpu_count", class.cpu_count, cold.cpu_count),
+                ("memory_kb", class.memory_kb, cold.memory_kb),
+                ("disk_kb", class.disk_kb, cold.disk_kb),
+            ] {
+                if named > 0 && reserved == 0 {
+                    return Err(make_input_err!(
+                        "historical_resource.classes[{}] names {dimension}, which cold_start does not reserve; under shape dimension a dimension is reserved only when cold_start gives it a value",
+                        class.name
+                    ));
+                }
+            }
+        }
+        if let SchedulerSpec::Simple(simple) = spec.scheduler.as_ref()
+            && simple
+                .memory_escalation
+                .as_ref()
+                .is_some_and(|policy| !policy.ladder_kb.is_empty())
+        {
+            return Err(make_input_err!(
+                "historical_resource.shape dimension raises memory by memory_escalation.percent; memory_escalation.ladder_kb must be empty"
             ));
         }
         Ok(())
@@ -1182,6 +1422,23 @@ impl ClientStateManager for HistoricalResourceScheduler {
         mut action_info: Arc<ActionInfo>,
     ) -> Result<Box<dyn ActionStateResult>, Error> {
         let (target_id, action_mnemonic) = Self::current_metadata();
+        if self.shape == ReservationShape::Dimension {
+            let (measured, prior, source) = self.numbers_by_dimension(
+                &action_info,
+                target_id.as_ref(),
+                action_mnemonic.as_ref(),
+            );
+            let action = Arc::make_mut(&mut action_info);
+            self.apply_minimums(action, measured);
+            self.apply_defaults(action, prior);
+            record_hint_resolution(source);
+            return self
+                .scheduler
+                .as_ref()
+                .err_tip(|| "Inner scheduler not available for HistoricalResourceScheduler")?
+                .add_action(client_operation_id, action_info)
+                .await;
+        }
         // An entry that shapes to all zero (nothing measured on a dimension
         // the fleet reserves) reserves nothing, so it is no hint: the
         // cold-start policy applies and the metric says so.

@@ -565,22 +565,25 @@ pub fn parse_meminfo_available_kb(meminfo: &str) -> Option<u64> {
     keyed_value(meminfo, "MemAvailable:")
 }
 
-/// The page cache in a cgroup's `memory.stat` the kernel can drop at once,
-/// in KiB: `inactive_file`, the cache it reclaims first and what kubelet
-/// leaves out of the working set it evicts on, less `file_dirty` and
-/// `file_writeback`, which cannot be dropped until they reach the disk
-/// (kubelet does not take those off, so this reads up to that much lower).
-/// Dirty pages may sit on the active list instead; taking all of them off
-/// the inactive one errs towards less free, never more. `None` without an
+/// The page cache in a cgroup's `memory.stat` the kernel can reclaim
+/// before it kills anything, in KiB: the clean file cache on both lists,
+/// `inactive_file` and `active_file`, less `file_dirty` and
+/// `file_writeback`, which cannot be dropped until they reach the disk, and
+/// less `file_mapped`, which a running process is using. A busy worker's
+/// active cache is mostly its own inputs and outputs, read once or twice;
+/// counted as used, it hid tens of GiB a pod had free. `None` without an
 /// `inactive_file` line.
 pub fn parse_memory_stat_reclaimable_kb(memory_stat: &str) -> Option<u64> {
     let inactive_file = keyed_value(memory_stat, "inactive_file")?;
-    let dirty = keyed_value(memory_stat, "file_dirty").unwrap_or(0);
-    let writeback = keyed_value(memory_stat, "file_writeback").unwrap_or(0);
+    let active_file = keyed_value(memory_stat, "active_file").unwrap_or(0);
+    let held = ["file_dirty", "file_writeback", "file_mapped"]
+        .into_iter()
+        .map(|key| keyed_value(memory_stat, key).unwrap_or(0))
+        .fold(0, u64::saturating_add);
     Some(
         inactive_file
-            .saturating_sub(dirty)
-            .saturating_sub(writeback)
+            .saturating_add(active_file)
+            .saturating_sub(held)
             / 1024,
     )
 }

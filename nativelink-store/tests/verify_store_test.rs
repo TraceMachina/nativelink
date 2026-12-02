@@ -992,8 +992,14 @@ async fn verify_repair_drops_a_bad_durable_copy_no_cache_holds() -> Result<(), E
             durable.update_oneshot(digest, "short".into()).await?;
         }
 
+        // The filesystem store drops a file cut on disk itself, as missing.
         let err = store.get_part_unchunked(digest, 0, None).await.unwrap_err();
-        assert_eq!(err.code, Code::DataLoss, "{truncated_on_disk}: {err:?}");
+        let code = if truncated_on_disk {
+            Code::NotFound
+        } else {
+            Code::DataLoss
+        };
+        assert_eq!(err.code, code, "{truncated_on_disk}: {err:?}");
         assert_eq!(durable.has(digest).await?, None, "{truncated_on_disk}");
         let err = store.get_part_unchunked(digest, 0, None).await.unwrap_err();
         assert_eq!(err.code, Code::NotFound, "{truncated_on_disk}: {err:?}");

@@ -24,8 +24,8 @@ mod utils {
 
 use futures::join;
 use nativelink_config::schedulers::{
-    ColdStartSpec, HistoricalResourceSpec, PropertyType, SchedulerSpec, SimpleSpec, SizeClassSpec,
-    TimeoutClassSpec,
+    ColdStartSpec, HistoricalResourceSpec, MemoryEscalationSpec, PropertyType, ReservationShape,
+    SchedulerSpec, SimpleSpec, SizeClassSpec, TimeoutClassSpec,
 };
 use nativelink_config::stores::{MemorySpec, SizePartitioningSpec, StoreSpec};
 use nativelink_error::Error;
@@ -36,6 +36,7 @@ use nativelink_scheduler::fleet_census::FleetCensus;
 use nativelink_scheduler::historical_resource_scheduler::{
     HistoricalResourceScheduler, replica_id, snapshot_key,
 };
+use nativelink_scheduler::match_outcome::explain_unsatisfiable;
 use nativelink_scheduler::mock_scheduler::MockActionScheduler;
 use nativelink_scheduler::platform_property_manager::PlatformPropertyManager;
 use nativelink_scheduler::resource_sketch::{Observation, SketchKey};
@@ -98,6 +99,7 @@ fn base_spec(hints_file: String, cold_start: Option<ColdStartSpec>) -> Historica
         class_by_mnemonic: HashMap::new(),
         class_by_timeout: vec![],
         cold_start,
+        shape: ReservationShape::Class,
         scheduler: Box::new(SchedulerSpec::Simple(SimpleSpec::default())),
     }
 }
@@ -1681,5 +1683,463 @@ async fn a_factory_built_scheduler_reads_the_census_beside_it() -> Result<(), Er
     let properties = added.as_action_info().await?.0.platform_properties.clone();
     assert_eq!(properties.get("disk_kb"), None);
     assert_eq!(properties["cpu_count"], "4");
+    Ok(())
+}
+
+const GIB: u64 = 1 << 20;
+
+/// `shape: dimension` with a cold start of 1 core, 4 GiB and 2 GiB of disk
+/// and 20% headroom.
+fn dimension_spec(hints_file: String) -> HistoricalResourceSpec {
+    HistoricalResourceSpec {
+        headroom_percent: 20,
+        shape: ReservationShape::Dimension,
+        ..base_spec(
+            hints_file,
+            Some(ColdStartSpec {
+                cpu_count: 1000,
+                memory_kb: 4 * GIB,
+                disk_kb: 2 * GIB,
+            }),
+        )
+    }
+}
+
+fn observe(
+    scheduler: &HistoricalResourceScheduler,
+    target: &str,
+    cpu_millicores: Option<u64>,
+    memory_kb: u64,
+) {
+    scheduler.sketch().observe(
+        SketchKey::for_attempt(Some(target), Some("Javac"), "unused"),
+        &Observation {
+            peak_memory_kb: memory_kb,
+            cpu_millicores,
+            now_s: now_s(),
+            ..Observation::default()
+        },
+    );
+}
+
+fn numbers(properties: &HashMap<String, String>) -> (u64, u64, u64) {
+    let get = |name: &str| properties.get(name).map_or(0, |v| v.parse().unwrap());
+    (get("cpu_count"), get("memory_kb"), get("disk_kb"))
+}
+
+/// An action nothing was measured for carries the cold start on every
+/// dimension it reserves.
+#[nativelink_test]
+async fn an_unmeasured_action_takes_the_cold_start() -> Result<(), Error> {
+    let hints_file = write_hints_file("[]");
+    let (mock_scheduler, scheduler) = make_scheduler_with_spec(&dimension_spec(hints_file.clone()));
+    let base = make_base_action_info(UNIX_EPOCH, DigestInfo::zero_digest());
+    let properties =
+        properties_after_add(&scheduler, &mock_scheduler, base, Some(("//new", "Javac"))).await?;
+    assert_eq!(numbers(&properties), (1000, 4 * GIB, 2 * GIB));
+    drop(fs::remove_file(hints_file));
+    Ok(())
+}
+
+/// The class a rule names is a starting point for each dimension it
+/// names, the cold start for the rest, and each gives way to that
+/// dimension's own samples.
+#[nativelink_test]
+async fn a_prior_holds_only_until_its_dimension_is_measured() -> Result<(), Error> {
+    let hints_file = write_hints_file("[]");
+    let mut spec = dimension_spec(hints_file.clone());
+    spec.classes = vec![class("xl", 7000, 16 * GIB, 0)];
+    spec.class_by_mnemonic = HashMap::from([("Javac".to_string(), "xl".to_string())]);
+    let (mock_scheduler, scheduler) = make_scheduler_with_spec(&spec);
+    let base = make_base_action_info(UNIX_EPOCH, DigestInfo::zero_digest());
+    let at = Some(("//t", "Javac"));
+    assert_eq!(
+        numbers(&properties_after_add(&scheduler, &mock_scheduler, base.clone(), at).await?),
+        (7000, 16 * GIB, 2 * GIB),
+        "the class's cpu and memory, the cold start's disk"
+    );
+    // Memory measured, CPU not (no wall time): memory is the sample's, CPU
+    // still the class's.
+    observe(&scheduler, "//t", None, 3 * GIB);
+    assert_eq!(
+        numbers(&properties_after_add(&scheduler, &mock_scheduler, base.clone(), at).await?),
+        (7000, 3_932_160, 2 * GIB)
+    );
+    observe(&scheduler, "//t", Some(500), 3 * GIB);
+    assert_eq!(
+        numbers(&properties_after_add(&scheduler, &mock_scheduler, base, at).await?),
+        (640, 3_932_160, 2 * GIB)
+    );
+    drop(fs::remove_file(hints_file));
+    Ok(())
+}
+
+/// A vector no known worker shape holds has its CPU lowered to the most a
+/// shape holding its memory and disk has; a vector one shape holds is
+/// left alone.
+#[nativelink_test]
+async fn cpu_is_lowered_to_the_largest_worker_that_holds_the_rest() -> Result<(), Error> {
+    let hints_file = write_hints_file("[]");
+    let census = census_of(&[
+        &[
+            minimum("cpu_count", 15_000),
+            minimum("memory_kb", 42 * GIB),
+            minimum("disk_kb", 100 * GIB),
+        ],
+        &[
+            minimum("cpu_count", 8000),
+            minimum("memory_kb", 128 * GIB),
+            minimum("disk_kb", 100 * GIB),
+        ],
+    ]);
+    let (mock_scheduler, scheduler) = make_scheduler_with_spec(&dimension_spec(hints_file.clone()));
+    let scheduler = scheduler.with_census(Some(census));
+    let base = make_base_action_info(UNIX_EPOCH, DigestInfo::zero_digest());
+    // 12 cores and 50 GiB: the general worker lacks the memory, the
+    // memory-optimised one the CPU.
+    observe(&scheduler, "//big", Some(10_000), 50 * GIB);
+    let (cpu, memory_kb, _) = numbers(
+        &properties_after_add(
+            &scheduler,
+            &mock_scheduler,
+            base.clone(),
+            Some(("//big", "Javac")),
+        )
+        .await?,
+    );
+    assert_eq!((cpu, memory_kb), (8000, 60 * GIB));
+    // 12 cores and 30 GiB fit the general worker: nothing is lowered.
+    observe(&scheduler, "//fits", Some(10_000), 25 * GIB);
+    let (cpu, _, _) = numbers(
+        &properties_after_add(&scheduler, &mock_scheduler, base, Some(("//fits", "Javac"))).await?,
+    );
+    assert_eq!(cpu, 12_288);
+    drop(fs::remove_file(hints_file));
+    Ok(())
+}
+
+/// Memory is never lowered to fit: an action that needs more than every
+/// worker holds keeps its number, and the matcher names memory as what no
+/// worker satisfies.
+#[nativelink_test]
+async fn memory_past_every_worker_is_left_for_the_matcher_to_name() -> Result<(), Error> {
+    let hints_file = write_hints_file("[]");
+    let worker = PlatformProperties::new(HashMap::from([
+        (
+            "cpu_count".to_string(),
+            PlatformPropertyValue::Minimum(15_000),
+        ),
+        (
+            "memory_kb".to_string(),
+            PlatformPropertyValue::Minimum(42 * GIB),
+        ),
+        (
+            "disk_kb".to_string(),
+            PlatformPropertyValue::Minimum(100 * GIB),
+        ),
+    ]));
+    let census = census_of(&[&[
+        minimum("cpu_count", 15_000),
+        minimum("memory_kb", 42 * GIB),
+        minimum("disk_kb", 100 * GIB),
+    ]]);
+    let (mock_scheduler, scheduler) = make_scheduler_with_spec(&dimension_spec(hints_file.clone()));
+    let scheduler = scheduler.with_census(Some(census));
+    observe(&scheduler, "//huge", Some(2000), 100 * GIB);
+    let base = make_base_action_info(UNIX_EPOCH, DigestInfo::zero_digest());
+    let properties =
+        properties_after_add(&scheduler, &mock_scheduler, base, Some(("//huge", "Javac"))).await?;
+    assert_eq!(numbers(&properties).1, 120 * GIB);
+    let manager = PlatformPropertyManager::new(HashMap::from([
+        ("cpu_count".to_string(), PropertyType::Minimum),
+        ("memory_kb".to_string(), PropertyType::Minimum),
+        ("disk_kb".to_string(), PropertyType::Minimum),
+    ]));
+    let action = manager.make_platform_properties(properties)?;
+    let reason = explain_unsatisfiable(&action, &[&worker]);
+    assert_eq!(reason.property_names(), "memory_kb");
+    drop(fs::remove_file(hints_file));
+    Ok(())
+}
+
+/// A client's value is a floor: a measurement raises it and never lowers
+/// it, and a prior fills only what the client left absent.
+#[nativelink_test]
+async fn a_client_value_is_a_floor_under_dimension() -> Result<(), Error> {
+    let hints_file = write_hints_file("[]");
+    let (mock_scheduler, scheduler) = make_scheduler_with_spec(&dimension_spec(hints_file.clone()));
+    observe(&scheduler, "//pinned", Some(2000), 3 * GIB);
+    let mut action_info = make_base_action_info(UNIX_EPOCH, DigestInfo::zero_digest())
+        .as_ref()
+        .clone();
+    action_info.platform_properties = HashMap::from([
+        ("memory_kb".to_string(), (50 * GIB).to_string()),
+        ("cpu_count".to_string(), "100".to_string()),
+        ("disk_kb".to_string(), "500".to_string()),
+    ]);
+    let properties = properties_after_add(
+        &scheduler,
+        &mock_scheduler,
+        Arc::new(action_info),
+        Some(("//pinned", "Javac")),
+    )
+    .await?;
+    assert_eq!(numbers(&properties), (2560, 50 * GIB, 500));
+    drop(fs::remove_file(hints_file));
+    Ok(())
+}
+
+/// What `shape: dimension` cannot honour is refused at load, naming the
+/// key; the same configurations under `class` load as they always did.
+#[test]
+fn dimension_refuses_what_it_cannot_reserve() {
+    let refused = |edit: &dyn Fn(&mut HistoricalResourceSpec), needle: &str| {
+        let mut spec = dimension_spec(String::new());
+        edit(&mut spec);
+        let error = HistoricalResourceScheduler::validate(&spec).unwrap_err();
+        assert!(error.to_string().contains(needle), "{error}");
+        spec.shape = ReservationShape::Class;
+        HistoricalResourceScheduler::validate(&spec).unwrap();
+    };
+    HistoricalResourceScheduler::validate(&dimension_spec(String::new())).unwrap();
+    refused(
+        &|spec| spec.learn_from_workers = false,
+        "learn_from_workers",
+    );
+    refused(&|spec| spec.cold_start = None, "cold_start.memory_kb");
+    refused(
+        &|spec| {
+            spec.cold_start = Some(ColdStartSpec {
+                cpu_count: 1000,
+                memory_kb: 0,
+                disk_kb: 2 * GIB,
+            });
+        },
+        "cold_start.memory_kb",
+    );
+    refused(
+        &|spec| {
+            spec.cold_start = Some(ColdStartSpec {
+                cpu_count: 1000,
+                memory_kb: 4 * GIB,
+                disk_kb: 0,
+            });
+            spec.classes = vec![class("xl", 7000, 16 * GIB, 50 * GIB)];
+        },
+        "classes[xl] names disk_kb",
+    );
+    refused(
+        &|spec| {
+            spec.cold_start = Some(ColdStartSpec {
+                cpu_count: 0,
+                memory_kb: 4 * GIB,
+                disk_kb: 0,
+            });
+            spec.classes = vec![class("xl", 7000, 16 * GIB, 0)];
+        },
+        "classes[xl] names cpu_count",
+    );
+    refused(
+        &|spec| {
+            *spec.scheduler = SchedulerSpec::Simple(SimpleSpec {
+                memory_escalation: Some(MemoryEscalationSpec {
+                    property: "memory_kb".to_string(),
+                    percent: 200,
+                    max_kb: 0,
+                    ladder_kb: vec![GIB],
+                    cpu_property: "cpu_count".to_string(),
+                    max_steps: 8,
+                    escalate_after_worker_losses: 2,
+                }),
+                ..SimpleSpec::default()
+            });
+        },
+        "ladder_kb",
+    );
+}
+
+/// Properties typed as the scheduler below types the sized dimensions.
+fn typed(properties: HashMap<String, String>) -> PlatformProperties {
+    PlatformPropertyManager::new(
+        [
+            "cpu_count",
+            "memory_kb",
+            "disk_kb",
+            "gpu_count",
+            "gpu_memory_kb",
+        ]
+        .into_iter()
+        .map(|name| (name.to_string(), PropertyType::Minimum))
+        .collect(),
+    )
+    .make_platform_properties(properties)
+    .unwrap()
+}
+
+fn worker_of(shape: &[(&str, PlatformPropertyValue)]) -> PlatformProperties {
+    PlatformProperties::new(
+        shape
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), value.clone()))
+            .collect(),
+    )
+}
+
+/// The headroom and the rounding never take a dimension past every worker
+/// that holds what was measured on it: a 14 GiB peak with 20% is 18 GiB
+/// rounded, which no 16 GiB worker holds, and an action that never runs is
+/// never measured again. It is brought down to 16 GiB. A measurement past
+/// every worker, or a kill there, still is not, and the matcher names it;
+/// with no shapes known nothing is brought down.
+#[nativelink_test]
+async fn headroom_never_takes_a_dimension_past_every_worker() -> Result<(), Error> {
+    let hints_file = write_hints_file("[]");
+    let shape = [
+        minimum("cpu_count", 15_000),
+        minimum("memory_kb", 16 * GIB),
+        minimum("disk_kb", 100 * GIB),
+    ];
+    let worker = worker_of(&shape);
+    let base = make_base_action_info(UNIX_EPOCH, DigestInfo::zero_digest());
+    let memory_of = |target: &'static str, census: Option<Arc<FleetCensus>>| {
+        let (mock_scheduler, scheduler) =
+            make_scheduler_with_spec(&dimension_spec(hints_file.clone()));
+        (mock_scheduler, scheduler.with_census(census), target)
+    };
+
+    let (mock_scheduler, scheduler, target) = memory_of("//near", Some(census_of(&[&shape])));
+    observe(&scheduler, target, Some(2000), 14 * GIB);
+    let properties = properties_after_add(
+        &scheduler,
+        &mock_scheduler,
+        base.clone(),
+        Some((target, "Javac")),
+    )
+    .await?;
+    assert_eq!(numbers(&properties).1, 16 * GIB);
+    assert!(typed(properties).is_satisfied_by(&worker, false));
+
+    // No shapes known: the rounded figure stands.
+    let (mock_scheduler, scheduler, target) = memory_of("//near", None);
+    observe(&scheduler, target, Some(2000), 14 * GIB);
+    let properties = properties_after_add(
+        &scheduler,
+        &mock_scheduler,
+        base.clone(),
+        Some((target, "Javac")),
+    )
+    .await?;
+    assert_eq!(numbers(&properties).1, 18 * GIB);
+
+    // Measured past the worker: left past it, and named.
+    let (mock_scheduler, scheduler, target) = memory_of("//over", Some(census_of(&[&shape])));
+    observe(&scheduler, target, Some(2000), 17 * GIB);
+    let properties = properties_after_add(
+        &scheduler,
+        &mock_scheduler,
+        base.clone(),
+        Some((target, "Javac")),
+    )
+    .await?;
+    assert!(numbers(&properties).1 > 17 * GIB);
+    let reason = explain_unsatisfiable(&typed(properties), &[&worker]);
+    assert_eq!(reason.property_names(), "memory_kb");
+
+    // Killed at the whole worker: the kill wins over the fit.
+    let (mock_scheduler, scheduler, target) = memory_of("//killed", Some(census_of(&[&shape])));
+    scheduler.sketch().observe(
+        SketchKey::for_attempt(Some(target), Some("Javac"), "unused"),
+        &Observation {
+            peak_memory_kb: 14 * GIB,
+            cpu_millicores: Some(2000),
+            killed_at_kb: Some(16 * GIB),
+            killed: true,
+            now_s: now_s(),
+            ..Observation::default()
+        },
+    );
+    let properties =
+        properties_after_add(&scheduler, &mock_scheduler, base, Some((target, "Javac"))).await?;
+    assert!(numbers(&properties).1 > 16 * GIB);
+    drop(fs::remove_file(hints_file));
+    Ok(())
+}
+
+/// The fit judges the whole reservation, the share of a device a rule's
+/// class adds included: a 20-core measurement that needs the GPU worker's
+/// device is lowered to that worker's 8 cores, not left at 24 cores because
+/// a CPU worker without a device has them.
+#[nativelink_test]
+async fn the_fit_counts_the_device_a_rule_adds() -> Result<(), Error> {
+    let hints_file = write_hints_file("[]");
+    let gpu_shape = [
+        minimum("cpu_count", 8000),
+        minimum("memory_kb", 64 * GIB),
+        minimum("disk_kb", 100 * GIB),
+        minimum("gpu_count", 1),
+    ];
+    let cpu_shape = [
+        minimum("cpu_count", 32_000),
+        minimum("memory_kb", 128 * GIB),
+        minimum("disk_kb", 100 * GIB),
+    ];
+    let mut spec = dimension_spec(hints_file.clone());
+    spec.classes = vec![SizeClassSpec {
+        name: "gpu".to_string(),
+        cpu_count: 0,
+        memory_kb: 0,
+        disk_kb: 0,
+        gpu_count: 1,
+        gpu_memory_kb: 0,
+    }];
+    spec.class_by_mnemonic = HashMap::from([("Javac".to_string(), "gpu".to_string())]);
+    HistoricalResourceScheduler::validate(&spec)?;
+    let (mock_scheduler, scheduler) = make_scheduler_with_spec(&spec);
+    let scheduler = scheduler.with_census(Some(census_of(&[&gpu_shape, &cpu_shape])));
+    observe(&scheduler, "//g", Some(20_000), 10 * GIB);
+    let base = make_base_action_info(UNIX_EPOCH, DigestInfo::zero_digest());
+    let properties =
+        properties_after_add(&scheduler, &mock_scheduler, base, Some(("//g", "Javac"))).await?;
+    assert_eq!(
+        (numbers(&properties).0, properties.get("gpu_count").cloned()),
+        (8000, Some("1".to_string()))
+    );
+    assert!(typed(properties).is_satisfied_by(&worker_of(&gpu_shape), false));
+    drop(fs::remove_file(hints_file));
+    Ok(())
+}
+
+/// Fitting to the fleet never takes disk back to where an action was ended
+/// for disk pressure: one ended with a worker's whole 100 GiB stays above
+/// it, for the matcher to name, though its samples are small.
+#[nativelink_test]
+async fn the_fit_keeps_disk_above_a_disk_pressure_kill() -> Result<(), Error> {
+    let hints_file = write_hints_file("[]");
+    let shape = [
+        minimum("cpu_count", 15_000),
+        minimum("memory_kb", 64 * GIB),
+        minimum("disk_kb", 100 * GIB),
+    ];
+    let (mock_scheduler, scheduler) = make_scheduler_with_spec(&dimension_spec(hints_file.clone()));
+    let scheduler = scheduler.with_census(Some(census_of(&[&shape])));
+    scheduler.sketch().observe(
+        SketchKey::for_attempt(Some("//w"), Some("Javac"), "unused"),
+        &Observation {
+            peak_memory_kb: GIB,
+            cpu_millicores: Some(1000),
+            peak_disk_kb: 10 * GIB,
+            disk_killed_at_kb: Some(100 * GIB),
+            killed: true,
+            now_s: now_s(),
+            ..Observation::default()
+        },
+    );
+    let base = make_base_action_info(UNIX_EPOCH, DigestInfo::zero_digest());
+    let properties =
+        properties_after_add(&scheduler, &mock_scheduler, base, Some(("//w", "Javac"))).await?;
+    assert!(numbers(&properties).2 > 100 * GIB, "{properties:?}");
+    let reason = explain_unsatisfiable(&typed(properties), &[&worker_of(&shape)]);
+    assert_eq!(reason.property_names(), "disk_kb");
+    drop(fs::remove_file(hints_file));
     Ok(())
 }

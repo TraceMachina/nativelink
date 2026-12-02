@@ -14,10 +14,10 @@
 
 use core::time::Duration;
 
-use nativelink_config::schedulers::SizeClassSpec;
+use nativelink_config::schedulers::{ReservationShape, SizeClassSpec};
 use nativelink_scheduler::resource_sketch::{
-    Budget, ENTRY_BYTES, Entry, Family, Half, Hist, Observation, Policy, ResourceSketch,
-    SAMPLER_GENERATION, SketchKey, Snapshot,
+    Budget, CPU_FLOOR, DISK_FLOOR_KB, ENTRY_BYTES, Entry, Family, Half, Hist, MEMORY_FLOOR_KB,
+    Observation, Policy, ResourceSketch, SAMPLER_GENERATION, SketchKey, Snapshot, round_up,
 };
 use pretty_assertions::assert_eq;
 
@@ -40,6 +40,7 @@ const fn policy(headroom_percent: u64, classes: Vec<SizeClassSpec>) -> Policy {
         reserve_memory: true,
         reserve_disk: true,
         reserve_gpu_memory: true,
+        shape: ReservationShape::Class,
     }
 }
 
@@ -295,6 +296,7 @@ fn a_snapshot_round_trips_and_ages_out() {
             peak_disk_kb: 77,
             peak_gpu_memory_kb: 4_000_000,
             killed_at_kb: Some(100_000),
+            disk_killed_at_kb: Some(2_000_000),
             killed: true,
             now_s: now,
         },
@@ -326,6 +328,8 @@ fn a_snapshot_round_trips_and_ages_out() {
     assert_eq!(entry.previous, Half::default());
     assert_eq!(entry.killed_at_kb, 100_000);
     assert_eq!(entry.killed_at_s, now);
+    assert_eq!(entry.disk_killed_at_kb, 2_000_000);
+    assert_eq!(entry.disk_killed_at_s, now);
     assert_eq!(entry.last_seen_s, now);
     assert_eq!(entry.period, now / (7 * 86_400 / 2));
     assert!(!entry.seeded);
@@ -751,7 +755,7 @@ fn a_snapshot_from_before_device_memory_still_loads() {
     let rewritten = Snapshot::decode(&fresh.encode_snapshot(NOW), usize::MAX).unwrap();
     assert_eq!(rewritten.entries[0].1.max_memory_kb(), peak_kb);
 
-    for version in [2u8, 5] {
+    for version in [2u8, 6] {
         let mut other = bytes.clone();
         other[4] = version;
         assert!(Snapshot::decode(&other, usize::MAX).is_err(), "{version}");
@@ -760,4 +764,417 @@ fn a_snapshot_from_before_device_memory_still_loads() {
             "{version}"
         );
     }
+}
+
+/// The policy of `shape: dimension` over `classes`, reserving cpu, memory
+/// and disk.
+fn by_dimension(headroom_percent: u64, classes: Vec<SizeClassSpec>) -> Policy {
+    Policy {
+        shape: ReservationShape::Dimension,
+        ..policy(headroom_percent, classes)
+    }
+}
+
+/// A six-step ladder, `s` (1 core, 2 GiB) to `xxxl` (15 cores, 40 GiB).
+fn ladder() -> Vec<SizeClassSpec> {
+    const GIB: u64 = 1 << 20;
+    vec![
+        class("s", 1000, 2 * GIB, 0),
+        class("m", 2000, 4 * GIB, 0),
+        class("l", 4000, 8 * GIB, 0),
+        class("xl", 7000, 16 * GIB, 0),
+        class("xxl", 11_000, 28 * GIB, 0),
+        class("xxxl", 15_000, 40 * GIB, 0),
+    ]
+}
+
+fn usage(cpu_millicores: u64, memory_kb: u64, disk_kb: u64) -> Observation {
+    Observation {
+        cpu_millicores: Some(cpu_millicores),
+        peak_disk_kb: disk_kb,
+        ..memory(memory_kb, NOW)
+    }
+}
+
+/// Four significant binary digits and the floors: a value with four or
+/// fewer stands, anything else goes up to the next, never by more than an
+/// eighth; under the floor it is the floor.
+#[test]
+fn rounding_table() {
+    const GIB: u64 = 1 << 20;
+    for (value, floor, rounded) in [
+        (1, CPU_FLOOR, CPU_FLOOR),
+        (240, CPU_FLOOR, CPU_FLOOR),
+        (250, CPU_FLOOR, 256),
+        (251, CPU_FLOOR, 256),
+        (480, CPU_FLOOR, 480),
+        (481, CPU_FLOOR, 512),
+        (7200, CPU_FLOOR, 7680),
+        (15, 0, 15),
+        (17, 0, 18),
+        (31, 0, 32),
+        (1_258_291, MEMORY_FLOOR_KB, 1_310_720),
+        (36 * GIB, MEMORY_FLOOR_KB, 36 * GIB),
+        (100, MEMORY_FLOOR_KB, MEMORY_FLOOR_KB),
+        (3 * GIB, DISK_FLOOR_KB, 3 * GIB),
+        (GIB / 2, DISK_FLOOR_KB, DISK_FLOOR_KB),
+        (u64::MAX, 0, u64::MAX),
+    ] {
+        assert_eq!(round_up(value, floor), rounded, "{value}");
+    }
+    for value in (1000..200_000).step_by(37) {
+        let rounded = round_up(value, 0);
+        assert!(
+            rounded >= value && rounded * 8 <= value * 9,
+            "{value} -> {rounded}"
+        );
+        assert!(
+            rounded >> rounded.trailing_zeros() < 16,
+            "{value} -> {rounded}"
+        );
+    }
+}
+
+/// Each dimension is its own p95 with the headroom, rounded: lopsided
+/// actions keep their shape instead of becoming `xxxl`.
+#[test]
+fn a_measured_action_is_never_snapped() {
+    const GIB: u64 = 1 << 20;
+    let sketch = sketch(by_dimension(20, ladder()), small_budget());
+    for (key, (cpu, memory_kb), (cpu_reserved, memory_reserved)) in [
+        ("//high:memory", (400, 30 * GIB), (480, 36 * GIB)),
+        ("//high:cpu", (6000, GIB), (7680, 1_310_720)),
+        ("//small:one", (300, GIB), (384, 1_310_720)),
+    ] {
+        sketch.observe(target(key, "Javac"), &usage(cpu, memory_kb, 0));
+        let shaped = sketch.shape(&sketch.lookup(&target(key, "Javac"), NOW).unwrap());
+        assert_eq!(
+            (
+                shaped.cpu_count,
+                shaped.memory_kb,
+                shaped.disk_kb,
+                shaped.class
+            ),
+            (cpu_reserved, memory_reserved, 0, None),
+            "{key}"
+        );
+        for class in ladder() {
+            assert!(
+                (shaped.cpu_count, shaped.memory_kb) != (class.cpu_count, class.memory_kb),
+                "{key} took {}",
+                class.name
+            );
+        }
+    }
+    // The same entries under `class` take the ladder, as they always did.
+    let by_class = sketch_of_class();
+    by_class.observe(target("//high:memory", "Javac"), &usage(400, 30 * GIB, 0));
+    let shaped = by_class.shape(
+        &by_class
+            .lookup(&target("//high:memory", "Javac"), NOW)
+            .unwrap(),
+    );
+    assert_eq!(shaped.class.as_deref(), Some("xxxl"));
+}
+
+fn sketch_of_class() -> ResourceSketch {
+    sketch(policy(20, ladder()), small_budget())
+}
+
+/// A change to one dimension's samples moves that dimension's reservation
+/// and no other.
+#[test]
+fn one_dimension_moves_alone() {
+    const GIB: u64 = 1 << 20;
+    let sketch = sketch(by_dimension(20, ladder()), small_budget());
+    sketch.observe(target("//a", "Javac"), &usage(2000, 3 * GIB, 5 * GIB));
+    let before = sketch.shape(&sketch.lookup(&target("//a", "Javac"), NOW).unwrap());
+    // Ten more runs, each using far more memory and the same CPU and disk.
+    for _ in 0..10 {
+        sketch.observe(target("//a", "Javac"), &usage(2000, 20 * GIB, 5 * GIB));
+    }
+    let after = sketch.shape(&sketch.lookup(&target("//a", "Javac"), NOW).unwrap());
+    assert!(after.memory_kb > before.memory_kb, "{before:?} {after:?}");
+    assert_eq!(
+        (after.cpu_count, after.disk_kb),
+        (before.cpu_count, before.disk_kb)
+    );
+    // Under `class` the same memory drags CPU up with it.
+    let by_class = sketch_of_class();
+    by_class.observe(target("//a", "Javac"), &usage(2000, 3 * GIB, 0));
+    let before = by_class.shape(&by_class.lookup(&target("//a", "Javac"), NOW).unwrap());
+    for _ in 0..10 {
+        by_class.observe(target("//a", "Javac"), &usage(2000, 20 * GIB, 0));
+    }
+    let after = by_class.shape(&by_class.lookup(&target("//a", "Javac"), NOW).unwrap());
+    assert!(after.cpu_count > before.cpu_count, "{before:?} {after:?}");
+}
+
+/// A memory kill floor still lifts memory under `dimension`, and only it:
+/// samples well under the kill are reserved above the kill, not at what
+/// they used.
+#[test]
+fn the_kill_floor_lifts_memory_alone() {
+    const GIB: u64 = 1 << 20;
+    let sketch = sketch(by_dimension(20, ladder()), small_budget());
+    sketch.observe(target("//k", "Javac"), &usage(1000, GIB, 0));
+    sketch.observe(
+        target("//k", "Javac"),
+        &Observation {
+            killed_at_kb: Some(4 * GIB),
+            killed: true,
+            ..usage(1000, GIB, 0)
+        },
+    );
+    let entry = sketch.lookup(&target("//k", "Javac"), NOW).unwrap();
+    let shaped = sketch.shape(&entry);
+    // 4 GiB with 20% is 4.8 GiB, past the kill by one, then rounded up;
+    // the 1 GiB samples alone would reserve 1.25 GiB.
+    assert_eq!(shaped.memory_kb, 5 * GIB);
+    assert_eq!(shaped.cpu_count, 1280);
+    // Fitting to the fleet may give up the headroom, never the kill.
+    assert_eq!(sketch.least(&entry), [1000, 4 * GIB + 1, 0]);
+}
+
+/// The classes naming device memory stay the GPU's ladder: measured device
+/// memory takes the smallest slice and its share, and nothing else from it.
+#[test]
+fn a_gpu_slice_stays_the_gpus_ladder() {
+    const GIB: u64 = 1 << 20;
+    let mut classes = ladder();
+    classes.push(slice("gpu-small", 32 * GIB, 25, 10 * GIB));
+    classes.push(slice("gpu-large", 64 * GIB, 100, 40 * GIB));
+    let sketch = sketch(by_dimension(0, classes), small_budget());
+    sketch.observe(
+        target("//g", "Train"),
+        &Observation {
+            cpu_millicores: Some(1000),
+            ..on_gpu(2 * GIB, 8 * GIB, NOW)
+        },
+    );
+    let shaped = sketch.shape(&sketch.lookup(&target("//g", "Train"), NOW).unwrap());
+    assert_eq!(
+        (
+            shaped.cpu_count,
+            shaped.memory_kb,
+            shaped.gpu_memory_kb,
+            shaped.gpu_count,
+            shaped.class.as_deref()
+        ),
+        (1024, 2 * GIB, 10 * GIB, 25, Some("gpu-small"))
+    );
+    // Past the largest slice the measured number stands, with no share.
+    sketch.observe(target("//h", "Train"), &on_gpu(2 * GIB, 50 * GIB, NOW));
+    let shaped = sketch.shape(&sketch.lookup(&target("//h", "Train"), NOW).unwrap());
+    assert_eq!((shaped.gpu_memory_kb, shaped.gpu_count), (50 * GIB, 0));
+}
+
+/// The matcher's verdict cache empties at 4,096 shapes. Ten thousand keys
+/// of a hundred kinds, each key within a tenth of its kind on every
+/// dimension, are ten thousand vectors unrounded and well under the cache's
+/// size rounded. Wider spreads over more kinds can still pass it; the
+/// cache then empties more often, which costs a lookup per shape, not a
+/// wrong verdict.
+#[test]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "a log-uniform spread of test values"
+)]
+fn rounding_bounds_the_shapes_the_matcher_sees() {
+    use std::collections::HashSet;
+    const GIB: u64 = 1 << 20;
+    let sketch = sketch(
+        by_dimension(20, vec![]),
+        Budget {
+            target: 20_000,
+            mnemonic: 2,
+            command: 2,
+            probation: 4,
+        },
+    );
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut unit = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    // Evenly in log space between `low` and `high`.
+    let mut spread = |low: f64, high: f64| low * (high / low).powf(unit());
+    let kinds: Vec<[f64; 3]> = (0..100)
+        .map(|_| {
+            [
+                spread(200.0, 20_000.0),
+                spread(GIB as f64 / 4.0, 32.0 * GIB as f64),
+                spread(GIB as f64 / 8.0, 100.0 * GIB as f64),
+            ]
+        })
+        .collect();
+    let mut rounded = HashSet::new();
+    let mut raw = HashSet::new();
+    for i in 0..10_000 {
+        let [cpu, memory_kb, disk_kb] =
+            kinds[i % kinds.len()].map(|base| spread(base / 1.1, base * 1.1) as u64);
+        raw.insert((cpu, memory_kb, disk_kb));
+        let key = target(&format!("//t:{i}"), "Javac");
+        sketch.observe(key.clone(), &usage(cpu, memory_kb, disk_kb));
+        let shaped = sketch.shape(&sketch.lookup(&key, NOW).unwrap());
+        rounded.insert((shaped.cpu_count, shaped.memory_kb, shaped.disk_kb));
+    }
+    assert!(raw.len() > 9_900, "{}", raw.len());
+    assert!(rounded.len() < 4_096, "{} distinct vectors", rounded.len());
+}
+
+/// An attempt ended for disk pressure sets a floor the next disk
+/// reservation sits above, by the headroom, as a memory kill does for
+/// memory; a class whose disk is at or below it does not stand for it, and
+/// the floor expires a window after the kill.
+#[test]
+fn a_disk_kill_floor_lifts_the_next_disk_reservation() {
+    const GIB: u64 = 1 << 20;
+    let killed = Observation {
+        peak_disk_kb: 3 * GIB,
+        disk_killed_at_kb: Some(4 * GIB),
+        killed: true,
+        ..memory(GIB, NOW)
+    };
+    let sketch = sketch(policy(20, vec![]), small_budget());
+    sketch.observe(target("//d", "Genrule"), &killed);
+    let shaped = sketch.shape(&sketch.lookup(&target("//d", "Genrule"), NOW).unwrap());
+    assert_eq!(shaped.disk_kb, 4 * GIB * 6 / 5 + 1);
+    assert_eq!(shaped.memory_kb, GIB * 6 / 5, "memory as measured");
+
+    // With a ladder that names disk, the class chosen holds the floor.
+    let ladder = vec![
+        class("m", 2000, 2 * GIB, 4 * GIB),
+        class("l", 4000, 4 * GIB, 8 * GIB),
+    ];
+    let by_class = self::sketch(policy(20, ladder), small_budget());
+    by_class.observe(target("//d", "Genrule"), &killed);
+    let shaped = by_class.shape(&by_class.lookup(&target("//d", "Genrule"), NOW).unwrap());
+    assert_eq!(
+        (shaped.class.as_deref(), shaped.disk_kb),
+        (Some("l"), 8 * GIB)
+    );
+    // Past the top class's disk, the floor stands rather than the top's.
+    by_class.observe(
+        target("//e", "Genrule"),
+        &Observation {
+            disk_killed_at_kb: Some(10 * GIB),
+            ..killed
+        },
+    );
+    let shaped = by_class.shape(&by_class.lookup(&target("//e", "Genrule"), NOW).unwrap());
+    assert_eq!(shaped.disk_kb, 12 * GIB + 1);
+
+    // A window later the floor is gone.
+    let mut entry = sketch.lookup(&target("//d", "Genrule"), NOW).unwrap();
+    entry.settle(NOW + 7 * 86_400 + 1, 7 * 86_400);
+    assert_eq!((entry.disk_killed_at_kb, entry.disk_killed_at_s), (0, 0));
+}
+
+/// A version 4 snapshot, from before the disk floor, still loads, with no
+/// floor.
+#[test]
+fn a_snapshot_from_before_the_disk_floor_still_loads() {
+    let key = "Genrule";
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"NLHS");
+    bytes.push(4);
+    bytes.extend_from_slice(&SAMPLER_GENERATION.to_le_bytes());
+    bytes.extend_from_slice(&NOW.to_le_bytes());
+    bytes.extend_from_slice(&1u64.to_le_bytes());
+    bytes.push(1);
+    bytes.extend_from_slice(&u32::try_from(key.len()).unwrap().to_le_bytes());
+    bytes.extend_from_slice(key.as_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    // Two halves with no buckets and the four maxima version 4 carries.
+    for max_disk_kb in [3_000_000u64, 0] {
+        bytes.extend_from_slice(&[0, 0, 0]);
+        for max in [0, 0, max_disk_kb, 0] {
+            bytes.extend_from_slice(&max.to_le_bytes());
+        }
+    }
+    // killed_at_kb, killed_at_s, last_seen_s, period, and not seeded.
+    for value in [0, 0, NOW, NOW / (7 * 86_400 / 2)] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes.push(0);
+    assert_eq!(Snapshot::compatible_written_at(&bytes).unwrap(), NOW);
+    let decoded = Snapshot::decode(&bytes, usize::MAX).unwrap();
+    let (_, entry) = &decoded.entries[0];
+    assert_eq!(entry.max_disk_kb(), 3_000_000);
+    assert_eq!((entry.disk_killed_at_kb, entry.disk_killed_at_s), (0, 0));
+    let fresh = sketch(policy(0, vec![]), small_budget());
+    assert_eq!(fresh.load(decoded, NOW).unwrap(), 1);
+}
+
+/// Under `shape: dimension` a disk pressure kill lifts disk above its floor
+/// as it does under `class`, and the lifted figure is rounded like any
+/// other; CPU and memory are as measured.
+#[test]
+fn a_disk_kill_floor_lifts_disk_under_dimension() {
+    const GIB: u64 = 1 << 20;
+    let sketch = sketch(by_dimension(20, vec![]), small_budget());
+    sketch.observe(
+        target("//d", "Genrule"),
+        &Observation {
+            peak_disk_kb: 3 * GIB,
+            disk_killed_at_kb: Some(4 * GIB),
+            killed: true,
+            ..usage(1000, GIB, 3 * GIB)
+        },
+    );
+    let shaped = sketch.shape(&sketch.lookup(&target("//d", "Genrule"), NOW).unwrap());
+    // 4 GiB with 20% is 4.8 GiB, past the floor by one, then rounded up.
+    assert_eq!(shaped.disk_kb, 5 * GIB);
+    assert_eq!((shaped.cpu_count, shaped.memory_kb), (1280, 1_310_720));
+}
+
+/// A snapshot is written in version 4 while no entry carries a disk floor,
+/// so a build that reads no later version keeps the fleet's history across
+/// a rollback, and in version 5 once one does. Each round-trips, from the
+/// sketch and from a snapshot alike.
+#[test]
+fn a_snapshot_is_written_in_the_oldest_version_that_holds_it() {
+    const GIB: u64 = 1 << 20;
+    let sketch = sketch(policy(20, vec![]), small_budget());
+    sketch.observe(target("//a", "Genrule"), &memory(GIB, NOW));
+    let bytes = sketch.encode_snapshot(NOW);
+    assert_eq!(bytes[4], 4);
+    let decoded = Snapshot::decode(&bytes, usize::MAX).unwrap();
+    assert_eq!(decoded, sketch.snapshot(NOW));
+    assert_eq!(decoded.encode(), bytes);
+    let fresh = self::sketch(policy(20, vec![]), small_budget());
+    assert_eq!(fresh.load(decoded, NOW).unwrap(), 2);
+    assert_eq!(
+        fresh
+            .lookup(&target("//a", "Genrule"), NOW)
+            .unwrap()
+            .max_memory_kb(),
+        GIB
+    );
+
+    sketch.observe(
+        target("//d", "Genrule"),
+        &Observation {
+            peak_disk_kb: 3 * GIB,
+            disk_killed_at_kb: Some(4 * GIB),
+            killed: true,
+            ..memory(GIB, NOW)
+        },
+    );
+    let bytes = sketch.encode_snapshot(NOW);
+    assert_eq!(bytes[4], 5);
+    let decoded = Snapshot::decode(&bytes, usize::MAX).unwrap();
+    assert_eq!(decoded, sketch.snapshot(NOW));
+    assert_eq!(decoded.encode()[4], 5);
+    let (_, entry) = decoded
+        .entries
+        .iter()
+        .find(|(key, _)| *key == target("//d", "Genrule"))
+        .unwrap();
+    assert_eq!(entry.disk_killed_at_kb, 4 * GIB);
 }

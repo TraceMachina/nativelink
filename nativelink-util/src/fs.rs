@@ -283,23 +283,37 @@ pub async fn open_file(
     start: u64,
     limit: u64,
 ) -> Result<Take<FileSlot>, Error> {
+    Ok(open_file_and_len(path, start, limit).await?.0)
+}
+
+/// [`open_file`], with the length of the file it opened.
+pub async fn open_file_and_len(
+    path: impl AsRef<Path>,
+    start: u64,
+    limit: u64,
+) -> Result<(Take<FileSlot>, u64), Error> {
     let path = path.as_ref().to_owned();
-    let (permit, os_file) = call_with_permit(move |permit| {
+    let (permit, os_file, len) = call_with_permit(move |permit| {
         let mut os_file =
             std::fs::File::open(&path).err_tip(|| format!("Could not open {}", path.display()))?;
+        let len = os_file
+            .metadata()
+            .err_tip(|| format!("Could not stat {}", path.display()))?
+            .len();
         if start > 0 {
             os_file
                 .seek(SeekFrom::Start(start))
                 .err_tip(|| format!("Could not seek to {start} in {}", path.display()))?;
         }
-        Ok((permit, os_file))
+        Ok((permit, os_file, len))
     })
     .await?;
-    Ok(FileSlot {
+    let file = FileSlot {
         _permit: permit,
         inner: tokio::fs::File::from_std(os_file),
     }
-    .take(limit))
+    .take(limit);
+    Ok((file, len))
 }
 
 pub async fn create_file(path: impl AsRef<Path>) -> Result<FileSlot, Error> {
@@ -495,6 +509,18 @@ pub async fn exists_many(paths: Vec<PathBuf>) -> Result<Vec<bool>, Error> {
         Ok(paths
             .into_iter()
             .map(|path| std::fs::metadata(path).is_ok())
+            .collect())
+    })
+    .await
+}
+
+/// The length of each path, `None` where it cannot be read, in one dispatch
+/// as [`exists_many`] answers.
+pub async fn lengths_many(paths: Vec<PathBuf>) -> Result<Vec<Option<u64>>, Error> {
+    call_with_permit(move |_| {
+        Ok(paths
+            .into_iter()
+            .map(|path| std::fs::metadata(path).ok().map(|meta| meta.len()))
             .collect())
     })
     .await
