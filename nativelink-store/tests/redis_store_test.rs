@@ -1376,11 +1376,11 @@ async fn scheduler_batch_reads_survive_a_deep_queue_with_one_client_permit() -> 
         }
         assert_eq!(store.get_and_decode(key(0)).await?.unwrap().content, "0");
     }
-    assert!(
+    assert_eq!(
         store
             .get_many_and_decode(Vec::<TestSchedulerDataUnversioned>::new())
-            .await
-            .is_empty()
+            .await,
+        Vec::new(),
     );
     Ok(())
 }
@@ -2651,6 +2651,49 @@ async fn test_update_data_unversioned_with_expiry_failure() {
         "Wasn't able to set expiry for Redis key redis_key=test:scheduler_key_1 seconds=60"
     ));
 }
+
+/// If the connection drops right after `HMSET` succeeds, `update_data` must
+/// reconnect and retry `EXPIRE` instead of failing the call and leaving the
+/// key (such as a `cid_*` mapping) in Redis without a TTL.
+#[nativelink_test]
+async fn test_update_data_unversioned_retries_expiry_after_connection_drop() -> Result<(), Error> {
+    let commands = vec![
+        MockCmd::new(
+            redis::cmd("HMSET")
+                .arg("test:scheduler_key_1")
+                .arg("data")
+                .arg("Test scheduler data #1")
+                .arg("test_index")
+                .arg("test_value")
+                .arg("content_prefix")
+                .arg("Test sched"),
+            Ok(Value::Okay),
+        ),
+        MockCmd::new(
+            redis::cmd("EXPIRE").arg("test:scheduler_key_1").arg(60),
+            Err::<Value, _>(RedisError::from(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            ))),
+        ),
+        MockCmd::new(
+            redis::cmd("EXPIRE").arg("test:scheduler_key_1").arg(60),
+            Ok(Value::Int(1)),
+        ),
+    ];
+    let store = make_mock_store(commands).await;
+    let data = TestSchedulerDataUnversioned {
+        key: "test:scheduler_key_1".to_string(),
+        content: "Test scheduler data #1".to_string(),
+        version: 0,
+    };
+    let version = store
+        .update_data(data, Some(Duration::from_mins(1)))
+        .await?;
+    assert_eq!(version, Some(0));
+    assert!(!logs_contain("Wasn't able to set expiry for Redis key"));
+    Ok(())
+}
 #[nativelink_test]
 async fn test_update_data_versioned_with_expiry() {
     let redis_span = info_span!("redis");
@@ -3741,7 +3784,7 @@ async fn real_redis_cursor_retains_versions_before_loading_later_bodies() -> Res
         .await?
         .try_collect()
         .await?;
-    assert!(initial.is_empty());
+    assert_eq!(initial, Vec::new());
     let keys: Vec<_> = (0..32).map(|i| format!("test:{prefix}-{i:02}")).collect();
     for (i, key) in keys.iter().enumerate() {
         let _: () = redis::cmd("HSET")
@@ -4201,7 +4244,7 @@ async fn real_redis_cursor_drops_row_rewritten_by_version_script() -> Result<(),
             .await?
             .try_collect()
             .await?;
-        assert!(initial.is_empty());
+        assert_eq!(initial, Vec::new());
         let keys: Vec<_> = (0..8).map(|i| format!("test:{prefix}-{i:02}")).collect();
         for (i, key) in keys.iter().enumerate() {
             let _: () = redis::cmd("HSET")
@@ -4297,7 +4340,7 @@ async fn real_redis_search_pages_past_max_aggregate_results() -> Result<(), Erro
         .await?
         .try_collect()
         .await?;
-    assert!(initial.is_empty());
+    assert_eq!(initial, Vec::new());
 
     let mut keys = Vec::with_capacity(TOTAL);
     for chunk_start in (0..TOTAL).step_by(500) {

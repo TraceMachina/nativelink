@@ -3,6 +3,54 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.9.2](https://github.com/TraceMachina/nativelink/compare/v1.9.1..v1.9.2) - 2026-12-01
+
+### Upgrade and rollback
+
+- No config schema or wire-breaking changes; rolling upgrades from and
+  rollbacks to v1.9.1 are safe.
+- Scheduler matching under deep queues now dispatches concurrently, pages
+  sorted Redis Search listings past `MAXAGGREGATERESULTS`, batches client
+  keepalive reads, and publishes versioned change notices inline in the update
+  script. Two new OTLP metrics are exported (`scheduler.matching.dispatched`
+  and `scheduler.matching.pass.duration_ms`).
+- Fixes a scheduler startup race where the matching loop could exit before
+  initialization finished, and ensures waiting clients still observe a finished
+  action if a change notice is missed.
+- Workers now temporarily grant owner access on non-searchable output
+  directories before uploading outputs.
+- Redis store `update_data::noversion` now reconnects and retries transient
+  `EXPIRE` errors.
+
+### ⛰️  Features
+
+- Reduce scheduler dispatch latency under deep queues ([#3309](https://github.com/TraceMachina/nativelink/issues/3309)) - ([2228a43](https://github.com/TraceMachina/nativelink/commit/2228a4341a86de3f46d2a2476db95e0d1d83e7aa))
+
+### 🐛 Bug Fixes
+
+- Redis store: reconnect and retry EXPIRE in update_data::noversion ([#3324](https://github.com/TraceMachina/nativelink/issues/3324)) - ([b1f0951](https://github.com/TraceMachina/nativelink/commit/b1f09513cff54f737d1af45c568793db3e12e0e5))
+- Fix a scheduler startup race that can stop all dispatch, and a missed finish notice ([#3293](https://github.com/TraceMachina/nativelink/issues/3293)) - ([14c294d](https://github.com/TraceMachina/nativelink/commit/14c294dc305a5e8c5cc2f11415bffe471bf9eb27))
+- worker: grant owner access on non-searchable output directories before upload ([#3326](https://github.com/TraceMachina/nativelink/issues/3326)) - ([59f8b70](https://github.com/TraceMachina/nativelink/commit/59f8b7019566ea606104486cd38010be3a32684f))
+
+### 🧪 Testing & CI
+
+- Run CI / Cargo's Linux job and asan on Buildkite ([#3334](https://github.com/TraceMachina/nativelink/issues/3334)) - ([e0b9922](https://github.com/TraceMachina/nativelink/commit/e0b9922337ad3a729d7191daf520cc2ae4184007))
+- Run CodeQL on merge groups ([#3333](https://github.com/TraceMachina/nativelink/issues/3333)) - ([11881dc](https://github.com/TraceMachina/nativelink/commit/11881dc470c0e2a291e36e8b509a3dc5bc8f4e82))
+- Run the RBE toolchain tests, installation check and Redis store tester on Buildkite ([#3332](https://github.com/TraceMachina/nativelink/issues/3332)) - ([af2dc8a](https://github.com/TraceMachina/nativelink/commit/af2dc8abc4065909e66072ab70f2577e15c31555))
+- Report nightly and release sanitizer and fuzz failures as issues ([#3319](https://github.com/TraceMachina/nativelink/issues/3319)) - ([1c17caa](https://github.com/TraceMachina/nativelink/commit/1c17caa8f638ff94167beb07b97fdcfcaba11b21))
+- Add the advanced version of the bazel retry script ([#3323](https://github.com/TraceMachina/nativelink/issues/3323)) - ([05ebe65](https://github.com/TraceMachina/nativelink/commit/05ebe65db43819075a1f645084ce3c14cffedf59))
+- Run integration tests on release pull requests. ([#3331](https://github.com/TraceMachina/nativelink/issues/3331)) - ([2b9da54](https://github.com/TraceMachina/nativelink/commit/2b9da54b2ca239026fafecff6bf647ba1f94ee0a))
+- Add Buildkite steps for the nativelink-ci pipelines ([#3314](https://github.com/TraceMachina/nativelink/issues/3314)) - ([8f0b870](https://github.com/TraceMachina/nativelink/commit/8f0b8708a574daceafdfea26c3556e3ba076aabc))
+
+### ⚙️ Miscellaneous
+
+- ignore .claude and .worktrees in .bazelignore ([#3335](https://github.com/TraceMachina/nativelink/issues/3335)) - ([f0bfe91](https://github.com/TraceMachina/nativelink/commit/f0bfe91afb39c42933ffa1a9ff17c7dac0a88c91))
+- Build the Compose image without a separate Bazel output base. ([#3329](https://github.com/TraceMachina/nativelink/issues/3329)) - ([5b6392f](https://github.com/TraceMachina/nativelink/commit/5b6392fcd72e5652e2b9831016e98ebc2165ffa1))
+
+### ⬆️ Bumps & Version Updates
+
+- Refresh the Compose image ca-certificates pin. ([#3327](https://github.com/TraceMachina/nativelink/issues/3327)) - ([893e339](https://github.com/TraceMachina/nativelink/commit/893e339869a246b22738a1806522652d5386e7ea))
+
 ## [1.9.1](https://github.com/TraceMachina/nativelink/compare/v1.9.0..v1.9.1) - 2026-12-01
 
 ### Upgrade and rollback

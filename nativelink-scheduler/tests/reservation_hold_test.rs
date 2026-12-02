@@ -1088,8 +1088,9 @@ async fn incomplete_listing_verifies_held_actions_directly() -> Result<(), Error
     pass_after(&scheduler, 1).await?;
     let (on_a, on_b) = (dispatches(&mut a), dispatches(&mut b));
     let held_dispatches = if initial_held[0] == "a" { on_a } else { on_b };
-    assert!(
-        held_dispatches.is_empty(),
+    assert_eq!(
+        held_dispatches,
+        Vec::new(),
         "smaller actions must not steal the held worker while the large action is still queued"
     );
 
