@@ -141,6 +141,16 @@ impl WorkerRegistry {
         debug!(?worker_id, "FLOW: Worker detached in registry");
     }
 
+    /// When the hold of a worker held here ends, if it is still to come.
+    #[must_use]
+    pub fn hold_end(&self, worker_id: &WorkerId, now: SystemTime) -> Option<SystemTime> {
+        self.detached
+            .lock()
+            .get(worker_id)
+            .copied()
+            .filter(|until| *until > now)
+    }
+
     /// Liveness of a worker connected or held here; `None` for one this
     /// process does not know.
     pub async fn check_liveness(

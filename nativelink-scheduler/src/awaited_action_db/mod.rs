@@ -25,7 +25,9 @@ use nativelink_util::action_messages::{ActionInfo, ActionStage, OperationId};
 use nativelink_util::leadership::Leadership;
 use serde::{Deserialize, Serialize};
 
+use crate::fleet_census::FleetCensus;
 use crate::leader_lease::{LeaderLease, StateReplay};
+use crate::liveness::LivenessWheel;
 use crate::worker_registry::SharedWorkerRegistry;
 
 mod awaited_action;
@@ -197,6 +199,15 @@ pub trait AwaitedActionDb: Send + Sync + MetricsComponent + Unpin + 'static {
     /// executing action was abandoned. Only shared-state implementations
     /// need it, so the default ignores the registry.
     fn set_worker_registry(&mut self, _worker_registry: SharedWorkerRegistry) {}
+
+    /// Puts each operation's client lease on `liveness`: armed when a client
+    /// adds or joins it and at each of its keepalives, `client_timeout` on.
+    /// The default arms nothing, which leaves the leases to the backstop.
+    fn set_client_leases(&self, _liveness: Arc<LivenessWheel>, _client_timeout: Duration) {}
+
+    /// Journals `census` with the state, and seeds it from what a new
+    /// leader replays. The default keeps it in memory only.
+    fn set_census(&self, _census: Arc<FleetCensus>) {}
 
     /// For state on which one scheduler leads: the leadership every write
     /// is fenced with, and the lease to lead under. `None` where the

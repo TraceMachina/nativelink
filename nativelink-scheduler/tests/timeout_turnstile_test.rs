@@ -14,8 +14,9 @@
 
 //! Executing timeouts take one lock in turn for their re-check and their
 //! change in memory, and wait for the journal after letting go of it: with
-//! the store not answering, timeouts at once cost one wait, not one each,
-//! and so do the timeouts of one executing sweep.
+//! the store not answering, the timeouts of one executing sweep cost one
+//! wait, not one each. Deadlines that come due together on the timer wheel
+//! are batched by the wheel itself.
 
 use core::time::Duration;
 use std::collections::HashMap;
@@ -33,7 +34,7 @@ use nativelink_scheduler::leader_lease::LeaseTiming;
 use nativelink_scheduler::memory_awaited_action_db::{MemoryAwaitedActionDb, OperationIdFn};
 use nativelink_scheduler::simple_scheduler_state_manager::SimpleSchedulerStateManager;
 use nativelink_store::redis_store::{RedisStore, RedisSubscriptionManager};
-use nativelink_util::action_messages::{ActionStage, OperationId, WorkerId};
+use nativelink_util::action_messages::{OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::{InstantWrapper, MockInstantWrapped};
 use nativelink_util::leadership::Leadership;
@@ -178,38 +179,6 @@ fn hold_appends(fake: &Fake) {
         Fault::Held(Duration::from_hours(1)),
         None,
     );
-}
-
-#[nativelink_test]
-async fn timeouts_at_once_wait_for_the_journal_together() -> Result<(), Error> {
-    for journaled_backend in [false, true] {
-        MockClock::set_time(Duration::from_secs(1_000));
-        let fake = Fake::new();
-        fake.set_clock(MockClock::time);
-        let (manager, listeners) = executing_on_a_gone_worker(&fake, journaled_backend).await?;
-        let mut executing = operations(&manager, OperationStageFlags::Executing).await?;
-        assert_eq!(executing.len(), usize::from(ACTIONS));
-        MockClock::advance(Duration::from_secs(1));
-        if journaled_backend {
-            hold_appends(&fake);
-        }
-        // Each ends when its action is queued again; a change on the way,
-        // such as its client's keepalive, is waited past.
-        let timed_out = future::try_join_all(executing.iter_mut().map(|action| async {
-            loop {
-                if action.changed().await?.0.stage == ActionStage::Queued {
-                    return Ok::<(), Error>(());
-                }
-            }
-        }));
-        on_the_mock_clock(timed_out, NO_EVENT + REPLY_BOUND * 2)
-            .await
-            .unwrap_or_else(|| {
-                panic!("journaled {journaled_backend}: the timeouts waited for the journal in turn")
-            })?;
-        drop(listeners);
-    }
-    Ok(())
 }
 
 /// One sweep times out every overdue action it lists, one after another,

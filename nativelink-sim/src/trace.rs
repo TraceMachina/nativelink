@@ -155,6 +155,12 @@ pub enum Event {
     WorkerStarted {
         worker: String,
     },
+    /// The worker asked a scheduler to take it, reporting the actions it
+    /// still runs.
+    WorkerConnecting {
+        worker: String,
+        running: Vec<String>,
+    },
     /// The scheduler answered the connection; `dispatch_ack` says the worker
     /// acknowledges dispatches.
     WorkerConnected {
@@ -235,6 +241,9 @@ impl fmt::Display for Event {
             } => write!(f, "exec-end {worker} {action} {key} killed={killed}"),
             Self::KillAll { worker } => write!(f, "kill-all {worker}"),
             Self::WorkerStarted { worker } => write!(f, "worker-started {worker}"),
+            Self::WorkerConnecting { worker, running } => {
+                write!(f, "worker-connecting {worker} running={running:?}")
+            }
             Self::WorkerConnected {
                 worker,
                 dispatch_ack,

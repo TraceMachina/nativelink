@@ -24,7 +24,7 @@ mod utils {
 
 use futures::join;
 use nativelink_config::schedulers::{
-    ColdStartSpec, HistoricalResourceSpec, SchedulerSpec, SimpleSpec, SizeClassSpec,
+    ColdStartSpec, HistoricalResourceSpec, PropertyType, SchedulerSpec, SimpleSpec, SizeClassSpec,
     TimeoutClassSpec,
 };
 use nativelink_config::stores::{MemorySpec, SizePartitioningSpec, StoreSpec};
@@ -32,24 +32,28 @@ use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
 use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use nativelink_scheduler::default_scheduler_factory::scheduler_factory;
+use nativelink_scheduler::fleet_census::FleetCensus;
 use nativelink_scheduler::historical_resource_scheduler::{
     HistoricalResourceScheduler, replica_id, snapshot_key,
 };
 use nativelink_scheduler::mock_scheduler::MockActionScheduler;
+use nativelink_scheduler::platform_property_manager::PlatformPropertyManager;
 use nativelink_scheduler::resource_sketch::{Observation, SketchKey};
+use nativelink_scheduler::worker::Worker;
 use nativelink_store::memory_store::MemoryStore;
 use nativelink_store::size_partitioning_store::SizePartitioningStore;
 use nativelink_store::store_manager::StoreManager;
-use nativelink_util::action_messages::{ActionStage, ActionState, OperationId};
+use nativelink_util::action_messages::{ActionStage, ActionState, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::operation_state_manager::ClientStateManager;
 use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_to_baggage};
+use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use nativelink_util::store_trait::{Store, StoreKey, StoreLike};
 use opentelemetry::KeyValue;
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::{Context, FutureExt as OtelFutureExt};
 use pretty_assertions::assert_eq;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use utils::scheduler_utils::{TokioWatchActionStateResult, make_base_action_info};
 
 fn write_hints_file(contents: &str) -> String {
@@ -1440,5 +1444,242 @@ async fn a_file_hint_states_device_memory() -> Result<(), Error> {
         assert_eq!(properties, stated);
     }
     fs::remove_file(path)?;
+    Ok(())
+}
+
+/// A census of `shapes`, each a worker registered with those properties,
+/// typed as a scheduler that declares the sized dimensions as minimums and
+/// `pool` as exact would type them.
+fn census_of(shapes: &[&[(&str, PlatformPropertyValue)]]) -> Arc<FleetCensus> {
+    let manager = PlatformPropertyManager::new(HashMap::from([
+        ("cpu_count".to_string(), PropertyType::Minimum),
+        ("memory_kb".to_string(), PropertyType::Minimum),
+        ("disk_kb".to_string(), PropertyType::Minimum),
+        ("gpu_count".to_string(), PropertyType::Minimum),
+        ("gpu_memory_kb".to_string(), PropertyType::Minimum),
+        ("pool".to_string(), PropertyType::Exact),
+    ]));
+    let census = Arc::new(FleetCensus::new(Arc::new(manager)));
+    for (n, shape) in shapes.iter().enumerate() {
+        census.join(
+            &WorkerId(format!("worker-{n}")),
+            &PlatformProperties::new(
+                shape
+                    .iter()
+                    .map(|(name, value)| ((*name).to_string(), value.clone()))
+                    .collect(),
+            ),
+            0,
+        );
+    }
+    census
+}
+
+fn pool(name: &str) -> (&'static str, PlatformPropertyValue) {
+    ("pool", PlatformPropertyValue::Exact(name.to_string()))
+}
+
+const fn minimum(name: &'static str, value: u64) -> (&'static str, PlatformPropertyValue) {
+    (name, PlatformPropertyValue::Minimum(value))
+}
+
+/// A cold start sizing cpu, memory and disk, over `census`.
+fn sized_over(
+    census: Option<Arc<FleetCensus>>,
+) -> (
+    Arc<MockActionScheduler>,
+    HistoricalResourceScheduler,
+    String,
+) {
+    let hints_file = write_hints_file("[]");
+    let spec = base_spec(
+        hints_file.clone(),
+        Some(ColdStartSpec {
+            cpu_count: 4,
+            memory_kb: 8_000_000,
+            disk_kb: 100_000_000,
+        }),
+    );
+    let (mock_scheduler, scheduler) = make_scheduler_with_spec(&spec);
+    (mock_scheduler, scheduler.with_census(census), hints_file)
+}
+
+/// An action that asks for `pool`, as its client sent it.
+fn in_pool(name: &str) -> Arc<nativelink_util::action_messages::ActionInfo> {
+    let mut action_info = make_base_action_info(UNIX_EPOCH, DigestInfo::zero_digest())
+        .as_ref()
+        .clone();
+    action_info
+        .platform_properties
+        .insert("pool".to_string(), name.to_string());
+    Arc::new(action_info)
+}
+
+/// A size on a dimension that no shape able to run the action declares is
+/// not written, so the action does not wait for a worker that never comes.
+/// A pool that declares it still gets it.
+#[nativelink_test]
+async fn a_size_on_a_dimension_no_capable_shape_declares_is_not_written() -> Result<(), Error> {
+    let census = census_of(&[
+        &[
+            pool("a"),
+            minimum("cpu_count", 16),
+            minimum("memory_kb", 64_000_000),
+        ],
+        &[
+            pool("b"),
+            minimum("cpu_count", 16),
+            minimum("memory_kb", 64_000_000),
+            minimum("disk_kb", 1_000_000_000),
+        ],
+    ]);
+    let (mock_scheduler, scheduler, hints_file) = sized_over(Some(census.clone()));
+    let properties = properties_after_add(&scheduler, &mock_scheduler, in_pool("a"), None).await?;
+    assert_eq!(properties.get("disk_kb"), None);
+    assert_eq!(properties["cpu_count"], "4");
+    assert_eq!(properties["memory_kb"], "8000000");
+    let properties = properties_after_add(&scheduler, &mock_scheduler, in_pool("b"), None).await?;
+    assert_eq!(properties["disk_kb"], "100000000");
+    drop(fs::remove_file(hints_file));
+
+    // A learned size the same.
+    let digest = DigestInfo::new([7; 32], 10);
+    let hints_file = write_hints_file(&format!(
+        r#"[ {{ "command_digest": "{}", "cpu_count": 3, "memory_kb": 8000000, "disk_kb": 500000 }} ]"#,
+        digest.to_string().replace('-', "/")
+    ));
+    let (mock_scheduler, scheduler) = make_scheduler(hints_file.clone());
+    let scheduler = scheduler.with_census(Some(census));
+    let mut action_info = (*in_pool("a")).clone();
+    action_info.command_digest = digest;
+    let properties =
+        properties_after_add(&scheduler, &mock_scheduler, Arc::new(action_info), None).await?;
+    assert_eq!(properties.get("disk_kb"), None);
+    assert_eq!(properties["memory_kb"], "8000000");
+    drop(fs::remove_file(hints_file));
+    Ok(())
+}
+
+/// The chart declares `disk_kb: 0` on every pod: a dimension declared at
+/// zero is undeclared.
+#[nativelink_test]
+async fn a_dimension_declared_at_zero_is_undeclared() -> Result<(), Error> {
+    let census = census_of(&[&[
+        pool("a"),
+        minimum("cpu_count", 16),
+        minimum("memory_kb", 64_000_000),
+        minimum("disk_kb", 0),
+    ]]);
+    let (mock_scheduler, scheduler, hints_file) = sized_over(Some(census));
+    let properties = properties_after_add(&scheduler, &mock_scheduler, in_pool("a"), None).await?;
+    assert_eq!(properties.get("disk_kb"), None);
+    assert_eq!(properties["memory_kb"], "8000000");
+    drop(fs::remove_file(hints_file));
+    Ok(())
+}
+
+/// With no shape able to run the action, from no census, an empty one or a
+/// pool never seen, every size is written as before.
+#[nativelink_test]
+async fn an_empty_census_writes_every_dimension() -> Result<(), Error> {
+    let pool_a = census_of(&[&[pool("a"), minimum("cpu_count", 16)]]);
+    for (census, asked) in [
+        (None, "a"),
+        (Some(census_of(&[])), "a"),
+        (Some(pool_a), "never-seen"),
+    ] {
+        let (mock_scheduler, scheduler, hints_file) = sized_over(census);
+        let properties =
+            properties_after_add(&scheduler, &mock_scheduler, in_pool(asked), None).await?;
+        assert_eq!(
+            properties,
+            HashMap::from([
+                ("pool".to_string(), asked.to_string()),
+                ("cpu_count".to_string(), "4".to_string()),
+                ("memory_kb".to_string(), "8000000".to_string()),
+                ("disk_kb".to_string(), "100000000".to_string()),
+            ]),
+            "{asked}"
+        );
+        drop(fs::remove_file(hints_file));
+    }
+    Ok(())
+}
+
+/// Only a class rule sets a GPU count, which is the operator saying the
+/// action needs a device: it is written whatever the census says.
+#[nativelink_test]
+async fn a_gpu_count_from_a_class_rule_is_kept() -> Result<(), Error> {
+    let hints_file = write_hints_file("[]");
+    let mut spec = base_spec(hints_file.clone(), None);
+    spec.classes = vec![gpu_class("gpu", 4000, 16_000_000, 1)];
+    spec.default_class = Some("gpu".to_string());
+    let (mock_scheduler, scheduler) = make_scheduler_with_spec(&spec);
+    let scheduler = scheduler.with_census(Some(census_of(&[&[
+        pool("a"),
+        minimum("cpu_count", 16_000),
+        minimum("memory_kb", 64_000_000),
+    ]])));
+    let properties = properties_after_add(&scheduler, &mock_scheduler, in_pool("a"), None).await?;
+    assert_eq!(properties["gpu_count"], "1");
+    assert_eq!(properties["cpu_count"], "4000");
+    drop(fs::remove_file(hints_file));
+    Ok(())
+}
+
+/// Built by the factory, the historical scheduler checks sizes against the
+/// census of the scheduler beside it.
+#[nativelink_test]
+async fn a_factory_built_scheduler_reads_the_census_beside_it() -> Result<(), Error> {
+    let mut spec = base_spec(
+        String::new(),
+        Some(ColdStartSpec {
+            cpu_count: 4,
+            memory_kb: 8_000_000,
+            disk_kb: 100_000_000,
+        }),
+    );
+    spec.scheduler = Box::new(SchedulerSpec::Simple(SimpleSpec {
+        supported_platform_properties: Some(HashMap::from([
+            ("cpu_count".to_string(), PropertyType::Minimum),
+            ("memory_kb".to_string(), PropertyType::Minimum),
+            ("disk_kb".to_string(), PropertyType::Minimum),
+            ("pool".to_string(), PropertyType::Exact),
+        ])),
+        ..SimpleSpec::default()
+    }));
+    let (action_scheduler, worker_scheduler, _) = scheduler_factory(
+        &SchedulerSpec::HistoricalResource(spec),
+        &StoreManager::new(),
+        None,
+    )
+    .await?;
+    let (tx, _rx) = mpsc::channel(16);
+    worker_scheduler
+        .expect("a simple scheduler serves workers")
+        .add_worker(Worker::new(
+            WorkerId("a-0".to_string()),
+            PlatformProperties::new(
+                [
+                    pool("a"),
+                    minimum("cpu_count", 16),
+                    minimum("memory_kb", 64_000_000),
+                ]
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value))
+                .collect(),
+            ),
+            tx,
+            now_s(),
+            0,
+        ))
+        .await?;
+    let added = action_scheduler
+        .expect("a historical scheduler serves clients")
+        .add_action(OperationId::default(), in_pool("a"))
+        .await?;
+    let properties = added.as_action_info().await?.0.platform_properties.clone();
+    assert_eq!(properties.get("disk_kb"), None);
+    assert_eq!(properties["cpu_count"], "4");
     Ok(())
 }

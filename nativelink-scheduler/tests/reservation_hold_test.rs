@@ -94,6 +94,8 @@ fn hold_spec(options: Options) -> SimpleSpec {
         live_memory_veto: options.live_memory_veto.then(|| "memory_kb".to_string()),
         client_action_timeout_s: options.client_action_timeout_s,
         retain_completed_for_s: 100_000,
+        // No worker sends a keepalive while the clock jumps.
+        worker_timeout_s: 100_000,
         ..SimpleSpec::default()
     }
 }
@@ -1206,6 +1208,8 @@ impl SteadyFleet {
             client_action_timeout_s: 100_000,
             retain_completed_for_s: 100_000,
             unsatisfiable_action_timeout_s: HOLD_AFTER_S,
+            // No worker sends a keepalive while the clock moves.
+            worker_timeout_s: 100_000,
             ..SimpleSpec::default()
         };
         let on = scheduler_on(backend, &spec).await?;

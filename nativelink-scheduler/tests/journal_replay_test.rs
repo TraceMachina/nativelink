@@ -17,6 +17,7 @@
 //! however often a record is applied.
 
 use core::time::Duration;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,12 +30,15 @@ use nativelink_macro::nativelink_test;
 use nativelink_scheduler::awaited_action_db::{
     AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber,
 };
-use nativelink_scheduler::journal::{JournalSink, Replayed, SnapshotSource};
+use nativelink_scheduler::fleet_census::{FleetCensus, MAX_CENSUS_SHAPES};
+use nativelink_scheduler::journal::{JournalSink, Replayed, SnapshotCursor, SnapshotSource};
 use nativelink_scheduler::memory_awaited_action_db::{MemoryAwaitedActionDb, OperationIdFn};
+use nativelink_scheduler::platform_property_manager::PlatformPropertyManager;
 use nativelink_scheduler::pod_facts::{Drain, DrainSource, ReplayedPod, replayed_pods};
-use nativelink_util::action_messages::{ActionStage, ActionState, OperationId};
+use nativelink_util::action_messages::{ActionStage, ActionState, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::{InstantWrapper, MockInstantWrapped};
+use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use pretty_assertions::assert_eq;
 use tokio::sync::Notify;
 use utils::scheduler_utils::make_base_action_info;
@@ -272,7 +276,7 @@ async fn a_fact_of_an_unknown_kind_is_skipped_quietly() -> Result<(), Error> {
     let live = db(Some(lines.clone()));
     let action = add(&live, "client-a", 1).await?;
     let mut records = lines.0.lock().unwrap().clone();
-    records.insert(0, r#"fact census pool-a {"workers":3}"#.to_string());
+    records.insert(0, r#"fact quota pool-a {"workers":3}"#.to_string());
     records.push(r#"fact placement workers-7 {"zone":"a"}"#.to_string());
 
     let mut replayed_records = replay(&records);
@@ -395,5 +399,122 @@ async fn a_put_cut_short_makes_the_replay_partial() -> Result<(), Error> {
     let replayed = replay(&["put operation-a".to_string()]);
     assert_eq!(replayed.undecodable(), 1);
     assert!(replayed.is_partial());
+    Ok(())
+}
+
+/// Census records replay as the fact family has it: the latest body per key
+/// wins, a `null` body removes the key, and none is skipped.
+#[nativelink_test]
+async fn census_records_keep_the_latest_body_per_key() -> Result<(), Error> {
+    let mut replayed = replay(&[
+        r#"fact census a {"last_seen_ms":1,"properties":{}}"#.to_string(),
+        r#"fact census b {"last_seen_ms":2,"properties":{}}"#.to_string(),
+        r#"fact census a {"last_seen_ms":3,"properties":{}}"#.to_string(),
+        "fact census b null".to_string(),
+    ]);
+    assert_eq!(replayed.skipped(), 0);
+    assert_eq!(replayed.undecodable(), 0);
+    assert_eq!(
+        replayed.take_facts("census"),
+        HashMap::from([(
+            "a".to_string(),
+            r#"{"last_seen_ms":3,"properties":{}}"#.to_string()
+        )])
+    );
+    Ok(())
+}
+
+fn census() -> Arc<FleetCensus> {
+    Arc::new(FleetCensus::new(Arc::new(PlatformPropertyManager::new(
+        HashMap::new(),
+    ))))
+}
+
+fn pool(name: &str) -> PlatformProperties {
+    PlatformProperties::new(HashMap::from([(
+        "pool".to_string(),
+        PlatformPropertyValue::Exact(name.to_string()),
+    )]))
+}
+
+/// The census is journaled as its shapes enter, their last worker leaves
+/// and an operator removes one, and a snapshot writes only the shapes it
+/// holds. A db that replays either gives its census the same shapes: what
+/// a new leader starts from.
+#[nativelink_test]
+async fn the_census_is_journaled_snapshotted_and_seeded() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(1_000));
+    let lines = Arc::new(Lines::default());
+    let live = db(Some(lines.clone()));
+    let live_census = census();
+    live.set_census(live_census.clone());
+    let gpu = WorkerId("gpu-0".to_string());
+    let arm = WorkerId("arm-0".to_string());
+    live_census.join(&gpu, &pool("gpu"), 1_000);
+    live_census.join(&arm, &pool("arm"), 1_000);
+    live_census.leave(&gpu, 2_000);
+    live_census.leave(&arm, 2_000);
+    assert!(live_census.remove(&pool("arm")));
+    let log = lines.0.lock().unwrap().clone();
+    assert_eq!(log.len(), 5, "{log:?}");
+
+    let source = live.snapshot_source();
+    let mut cursor = SnapshotCursor::default();
+    let mut snapshot = Vec::new();
+    while let Some(slice) = source.slice(&mut cursor).await {
+        snapshot.extend(slice);
+    }
+    assert_eq!(
+        snapshot
+            .iter()
+            .filter(|line| line.starts_with("fact census "))
+            .count(),
+        1,
+        "{snapshot:?}"
+    );
+
+    for records in [log, snapshot] {
+        let next = db(None);
+        let next_census = census();
+        next.set_census(next_census.clone());
+        next.load(replay(&records)).await;
+        assert_eq!(next_census.shapes(), vec![pool("gpu")], "{records:?}");
+    }
+    Ok(())
+}
+
+/// Past its bound the census forgets the shape least recently seen, one
+/// with no worker before one with workers, and journals that it did.
+#[nativelink_test]
+async fn a_full_census_forgets_the_least_recently_seen_shape() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(1_000));
+    let lines = Arc::new(Lines::default());
+    let live = db(Some(lines.clone()));
+    let live_census = census();
+    live.set_census(live_census.clone());
+    // The first shape keeps its worker; every other one's leaves, the
+    // second's first.
+    for (n, seen_ms) in (1_000u64..).take(MAX_CENSUS_SHAPES).enumerate() {
+        let worker = WorkerId(format!("worker-{n}"));
+        live_census.join(&worker, &pool(&n.to_string()), seen_ms);
+        if n > 0 {
+            live_census.leave(&worker, seen_ms);
+        }
+    }
+    live_census.join(&WorkerId("worker-new".to_string()), &pool("new"), 10_000);
+    let shapes = live_census.shapes();
+    assert_eq!(shapes.len(), MAX_CENSUS_SHAPES);
+    assert!(shapes.contains(&pool("0")));
+    assert!(!shapes.contains(&pool("1")));
+    assert!(shapes.contains(&pool("new")));
+
+    let next = db(None);
+    let next_census = census();
+    next.set_census(next_census.clone());
+    let log = lines.0.lock().unwrap().clone();
+    next.load(replay(&log)).await;
+    let replayed = next_census.shapes();
+    assert_eq!(replayed.len(), MAX_CENSUS_SHAPES);
+    assert!(!replayed.contains(&pool("1")));
     Ok(())
 }

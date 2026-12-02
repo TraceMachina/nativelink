@@ -41,8 +41,10 @@ use nativelink_scheduler::awaited_action_db::{
 use nativelink_scheduler::default_scheduler_factory::{
     memory_awaited_action_db_factory, retain_completed_for_s, worker_timeout_s,
 };
+use nativelink_scheduler::fleet_census::FleetCensus;
 use nativelink_scheduler::journal::{Journal, JournalSink, JournalSleep};
 use nativelink_scheduler::leader_lease::{LeaseTiming, StateReplay};
+use nativelink_scheduler::liveness::LivenessWheel;
 use nativelink_scheduler::memory_awaited_action_db::{MemoryAwaitedActionDb, OperationIdFn};
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
@@ -317,6 +319,14 @@ fn version_of(action: &AwaitedAction) -> i64 {
 }
 
 impl AwaitedActionDb for ReplayChecked {
+    fn set_client_leases(&self, liveness: Arc<LivenessWheel>, client_timeout: Duration) {
+        self.inner.set_client_leases(liveness, client_timeout);
+    }
+
+    fn set_census(&self, census: Arc<FleetCensus>) {
+        self.inner.set_census(census);
+    }
+
     fn state_replay(&self) -> Option<Arc<dyn StateReplay>> {
         self.inner.state_replay()
     }
@@ -530,6 +540,14 @@ pub(crate) struct GatedQueueDb<A: AwaitedActionDb> {
 }
 
 impl<A: AwaitedActionDb> AwaitedActionDb for GatedQueueDb<A> {
+    fn set_client_leases(&self, liveness: Arc<LivenessWheel>, client_timeout: Duration) {
+        self.inner.set_client_leases(liveness, client_timeout);
+    }
+
+    fn set_census(&self, census: Arc<FleetCensus>) {
+        self.inner.set_census(census);
+    }
+
     fn state_replay(&self) -> Option<Arc<dyn StateReplay>> {
         self.inner.state_replay()
     }
@@ -784,6 +802,14 @@ pub(crate) struct ScriptedDb<A: AwaitedActionDb> {
 }
 
 impl<A: AwaitedActionDb> AwaitedActionDb for ScriptedDb<A> {
+    fn set_client_leases(&self, liveness: Arc<LivenessWheel>, client_timeout: Duration) {
+        self.inner.set_client_leases(liveness, client_timeout);
+    }
+
+    fn set_census(&self, census: Arc<FleetCensus>) {
+        self.inner.set_census(census);
+    }
+
     fn state_replay(&self) -> Option<Arc<dyn StateReplay>> {
         self.inner.state_replay()
     }

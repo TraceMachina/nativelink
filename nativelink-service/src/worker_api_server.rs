@@ -18,7 +18,7 @@ use core::time::Duration;
 use std::collections::HashMap;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use futures::stream::unfold;
 use futures::{Stream, StreamExt};
@@ -34,6 +34,7 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 use nativelink_scheduler::worker::{Worker, WorkerIdChosenBy};
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_util::background_spawn;
+use nativelink_util::instant_wrapper::steady_now;
 use nativelink_util::action_messages::{OperationId, WorkerId};
 use nativelink_util::leadership::logged_status;
 use nativelink_util::operation_state_manager::UpdateOperationType;
@@ -56,7 +57,11 @@ pub type WorkerIdFn = Box<dyn Fn() -> String + Send + Sync>;
 /// How often workers are told to kill operations the scheduler no longer
 /// has executing on them, unless overridden by
 /// `kill_revoked_operations_interval_s` in the worker API config.
-const DEFAULT_KILL_REVOKED_OPERATIONS_INTERVAL_S: u64 = 5;
+const DEFAULT_KILL_REVOKED_OPERATIONS_INTERVAL_S: u64 = 60;
+
+/// How often the worker timeout scan runs, as a backstop to the scheduler's
+/// timer wheel; its first run is at once.
+const WORKER_TIMEOUT_SCAN_INTERVAL: Duration = Duration::from_mins(1);
 
 pub struct WorkerApiServer {
     scheduler: Arc<dyn WorkerScheduler>,
@@ -86,8 +91,10 @@ impl WorkerApiServer {
             rand::rng().fill_bytes(&mut out);
             out
         };
+        // Heartbeats on the scheduler's steady clock: a step of the system
+        // clock must not time out a live worker or keep a dead one.
         let now_fn: Arc<NowFn> = Arc::new(Box::new(move || {
-            SystemTime::now().duration_since(UNIX_EPOCH).map_err(|err| {
+            steady_now().duration_since(UNIX_EPOCH).map_err(|err| {
                 Error::from_std_err(Code::Internal, &err)
                     .append("System time is now behind unix epoch")
             })
@@ -134,7 +141,8 @@ impl WorkerApiServer {
                 }
             });
             background_spawn!("worker_api_server", async move {
-                let mut timeout_ticker = interval(Duration::from_secs(1));
+                // A backstop: the scheduler's timer wheel times workers out.
+                let mut timeout_ticker = interval(WORKER_TIMEOUT_SCAN_INTERVAL);
                 let mut kill_ticker = interval(Duration::from_secs(kill_revoked_interval_s));
                 loop {
                     tokio::select! {

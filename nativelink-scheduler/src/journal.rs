@@ -52,6 +52,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::awaited_action_db::AwaitedAction;
+use crate::fleet_census::CENSUS_FACT;
 use crate::leader_lease::LeaseTiming;
 use crate::worker::ADOPTION_WINDOW;
 
@@ -117,6 +118,7 @@ pub struct SnapshotCursor {
     pub(crate) after_client: Option<OperationId>,
     pub(crate) clients_done: bool,
     pub(crate) pods_done: bool,
+    pub(crate) census_done: bool,
 }
 
 pub(crate) fn put_line(action: &AwaitedAction) -> Result<String, Error> {
@@ -135,7 +137,7 @@ pub(crate) fn gone_line(client: &OperationId, operation: &OperationId) -> String
 }
 
 /// The fact kinds this build keeps; a fact of another kind is skipped.
-pub(crate) const FACT_KINDS: [&str; 2] = ["busy", "drain"];
+pub(crate) const FACT_KINDS: [&str; 3] = ["busy", CENSUS_FACT, "drain"];
 
 /// A fact record: `fact <kind> <key> <json>`. The latest per kind and key
 /// wins on replay, and a body of `null` (`&()`) deletes the entry.
@@ -170,8 +172,10 @@ impl Replayed {
     /// Applies one record: a `put` replaces the operation unless its
     /// version is lower; `client` and `gone` set and clear the entry of
     /// that client id. A record that does not read forgets its operation.
-    /// A `fact <kind> <key> <json>` of a kind this build does not know is
-    /// skipped quietly: a newer image wrote it, and nothing here needs it.
+    /// A `fact <kind> <key> <json>` of a kind in `FACT_KINDS` keeps its
+    /// key's latest body, and a `null` body removes the key. One of a kind
+    /// this build does not know is skipped quietly: a newer image wrote it,
+    /// and nothing here needs it.
     pub fn apply(&mut self, line: &str) {
         let mut parts = line.splitn(3, ' ');
         match (parts.next(), parts.next(), parts.next()) {

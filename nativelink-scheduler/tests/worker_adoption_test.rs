@@ -341,6 +341,9 @@ async fn a_reconnect_inside_the_window_keeps_every_operation_it_reports() -> Res
         );
 
         MockClock::advance(Duration::from_secs(30));
+        scheduler
+            .worker_keep_alive_received(&WorkerId("other".to_string()), NOW_TIME + 30, None)
+            .await?;
         let (worker, mut rx) = keeper(2, &operations, NOW_TIME + 30);
         assert!(connect(&scheduler, worker, &mut rx).await?.adopts);
         assert_eq!(

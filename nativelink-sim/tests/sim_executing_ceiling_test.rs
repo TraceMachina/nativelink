@@ -18,7 +18,7 @@ use core::time::Duration;
 use std::collections::HashMap;
 
 use nativelink_error::Error;
-use nativelink_sim::{Action, Event, Report, Run, Scenario, Step, WorkerSpec};
+use nativelink_sim::{Action, Event, Outcome, Rejoin, Report, Run, Scenario, Step, WorkerSpec};
 
 const CEILING_S: u64 = 60;
 
@@ -90,6 +90,106 @@ fn an_action_past_the_ceiling_is_stopped_before_it_runs_again_elsewhere() -> Res
             report.backend
         );
         assert_eq!(executions(&report, "a1"), 2, "{:?}", report.backend);
+    }
+    Ok(())
+}
+
+/// The executing sweep off, the ceiling set, and a client timeout and a
+/// retention longer than the client's absence, so nothing but the timer
+/// wheel judges the action and its client finds it when it comes back.
+fn sweep_off(name: &str, seed: u64) -> Scenario {
+    Scenario::new(name, seed)
+        .spec(|spec| {
+            spec.max_action_executing_timeout_s = CEILING_S;
+            spec.executing_sweep_interval_s = -1;
+            spec.client_action_timeout_s = 600;
+            spec.retain_completed_for_s = 600;
+        })
+        .workers(2, WorkerSpec::default())
+        .settle(Duration::from_mins(5))
+}
+
+/// No client waits on the action while it hangs on a live worker: its
+/// client stepped away for longer than the ceiling. The action is stopped
+/// at the ceiling and runs once more, on the other worker, and the client
+/// finds the result when it comes back.
+#[test]
+fn a_wedged_action_is_stopped_at_the_ceiling_with_no_client_waiting() -> Result<(), Error> {
+    let reports = sweep_off("ceiling-no-client", 82)
+        .at(
+            0,
+            Step::execute("c1", Action::new(1).attempts(&[Run::Hang, Run::Succeed])),
+        )
+        .at(
+            1_000,
+            Step::client_away("c1", CEILING_S * 1_500, Rejoin::WaitExecution),
+        )
+        .run()?;
+    for report in &reports {
+        let kills: Vec<u64> = report
+            .records
+            .iter()
+            .filter(|r| matches!(&r.event, Event::Kill { .. }))
+            .map(|r| r.at_ms)
+            .collect();
+        assert!(
+            kills.len() == 1 && (CEILING_S * 1_000..CEILING_S * 1_000 + 2_000).contains(&kills[0]),
+            "{:?}: kills at {kills:?}",
+            report.backend
+        );
+        let workers: Vec<&str> = report
+            .records
+            .iter()
+            .filter_map(|r| match &r.event {
+                Event::ExecStart { worker, .. } => Some(worker.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            workers.len() == 2 && workers[0] != workers[1],
+            "{:?}: ran on {workers:?}",
+            report.backend
+        );
+        assert_eq!(
+            report.outcomes()["c1"],
+            Some(Outcome::Exited(0)),
+            "{:?}",
+            report.backend
+        );
+    }
+    Ok(())
+}
+
+/// An action that states a timeout longer than the ceiling runs past the
+/// ceiling to its end: the ceiling never cuts a timeout the action asked
+/// for.
+#[test]
+fn an_action_with_a_timeout_past_the_ceiling_outlives_it() -> Result<(), Error> {
+    let reports = sweep_off("ceiling-under-own-timeout", 83)
+        .at(
+            0,
+            Step::execute(
+                "c1",
+                Action::new(1)
+                    .run_ms(CEILING_S * 2_000)
+                    .timeout_s(CEILING_S * 3),
+            ),
+        )
+        .run()?;
+    for report in &reports {
+        assert_eq!(
+            report.count(|e| matches!(e, Event::Kill { .. })),
+            0,
+            "{:?}",
+            report.backend
+        );
+        assert_eq!(executions(report, "a1"), 1, "{:?}", report.backend);
+        assert_eq!(
+            report.outcomes()["c1"],
+            Some(Outcome::Exited(0)),
+            "{:?}",
+            report.backend
+        );
     }
     Ok(())
 }

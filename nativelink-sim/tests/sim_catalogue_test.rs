@@ -23,7 +23,6 @@ use core::time::Duration;
 
 use nativelink_config::schedulers::PropertyType;
 use nativelink_error::{Code, Error};
-use nativelink_sim::Invariant::I8;
 use nativelink_sim::{
     Action, Backend, Event, Expect, Fault, LEADER, Link, Outcome, Report, Run, Scenario, Step,
     WorkerSpec,
@@ -118,26 +117,115 @@ fn no_action_timeout_on_redis() -> Result<(), Error> {
         .map(drop)
 }
 
+/// An action no worker the scheduler has had could run waits for the
+/// unsatisfiable timeout, which is off by default and set here, and then
+/// fails, so its client is answered.
 #[test]
 fn unsatisfiable_reservation_waits() -> Result<(), Error> {
-    Scenario::new("unsatisfiable", 4)
+    let reports = Scenario::new("unsatisfiable", 4)
         .spec(property_spec("pool", PropertyType::Exact))
+        .spec(|spec| spec.unsatisfiable_action_timeout_s = 60)
         .workers(2, WorkerSpec::default().property("pool", "cpu"))
         .at(
             0,
             Step::execute("c1", Action::new(1).property("pool", "gpu")),
         )
+        .settle(Duration::from_mins(3))
+        .run()?;
+    for r in &reports {
+        assert_eq!(
+            r.outcomes()["c1"],
+            Some(Outcome::Failed(Code::FailedPrecondition as i32)),
+            "{:?}",
+            r.backend
+        );
+    }
+    Ok(())
+}
+
+fn pool(name: &str) -> WorkerSpec {
+    WorkerSpec::default().property("pool", name)
+}
+
+fn on_pool(seed: u32, name: &str) -> Action {
+    Action::new(seed).property("pool", name)
+}
+
+/// Every client of the run finished with exit 0.
+fn all_exited_0(r: &Report) {
+    let outcomes = r.outcomes();
+    assert!(
+        outcomes.values().all(|o| *o == Some(Outcome::Exited(0))),
+        "{:?}: {outcomes:?}",
+        r.backend
+    );
+}
+
+/// A pool scaled to zero: its one worker ran an action and left. An action
+/// only that pool can run, submitted then, is not failed at the
+/// unsatisfiable timeout: the scheduler has had a worker that could run it,
+/// so it waits, and runs once a worker of the pool comes back a quarter of
+/// an hour later.
+fn pool_at_zero(name: &str) -> Scenario {
+    Scenario::new(name, 48)
+        .spec(property_spec("pool", PropertyType::Exact))
+        .spec(|spec| spec.unsatisfiable_action_timeout_s = 60)
+        .workers(1, pool("cpu"))
+        .workers(1, pool("gpu"))
+        .at(0, Step::execute("g1", on_pool(1, "gpu")))
+        .at(5_000, Step::StopWorker { worker: 1 })
+        .at(10_000, Step::execute("g2", on_pool(2, "gpu")))
+        .at(10_000 + 15 * 60_000, Step::add_workers(1, pool("gpu")))
         .settle(Duration::from_mins(2))
-        .expect(
-            Backend::Memory,
-            Expect::known_failure(&[I8], "S4: no default unsatisfiable timeout"),
-        )
-        .expect(
-            Backend::FakeRedis,
-            Expect::known_failure(&[I8], "S4: no default unsatisfiable timeout"),
-        )
-        .run()
-        .map(drop)
+}
+
+#[test]
+fn a_pool_at_zero_scales_up_after_fifteen_minutes() -> Result<(), Error> {
+    for r in &pool_at_zero("pool-at-zero").run()? {
+        all_exited_0(r);
+        assert_eq!(executions(r, "a2"), 1, "{:?}", r.backend);
+    }
+    Ok(())
+}
+
+/// The same with the leader failing over while the pool is at zero: the
+/// next leader replays the journaled census and still waits. The memory
+/// backend's census goes with its process, as its queue does.
+#[test]
+fn a_pool_at_zero_is_still_waited_for_after_a_failover() -> Result<(), Error> {
+    let reports = pool_at_zero("pool-at-zero-failover")
+        .backends(&[Backend::FakeRedis, Backend::Replicas(2)])
+        .at(60_000, Step::SchedulerRestart.on(LEADER))
+        .run()?;
+    for r in &reports {
+        all_exited_0(r);
+        assert_eq!(executions(r, "a2"), 1, "{:?}", r.backend);
+    }
+    Ok(())
+}
+
+/// A pool's only worker drains while it runs an action, and its replacement
+/// registers twelve minutes later. The action queued behind the drain waits
+/// for it rather than failing at the unsatisfiable timeout.
+#[test]
+fn a_drained_pool_replaced_after_twelve_minutes() -> Result<(), Error> {
+    let reports = Scenario::new("drained-pool-replaced", 49)
+        .spec(property_spec("pool", PropertyType::Exact))
+        .spec(|spec| spec.unsatisfiable_action_timeout_s = 60)
+        .workers(1, pool("cpu"))
+        .workers(1, pool("gpu"))
+        .at(0, Step::execute("g1", on_pool(1, "gpu").run_ms(30_000)))
+        .at(10_000, Step::StopWorker { worker: 1 })
+        .at(15_000, Step::execute("g2", on_pool(2, "gpu")))
+        .at(10_000 + 12 * 60_000, Step::add_workers(1, pool("gpu")))
+        .settle(Duration::from_mins(2))
+        .run()?;
+    for r in &reports {
+        all_exited_0(r);
+        assert_eq!(executions(r, "a1"), 1, "{:?}", r.backend);
+        assert_eq!(executions(r, "a2"), 1, "{:?}", r.backend);
+    }
+    Ok(())
 }
 
 #[test]
@@ -323,28 +411,43 @@ fn result_write_refused() -> Result<(), Error> {
         .map(drop)
 }
 
+/// The first action states a timeout, as a test's does, and runs on well
+/// past the time a scheduler holds its judgements after a step: an hour's
+/// step of the clock it judges on would put that timeout far behind it.
 fn clock_jump() -> Scenario {
     Scenario::new("clock-jump", 13)
         .workers(2, WorkerSpec::default())
-        .at(0, Step::execute("c1", Action::new(1).run_ms(10_000)))
+        .at(
+            0,
+            Step::execute("c1", Action::new(1).run_ms(60_000).timeout_s(120)),
+        )
         .at(2_000, Step::ClockJump { ms: 3_600_000 })
         .at(3_000, Step::execute("c2", Action::new(2).run_ms(2_000)))
         .settle(Duration::from_mins(2))
 }
 
-/// Found by the harness on 2026-11-04: an hour's forward step evicts both
-/// live workers, and the requeued action's client keepalive then reads an
-/// hour old, so the matching pass retired it while its client was attached
-/// and the memory backend failed the build with `DEADLINE_EXCEEDED`. The
-/// scheduler now holds client timeouts after such a step until attached
-/// clients refresh, so both backends run the action again and complete it.
+/// Found by the harness on 2026-11-04: an hour's forward step of the wall
+/// clock evicted both live workers, and the requeued action's client
+/// keepalive then read an hour old. The scheduler and the worker API now
+/// judge time on a steady clock, which the step does not move: no worker is
+/// evicted, nothing is stopped or run again, and both clients get their
+/// results.
 #[test]
 fn clock_jumps_an_hour() -> Result<(), Error> {
     let reports = clock_jump().run()?;
     for backend in [Backend::Memory, Backend::FakeRedis] {
-        let outcomes = report(&reports, backend).outcomes();
+        let r = report(&reports, backend);
+        let outcomes = r.outcomes();
         assert_eq!(outcomes["c1"], Some(Outcome::Exited(0)), "{backend:?}");
         assert_eq!(outcomes["c2"], Some(Outcome::Exited(0)), "{backend:?}");
+        assert_eq!(
+            r.count(|e| matches!(e, Event::WorkerDisconnected { .. } | Event::Kill { .. })),
+            0,
+            "{backend:?}: the jump evicted a worker or stopped an action\n{}",
+            r.trace()
+        );
+        assert_eq!(executions(r, "a1"), 1, "{backend:?}");
+        assert_eq!(executions(r, "a2"), 1, "{backend:?}");
     }
     Ok(())
 }
@@ -448,10 +551,14 @@ fn channel_full_at_one_worker() -> Result<(), Error> {
     scenario.run().map(drop)
 }
 
+/// A worker that names itself acknowledges every dispatch, so with no
+/// window configured it gets the worker timeout and a minute, 70 s here.
+/// The link loses w0's acknowledgements while it runs a1 for longer than
+/// that, but its keepalives list a1 as running, which acknowledges it: a1
+/// is sent once and runs once.
 #[test]
 fn ack_never_arrives() -> Result<(), Error> {
-    Scenario::new("ack-never", 18)
-        .spec(|spec| spec.dispatch_ack_timeout_s = 5)
+    let reports = Scenario::new("ack-never", 18)
         .workers(2, WorkerSpec::default())
         .at(
             0,
@@ -460,11 +567,33 @@ fn ack_never_arrives() -> Result<(), Error> {
                 link: Link::DropAccepts,
             },
         )
-        .at(100, Step::execute("c1", Action::new(1).run_ms(2_000)))
+        .at(100, Step::execute("c1", Action::new(1).run_ms(100_000)))
         .at(100, Step::execute("c2", Action::new(2).run_ms(2_000)))
         .settle(Duration::from_mins(2))
-        .run()
-        .map(drop)
+        .run()?;
+    for r in &reports {
+        assert!(
+            r.records.iter().all(|rec| !matches!(
+                rec.event,
+                Event::WorkerConnected {
+                    dispatch_ack: false,
+                    ..
+                }
+            )),
+            "{:?}: a worker that names itself acknowledges",
+            r.backend
+        );
+        let sent: Vec<u64> = r
+            .records
+            .iter()
+            .filter(|rec| matches!(&rec.event, Event::Dispatch { worker, action, .. } if worker == "w0" && action == "a1"))
+            .map(|rec| rec.at_ms)
+            .collect();
+        assert_eq!(sent.len(), 1, "{:?}: a1 sent to w0 at {sent:?}", r.backend);
+        assert_eq!(executions(r, "a1"), 1, "{:?}", r.backend);
+        all_exited_0(r);
+    }
+    Ok(())
 }
 
 #[test]
@@ -581,6 +710,32 @@ fn worker_killed_in_each_phase() -> Result<(), Error> {
     Ok(())
 }
 
+/// A dispatch lost with the connection it went out on never reaches the
+/// worker, which reconnects without reporting it. The scheduler sends it
+/// again, to the other worker here, which can happen before its answer to
+/// the reconnect reaches the first; the action runs once.
+#[test]
+fn a_dispatch_lost_with_its_connection_runs_once() -> Result<(), Error> {
+    let reports = Scenario::new("dispatch-lost-with-connection", 46)
+        .workers(1, WorkerSpec::default().max_inflight(2))
+        .at(0, Step::execute("c0", Action::new(0).run_ms(5_000)))
+        .at(
+            50,
+            Step::SetLink {
+                worker: 0,
+                link: Link::LosesNextStart,
+            },
+        )
+        .at(100, Step::execute("c1", Action::new(1).run_ms(2_000)))
+        .at(200, Step::add_workers(1, WorkerSpec::default()))
+        .run()?;
+    for r in &reports {
+        assert_eq!(executions(r, "a0"), 1, "{:?}", r.backend);
+        assert_eq!(executions(r, "a1"), 1, "{:?}", r.backend);
+    }
+    Ok(())
+}
+
 // Rows the harness adds: retries, order, abandonment, coalescing.
 
 #[test]
@@ -657,6 +812,36 @@ fn abandoned_queued_actions_are_not_run() -> Result<(), Error> {
             "{:?}",
             r.backend
         );
+    }
+    Ok(())
+}
+
+/// A client starts an action that runs for ten minutes, then goes away.
+/// The action is stopped on its worker at the client's lease, the client
+/// timeout (60 s) after its last keepalive, and does not run again.
+#[test]
+fn an_abandoned_executing_action_is_stopped_at_its_lease() -> Result<(), Error> {
+    const GONE_MS: u64 = 5_000;
+    let reports = Scenario::new("abandoned-executing", 47)
+        .workers(2, WorkerSpec::default())
+        .at(0, Step::execute("c1", Action::new(1).run_ms(600_000)))
+        .at(GONE_MS, Step::client_gone("c1"))
+        .settle(Duration::from_mins(3))
+        .run()?;
+    for r in &reports {
+        let kills: Vec<u64> = r
+            .records
+            .iter()
+            .filter(|rec| matches!(&rec.event, Event::Kill { action, .. } if action == "a1"))
+            .map(|rec| rec.at_ms)
+            .collect();
+        // The client refreshes its keepalive every ten seconds.
+        assert!(
+            kills.len() == 1 && (GONE_MS + 50_000..=GONE_MS + 62_000).contains(&kills[0]),
+            "{:?}: kills at {kills:?}",
+            r.backend
+        );
+        assert_eq!(executions(r, "a1"), 1, "{:?}", r.backend);
     }
     Ok(())
 }

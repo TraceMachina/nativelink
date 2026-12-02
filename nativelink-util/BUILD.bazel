@@ -122,6 +122,7 @@ rust_test_suite(
         "tests/proto_stream_utils_test.rs",
         "tests/resource_info_test.rs",
         "tests/retry_test.rs",
+        "tests/scheduler_gauges_test.rs",
         "tests/shutdown_guard_test.rs",
         "tests/store_trait_test.rs",
         "tests/telemetry_delivery_metrics_test.rs",

@@ -34,7 +34,7 @@ use nativelink_metric::{
 };
 use nativelink_util::action_messages::{ActionInfo, OperationId};
 use nativelink_util::metrics::{
-    record_hint_resolution, record_hints_family, record_hints_snapshot,
+    record_hint_resolution, record_hint_undeclared, record_hints_family, record_hints_snapshot,
     record_hints_snapshot_failure,
 };
 use nativelink_util::operation_state_manager::{
@@ -50,6 +50,7 @@ use serde::Deserialize;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::fleet_census::FleetCensus;
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
 use crate::resource_sketch::{
     Budget, Entry, Family, Policy, ResourceSketch, Shaped, SketchKey, Snapshot, Stats,
@@ -468,6 +469,10 @@ pub struct HistoricalResourceScheduler {
     known_properties: Mutex<HashMap<String, Vec<String>>>,
     sketch: Arc<ResourceSketch>,
     file_hints: Option<Arc<FileHints>>,
+    /// The worker shapes of the scheduler below, when it keeps them.
+    census: Option<Arc<FleetCensus>>,
+    /// The dimensions already logged as left undeclared.
+    undeclared_logged: Mutex<HashSet<String>>,
 }
 
 impl core::fmt::Debug for HistoricalResourceScheduler {
@@ -550,6 +555,8 @@ impl HistoricalResourceScheduler {
             known_properties: Mutex::new(HashMap::new()),
             sketch,
             file_hints: (!spec.learn_from_workers).then(|| FileHints::new(spec)),
+            census: None,
+            undeclared_logged: Mutex::new(HashSet::new()),
         };
         if spec.learn_from_workers && !spec.hints_file.is_empty() {
             let stats = this.sketch.stats();
@@ -569,6 +576,43 @@ impl HistoricalResourceScheduler {
     #[must_use]
     pub const fn sketch(&self) -> &Arc<ResourceSketch> {
         &self.sketch
+    }
+
+    /// Checks each size against `census`, the worker shapes of the
+    /// scheduler below; `None` writes every size.
+    #[must_use]
+    pub fn with_census(mut self, census: Option<Arc<FleetCensus>>) -> Self {
+        self.census = census;
+        self
+    }
+
+    /// `numbers` less any size on a dimension that the shapes able to run
+    /// the action as its client sent it (`sent`) all leave undeclared or at
+    /// 0. The GPU count is kept: only a class rule sets it, which is the
+    /// operator saying the action needs a device.
+    fn without_undeclared(&self, sent: &HashMap<String, String>, mut numbers: Numbers) -> Numbers {
+        let Some(census) = &self.census else {
+            return numbers;
+        };
+        for (dimension, number) in [
+            (&self.cpu_property_name, &mut numbers.cpu_count),
+            (&self.memory_property_name, &mut numbers.memory_kb),
+            (&self.disk_property_name, &mut numbers.disk_kb),
+            (&self.gpu_memory_property_name, &mut numbers.gpu_memory_kb),
+        ] {
+            if *number == 0 || !census.leaves_undeclared(sent, dimension) {
+                continue;
+            }
+            *number = 0;
+            record_hint_undeclared(dimension);
+            if self.undeclared_logged.lock().insert(dimension.clone()) {
+                warn!(
+                    %dimension,
+                    "No worker able to run an action declares this dimension; sizes on it are not written"
+                );
+            }
+        }
+        numbers
     }
 
     /// `snapshot_store` must take a string key: a stack that routes by
@@ -1152,6 +1196,7 @@ impl ClientStateManager for HistoricalResourceScheduler {
         }
         .filter(|(numbers, _)| *numbers != Numbers::default());
         if let Some((shaped, source)) = hint {
+            let shaped = self.without_undeclared(&action_info.platform_properties, shaped);
             self.apply_minimums(Arc::make_mut(&mut action_info), shaped);
             // A hint sizes what was measured, and a GPU share never is. An
             // action whose hint states none still gets the one its class
@@ -1171,6 +1216,7 @@ impl ClientStateManager for HistoricalResourceScheduler {
             if numbers == Numbers::default() {
                 record_hint_resolution("none");
             } else {
+                let numbers = self.without_undeclared(&action_info.platform_properties, numbers);
                 self.apply_defaults(Arc::make_mut(&mut action_info), numbers);
                 record_hint_resolution("cold_start");
             }

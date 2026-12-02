@@ -175,8 +175,10 @@ async fn a_queued_action_asked_for_by_name_is_still_failed_as_unsatisfiable() ->
                         PropertyType::Minimum,
                     )])),
                     unsatisfiable_action_timeout_s: TIMEOUT_S,
-                    // The clock moves while nothing polls the client.
+                    // The clock moves while nothing polls the client and
+                    // the worker sends no keepalive.
                     client_action_timeout_s: 1_000_000,
+                    worker_timeout_s: 1_000_000,
                     ..SimpleSpec::default()
                 },
             )

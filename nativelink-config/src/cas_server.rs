@@ -533,10 +533,10 @@ pub struct WorkerApiConfig {
     /// are still running on a worker but are no longer executing
     /// according to the state manager, and tells the worker to kill
     /// them. Each pass costs one state-manager lookup per running
-    /// operation, so store-backed deployments with many concurrent
-    /// actions may want a longer interval.
+    /// operation. Each change that moves an operation off its worker tells
+    /// the worker itself, so this is a backstop.
     ///
-    /// Default: 5 (0 uses the default)
+    /// Default: 60 (0 uses the default)
     #[serde(default)]
     pub kill_revoked_operations_interval_s: u64,
 }

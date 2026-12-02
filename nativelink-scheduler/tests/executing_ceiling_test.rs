@@ -17,6 +17,7 @@
 //! does, so two copies never run at once.
 
 use core::time::Duration;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use mock_instant::thread_local::MockClock;
@@ -30,10 +31,13 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     ActionAttemptEnded, AttemptEndReason, UpdateForWorker, update_for_worker,
 };
 use nativelink_scheduler::api_worker_scheduler::AVOID_FALLBACK_AFTER;
+use nativelink_scheduler::liveness::Due;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
-use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
+use nativelink_util::action_messages::{
+    ActionInfo, ActionResult, ActionStage, OperationId, WorkerId,
+};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ClientStateManager, UpdateOperationType,
@@ -114,7 +118,8 @@ async fn add_worker_with_sender(
     Ok((worker_id, tx, rx))
 }
 
-/// Lets `seconds` pass with every worker in `workers` heartbeating.
+/// Lets `seconds` pass with every worker in `workers` heartbeating and the
+/// timer wheel firing what comes due.
 async fn pass_with_keepalives(
     scheduler: &SimpleScheduler,
     workers: &[&WorkerId],
@@ -127,6 +132,7 @@ async fn pass_with_keepalives(
                 .worker_keep_alive_received(worker_id, now_s(), None)
                 .await?;
         }
+        scheduler.fire_liveness_for_test().await;
     }
     Ok(())
 }
@@ -155,13 +161,27 @@ async fn running_on(
     scheduler: &SimpleScheduler,
     rx: &mut mpsc::Receiver<UpdateForWorker>,
 ) -> Result<(Box<dyn ActionStateResult>, String), Error> {
+    // What an action that states no timeout arrives with.
+    running_on_with_timeout(scheduler, rx, Duration::MAX).await
+}
+
+/// As `running_on`, for an action that states `timeout`.
+async fn running_on_with_timeout(
+    scheduler: &SimpleScheduler,
+    rx: &mut mpsc::Receiver<UpdateForWorker>,
+    timeout: Duration,
+) -> Result<(Box<dyn ActionStateResult>, String), Error> {
+    let base = make_base_action_info(
+        UNIX_EPOCH + MockClock::time(),
+        DigestInfo::new([7u8; 32], 512),
+    );
     let listener = scheduler
         .add_action(
             OperationId::default(),
-            make_base_action_info(
-                UNIX_EPOCH + MockClock::time(),
-                DigestInfo::new([7u8; 32], 512),
-            ),
+            Arc::new(ActionInfo {
+                timeout,
+                ..(*base).clone()
+            }),
         )
         .await?;
     scheduler.do_try_match_for_test().await?;
@@ -337,30 +357,28 @@ async fn an_action_past_the_ceiling_whose_kill_goes_unanswered_runs_elsewhere_on
     Ok(())
 }
 
-/// Lets `seconds` pass second by second, with the worker heartbeating, a
-/// waiting client's task given its turns, and a pass after each.
-async fn wait_with_client(
+/// Lets `seconds` pass second by second, with the worker heartbeating, the
+/// timer wheel firing what came due, and a pass after each.
+async fn wait_with_wheel(
     scheduler: &SimpleScheduler,
     worker_id: &WorkerId,
     seconds: u64,
 ) -> Result<(), Error> {
     for _ in 0..seconds {
         pass_with_keepalives(scheduler, &[worker_id], 1).await?;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
+        scheduler.fire_liveness_for_test().await;
         scheduler.do_try_match_for_test().await?;
         tokio::task::yield_now().await;
     }
     Ok(())
 }
 
-/// With the executing sweep off, a client waiting on the action checks it
-/// every `worker_timeout_s` and does what the sweep would: past the ceiling
-/// it tells the live worker to stop the action and sends it nowhere, and
-/// once the worker has stopped it, queues it again.
+/// With the executing sweep off and no client waiting on the action, the
+/// timer wheel does what the sweep would: past the ceiling it tells the live
+/// worker to stop the action and sends it nowhere, and once the worker has
+/// stopped it, queues it again.
 #[nativelink_test]
-async fn with_the_sweep_off_a_waiting_client_stops_the_worker_before_the_action_runs_again()
+async fn with_the_sweep_off_and_no_client_waiting_the_wheel_stops_the_worker_before_the_action_runs_again()
 -> Result<(), Error> {
     for backend in Backend::ALL {
         let case = format!("{backend:?}");
@@ -371,11 +389,10 @@ async fn with_the_sweep_off_a_waiting_client_stops_the_worker_before_the_action_
             ..
         } = scheduler_on(backend, &spec()).await?;
         let (worker_id, mut rx) = add_worker(&scheduler, "worker", 2).await?;
-        let (mut listener, operation_id) = running_on(&scheduler, &mut rx).await?;
-        // The client's stream, waiting on the action as long as it lasts.
-        let client = tokio::spawn(async move { while listener.changed().await.is_ok() {} });
+        // Kept, so the action stays; nothing waits on it.
+        let (_listener, operation_id) = running_on(&scheduler, &mut rx).await?;
 
-        wait_with_client(&scheduler, &worker_id, 2 * CEILING_S).await?;
+        wait_with_wheel(&scheduler, &worker_id, 2 * CEILING_S).await?;
         assert_eq!(
             sent(&mut rx),
             (vec![], vec![operation_id.clone()]),
@@ -389,13 +406,75 @@ async fn with_the_sweep_off_a_waiting_client_stops_the_worker_before_the_action_
                 UpdateOperationType::UpdateWithError(make_err!(Code::Aborted, "killed")),
             )
             .await?;
-        wait_with_client(&scheduler, &worker_id, AVOID_FALLBACK_AFTER.as_secs() + 1).await?;
-        client.abort();
+        wait_with_wheel(&scheduler, &worker_id, AVOID_FALLBACK_AFTER.as_secs() + 1).await?;
         assert_eq!(
             sent(&mut rx),
             (vec![operation_id], vec![]),
             "{case}: queued again once stopped"
         );
+    }
+    Ok(())
+}
+
+/// An action that states a timeout longer than the ceiling is held to that
+/// timeout and its grace, not cut at the ceiling.
+#[nativelink_test]
+async fn the_ceiling_never_cuts_an_actions_own_timeout() -> Result<(), Error> {
+    for backend in Backend::ALL {
+        let case = format!("{backend:?}");
+        MockClock::set_time(Duration::from_secs(NOW_TIME));
+        let BackendScheduler {
+            scheduler,
+            fake_redis: _fake_redis,
+            ..
+        } = scheduler_on(backend, &spec()).await?;
+        let (worker_id, mut rx) = add_worker(&scheduler, "worker", 2).await?;
+        let (_listener, operation_id) =
+            running_on_with_timeout(&scheduler, &mut rx, Duration::from_secs(2 * CEILING_S))
+                .await?;
+
+        wait_with_wheel(&scheduler, &worker_id, 2 * CEILING_S).await?;
+        assert_eq!(
+            sent(&mut rx),
+            (vec![], vec![]),
+            "{case}: within its own timeout"
+        );
+
+        wait_with_wheel(&scheduler, &worker_id, WORKER_TIMEOUT_S + 2).await?;
+        assert_eq!(
+            sent(&mut rx),
+            (vec![], vec![operation_id]),
+            "{case}: told to stop it past its timeout and grace"
+        );
+    }
+    Ok(())
+}
+
+/// The executing sweep counts a judgement as the wheel's miss only when
+/// the wheel holds no current turn for it: after the wheel has stopped the
+/// action, the sweep finding it again counts nothing; with the wheel's key
+/// gone, it counts one.
+#[nativelink_test]
+async fn the_sweep_counts_only_what_the_wheel_missed() -> Result<(), Error> {
+    for backend in Backend::ALL {
+        let case = format!("{backend:?}");
+        MockClock::set_time(Duration::from_secs(NOW_TIME));
+        let BackendScheduler {
+            scheduler,
+            fake_redis: _fake_redis,
+            ..
+        } = scheduler_on(backend, &spec()).await?;
+        let (worker_id, mut rx) = add_worker(&scheduler, "worker", 2).await?;
+        let (_listener, operation_id) = running_on(&scheduler, &mut rx).await?;
+        let wheel = scheduler.liveness_for_test();
+
+        wait_with_wheel(&scheduler, &worker_id, CEILING_S + 3).await?;
+        scheduler.sweep_executing_actions_for_test().await;
+        assert_eq!(wheel.backstops(), 0, "{case}: the wheel had it");
+
+        wheel.disarm(&Due::Ceiling(OperationId::from(operation_id.as_str())));
+        scheduler.sweep_executing_actions_for_test().await;
+        assert_eq!(wheel.backstops(), 1, "{case}: the wheel had lost it");
     }
     Ok(())
 }
@@ -550,10 +629,11 @@ async fn an_attempt_whose_ceiling_kill_was_deferred_ends_as_what_ended_it() -> R
             let (worker_id, to_worker, mut rx) =
                 add_worker_with_sender(&scheduler, "worker", 1).await?;
             let (_listener, operation_id) = running_on(&scheduler, &mut rx).await?;
-            pass_with_keepalives(&scheduler, &[&worker_id], CEILING_S + 1).await?;
+            pass_with_keepalives(&scheduler, &[&worker_id], CEILING_S - 1).await?;
 
             // The worker is behind: its channel takes no kill.
             while to_worker.try_send(UpdateForWorker::default()).is_ok() {}
+            pass_with_keepalives(&scheduler, &[&worker_id], 2).await?;
             scheduler.sweep_executing_actions_for_test().await;
             while rx.try_recv().is_ok() {}
             drop(attempts_ended(&mut events));

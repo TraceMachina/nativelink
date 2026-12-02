@@ -33,6 +33,9 @@ pub enum MatchOutcome {
     WaitingForCapacity,
     /// No workers are connected at all.
     NoWorkersConnected,
+    /// No connected worker could run the action even when idle, but a
+    /// worker of a shape the fleet has had could: it waits for one.
+    Remembered,
     /// No worker could run the action even when fully idle.
     Unsatisfiable(Arc<UnsatisfiableReason>),
 }
@@ -162,7 +165,7 @@ impl fmt::Display for ClientReason<'_> {
 /// run it, in a form that can key a map. `Ignore` properties never restrict
 /// matching and a `Priority` property only requires the key, so actions that
 /// differ only in those share a shape.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct PropertyShape(Vec<(String, PlatformPropertyValue)>);
 
 impl From<&PlatformProperties> for PropertyShape {

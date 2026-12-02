@@ -153,6 +153,7 @@ async fn forget_the_silent(
             drop(tokio::time::timeout(Duration::ZERO, listener.changed()).await);
         }
         tokio::task::yield_now().await;
+        scheduler.fire_liveness_for_test().await;
     }
     drop(execute(scheduler, DigestInfo::new([seed; 32], 1)).await?);
     for _ in 0..20 {

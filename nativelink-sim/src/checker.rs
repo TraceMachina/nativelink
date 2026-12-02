@@ -61,6 +61,9 @@ pub enum Invariant {
     /// runs it, unless the scheduler was told the first is gone: its stream
     /// ended, its process stopped, or it was asked to kill the action.
     I12,
+    /// The timer wheel judges every liveness deadline: the backstop scans
+    /// of every scheduler in the run found nothing late on it.
+    I13,
 }
 
 impl fmt::Display for Invariant {
@@ -108,6 +111,8 @@ pub struct Facts {
     /// The bound I11 checks, and what the run measured.
     pub command_bound: Option<u64>,
     pub max_commands_per_pass: u64,
+    /// Judgements the backstop scans made that were the wheel's (I13).
+    pub backstops: u64,
 }
 
 /// Every violation in `records`, in invariant order.
@@ -145,6 +150,16 @@ pub fn check(records: &[Record], facts: &Facts) -> Vec<Violation> {
             detail: format!(
                 "{} store commands between two passes, bound {bound}",
                 facts.max_commands_per_pass
+            ),
+        });
+    }
+    if facts.backstops > 0 {
+        out.push(Violation {
+            invariant: Invariant::I13,
+            at_ms: end_ms,
+            detail: format!(
+                "the backstop scans judged {} deadlines the timer wheel missed",
+                facts.backstops
             ),
         });
     }
@@ -230,7 +245,9 @@ fn check_i1(records: &[Record], out: &mut Vec<Violation>) {
 /// actions across a lost connection: the connection's end ends nothing it
 /// runs, and what it stops itself (all it kept, when no scheduler adopts it
 /// in time) is a kill. A dispatch it had neither accepted nor started when
-/// the connection was lost ends when it reconnects without it.
+/// the connection was lost ends when it asks to connect again without
+/// reporting it, since the scheduler may send it elsewhere before its answer
+/// reaches the worker, and otherwise when it reconnects.
 fn as_kept(records: &[Record]) -> Vec<Record> {
     let mut out = Vec::with_capacity(records.len());
     // Per worker, the actions it was sent and has neither accepted nor
@@ -256,6 +273,24 @@ fn as_kept(records: &[Record]) -> Vec<Record> {
             Event::WorkerDisconnected { worker } => {
                 if let Some(sent) = unaccepted.remove(worker.as_str()) {
                     lost_unaccepted.entry(worker).or_default().extend(sent);
+                }
+            }
+            Event::WorkerConnecting { worker, running } => {
+                out.push(record.clone());
+                if let Some(lost) = lost_unaccepted.get_mut(worker.as_str()) {
+                    lost.retain(|action| {
+                        let reported = running.iter().any(|r| r == action);
+                        if !reported {
+                            out.push(Record {
+                                at_ms: record.at_ms,
+                                event: Event::Decline {
+                                    worker: worker.clone(),
+                                    action: (*action).to_string(),
+                                },
+                            });
+                        }
+                        reported
+                    });
                 }
             }
             Event::WorkerConnected { worker, .. } => {

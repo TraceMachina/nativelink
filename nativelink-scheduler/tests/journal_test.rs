@@ -1109,6 +1109,31 @@ async fn a_matching_pass_journals_its_assignments_in_one_batch() -> Result<(), E
     Ok(())
 }
 
+/// Client leases that come due together are retired in one batch: the
+/// timer wheel waits once for what a batch of its keys changed, not once a
+/// key.
+#[nativelink_test]
+async fn leases_due_together_are_retired_in_one_batch() -> Result<(), Error> {
+    let fake = fake();
+    let scheduler = queued(&fake).await?;
+    let head: u64 = fake.string("sj_head").unwrap().parse().unwrap();
+    MockClock::advance(Duration::from_secs(61));
+    assert!(
+        on_the_mock_clock(scheduler.fire_liveness_for_test(), REPLY_BOUND * 2)
+            .await
+            .is_some(),
+        "the wheel's batch did not finish"
+    );
+    let after: u64 = fake.string("sj_head").unwrap().parse().unwrap();
+    assert_eq!(
+        after,
+        head + 1,
+        "the retirements took {} batches",
+        after - head
+    );
+    Ok(())
+}
+
 /// No worker is told before the pass's batch lands, and none waits longer
 /// than the reply bound for a store that does not answer.
 #[nativelink_test]

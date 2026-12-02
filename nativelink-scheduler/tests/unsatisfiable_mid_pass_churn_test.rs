@@ -90,8 +90,10 @@ async fn a_worker_of_a_kind_already_there_joining_mid_pass_does_not_put_the_fail
                     PropertyType::Minimum,
                 )])),
                 unsatisfiable_action_timeout_s: TIMEOUT_S,
-                // The clock moves while nothing polls the client.
+                // The clock moves while nothing polls the client and no
+                // worker sends a keepalive.
                 client_action_timeout_s: 1_000_000,
+                worker_timeout_s: 1_000_000,
                 ..SimpleSpec::default()
             },
             handing.clone(),

@@ -42,6 +42,7 @@ use nativelink_util::action_messages::{
     ActionStage, ActionUniqueQualifier, MISSING_INPUT_ERROR_TIP, OperationId,
     STORE_UNREACHABLE_ERROR_TIP, WorkerId,
 };
+use nativelink_util::instant_wrapper::sample_steady_clock;
 use nativelink_util::leadership::{Leadership, is_not_leader, not_leader};
 use nativelink_util::metrics::{
     WorkerDisconnectReason, record_dispatch_requeue, record_execution_cpu_time,
@@ -312,6 +313,11 @@ struct Detached {
     fleet: Option<(u64, Option<u64>)>,
 }
 
+/// How much longer than the worker timeout a worker that named itself has
+/// to acknowledge a dispatch: its keepalive outlasts a stall of its main
+/// runtime of up to a minute, and its acknowledgement does not.
+const ACK_STALL_GRACE: Duration = Duration::from_mins(1);
+
 /// How many store reads check a reconnecting worker's operations at once.
 const MAX_CONCURRENT_ADOPTION_CHECKS: usize = 32;
 
@@ -487,11 +493,11 @@ pub struct SchedulerMetrics {
 }
 
 use crate::admin::{DRAIN_WAIT, DrainedRegistration, Registration};
+use crate::fleet_census::FleetCensus;
 use crate::journal::{deferring, deferring_durability};
 use crate::leader_lease::LeaseTiming;
-use crate::match_outcome::{
-    MatchOutcome, PropertyShape, UnsatisfiableReason, explain_unsatisfiable,
-};
+use crate::liveness::{BACKSTOP_SLACK, Due, LivenessWheel};
+use crate::match_outcome::{MatchOutcome, PropertyShape, UnsatisfiableReason};
 use crate::platform_property_manager::PlatformPropertyManager;
 use crate::pod_facts::{Drain, DrainSource, PodFacts, pod_of};
 use crate::resource_sketch::{Observation, ResourceSketch, SketchKey};
@@ -810,6 +816,11 @@ struct ApiWorkerSchedulerImpl {
     /// The silence a named worker is told to take for a lost connection;
     /// see `ApiWorkerScheduler::send_keepalives`.
     silence_timeout_s: u64,
+    /// How long a kill may go unanswered; its deadline is armed with it.
+    unacknowledged_kill_timeout_s: u64,
+    /// The scheduler's timer wheel, once it has one: a worker's lease, its
+    /// hold and every kill it is sent are armed there.
+    liveness: Arc<OnceLock<Arc<LivenessWheel>>>,
 
     /// Whether the worker scheduler is shutting down.
     shutting_down: bool,
@@ -830,10 +841,26 @@ struct ApiWorkerSchedulerImpl {
     fleet_shape_set: BTreeSet<PropertyShape>,
 
     /// Whether an action with a given property shape could run on some
-    /// connected worker when that worker is idle. `None` means it could. This
-    /// depends only on what workers registered with, so it holds until the
-    /// fleet changes, at which point the map is emptied.
-    static_verdicts: HashMap<PropertyShape, Option<Arc<UnsatisfiableReason>>>,
+    /// connected worker, or a shape in the census, when idle. This depends
+    /// only on what workers registered with, so it holds until the fleet or
+    /// the census changes, at which point the map is emptied.
+    static_verdicts: HashMap<PropertyShape, StaticVerdict>,
+
+    /// The shapes of worker this scheduler has had.
+    census: Arc<FleetCensus>,
+    /// The census generation `static_verdicts` was judged against.
+    census_generation: u64,
+}
+
+/// Whether an action could run on an idle worker, and if not, why.
+#[derive(Debug, Clone)]
+enum StaticVerdict {
+    /// A connected worker could run it.
+    Runs,
+    /// Only a shape in the census could: it waits for one.
+    Remembered,
+    /// Nothing the fleet has had could.
+    Unsatisfiable(Arc<UnsatisfiableReason>),
 }
 
 impl core::fmt::Debug for ApiWorkerSchedulerImpl {
@@ -958,6 +985,13 @@ impl ApiWorkerSchedulerImpl {
         Ok(())
     }
 
+    /// Puts `key` on the scheduler's timer wheel at `at`, a worker timestamp.
+    fn arm(&self, key: Due, at: WorkerTimestamp) {
+        if let Some(liveness) = self.liveness.get() {
+            liveness.arm(key, UNIX_EPOCH + Duration::from_secs(at));
+        }
+    }
+
     /// Adds a worker to the pool.
     /// Note: This function will not do any task matching.
     fn add_worker(&mut self, mut worker: Worker) -> Result<(), Error> {
@@ -971,6 +1005,17 @@ impl ApiWorkerSchedulerImpl {
             worker.drain = Some(drain);
             record_worker_state("draining", true);
         }
+        self.census.join(
+            &worker_id,
+            &worker.total_platform_properties,
+            worker.last_update_timestamp.saturating_mul(1000),
+        );
+        self.arm(
+            Due::Lease(worker_id.clone()),
+            worker
+                .last_update_timestamp
+                .saturating_add(self.silence_timeout_s),
+        );
         // A replacement is one out and one in, so the gauge only moves for a
         // genuinely new worker.
         let replaced = self.workers.put(worker_id.clone(), worker);
@@ -1471,14 +1516,15 @@ impl ApiWorkerSchedulerImpl {
         }
     }
 
-    /// Works out whether any of the `candidates` the capability index picked
-    /// could run an action with these properties when idle, and if not, why.
+    /// Works out whether any of the `candidates` the capability index picked,
+    /// or failing them a shape in the census, could run an action with these
+    /// properties when idle, and if not, why.
     fn static_verdict(
         &self,
         platform_properties: &PlatformProperties,
         candidates: &HashSet<WorkerId>,
         full_worker_logging: bool,
-    ) -> Option<Arc<UnsatisfiableReason>> {
+    ) -> StaticVerdict {
         // The index only checks that Minimum keys are present, so the values
         // are checked here against what each candidate registered with.
         let satisfiable = candidates.iter().any(|worker_id| {
@@ -1488,23 +1534,33 @@ impl ApiWorkerSchedulerImpl {
             })
         });
         if satisfiable {
-            return None;
+            return StaticVerdict::Runs;
         }
         let fleet: Vec<_> = self
             .workers
             .iter()
             .map(|(_, w)| &w.total_platform_properties)
             .collect();
-        Some(Arc::new(explain_unsatisfiable(platform_properties, &fleet)))
+        self.census
+            .unsatisfiable(platform_properties, &fleet)
+            .map_or(StaticVerdict::Remembered, |reason| {
+                StaticVerdict::Unsatisfiable(Arc::new(reason))
+            })
     }
 
-    /// `static_verdict`, cached per property shape until the fleet changes.
+    /// `static_verdict`, cached per property shape until the fleet or the
+    /// census changes.
     fn cached_static_verdict(
         &mut self,
         platform_properties: &PlatformProperties,
         candidates: Option<&HashSet<WorkerId>>,
         full_worker_logging: bool,
-    ) -> Option<Arc<UnsatisfiableReason>> {
+    ) -> StaticVerdict {
+        let census_generation = self.census.generation();
+        if census_generation != self.census_generation {
+            self.census_generation = census_generation;
+            self.static_verdicts.clear();
+        }
         let shape = PropertyShape::from(platform_properties);
         // A cached verdict skips the per-property logging, so recompute when
         // that logging was asked for.
@@ -1795,15 +1851,26 @@ impl ApiWorkerSchedulerImpl {
 
         // Nothing can take the action now. Only then is it worth working out
         // whether anything ever could, so a match pays nothing for this.
-        if let Some(reason) = self.cached_static_verdict(
+        match self.cached_static_verdict(
             platform_properties,
             candidates.as_ref(),
             full_worker_logging,
         ) {
-            if full_worker_logging {
-                info!(%reason, "No connected worker can ever run this action");
+            StaticVerdict::Runs => {}
+            StaticVerdict::Remembered => {
+                if full_worker_logging {
+                    info!(
+                        "No connected worker can run this action; it waits for a shape of worker the fleet has had"
+                    );
+                }
+                return MatchOutcome::Remembered;
             }
-            return MatchOutcome::Unsatisfiable(reason);
+            StaticVerdict::Unsatisfiable(reason) => {
+                if full_worker_logging {
+                    info!(%reason, "No connected worker can ever run this action");
+                }
+                return MatchOutcome::Unsatisfiable(reason);
+            }
         }
         if full_worker_logging && candidates.is_some() {
             warn!("No workers matched!");
@@ -2651,6 +2718,16 @@ impl ApiWorkerSchedulerImpl {
                 .await,
             );
         }
+        if let Some(asked_at) = worker
+            .running_action_infos
+            .get(&operation_id)
+            .and_then(|pending| pending.kill_requested_at)
+        {
+            let deadline = asked_at
+                .saturating_add(self.unacknowledged_kill_timeout_s)
+                .saturating_add(1);
+            self.arm(Due::Kill(worker_id.clone(), operation_id), deadline);
+        }
         Ok(())
     }
 
@@ -2702,6 +2779,7 @@ impl ApiWorkerSchedulerImpl {
         let until = worker
             .last_update_timestamp
             .saturating_add(self.detach_for_s);
+        self.arm(Due::HoldEnd(worker_id.clone()), until);
         info!(
             ?worker_id,
             running_actions = worker.running_action_infos.len(),
@@ -2836,6 +2914,8 @@ impl ApiWorkerSchedulerImpl {
             .as_ref()
             .map(|policy| self.fleet_largest_worker(&policy.property, &policy.cpu_property));
         if let Some(mut worker) = self.remove_worker(worker_id) {
+            self.census
+                .leave(worker_id, worker.last_update_timestamp.saturating_mul(1000));
             // Log every eviction here rather than in each caller, so a worker
             // can never leave the pool unexplained. Without this, a worker that
             // vanished mid-build left nothing on the scheduler side to
@@ -2938,6 +3018,12 @@ pub struct ApiWorkerScheduler {
     /// The same as `ApiWorkerSchedulerImpl::pod_facts`, read without the
     /// scheduler lock.
     pod_facts: Arc<PodFacts>,
+
+    /// The scheduler's timer wheel, shared with the inner state that arms it.
+    liveness: Arc<OnceLock<Arc<LivenessWheel>>>,
+
+    /// The census the inner state keeps, read here without the lock.
+    census: Arc<FleetCensus>,
 }
 
 /// The connections of the workers that named themselves, which keepalives
@@ -2977,6 +3063,27 @@ impl ApiWorkerScheduler {
     /// executing ceiling. The operation is queued again once the worker no
     /// longer runs it; a worker that does not answer is removed after
     /// `unacknowledged_kill_timeout_s`, which queues it as well.
+    /// Tells a worker to stop an operation no client waits on any more; the
+    /// operation is complete already.
+    pub async fn kill_abandoned_operation(
+        &self,
+        worker_id: &WorkerId,
+        operation_id: OperationId,
+    ) -> Result<(), Error> {
+        let (result, durable) = self
+            .decide_under_lock(async |inner| {
+                inner
+                    .worker_notify_kill_operation(
+                        worker_id,
+                        operation_id,
+                        "no client waits on it any more",
+                    )
+                    .await
+            })
+            .await;
+        durable.and(result)
+    }
+
     pub async fn kill_overdue_operation(
         &self,
         worker_id: &WorkerId,
@@ -3090,6 +3197,8 @@ impl ApiWorkerScheduler {
         );
         let capacity_generation = Arc::new(AtomicU64::new(0));
         let pod_facts = Arc::new(PodFacts::default());
+        let liveness = Arc::new(OnceLock::new());
+        let census = Arc::new(FleetCensus::new(platform_property_manager.clone()));
         let memory_property = memory_escalation
             .as_ref()
             .map(|policy| policy.property.clone());
@@ -3117,11 +3226,15 @@ impl ApiWorkerScheduler {
                     .saturating_mul(2)
                     .saturating_add(ADOPTION_WINDOW.as_secs()),
                 silence_timeout_s: worker_timeout_s,
+                unacknowledged_kill_timeout_s,
+                liveness: liveness.clone(),
                 shutting_down: false,
                 capability_index: WorkerCapabilityIndex::new(),
                 fleet_generation: 0,
                 fleet_shape_set: BTreeSet::new(),
                 static_verdicts: HashMap::new(),
+                census: census.clone(),
+                census_generation: 0,
             }),
             platform_property_manager,
             worker_timeout_s,
@@ -3137,6 +3250,8 @@ impl ApiWorkerScheduler {
             keepalives: parking_lot::Mutex::default(),
             leadership: OnceLock::new(),
             pod_facts,
+            liveness,
+            census,
         })
     }
 
@@ -3257,6 +3372,145 @@ impl ApiWorkerScheduler {
         Ok((registrations, landed))
     }
 
+    /// How long a dispatch to `worker` may go unacknowledged: the configured
+    /// window, for every worker; else, for a worker that named itself (it
+    /// acknowledges every dispatch), the worker timeout and the minute its
+    /// keepalive is built to outlast a stalled runtime by, which an
+    /// acknowledgement is not. An older worker gets none.
+    fn ack_window(&self, worker: &Worker) -> Option<u64> {
+        if self.dispatch_ack_timeout_s > 0 {
+            return Some(self.dispatch_ack_timeout_s);
+        }
+        (worker.id_chosen_by == WorkerIdChosenBy::Worker).then(|| {
+            self.worker_timeout_s
+                .saturating_add(ACK_STALL_GRACE.as_secs())
+        })
+    }
+
+    /// Gives the worker scheduler its scheduler's timer wheel.
+    pub fn set_liveness(&self, liveness: Arc<LivenessWheel>) {
+        drop(self.liveness.set(liveness));
+    }
+
+    /// Whether a backstop scan found `key` more than two seconds past its
+    /// `deadline` with no current turn on the wheel: the wheel's miss.
+    fn missed(&self, key: &Due, deadline: WorkerTimestamp, now: WorkerTimestamp) -> bool {
+        let Some(liveness) = self.liveness.get() else {
+            return false;
+        };
+        let slack = BACKSTOP_SLACK.as_secs();
+        deadline.saturating_add(slack) < now
+            && liveness.deadline(key).is_none_or(|at| {
+                at.duration_since(UNIX_EPOCH)
+                    .is_ok_and(|at| at.as_secs().saturating_add(slack) < now)
+            })
+    }
+
+    /// A connected worker's lease came due: timed out as the timeout scan
+    /// does, or armed again for when it could be.
+    pub async fn fire_lease(
+        &self,
+        worker_id: &WorkerId,
+        now_timestamp: WorkerTimestamp,
+    ) -> Result<(), Error> {
+        let (result, durable) = self
+            .decide_under_lock(async |inner| {
+                let Some(worker) = inner.workers.peek(worker_id) else {
+                    return Ok(());
+                };
+                let local = worker.last_update_timestamp;
+                let registry = self
+                    .worker_registry
+                    .get_worker_last_seen(worker_id)
+                    .await
+                    .and_then(|seen| seen.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |seen| seen.as_secs());
+                let deadline = local.max(registry).saturating_add(self.worker_timeout_s);
+                if deadline > now_timestamp {
+                    inner.arm(Due::Lease(worker_id.clone()), deadline);
+                    return Ok(());
+                }
+                warn!(?worker_id, "Worker timed out, removing from pool");
+                let err = make_err!(
+                    Code::Internal,
+                    "Worker {worker_id} timed out, removing from pool"
+                );
+                let result = inner
+                    .immediate_evict_worker(worker_id, err, false, WorkerDisconnectReason::Timeout)
+                    .await;
+                if let Some(detached) = inner.detached.get(worker_id) {
+                    self.worker_registry
+                        .detach_worker(worker_id, UNIX_EPOCH + Duration::from_secs(detached.until))
+                        .await;
+                }
+                result
+            })
+            .await;
+        durable.and(result)
+    }
+
+    /// A kill's answer came due: a worker that has not answered it is
+    /// removed, as the timeout scan does.
+    pub async fn fire_kill(
+        &self,
+        worker_id: &WorkerId,
+        operation_id: &OperationId,
+        now_timestamp: WorkerTimestamp,
+    ) -> Result<(), Error> {
+        let (result, durable) = self
+            .decide_under_lock(async |inner| {
+                let Some(asked_at) = inner
+                    .workers
+                    .peek(worker_id)
+                    .and_then(|worker| worker.running_action_infos.get(operation_id))
+                    .and_then(|pending| pending.kill_requested_at)
+                else {
+                    return Ok(());
+                };
+                let deadline = asked_at.saturating_add(self.unacknowledged_kill_timeout_s);
+                if deadline >= now_timestamp {
+                    inner.arm(
+                        Due::Kill(worker_id.clone(), operation_id.clone()),
+                        deadline.saturating_add(1),
+                    );
+                    return Ok(());
+                }
+                warn!(
+                    ?worker_id,
+                    unacknowledged_kill_timeout_s = self.unacknowledged_kill_timeout_s,
+                    "Worker did not acknowledge a kill in time, removing from pool"
+                );
+                let err = make_err!(
+                    Code::Internal,
+                    "Worker {worker_id} did not acknowledge a kill within {}s, removing from pool",
+                    self.unacknowledged_kill_timeout_s
+                );
+                let result = inner
+                    .immediate_evict_worker(
+                        worker_id,
+                        err,
+                        false,
+                        WorkerDisconnectReason::KillUnacknowledged,
+                    )
+                    .await;
+                if let Some(detached) = inner.detached.get(worker_id) {
+                    self.worker_registry
+                        .detach_worker(worker_id, UNIX_EPOCH + Duration::from_secs(detached.until))
+                        .await;
+                }
+                result
+            })
+            .await;
+        durable.and(result)
+    }
+
+    /// A hold came due: what the workers whose holds have ended held is
+    /// queued again, as the timeout scan does. A refusal for the lease
+    /// comes back, so the wheel stops firing.
+    pub async fn fire_hold_ends(&self, now_timestamp: WorkerTimestamp) -> Result<(), Error> {
+        self.requeue_unadopted_workers(now_timestamp).await
+    }
+
     /// The leadership of the scheduler this serves; set once.
     pub fn set_leadership(&self, leadership: Arc<Leadership>) {
         drop(self.leadership.set(leadership));
@@ -3289,6 +3543,7 @@ impl ApiWorkerScheduler {
         for worker_id in &connected {
             drop(inner.remove_worker(worker_id));
         }
+        inner.census.forget_workers();
         drop(inner);
         self.keepalives.lock().to.clear();
         for worker_id in connected.iter().chain(&held) {
@@ -3522,9 +3777,10 @@ impl ApiWorkerScheduler {
     }
 
     /// Requeues what detached workers were running once their time to
-    /// reconnect has passed, all in one batch waited for once.
-    async fn requeue_unadopted_workers(&self, now_timestamp: WorkerTimestamp) {
-        let ((), durable) = self
+    /// reconnect has passed, all in one batch waited for once. A refusal for
+    /// the lease stops the rest and comes back.
+    async fn requeue_unadopted_workers(&self, now_timestamp: WorkerTimestamp) -> Result<(), Error> {
+        let (requeued, durable) = self
             .decide_under_lock(async |inner| {
                 let mut expired: Vec<WorkerId> = inner
                     .detached
@@ -3537,6 +3793,10 @@ impl ApiWorkerScheduler {
                     let Some(detached) = inner.detached.remove(&worker_id) else {
                         continue;
                     };
+                    inner.census.leave(
+                        &worker_id,
+                        detached.worker.last_update_timestamp.saturating_mul(1000),
+                    );
                     warn!(
                         ?worker_id,
                         running_actions = detached.worker.running_action_infos.len(),
@@ -3569,18 +3829,20 @@ impl ApiWorkerScheduler {
                         );
                         // The lease is another's: it would refuse the rest too.
                         if is_not_leader(&err) {
-                            return;
+                            return Err(err);
                         }
                     }
                 }
+                Ok(())
             })
             .await;
-        if let Err(err) = durable {
+        if let Err(err) = &durable {
             warn!(
                 ?err,
                 "The requeue of detached workers' operations did not reach the journal"
             );
         }
+        durable.and(requeued)
     }
 
     /// A keepalive, or another message standing in for one. Only a
@@ -3598,17 +3860,21 @@ impl ApiWorkerScheduler {
                 inner
                     .refresh_lifetime(worker_id, timestamp, load, keepalive)
                     .err_tip(|| "Error refreshing lifetime in worker_keep_alive_received()")?;
-                if self.dispatch_ack_timeout_s > 0 {
-                    let stale = inner.unacknowledged_dispatches(
-                        worker_id,
-                        timestamp,
-                        self.dispatch_ack_timeout_s,
-                    );
+                let window = inner
+                    .workers
+                    .peek(worker_id)
+                    .and_then(|worker| self.ack_window(worker));
+                if let Some(window_s) = window {
+                    let was_paused = inner
+                        .workers
+                        .peek(worker_id)
+                        .is_some_and(|worker| worker.is_paused);
+                    let stale = inner.unacknowledged_dispatches(worker_id, timestamp, window_s);
                     for operation_id in stale {
                         warn!(
                             ?worker_id,
                             %operation_id,
-                            timeout_s = self.dispatch_ack_timeout_s,
+                            timeout_s = window_s,
                             "Dispatch never acknowledged, requeuing untried"
                         );
                         match inner
@@ -3636,6 +3902,17 @@ impl ApiWorkerScheduler {
                                 );
                             }
                         }
+                    }
+                    // Under the derived window the worker stays in the pool: its
+                    // lease judges it, and a pause would wait on a keepalive.
+                    if self.dispatch_ack_timeout_s == 0
+                        && !was_paused
+                        && let Some(worker) = inner.workers.get_mut(worker_id)
+                        && worker.is_paused
+                    {
+                        worker.is_paused = false;
+                        worker.pause_needs_kb = None;
+                        record_worker_state("paused", false);
                     }
                 }
                 Ok(())
@@ -4418,9 +4695,25 @@ impl WorkerScheduler for ApiWorkerScheduler {
         let timeout = Duration::from_secs(self.worker_timeout_s);
         let now = UNIX_EPOCH + Duration::from_secs(now_timestamp);
         let timeout_threshold = now_timestamp.saturating_sub(self.worker_timeout_s);
-        self.requeue_unadopted_workers(now_timestamp).await;
+        sample_steady_clock();
+        self.census.expire(now_timestamp.saturating_mul(1000));
+        {
+            let inner = self.inner.lock().await;
+            for (worker_id, detached) in &inner.detached {
+                if self.missed(
+                    &Due::HoldEnd(worker_id.clone()),
+                    detached.until,
+                    now_timestamp,
+                ) && let Some(liveness) = self.liveness.get()
+                {
+                    liveness.note_backstop("hold_end");
+                }
+            }
+        }
+        // Each failure is logged where it happens; the scan goes on.
+        drop(self.requeue_unadopted_workers(now_timestamp).await);
 
-        let workers_to_check: Vec<(WorkerId, bool, bool)> = {
+        let workers_to_check: Vec<(WorkerId, bool, bool, bool)> = {
             let inner = self.inner.lock().await;
             inner
                 .workers
@@ -4432,13 +4725,40 @@ impl WorkerScheduler for ApiWorkerScheduler {
                             now_timestamp.saturating_sub(at) > self.unacknowledged_kill_timeout_s
                         })
                     });
-                    (worker_id.clone(), local_alive, kill_overdue)
+                    let missed = if kill_overdue {
+                        worker
+                            .running_action_infos
+                            .iter()
+                            .any(|(operation_id, info)| {
+                                info.kill_requested_at.is_some_and(|at| {
+                                    self.missed(
+                                        &Due::Kill(worker_id.clone(), operation_id.clone()),
+                                        at.saturating_add(self.unacknowledged_kill_timeout_s),
+                                        now_timestamp,
+                                    )
+                                })
+                            })
+                    } else {
+                        self.missed(
+                            &Due::Lease(worker_id.clone()),
+                            worker
+                                .last_update_timestamp
+                                .saturating_add(self.worker_timeout_s),
+                            now_timestamp,
+                        )
+                    };
+                    (worker_id.clone(), local_alive, kill_overdue, missed)
                 })
                 .collect()
         };
 
         let mut worker_ids_to_remove = Vec::new();
-        for (worker_id, local_alive, kill_overdue) in workers_to_check {
+        let note_missed = |kind| {
+            if let Some(liveness) = self.liveness.get() {
+                liveness.note_backstop(kind);
+            }
+        };
+        for (worker_id, local_alive, kill_overdue, missed) in workers_to_check {
             // A healthy worker acknowledges a kill in moments; one that
             // cannot is wedged, and its keepalives keep the liveness checks
             // below from ever firing while the dead operation holds its
@@ -4450,6 +4770,9 @@ impl WorkerScheduler for ApiWorkerScheduler {
                     unacknowledged_kill_timeout_s = self.unacknowledged_kill_timeout_s,
                     "Worker did not acknowledge a kill in time, removing from pool"
                 );
+                if missed {
+                    note_missed("kill");
+                }
                 worker_ids_to_remove.push((worker_id, true));
                 continue;
             }
@@ -4471,6 +4794,9 @@ impl WorkerScheduler for ApiWorkerScheduler {
                     timeout_threshold,
                     "Worker timed out - neither local nor registry shows alive"
                 );
+                if missed {
+                    note_missed("lease");
+                }
                 worker_ids_to_remove.push((worker_id, false));
             }
         }
@@ -4520,6 +4846,10 @@ impl WorkerScheduler for ApiWorkerScheduler {
             })
             .await;
         durable.and(result)
+    }
+
+    fn census(&self) -> Option<Arc<FleetCensus>> {
+        Some(self.census.clone())
     }
 
     async fn worker_snapshot(&self) -> Vec<WorkerSummary> {

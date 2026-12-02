@@ -19,6 +19,7 @@
 use core::ops::Bound;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
@@ -41,13 +42,15 @@ use nativelink_redis_tester::{
     make_fake_redis_with_responses,
 };
 use nativelink_scheduler::awaited_action_db::{
-    AwaitedAction, AwaitedActionDb, SortedAwaitedAction, SortedAwaitedActionState,
+    AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, SortedAwaitedAction,
+    SortedAwaitedActionState,
 };
 use nativelink_scheduler::default_scheduler_factory::scheduler_factory;
 use nativelink_scheduler::journal::Journal;
 use nativelink_scheduler::leader_lease::{
     LeaderDuties, LeaderLease, LeaseTiming, StateReplay, StoreLeaderLease, run_lease,
 };
+use nativelink_scheduler::liveness::{Due, LivenessWheel};
 use nativelink_scheduler::memory_awaited_action_db::{MemoryAwaitedActionDb, OperationIdFn};
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::Worker;
@@ -63,7 +66,7 @@ use nativelink_util::leadership::{Leadership, Role, is_not_leader};
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ClientStateManager, OperationFilter,
 };
-use nativelink_util::platform_properties::PlatformProperties;
+use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::store_trait::{LeaseAnswer, SchedulerStore, Store, not_the_master};
 use parking_lot::Mutex;
@@ -827,6 +830,55 @@ async fn a_journaled_db_appends_only_under_the_lease_it_hands_out() -> Result<()
     Ok(())
 }
 
+/// Sends one client keepalive a minute on and takes what it armed.
+async fn keepalive_armed<S: AwaitedActionSubscriber>(
+    subscriber: &mut S,
+    wheel: &LivenessWheel,
+) -> Vec<Due> {
+    MockClock::advance(Duration::from_mins(1));
+    // The keepalive goes out before the wait, which is cut short.
+    drop(tokio::time::timeout(Duration::from_millis(10), subscriber.changed()).await);
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    wheel.pop_due(UNIX_EPOCH + Duration::from_hours(1_000_000), 10)
+}
+
+/// A client keepalive arms its lease only while this process leads: a
+/// standby's wheel stays empty, and its takeover arms every lease from the
+/// replay.
+#[nativelink_test]
+async fn a_client_keepalive_arms_nothing_on_a_standby() -> Result<(), Error> {
+    let (store, _fake) = store_on_fake_redis().await?;
+    let db = journaled_on(store, Leadership::shared(), true).await?;
+    let (leadership, _) = db.leader_lease().expect("a leasing db hands out its lease");
+    let wheel = Arc::new(LivenessWheel::default());
+    db.set_client_leases(wheel.clone(), Duration::from_mins(1));
+    let mut subscriber = db
+        .add_action(
+            OperationId::from("watched"),
+            action(),
+            Duration::from_mins(1),
+        )
+        .await?;
+    let operation_id = subscriber.borrow().await?.operation_id().clone();
+    keepalive_armed(&mut subscriber, &wheel).await;
+
+    leadership.set_role(Role::Standby);
+    assert_eq!(
+        keepalive_armed(&mut subscriber, &wheel).await,
+        vec![],
+        "armed on a standby"
+    );
+    leadership.set_role(Role::Leader);
+    assert_eq!(
+        keepalive_armed(&mut subscriber, &wheel).await,
+        vec![Due::Client(operation_id)],
+        "not armed on the leader"
+    );
+    Ok(())
+}
+
 /// Built without the lease, the journaled db hands out none.
 #[nativelink_test]
 async fn a_db_built_without_the_lease_hands_out_none() -> Result<(), Error> {
@@ -1076,7 +1128,6 @@ async fn an_assignment_whose_batch_lands_during_a_step_down_is_started() -> Resu
         .add_action(OperationId::from("in-flight"), action())
         .await?;
 
-    let head = fake.string("sj_head");
     fake.fail_commands(
         "EVALSHA",
         Some("sj_"),
@@ -1084,12 +1135,25 @@ async fn an_assignment_whose_batch_lands_during_a_step_down_is_started() -> Resu
         None,
     );
     let (worker, mut rx) = a_worker(1_000);
+    let worker_id = worker.id.0.clone();
     let adding = {
         let leader = leader.clone();
         background_spawn!("add_worker", async move { leader.add_worker(worker).await })
     };
+    // The batch that names the worker; the worker's census record may go
+    // in a batch of its own before it.
+    let assignment_sent = || {
+        let head: u64 = fake
+            .string("sj_head")
+            .and_then(|head| head.parse().ok())
+            .unwrap_or(0);
+        (0..=head).any(|seq| {
+            fake.string(&format!("sj_{seq}"))
+                .is_some_and(|batch| batch.contains(&worker_id))
+        })
+    };
     tokio::time::timeout(Duration::from_secs(10), async {
-        while fake.string("sj_head") == head {
+        while !assignment_sent() {
             tokio::task::yield_now().await;
         }
     })
@@ -1115,8 +1179,9 @@ async fn an_assignment_whose_batch_lands_during_a_step_down_is_started() -> Resu
 }
 
 /// A step-down ends an executing sweep in flight. Two actions are overdue
-/// on a worker gone silent; the store holds the sweep's first timeout when
-/// the leader steps down, and the sweep times out nothing more.
+/// on a worker gone silent; the sweep decides both in memory and waits once
+/// for their batch, which the store holds when the leader steps down. The
+/// step-down cuts that wait short, and the sweep times out nothing more.
 #[nativelink_test]
 async fn a_sweep_in_flight_at_a_step_down_times_out_nothing_more() -> Result<(), Error> {
     MockClock::set_time(Duration::from_secs(1_000));
@@ -1183,10 +1248,10 @@ async fn a_sweep_in_flight_at_a_step_down_times_out_nothing_more() -> Result<(),
             .iter()
             .filter(|line| line.contains("Timing out operation"))
             .count();
-        if timed_out == 1 {
+        if timed_out == 2 {
             Ok(())
         } else {
-            Err(format!("{timed_out} timed out, not 1"))
+            Err(format!("{timed_out} timed out, not 2"))
         }
     });
     Ok(())
@@ -1856,6 +1921,199 @@ async fn a_shutdown_requeues_what_workers_that_keep_nothing_run() -> Result<(), 
         found.as_state().await?.0.stage,
         ActionStage::Queued,
         "the action waited for the next leader's hold"
+    );
+    Ok(())
+}
+
+/// A leasing scheduler with a ceiling on executing actions, on `fake`.
+async fn ceilinged_pair(
+    fake: &FakeRedisBackend<RedisSubscriptionManager>,
+    ceiling_s: u64,
+) -> Result<(Arc<SimpleScheduler>, Arc<dyn WorkerScheduler>), Error> {
+    let port = fake.clone().run().await;
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{port}")],
+        experimental_pub_sub_channel: Some("sub_channel".to_string()),
+        ..Default::default()
+    })
+    .await?;
+    fake.set_subscription_manager(store.subscription_manager().await?);
+    let db = journaled_on(store, Leadership::shared(), true).await?;
+    let spec = SimpleSpec {
+        worker_timeout_s: WORKER_TIMEOUT.as_secs(),
+        max_action_executing_timeout_s: ceiling_s,
+        ..Default::default()
+    };
+    Ok(SimpleScheduler::new_with_callback(
+        &spec,
+        db,
+        || async move {},
+        Arc::new(Notify::new()),
+        MockInstantWrapped::default,
+        None,
+    ))
+}
+
+/// A new leader's timer wheel starts empty: before it judges anything, the
+/// ceilings of the executing operations it replayed are armed again.
+#[nativelink_test]
+async fn a_new_leader_arms_the_ceilings_of_what_it_replayed() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(1_000));
+    let fake = FakeRedisBackend::new();
+    fake.set_clock(MockClock::time);
+    let (leader, leader_workers) = ceilinged_pair(&fake, 600).await?;
+    until_role(&leader, Role::Leader).await?;
+    let (worker, mut rx) = a_worker(1_000);
+    leader_workers.add_worker(worker).await?;
+    let _client = leader
+        .add_action(OperationId::from("running"), action())
+        .await?;
+    leader.do_try_match_for_test().await?;
+    let started = on_the_mock_clock(
+        async {
+            while let Some(message) = rx.recv().await {
+                if let Some(update_for_worker::Update::StartAction(start)) = message.update {
+                    return Some(start.operation_id);
+                }
+            }
+            None
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .flatten()
+    .expect("the action was dispatched");
+    let ceiling = Due::Ceiling(OperationId::from(started.as_str()));
+    assert!(leader.liveness_for_test().deadline(&ceiling).is_some());
+
+    let (standby, _standby_workers) = ceilinged_pair(&fake, 600).await?;
+    until_role(&standby, Role::Standby).await?;
+    assert_eq!(standby.liveness_for_test().deadline(&ceiling), None);
+    leader.leadership().stop();
+    until_role(&standby, Role::Leader).await?;
+    // Judged when the takeover hold ends, sooner than its ceiling from its
+    // assignment: its worker may never come back.
+    let deadline = standby
+        .liveness_for_test()
+        .deadline(&ceiling)
+        .expect("the replayed operation is armed");
+    let hold = LeaseTiming::for_worker_timeout(WORKER_TIMEOUT).hold;
+    assert!(
+        deadline < UNIX_EPOCH + Duration::from_secs(1_600),
+        "{deadline:?}"
+    );
+    assert!(
+        deadline <= UNIX_EPOCH + MockClock::time() + hold,
+        "{deadline:?}"
+    );
+    Ok(())
+}
+
+/// A batch of due keys refused for the lease is not lost with the wheel the
+/// step-down clears: when the same process takes the lease again, its
+/// replay arms every operation's client lease and every executing one's
+/// ceiling, as any new leader's does. Workers bring their own keys back when
+/// they reconnect.
+#[nativelink_test]
+async fn a_leader_that_takes_the_lease_again_rearms_what_it_replayed() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(1_000));
+    let fake = FakeRedisBackend::new();
+    fake.set_clock(MockClock::time);
+    let (leader, leader_workers) = ceilinged_pair(&fake, 600).await?;
+    until_role(&leader, Role::Leader).await?;
+    let (worker, mut rx) = a_worker(1_000);
+    leader_workers.add_worker(worker).await?;
+    let _running = leader
+        .add_action(OperationId::from("running"), action())
+        .await?;
+    leader.do_try_match_for_test().await?;
+    let started = on_the_mock_clock(
+        async {
+            while let Some(message) = rx.recv().await {
+                if let Some(update_for_worker::Update::StartAction(start)) = message.update {
+                    return Some(OperationId::from(start.operation_id.as_str()));
+                }
+            }
+            None
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .flatten()
+    .expect("the action was dispatched");
+    let _queued = leader
+        .add_action(
+            OperationId::from("queued"),
+            make_base_action_info(UNIX_EPOCH, DigestInfo::new([2; 32], 1)),
+        )
+        .await?;
+    let wheel = leader.liveness_for_test().clone();
+    let replayed = [Due::Client(started.clone()), Due::Ceiling(started.clone())];
+    assert!(replayed.iter().all(|key| wheel.deadline(key).is_some()));
+
+    // Every key comes due while another holds the lease: the batch's
+    // changes are refused and the leader steps down.
+    fake.set_string("sl_", "pod-b/1 9 10.0.0.6:9090");
+    MockClock::advance(Duration::from_mins(2));
+    leader.fire_liveness_for_test().await;
+    until_role(&leader, Role::Standby).await?;
+    assert!(wheel.is_empty(), "a standby kept its wheel");
+
+    fake.set_ttl("sl_", 0);
+    until_role(&leader, Role::Leader).await?;
+    for key in &replayed {
+        assert!(wheel.deadline(key).is_some(), "{key:?} not armed again");
+    }
+    // Both client leases and the one ceiling.
+    assert_eq!(wheel.len(), 3);
+    Ok(())
+}
+
+/// The census is the last leader's after a failover: a shape whose workers
+/// all left is waited for by the next leader, and one an operator removed
+/// stays removed.
+#[nativelink_test]
+async fn the_census_survives_a_failover() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(1_000));
+    let fake = FakeRedisBackend::new();
+    fake.set_clock(MockClock::time);
+    let (leader, leader_workers) = leasing_pair(&fake).await?;
+    until_role(&leader, Role::Leader).await?;
+    let pool = |name: &str| {
+        PlatformProperties::new(HashMap::from([(
+            "pool".to_string(),
+            PlatformPropertyValue::Exact(name.to_string()),
+        )]))
+    };
+    for name in ["gpu", "arm"] {
+        let (tx, _rx) = mpsc::channel(16);
+        let worker_id = WorkerId(format!("{name}-0"));
+        leader_workers
+            .add_worker(Worker::new(worker_id.clone(), pool(name), tx, 1_000, 1))
+            .await?;
+        leader_workers.remove_worker(&worker_id).await?;
+    }
+    let census = leader_workers
+        .census()
+        .expect("a simple scheduler keeps a census");
+    assert!(census.remove(&pool("arm")));
+    // Answered once durable, so the census records before it are too.
+    drop(
+        leader
+            .add_action(OperationId::from("after-the-census"), action())
+            .await?,
+    );
+
+    let (standby, standby_workers) = leasing_pair(&fake).await?;
+    until_role(&standby, Role::Standby).await?;
+    leader.leadership().stop();
+    until_role(&standby, Role::Leader).await?;
+    assert_eq!(
+        standby_workers
+            .census()
+            .expect("a simple scheduler keeps a census")
+            .shapes(),
+        vec![pool("gpu")]
     );
     Ok(())
 }

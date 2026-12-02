@@ -126,6 +126,8 @@ async fn check(backend: Backend, leaves: Leaves, max_inflight_tasks: u64) -> Res
             // A record the scheduler ended stays for the worker's late
             // result to find.
             retain_completed_for_s: 100_000,
+            // The worker sends no keepalive while the clock moves.
+            worker_timeout_s: 100_000,
             ..SimpleSpec::default()
         },
     )
@@ -174,14 +176,19 @@ async fn check(backend: Backend, leaves: Leaves, max_inflight_tasks: u64) -> Res
                 .await,
         );
     }
-    // One more action than the worker has room for.
+    // One more action than the worker has room for. Operations whose
+    // clients left are stopped on the worker, which still holds them.
     listeners.push(add_action(&scheduler, 100).await?);
     scheduler.do_try_match_for_test().await?;
-    assert_eq!(
-        rx.try_recv(),
-        Err(mpsc::error::TryRecvError::Empty),
-        "{case}: the worker is full"
-    );
+    let sent: Vec<_> = core::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|update| {
+            !matches!(
+                update.update,
+                Some(update_for_worker::Update::KillOperationRequest(_))
+            )
+        })
+        .collect();
+    assert_eq!(sent, vec![], "{case}: the worker is full");
 
     let first = &running[0];
     match leaves {

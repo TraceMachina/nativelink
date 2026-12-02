@@ -242,7 +242,10 @@ pub struct SimpleSpec {
     /// Workers from v1.7.3 acknowledge every dispatch;
     /// older workers never do, so leave this unset while any are
     /// connected or their every action would be requeued.
-    /// Default: unset (off)
+    /// Unset, a worker that reports its own id (every such worker
+    /// acknowledges) gets `worker_timeout_s` plus 60 s, and is not paused
+    /// for a missing acknowledgement; other workers get no window.
+    /// Default: unset
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
     pub dispatch_ack_timeout_s: u64,
 
@@ -280,12 +283,19 @@ pub struct SimpleSpec {
     /// `supported_platform_properties` are enforced strictly; a property
     /// that is not listed does not restrict workers that do not declare it.
     /// A learned size class is not a promise that its pool is online: a pod
-    /// being created or Pending does not stop this clock. For pools that
-    /// scale from zero, leave this at 0 or allow the entire cold start through
-    /// worker registration, including node creation and image downloads.
+    /// being created or Pending does not stop this clock. An action that a
+    /// worker shape this scheduler has seen in the last 30 days could run is
+    /// waited for, not failed, so a pool that scaled to zero after running
+    /// is safe; a pool no worker of which this scheduler has seen in that
+    /// time is not, so allow its first cold start through worker
+    /// registration, including node creation and image downloads, or leave
+    /// this at 0.
     ///
     /// Such actions are logged and counted in the
     /// `scheduler.unsatisfiable.queued` metric whatever this is set to.
+    /// Actions a remembered worker shape could run are counted in
+    /// `scheduler.unsatisfiable.remembered` instead: they are waiting for
+    /// that pool, and this timeout does not fail them.
     ///
     /// Default: 0 (never fail)
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]

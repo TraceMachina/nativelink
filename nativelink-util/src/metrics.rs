@@ -1233,6 +1233,14 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("{action}")
             .build(),
 
+        unsatisfiable_remembered: meter
+            .u64_gauge("scheduler.unsatisfiable.remembered")
+            .with_description(
+                "Queued actions that no connected worker could run but a shape of worker the scheduler has had could; they wait for it and are never failed",
+            )
+            .with_unit("{action}")
+            .build(),
+
         unsatisfiable_failed: meter
             .u64_counter("scheduler.unsatisfiable.failed")
             .with_description("Queued actions failed because no worker could ever run them")
@@ -1352,6 +1360,22 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("{record}")
             .build(),
 
+        steady_minus_wall: meter
+            .i64_gauge("scheduler.clock.steady_minus_wall")
+            .with_description(
+                "The steady clock liveness is judged on less the system wall clock; it moves when the wall clock is stepped or slewed",
+            )
+            .with_unit("ms")
+            .build(),
+
+        liveness_backstop: meter
+            .u64_counter("scheduler.liveness.backstop")
+            .with_description(
+                "Liveness judgements a backstop scan made more than 2 s after their deadline, by kind; the timer wheel should have made them, so any is a defect",
+            )
+            .with_unit("{judgement}")
+            .build(),
+
         journal_undecodable_records: meter
             .u64_counter("scheduler.journal.undecodable_records")
             .with_description(
@@ -1401,6 +1425,14 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .u64_counter("scheduler.hints.resolutions")
             .with_description(
                 "Actions the historical resource scheduler sized, by where the numbers came from: a learned hint keyed by target, command digest or mnemonic, a seed, a file-backed hint, the cold start, or nothing",
+            )
+            .with_unit("{action}")
+            .build(),
+
+        hints_undeclared: meter
+            .u64_counter("scheduler.hints.undeclared")
+            .with_description(
+                "Sizes the historical resource scheduler did not write because no worker shape able to run the action declares the dimension above zero, by dimension",
             )
             .with_unit("{action}")
             .build(),
@@ -1468,6 +1500,9 @@ pub struct SchedulerOtlpMetrics {
     /// connected to this scheduler could run even when idle. Per scheduler
     /// instance, judged against that instance's own workers.
     pub unsatisfiable_queued: metrics::Gauge<u64>,
+    /// Queued actions seen in the last matching pass that no connected
+    /// worker could run but a shape of worker the scheduler has had could.
+    pub unsatisfiable_remembered: metrics::Gauge<u64>,
     /// Queued actions failed because no worker could ever run them, by
     /// the properties that could not be satisfied.
     pub unsatisfiable_failed: metrics::Counter<u64>,
@@ -1504,6 +1539,10 @@ pub struct SchedulerOtlpMetrics {
     pub journal_missing_batches: metrics::Counter<u64>,
     /// Fact records of a kind a replay does not know.
     pub journal_skipped_records: metrics::Counter<u64>,
+    /// The steady clock less the wall clock, in milliseconds.
+    pub steady_minus_wall: metrics::Gauge<i64>,
+    /// Liveness judgements a backstop scan made that the wheel had not.
+    pub liveness_backstop: metrics::Counter<u64>,
     /// Records a replay could not read.
     pub journal_undecodable_records: metrics::Counter<u64>,
     /// Admin views built.
@@ -1518,6 +1557,9 @@ pub struct SchedulerOtlpMetrics {
     pub sweep_failures: metrics::Counter<u64>,
     /// Actions sized by the historical resource scheduler, by source.
     pub hint_resolutions: metrics::Counter<u64>,
+    /// Sizes not written for a dimension no capable worker shape declares,
+    /// by dimension.
+    pub hints_undeclared: metrics::Counter<u64>,
     /// Keys the scheduler's resource sketch holds, by family.
     pub hints_entries: metrics::Gauge<u64>,
     /// Keys a sketch family can hold, by family.
@@ -1593,6 +1635,14 @@ pub fn record_matching_pass(duration_secs: f64, succeeded: bool) {
 /// Records how many unsatisfiable queued actions a matching pass saw.
 pub fn record_unsatisfiable_queued(count: u64) {
     SCHEDULER_METRICS.unsatisfiable_queued.record(count, &[]);
+}
+
+/// Records how many queued actions a matching pass saw waiting for a shape
+/// of worker the scheduler has had.
+pub fn record_unsatisfiable_remembered(count: u64) {
+    SCHEDULER_METRICS
+        .unsatisfiable_remembered
+        .record(count, &[]);
 }
 
 /// Records how many queued actions a matching pass read.
@@ -1767,6 +1817,24 @@ pub fn record_skipped_journal_record() {
     SCHEDULER_METRICS.journal_skipped_records.add(1, &[]);
 }
 
+/// Records how far `steady` is ahead of `wall`, in milliseconds.
+pub fn record_steady_minus_wall(steady: SystemTime, wall: SystemTime) {
+    let ms = match steady.duration_since(wall) {
+        Ok(ahead) => i64::try_from(ahead.as_millis()).unwrap_or(i64::MAX),
+        Err(behind) => i64::try_from(behind.duration().as_millis()).map_or(i64::MIN, |ms| -ms),
+    };
+    SCHEDULER_METRICS.steady_minus_wall.record(ms, &[]);
+}
+
+/// Records a liveness judgement a backstop scan made late: `kind` names the
+/// timer the wheel should have fired (`lease`, `kill`, `hold_end`, `client`,
+/// `ceiling`).
+pub fn record_liveness_backstop(kind: &'static str) {
+    SCHEDULER_METRICS
+        .liveness_backstop
+        .add(1, &[KeyValue::new("kind", kind)]);
+}
+
 /// Records a journal record a replay could not read.
 pub fn record_undecodable_journal_record() {
     SCHEDULER_METRICS.journal_undecodable_records.add(1, &[]);
@@ -1806,6 +1874,15 @@ pub fn record_hint_resolution(source: &'static str) {
     SCHEDULER_METRICS
         .hint_resolutions
         .add(1, &[KeyValue::new("source", source)]);
+}
+
+/// Records a size not written on `dimension`, which no worker shape able
+/// to run the action declares. The label set is bounded by the configured
+/// property names.
+pub fn record_hint_undeclared(dimension: &str) {
+    SCHEDULER_METRICS
+        .hints_undeclared
+        .add(1, &[KeyValue::new("dimension", dimension.to_string())]);
 }
 
 /// Records a queued action failed for being unsatisfiable. `properties`

@@ -40,7 +40,7 @@ use nativelink_redis_tester::FakeRedisBackend;
 use nativelink_scheduler::default_scheduler_factory::{retain_completed_for_s, worker_timeout_s};
 use nativelink_scheduler::journal::Journal;
 use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
-use nativelink_scheduler::leader_lease::{LeaseTiming, StoreLeaderLease};
+use nativelink_scheduler::leader_lease::{LeaderDuties, LeaseTiming, StoreLeaderLease};
 use nativelink_scheduler::memory_awaited_action_db::{MemoryAwaitedActionDb, OperationIdFn};
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::ADOPTION_WINDOW;
@@ -208,6 +208,8 @@ pub struct World {
     max_commands_per_pass: Arc<AtomicU64>,
     /// Passes before this time are not measured.
     measure_from_ms: Arc<AtomicU64>,
+    /// Backstop judgements of the schedulers already gone.
+    backstops_gone: u64,
     seed: u64,
 }
 
@@ -269,6 +271,7 @@ impl World {
             passes: Arc::new(AtomicU64::new(0)),
             max_commands_per_pass: Arc::new(AtomicU64::new(0)),
             measure_from_ms: Arc::new(AtomicU64::new(0)),
+            backstops_gone: 0,
             seed,
         };
         for replica in 0..backend.replicas() {
@@ -326,6 +329,18 @@ impl World {
         self.redis
             .as_ref()
             .map_or(0, FakeRedisBackend::fence_refusals)
+    }
+
+    /// Judgements the backstop scans made that the timer wheel should have,
+    /// every scheduler of the run together.
+    pub fn backstops(&self) -> u64 {
+        self.backstops_gone
+            + self
+                .schedulers
+                .iter()
+                .flatten()
+                .map(|s| s.client.liveness_for_test().backstops())
+                .sum::<u64>()
     }
 
     /// Measures store commands per pass only from `ms` on.
@@ -451,10 +466,9 @@ impl World {
                 let db = if leased {
                     db.with_leader_lease(leadership, Arc::new(StoreLeaderLease::new(store)))
                 } else {
-                    db.take_over().await?;
                     db
                 };
-                SimpleScheduler::new_with_now_fn(
+                let built = SimpleScheduler::new_with_now_fn(
                     &self.spec,
                     db,
                     on_pass,
@@ -462,7 +476,15 @@ impl World {
                     SimInstant::now,
                     None,
                     None,
-                )
+                );
+                // As a leader does once its lease is won, with the scheduler
+                // built: the replay seeds its census, and the take-over arms
+                // the replayed state's deadlines.
+                if !leased {
+                    LeaderDuties::prepare(&*built.0).await?;
+                    LeaderDuties::take_over(&*built.0).await;
+                }
+                built
             }
         };
 
@@ -523,6 +545,7 @@ impl World {
     pub(crate) fn scheduler_down(&mut self, replica: usize) -> Result<(), Error> {
         self.check_replica(replica)?;
         if let Some(scheduler) = self.schedulers[replica].take() {
+            self.backstops_gone += scheduler.client.liveness_for_test().backstops();
             self.net.unserve(replica);
             if let (Some(redis), Some(port)) = (&scheduler.redis, scheduler.redis_port) {
                 redis.retire_listener(port);
@@ -1071,10 +1094,11 @@ fn operation_ids(next: Arc<AtomicU64>) -> impl Fn() -> OperationId + Clone + Sen
     move || OperationId::from(format!("op-{}", next.fetch_add(1, Ordering::AcqRel)))
 }
 
-/// The virtual time since the Unix epoch, as `WorkerApiServer` reads it.
+/// The steady virtual time since the Unix epoch, as `WorkerApiServer`
+/// reads it.
 #[allow(clippy::unnecessary_wraps, reason = "the shape `NowFn` takes")]
 fn since_epoch() -> Result<Duration, Error> {
-    Ok(SimClock::now()
+    Ok(SimClock::steady()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default())
 }

@@ -866,6 +866,7 @@ impl Scenario {
             ordered: self.ordered,
             command_bound: self.command_bound,
             max_commands_per_pass: world.max_commands_per_pass(),
+            backstops: world.backstops(),
         };
         let passes = world.passes();
         let store_conflicts = world.store_conflicts();

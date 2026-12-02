@@ -16,7 +16,7 @@ use core::ops::Bound;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::string::ToString;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_lock::Mutex;
@@ -50,7 +50,9 @@ use super::awaited_action_db::{
     AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, CLIENT_KEEPALIVE_DURATION,
     SortedAwaitedActionState,
 };
+use crate::fleet_census::FleetCensus;
 use crate::journal::{deferring, deferring_durability};
+use crate::liveness::{BACKSTOP_SLACK, Due, LivenessWheel};
 use crate::worker_registry::{SharedWorkerRegistry, WorkerLiveness};
 
 /// An attempt the executing sweep ended, for the scheduler to report.
@@ -98,6 +100,19 @@ pub struct ExecutingSweepReport {
     pub kills: Vec<(WorkerId, OperationId, String)>,
 }
 
+impl ExecutingSweepReport {
+    /// Adds what another judgement decided to this report's.
+    pub fn absorb(&mut self, other: Self) {
+        self.retired += other.retired;
+        self.requeued += other.requeued;
+        self.failed += other.failed;
+        self.ended.extend(other.ended);
+        self.results_written.extend(other.results_written);
+        self.results_stale.extend(other.results_stale);
+        self.kills.extend(other.kills);
+    }
+}
+
 /// Whether a worker connected to this scheduler runs an operation; `None`
 /// for a worker it does not hold.
 pub type RunningOnWorker<'a> =
@@ -130,6 +145,16 @@ enum Overdue {
     Leave,
     /// Its worker's result reached here and the store refused it: written
     /// as the attempt's outcome instead.
+    WriteHeld(Box<ActionStage>),
+}
+
+/// What the overdue check made of one executing action.
+enum Judged {
+    /// Not past its time.
+    NotDue,
+    /// Killed, left to its hold, or queued again.
+    Done,
+    /// Past its time with its result held here, to be written.
     WriteHeld(Box<ActionStage>),
 }
 
@@ -314,48 +339,20 @@ impl ActionStateResult for ErrorActionStateResult {
     }
 }
 
-struct ClientActionStateResult<U, T, I, NowFn>
-where
-    U: AwaitedActionSubscriber,
-    T: AwaitedActionDb,
-    I: InstantWrapper,
-    NowFn: Fn() -> I + Clone + Send + Unpin + Sync + 'static,
-{
-    inner: MatchingEngineActionStateResult<U, T, I, NowFn>,
+struct ClientActionStateResult<U: AwaitedActionSubscriber> {
+    inner: MatchingEngineActionStateResult<U>,
 }
 
-impl<U, T, I, NowFn> ClientActionStateResult<U, T, I, NowFn>
-where
-    U: AwaitedActionSubscriber,
-    T: AwaitedActionDb,
-    I: InstantWrapper,
-    NowFn: Fn() -> I + Clone + Send + Unpin + Sync + 'static,
-{
-    const fn new(
-        sub: U,
-        simple_scheduler_state_manager: Weak<SimpleSchedulerStateManager<T, I, NowFn>>,
-        no_event_action_timeout: Duration,
-        now_fn: NowFn,
-    ) -> Self {
+impl<U: AwaitedActionSubscriber> ClientActionStateResult<U> {
+    const fn new(sub: U) -> Self {
         Self {
-            inner: MatchingEngineActionStateResult::new(
-                sub,
-                simple_scheduler_state_manager,
-                no_event_action_timeout,
-                now_fn,
-            ),
+            inner: MatchingEngineActionStateResult::new(sub),
         }
     }
 }
 
 #[async_trait]
-impl<U, T, I, NowFn> ActionStateResult for ClientActionStateResult<U, T, I, NowFn>
-where
-    U: AwaitedActionSubscriber,
-    T: AwaitedActionDb,
-    I: InstantWrapper,
-    NowFn: Fn() -> I + Clone + Send + Unpin + Sync + 'static,
-{
+impl<U: AwaitedActionSubscriber> ActionStateResult for ClientActionStateResult<U> {
     async fn as_state(&self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error> {
         self.inner.as_state().await
     }
@@ -373,48 +370,20 @@ where
     }
 }
 
-struct MatchingEngineActionStateResult<U, T, I, NowFn>
-where
-    U: AwaitedActionSubscriber,
-    T: AwaitedActionDb,
-    I: InstantWrapper,
-    NowFn: Fn() -> I + Clone + Send + Unpin + Sync + 'static,
-{
+/// A waiting client's view of its action. It only waits: the timer wheel
+/// times the action out whether or not anyone waits.
+struct MatchingEngineActionStateResult<U: AwaitedActionSubscriber> {
     awaited_action_sub: U,
-    simple_scheduler_state_manager: Weak<SimpleSchedulerStateManager<T, I, NowFn>>,
-    no_event_action_timeout: Duration,
-    now_fn: NowFn,
 }
-impl<U, T, I, NowFn> MatchingEngineActionStateResult<U, T, I, NowFn>
-where
-    U: AwaitedActionSubscriber,
-    T: AwaitedActionDb,
-    I: InstantWrapper,
-    NowFn: Fn() -> I + Clone + Send + Unpin + Sync + 'static,
-{
-    const fn new(
-        awaited_action_sub: U,
-        simple_scheduler_state_manager: Weak<SimpleSchedulerStateManager<T, I, NowFn>>,
-        no_event_action_timeout: Duration,
-        now_fn: NowFn,
-    ) -> Self {
-        Self {
-            awaited_action_sub,
-            simple_scheduler_state_manager,
-            no_event_action_timeout,
-            now_fn,
-        }
+
+impl<U: AwaitedActionSubscriber> MatchingEngineActionStateResult<U> {
+    const fn new(awaited_action_sub: U) -> Self {
+        Self { awaited_action_sub }
     }
 }
 
 #[async_trait]
-impl<U, T, I, NowFn> ActionStateResult for MatchingEngineActionStateResult<U, T, I, NowFn>
-where
-    U: AwaitedActionSubscriber,
-    T: AwaitedActionDb,
-    I: InstantWrapper,
-    NowFn: Fn() -> I + Clone + Send + Unpin + Sync + 'static,
-{
+impl<U: AwaitedActionSubscriber> ActionStateResult for MatchingEngineActionStateResult<U> {
     async fn as_state(&self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error> {
         let awaited_action = self
             .awaited_action_sub
@@ -450,129 +419,11 @@ where
     }
 
     async fn changed(&mut self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error> {
-        let mut timeout_attempts = 0;
-        loop {
-            tokio::select! {
-                awaited_action_result = self.awaited_action_sub.changed() => {
-                    return awaited_action_result
-                        .err_tip(|| "In MatchingEngineActionStateResult::changed")
-                        .map(|v| (v.state().clone(), v.maybe_origin_metadata().cloned()));
-                }
-                () = (self.now_fn)().sleep(self.no_event_action_timeout) => {
-                    // Timeout happened, do additional checks below.
-                }
-            }
-
-            let awaited_action = self
-                .awaited_action_sub
-                .borrow()
-                .await
-                .err_tip(|| "In MatchingEngineActionStateResult::changed")?;
-
-            // The timer drops the wait above, and with it a change notice it
-            // had taken but not yet read: that notice is not sent again. An
-            // action found finished here is the answer the client waits for.
-            if awaited_action.state().stage.is_finished() {
-                return Ok((
-                    awaited_action.state().clone(),
-                    awaited_action.maybe_origin_metadata().cloned(),
-                ));
-            }
-
-            if matches!(awaited_action.state().stage, ActionStage::Queued) {
-                // Actions in queued state do not get periodically updated,
-                // so we don't need to timeout them.
-                continue;
-            }
-
-            let simple_scheduler_state_manager = self
-                .simple_scheduler_state_manager
-                .upgrade()
-                .err_tip(|| format!("Failed to upgrade weak reference to SimpleSchedulerStateManager in MatchingEngineActionStateResult::changed at attempt: {timeout_attempts}"))?;
-
-            // Check if worker is alive via registry before timing out.
-            let Some(cause) = simple_scheduler_state_manager
-                .timeout_cause(&awaited_action)
-                .await
-            else {
-                // Worker is alive, continue waiting for updates
-                trace!(
-                    operation_id = %awaited_action.operation_id(),
-                    "Operation timeout check passed, worker is alive"
-                );
-                continue;
-            };
-
-            if let Some(worker_view) = simple_scheduler_state_manager.worker_view.get() {
-                match simple_scheduler_state_manager
-                    .overdue_step(&awaited_action, &*worker_view.running_on_worker)
-                    .await
-                {
-                    Overdue::Kill(worker_id) => {
-                        (worker_view.kill)(
-                            worker_id,
-                            awaited_action.operation_id().clone(),
-                            format!("Operation {cause}"),
-                        )
-                        .await;
-                        continue;
-                    }
-                    Overdue::Leave => continue,
-                    Overdue::WriteHeld(stage) => {
-                        if let Some(worker_id) = awaited_action.worker_id() {
-                            let operation_id = awaited_action.operation_id();
-                            match simple_scheduler_state_manager
-                                .write_held_result(operation_id, worker_id, *stage)
-                                .await
-                            {
-                                Ok(written) => {
-                                    (worker_view.settle)(
-                                        worker_id.clone(),
-                                        operation_id.clone(),
-                                        written,
-                                    )
-                                    .await;
-                                }
-                                Err(err) => {
-                                    warn!(%operation_id, ?err, "Could not write a held result; the next check tries again");
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    Overdue::Requeue => {}
-                }
-            }
-
-            warn!(
-                ?awaited_action,
-                "OperationId {} / {} {cause}, issuing a retry",
-                awaited_action.operation_id(),
-                awaited_action.state().client_operation_id,
-            );
-
-            simple_scheduler_state_manager
-                .timeout_operation_id(
-                    awaited_action.operation_id(),
-                    simple_scheduler_state_manager
-                        .worker_view
-                        .get()
-                        .map(|worker_view| &*worker_view.running_on_worker),
-                )
-                .await
-                .err_tip(|| "In MatchingEngineActionStateResult::changed")?;
-
-            if timeout_attempts >= MAX_UPDATE_RETRIES {
-                return Err(make_err!(
-                    Code::Internal,
-                    "Failed to update action after {} retries with no error set in MatchingEngineActionStateResult::changed - {} {:?}",
-                    MAX_UPDATE_RETRIES,
-                    awaited_action.operation_id(),
-                    awaited_action.state().stage,
-                ));
-            }
-            timeout_attempts += 1;
-        }
+        self.awaited_action_sub
+            .changed()
+            .await
+            .err_tip(|| "In MatchingEngineActionStateResult::changed")
+            .map(|v| (v.state().clone(), v.maybe_origin_metadata().cloned()))
     }
 
     async fn as_action_info(&self) -> Result<(Arc<ActionInfo>, Option<OriginMetadata>), Error> {
@@ -707,12 +558,6 @@ where
     /// step holds the judgement back (see `may_judge_elapsed`).
     client_judgement: parking_lot::Mutex<ClientJudgement>,
 
-    /// Weak reference to self.
-    // We use a weak reference to reduce the risk of a memory leak from
-    // future changes. If this becomes some kind of performance issue,
-    // we can consider using a strong reference.
-    weak_self: Weak<Self>,
-
     /// Function to get the current time.
     now_fn: NowFn,
 
@@ -722,6 +567,10 @@ where
     /// This scheduler's workers, once its worker scheduler exists. Without
     /// it a waiting client's check queues an overdue action again at once.
     worker_view: std::sync::OnceLock<WorkerView>,
+
+    /// The scheduler's timer wheel, once it has one: an assignment arms its
+    /// action's ceiling there.
+    liveness: std::sync::OnceLock<Arc<LivenessWheel>>,
 }
 
 impl<T, I, NowFn> SimpleSchedulerStateManager<T, I, NowFn>
@@ -746,7 +595,7 @@ where
             escalate_after_worker_losses,
             max_timeout_retries,
         } = retry_limits.into();
-        Arc::new_cyclic(|weak_self| Self {
+        Arc::new(Self {
             action_db,
             max_job_retries,
             max_worker_loss_retries,
@@ -762,16 +611,338 @@ where
                 last: Some((now_fn)().now()),
                 held_until: None,
             }),
-            weak_self: weak_self.clone(),
             now_fn,
             worker_registry,
             worker_view: std::sync::OnceLock::new(),
+            liveness: std::sync::OnceLock::new(),
         })
     }
 
     /// Gives the state manager its scheduler's workers; see `WorkerView`.
     pub fn set_worker_view(&self, worker_view: WorkerView) {
         drop(self.worker_view.set(worker_view));
+    }
+
+    /// Gives the state its scheduler's fleet census to journal and replay.
+    pub fn set_census(&self, census: Arc<FleetCensus>) {
+        self.action_db.set_census(census);
+    }
+
+    /// Gives the state manager its scheduler's timer wheel.
+    pub fn set_liveness(&self, liveness: Arc<LivenessWheel>) {
+        self.action_db
+            .set_client_leases(liveness.clone(), self.client_action_timeout);
+        drop(self.liveness.set(liveness));
+    }
+
+    /// Judges one operation whose client lease came due: retired with
+    /// `DeadlineExceeded` when every client has been silent past the client
+    /// timeout, whatever its stage, else armed again for when it could be.
+    /// Returns the worker to tell to stop it when it was executing; the
+    /// caller tells it once the change is durable and this lock is released.
+    pub async fn fire_client(&self, operation_id: &OperationId) -> Result<Option<WorkerId>, Error> {
+        let Some(liveness) = self.liveness.get() else {
+            return Ok(None);
+        };
+        let Some(subscriber) = self
+            .action_db
+            .get_by_operation_id(operation_id)
+            .await
+            .err_tip(|| "In fire_client")?
+        else {
+            return Ok(None);
+        };
+        for attempt in 1..=MAX_UPDATE_RETRIES {
+            let Ok(awaited_action) = subscriber.borrow().await else {
+                return Ok(None);
+            };
+            if awaited_action.state().stage.is_finished() {
+                return Ok(None);
+            }
+            let now = (self.now_fn)().now();
+            let lease_end =
+                awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout;
+            if lease_end >= now || !self.may_judge_elapsed(now) {
+                liveness.arm(
+                    Due::Client(operation_id.clone()),
+                    lease_end.max(now + Duration::from_secs(1)),
+                );
+                return Ok(None);
+            }
+            let worker_id = matches!(awaited_action.state().stage, ActionStage::Executing)
+                .then(|| awaited_action.worker_id().cloned())
+                .flatten();
+            let mut state = awaited_action.state().as_ref().clone();
+            state.stage = ActionStage::Completed(ActionResult {
+                error: Some(make_err!(
+                    Code::DeadlineExceeded,
+                    "Operation timed out {} seconds of having no more clients listening",
+                    self.client_action_timeout.as_secs_f32(),
+                )),
+                ..ActionResult::default()
+            });
+            state.last_transition_timestamp = now;
+            let mut retired = awaited_action;
+            retired.worker_set_state(Arc::new(state), now);
+            match self.action_db.update_awaited_action(retired).await {
+                Ok(()) => {
+                    warn!(
+                        %operation_id,
+                        timeout_secs = self.client_action_timeout.as_secs_f32(),
+                        "Operation timed out having no more clients listening"
+                    );
+                    return Ok(worker_id);
+                }
+                Err(err) if err.code == Code::Aborted && attempt < MAX_UPDATE_RETRIES => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The ceiling an action is held to on a live worker: the configured
+    /// one, but never short of the action's own timeout and its grace. An
+    /// action that states none arrives with `Duration::MAX`.
+    fn ceiling_for(&self, action_timeout: Duration) -> Duration {
+        let stated = action_timeout > Duration::ZERO && action_timeout < Duration::MAX;
+        if stated && self.max_executing_timeout > Duration::ZERO {
+            self.max_executing_timeout
+                .max(action_timeout.saturating_add(self.no_event_action_timeout))
+        } else {
+            self.max_executing_timeout
+        }
+    }
+
+    /// The earliest time `timeout_cause` could time out an executing action,
+    /// or `None` when nothing does.
+    fn ceiling_deadline(&self, awaited_action: &AwaitedAction) -> Option<SystemTime> {
+        if !matches!(awaited_action.state().stage, ActionStage::Executing) {
+            return None;
+        }
+        let action_timeout = awaited_action.action_info().timeout;
+        let last_update = awaited_action.last_worker_updated_timestamp();
+        // A deadline past what the clock can say is never.
+        let own = (action_timeout > Duration::ZERO)
+            .then(|| {
+                awaited_action
+                    .state()
+                    .last_transition_timestamp
+                    .max(last_update)
+                    .checked_add(action_timeout.saturating_add(self.no_event_action_timeout))
+            })
+            .flatten();
+        let ceiling = self.ceiling_for(action_timeout);
+        let ceiling = (ceiling > Duration::ZERO)
+            .then(|| last_update.checked_add(ceiling))
+            .flatten();
+        own.into_iter().chain(ceiling).min()
+    }
+
+    /// Puts an executing operation's ceiling on the wheel, at the earliest
+    /// time it could be due.
+    async fn arm_ceiling(&self, operation_id: &OperationId) {
+        let Some(liveness) = self.liveness.get() else {
+            return;
+        };
+        let Ok(Some(subscriber)) = self.action_db.get_by_operation_id(operation_id).await else {
+            return;
+        };
+        if let Ok(awaited_action) = subscriber.borrow().await
+            && let Some(at) = self.ceiling_deadline(&awaited_action)
+        {
+            liveness.arm(Due::Ceiling(operation_id.clone()), at);
+        }
+    }
+
+    /// Arms the ceiling of every executing operation: a new leader's wheel
+    /// starts empty and its state came from the journal. Each is judged no
+    /// later than the end of `hold`, the takeover hold, when the worker of
+    /// one that never came back is taken for gone.
+    pub async fn arm_executing_ceilings(&self, hold: Duration) -> Result<(), Error> {
+        let Some(liveness) = self.liveness.get() else {
+            return Ok(());
+        };
+        let stream = self
+            .action_db
+            .get_range_of_actions(
+                SortedAwaitedActionState::Executing,
+                Bound::Unbounded,
+                Bound::Unbounded,
+                true,
+            )
+            .await
+            .err_tip(|| "In arm_executing_ceilings")?;
+        tokio::pin!(stream);
+        while let Some(subscriber) = stream.next().await {
+            let Ok(awaited_action) = (match subscriber {
+                Ok(subscriber) => subscriber.borrow().await,
+                Err(err) => Err(err),
+            }) else {
+                continue;
+            };
+            let hold_end = (self.now_fn)().now() + hold;
+            let at = self
+                .ceiling_deadline(&awaited_action)
+                .map_or(hold_end, |at| at.min(hold_end));
+            liveness.arm(Due::Ceiling(awaited_action.operation_id().clone()), at);
+        }
+        Ok(())
+    }
+
+    /// Judges one executing operation whose ceiling came due, as the
+    /// executing sweep does, and puts it back on the wheel while it can still
+    /// come due. What it decides to tell workers is in the report, for the
+    /// caller to send once the change is durable. A refusal for the lease is
+    /// returned: the next leader judges it.
+    pub async fn fire_ceiling(
+        &self,
+        operation_id: &OperationId,
+        running_on_worker: &RunningOnWorker<'_>,
+    ) -> Result<ExecutingSweepReport, Error> {
+        let mut report = ExecutingSweepReport::default();
+        let Some(liveness) = self.liveness.get() else {
+            return Ok(report);
+        };
+        let Some(subscriber) = self
+            .action_db
+            .get_by_operation_id(operation_id)
+            .await
+            .err_tip(|| "In fire_ceiling")?
+        else {
+            return Ok(report);
+        };
+        let Ok(awaited_action) = subscriber.borrow().await else {
+            return Ok(report);
+        };
+        if !matches!(awaited_action.state().stage, ActionStage::Executing) {
+            return Ok(report);
+        }
+        let deadline = self.ceiling_deadline(&awaited_action);
+        let now = (self.now_fn)().now();
+        let again = match self
+            .judge_overdue(&awaited_action, running_on_worker, &mut report)
+            .await?
+        {
+            // A clock guard or a hold kept it, or the deadline moved; with
+            // no deadline left, nothing will time it out. A hold keeps it
+            // until the hold ends.
+            Judged::NotDue => match deadline {
+                Some(deadline) => {
+                    let hold_end = self
+                        .worker_registry
+                        .as_ref()
+                        .zip(awaited_action.worker_id())
+                        .and_then(|(registry, worker_id)| registry.hold_end(worker_id, now));
+                    deadline.max(hold_end.unwrap_or(now + Duration::from_secs(1)))
+                }
+                None => return Ok(report),
+            },
+            Judged::Done => now + self.no_event_action_timeout,
+            Judged::WriteHeld(stage) => {
+                if let Some(worker_id) = awaited_action.worker_id() {
+                    match self
+                        .write_held_result(operation_id, worker_id, *stage)
+                        .await
+                    {
+                        Ok(true) => report
+                            .results_written
+                            .push((worker_id.clone(), operation_id.clone())),
+                        Ok(false) => report
+                            .results_stale
+                            .push((worker_id.clone(), operation_id.clone())),
+                        Err(err) if is_not_leader(&err) => return Err(err),
+                        Err(err) => {
+                            warn!(%operation_id, ?err, "Could not write a held result; trying again");
+                            report.failed += 1;
+                        }
+                    }
+                }
+                now + Duration::from_secs(1)
+            }
+        };
+        liveness.arm(Due::Ceiling(operation_id.clone()), again);
+        Ok(report)
+    }
+
+    /// The overdue part of the executing sweep for one action: told to stop
+    /// on a live worker that runs it, left to a hold, or queued again.
+    async fn judge_overdue(
+        &self,
+        awaited_action: &AwaitedAction,
+        running_on_worker: &RunningOnWorker<'_>,
+        report: &mut ExecutingSweepReport,
+    ) -> Result<Judged, Error> {
+        let Some(cause) = self.timeout_cause(awaited_action).await else {
+            return Ok(Judged::NotDue);
+        };
+        let operation_id = awaited_action.operation_id().clone();
+        match self.overdue_step(awaited_action, running_on_worker).await {
+            Overdue::Kill(worker_id) => {
+                report
+                    .kills
+                    .push((worker_id, operation_id, format!("Operation {cause}")));
+            }
+            Overdue::Leave => {}
+            Overdue::WriteHeld(stage) => return Ok(Judged::WriteHeld(stage)),
+            Overdue::Requeue => {
+                match self
+                    .timeout_operation_id(&operation_id, Some(running_on_worker))
+                    .await
+                {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        report.retired += 1;
+                        if let Some(worker_id) = awaited_action.worker_id() {
+                            report.ended.push(SweptAttempt {
+                                operation_id: operation_id.clone(),
+                                worker_id: worker_id.clone(),
+                                reason: AttemptEndReason::Timeout,
+                                detail: format!("Operation {cause}"),
+                            });
+                        }
+                    }
+                    // A conflicting write means someone else moved it, which
+                    // is what we wanted.
+                    Err(err) if err.code == Code::Aborted => {}
+                    Err(err) if is_not_leader(&err) => return Err(err),
+                    Err(err) => {
+                        warn!(%operation_id, ?err, "Could not time out an executing operation");
+                        report.failed += 1;
+                    }
+                }
+            }
+        }
+        Ok(Judged::Done)
+    }
+
+    /// Counts a lease the abandoned sweep retired that the wheel should have
+    /// retired first: more than two seconds past its end, with no current
+    /// turn on the wheel.
+    fn note_late_client(&self, operation_id: &OperationId, lease_end: SystemTime, now: SystemTime) {
+        let Some(liveness) = self.liveness.get() else {
+            return;
+        };
+        let late = |at: SystemTime| at.checked_add(BACKSTOP_SLACK).is_some_and(|at| at < now);
+        if late(lease_end)
+            && liveness
+                .deadline(&Due::Client(operation_id.clone()))
+                .is_none_or(late)
+        {
+            liveness.note_backstop("client");
+        }
+    }
+
+    /// Whether a judgement the executing sweep just made was the wheel's to
+    /// make more than two seconds ago and the wheel holds no nearer turn.
+    fn swept_late(&self, awaited_action: &AwaitedAction, now: SystemTime) -> bool {
+        let Some(liveness) = self.liveness.get() else {
+            return false;
+        };
+        let late = |at: SystemTime| at.checked_add(BACKSTOP_SLACK).is_some_and(|at| at < now);
+        self.ceiling_deadline(awaited_action).is_some_and(late)
+            && liveness
+                .deadline(&Due::Ceiling(awaited_action.operation_id().clone()))
+                .is_none_or(late)
     }
 
     /// Retires queued actions whose client has stopped listening.
@@ -881,45 +1052,23 @@ where
                 .observe_since(awaited_action.state().last_transition_timestamp, now);
             let operation_id = awaited_action.operation_id().clone();
 
-            if let Some(cause) = self.timeout_cause(&awaited_action).await {
-                match self.overdue_step(&awaited_action, running_on_worker).await {
-                    Overdue::Kill(worker_id) => {
-                        report
-                            .kills
-                            .push((worker_id, operation_id, format!("Operation {cause}")));
-                        continue;
+            let swept_late = self.swept_late(&awaited_action, now);
+            match self
+                .judge_overdue(&awaited_action, running_on_worker, &mut report)
+                .await
+            {
+                Ok(Judged::Done) => {
+                    if swept_late && let Some(liveness) = self.liveness.get() {
+                        liveness.note_backstop("ceiling");
                     }
-                    Overdue::Leave => continue,
-                    // Written below, as the attempt's outcome.
-                    Overdue::WriteHeld(_) => {}
-                    Overdue::Requeue => {
-                        match self
-                            .timeout_operation_id(&operation_id, Some(running_on_worker))
-                            .await
-                        {
-                            Ok(false) => {}
-                            Ok(true) => {
-                                report.retired += 1;
-                                if let Some(worker_id) = awaited_action.worker_id() {
-                                    report.ended.push(SweptAttempt {
-                                        operation_id: operation_id.clone(),
-                                        worker_id: worker_id.clone(),
-                                        reason: AttemptEndReason::Timeout,
-                                        detail: format!("Operation {cause}"),
-                                    });
-                                }
-                            }
-                            // A conflicting write means someone else moved it, which
-                            // is what we wanted; anything else is logged and the
-                            // sweep goes on to the rest.
-                            Err(err) if err.code == Code::Aborted => {}
-                            Err(err) => {
-                                warn!(%operation_id, ?err, "Could not time out an executing operation");
-                                report.failed += 1;
-                            }
-                        }
-                        continue;
-                    }
+                    continue;
+                }
+                // Written below, as the attempt's outcome.
+                Ok(Judged::NotDue | Judged::WriteHeld(_)) => {}
+                Err(err) => {
+                    warn!(%operation_id, ?err, "Could not time out an executing operation");
+                    report.failed += 1;
+                    continue;
                 }
             }
 
@@ -1107,12 +1256,18 @@ where
             // action, which is the outcome this sweep wants anyway. Leave it
             // for the next pass rather than fighting for it; so too a write
             // whose outcome is unknown, which may have retired it.
+            let lease_end =
+                new_awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout;
+            let operation_id = new_awaited_action.operation_id().clone();
             match self
                 .action_db
                 .update_awaited_action(new_awaited_action)
                 .await
             {
-                Ok(()) => retired += 1,
+                Ok(()) => {
+                    retired += 1;
+                    self.note_late_client(&operation_id, lease_end, now);
+                }
                 Err(err) if matches!(err.code, Code::Aborted | Code::Unavailable) => {}
                 Err(err) => {
                     return Err(err).err_tip(|| "In sweep_abandoned_queued_actions");
@@ -1279,8 +1434,9 @@ where
             // stuck-but-alive ceiling applies, and disabling that leaves an
             // action with no Action.timeout no ceiling on a live worker.
             WorkerLiveness::Alive => {
-                if self.max_executing_timeout > Duration::ZERO {
-                    silent_for(self.max_executing_timeout)
+                let ceiling = self.ceiling_for(action_timeout);
+                if ceiling > Duration::ZERO {
+                    silent_for(ceiling)
                 } else {
                     None
                 }
@@ -2438,27 +2594,15 @@ where
             .inner_add_operation(client_operation_id, action_info.clone())
             .await?;
 
-        Ok(Box::new(ClientActionStateResult::new(
-            sub,
-            self.weak_self.clone(),
-            self.no_event_action_timeout,
-            self.now_fn.clone(),
-        )))
+        Ok(Box::new(ClientActionStateResult::new(sub)))
     }
 
     async fn filter_operations<'a>(
         &'a self,
         filter: OperationFilter,
     ) -> Result<ActionStateResultStream<'a>, Error> {
-        self.inner_filter_operations(filter, move |rx| {
-            Box::new(ClientActionStateResult::new(
-                rx,
-                self.weak_self.clone(),
-                self.no_event_action_timeout,
-                self.now_fn.clone(),
-            ))
-        })
-        .await
+        self.inner_filter_operations(filter, move |rx| Box::new(ClientActionStateResult::new(rx)))
+            .await
     }
 }
 
@@ -2585,12 +2729,7 @@ where
         filter: OperationFilter,
     ) -> Result<ActionStateResultStream<'a>, Error> {
         self.inner_filter_operations(filter, |rx| {
-            Box::new(MatchingEngineActionStateResult::new(
-                rx,
-                self.weak_self.clone(),
-                self.no_event_action_timeout,
-                self.now_fn.clone(),
-            ))
+            Box::new(MatchingEngineActionStateResult::new(rx))
         })
         .await
     }
@@ -2622,6 +2761,9 @@ where
         {
             self.undo_unknown_assignment(operation_id, worker_id, &unknown_writes, err)
                 .await;
+        }
+        if result.is_ok() && maybe_worker_id.is_some() {
+            self.arm_ceiling(operation_id).await;
         }
         result
     }

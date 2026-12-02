@@ -39,7 +39,7 @@ use nativelink_util::operation_state_manager::{ActionStateResult, ClientStateMan
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use pretty_assertions::assert_eq;
 use tokio::sync::{Notify, mpsc};
-use utils::scheduler_utils::make_base_action_info;
+use utils::scheduler_utils::{Backend, BackendScheduler, make_base_action_info, scheduler_on};
 
 mod utils {
     pub(crate) mod scheduler_utils;
@@ -72,8 +72,10 @@ fn make_spec(unsatisfiable_action_timeout_s: u64) -> SimpleSpec {
             ("ISA".to_string(), PropertyType::Exact),
         ])),
         // The mock clock moves past the default while nothing polls the
-        // client, which would otherwise retire the action first.
+        // client and no worker sends a keepalive, which would otherwise
+        // retire the action or remove the worker first.
         client_action_timeout_s: 1_000_000,
+        worker_timeout_s: 1_000_000,
         unsatisfiable_action_timeout_s,
         ..Default::default()
     }
@@ -461,62 +463,313 @@ async fn capable_worker_joining_runs_the_action() -> Result<(), Error> {
     Ok(())
 }
 
+/// A scheduler on `backend` with `make_spec(TIMEOUT_S)` and a cpu worker.
+async fn cpu_fleet_on(
+    backend: Backend,
+) -> Result<(BackendScheduler, mpsc::Receiver<UpdateForWorker>), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let on = scheduler_on(backend, &make_spec(TIMEOUT_S)).await?;
+    let cpu_rx = add_worker(&on.scheduler, "cpu", cpu_worker_properties(), 0).await?;
+    Ok((on, cpu_rx))
+}
+
+/// A capable worker that left keeps its shape waited for: the pool that
+/// had it brings one back, so its actions are not failed meanwhile.
 #[nativelink_test]
-async fn unsatisfiable_clock_restarts_after_a_capable_worker_leaves() -> Result<(), Error> {
-    let scheduler = make_scheduler(&make_spec(TIMEOUT_S));
-    let _cpu_rx = add_worker(&scheduler, "cpu", cpu_worker_properties(), 0).await?;
+async fn a_capable_worker_that_left_keeps_its_shape_waited_for() -> Result<(), Error> {
+    for backend in Backend::ALL {
+        let (on, _cpu_rx) = cpu_fleet_on(backend).await?;
+        let scheduler = &on.scheduler;
 
-    let first = add_action(&scheduler, 1, gpu_action_properties()).await?;
-    scheduler.do_try_match_for_test().await?;
-    MockClock::advance(Duration::from_secs(TIMEOUT_S - 1));
+        let first = add_action(scheduler, 1, gpu_action_properties()).await?;
+        scheduler.do_try_match_for_test().await?;
+        MockClock::advance(Duration::from_secs(TIMEOUT_S - 1));
 
-    // The GPU worker takes the first action and then goes away.
-    let _gpu_rx = add_worker(&scheduler, "gpu", gpu_worker_properties(), 0).await?;
-    scheduler.do_try_match_for_test().await?;
-    assert_eq!(stage_of(first.as_ref()).await?, ActionStage::Executing);
-    scheduler
-        .remove_worker(&WorkerId("gpu".to_string()))
-        .await?;
+        // The GPU worker takes the first action and then goes away.
+        let _gpu_rx = add_worker(scheduler, "gpu", gpu_worker_properties(), 0).await?;
+        scheduler.do_try_match_for_test().await?;
+        assert_eq!(stage_of(first.as_ref()).await?, ActionStage::Executing);
+        scheduler
+            .remove_worker(&WorkerId("gpu".to_string()))
+            .await?;
 
-    let second = add_action(&scheduler, 2, gpu_action_properties()).await?;
-    MockClock::advance(Duration::from_secs(TIMEOUT_S - 1));
-    scheduler.do_try_match_for_test().await?;
-    assert_eq!(stage_of(second.as_ref()).await?, ActionStage::Queued);
+        // The first is queued again, and a second joins it.
+        let second = add_action(scheduler, 2, gpu_action_properties()).await?;
+        scheduler.do_try_match_for_test().await?;
+        MockClock::advance(Duration::from_secs(TIMEOUT_S * 3));
+        scheduler.do_try_match_for_test().await?;
+        for action in [&first, &second] {
+            assert_eq!(
+                stage_of(action.as_ref()).await?,
+                ActionStage::Queued,
+                "{backend:?}"
+            );
+        }
 
-    // The verdict from when the GPU worker was connected must not linger.
-    // Two seconds rather than one, so the second action's own wait is past
-    // the timeout instead of sitting exactly on it.
-    MockClock::advance(Duration::from_secs(2));
-    scheduler.do_try_match_for_test().await?;
-    assert_failed_as_unsatisfiable(&stage_of(second.as_ref()).await?);
+        // A worker with room for both, so the background pass and this one
+        // cannot both place an action on a worker with room for one.
+        let mut larger = gpu_worker_properties();
+        for (name, total) in [
+            ("cpu_count", 14_000),
+            ("memory_kb", 83_886_080),
+            ("gpu_count", 2),
+        ] {
+            larger
+                .properties
+                .insert(name.to_string(), PlatformPropertyValue::Minimum(total));
+        }
+        let _back_rx = add_worker(scheduler, "gpu-2", larger, 0).await?;
+        scheduler.do_try_match_for_test().await?;
+        for action in [&first, &second] {
+            assert_eq!(
+                stage_of(action.as_ref()).await?,
+                ActionStage::Executing,
+                "{backend:?}"
+            );
+        }
+    }
     Ok(())
 }
 
 #[nativelink_test]
-async fn losing_the_last_capable_worker_while_it_is_busy_starts_the_clock() -> Result<(), Error> {
-    let scheduler = make_scheduler(&make_spec(TIMEOUT_S));
-    let _cpu_rx = add_worker(&scheduler, "cpu", cpu_worker_properties(), 0).await?;
-    let _gpu_rx = add_worker(&scheduler, "gpu", gpu_worker_properties(), 1).await?;
+async fn losing_the_last_capable_worker_while_it_is_busy_keeps_its_shape_waited_for()
+-> Result<(), Error> {
+    for backend in Backend::ALL {
+        let (on, _cpu_rx) = cpu_fleet_on(backend).await?;
+        let scheduler = &on.scheduler;
+        let _gpu_rx = add_worker(scheduler, "gpu", gpu_worker_properties(), 1).await?;
 
-    // The GPU worker takes the first action; the second waits for it and
-    // the pass caches that the shape is satisfiable.
-    let first = add_action(&scheduler, 1, gpu_action_properties()).await?;
-    let second = add_action(&scheduler, 2, gpu_action_properties()).await?;
-    scheduler.do_try_match_quietly_for_test().await?;
-    assert_eq!(stage_of(first.as_ref()).await?, ActionStage::Executing);
-    assert_eq!(stage_of(second.as_ref()).await?, ActionStage::Queued);
+        // The GPU worker takes the first action; the second waits for it and
+        // the pass caches that the shape is satisfiable. One at a time, so
+        // the background pass and this one cannot place both on the worker.
+        let first = add_action(scheduler, 1, gpu_action_properties()).await?;
+        scheduler.do_try_match_quietly_for_test().await?;
+        assert_eq!(stage_of(first.as_ref()).await?, ActionStage::Executing);
+        let second = add_action(scheduler, 2, gpu_action_properties()).await?;
+        scheduler.do_try_match_quietly_for_test().await?;
+        assert_eq!(stage_of(second.as_ref()).await?, ActionStage::Queued);
 
-    // The only GPU worker leaves. The cached verdict must go with it, or
-    // quiet passes keep reading "waiting for capacity" forever.
-    scheduler
-        .remove_worker(&WorkerId("gpu".to_string()))
-        .await?;
-    scheduler.do_try_match_quietly_for_test().await?;
-    assert_eq!(stage_of(second.as_ref()).await?, ActionStage::Queued);
+        // The only GPU worker leaves; its shape is still waited for.
+        scheduler
+            .remove_worker(&WorkerId("gpu".to_string()))
+            .await?;
+        scheduler.do_try_match_quietly_for_test().await?;
+        MockClock::advance(Duration::from_secs(TIMEOUT_S * 3));
+        scheduler.do_try_match_quietly_for_test().await?;
+        assert_eq!(
+            stage_of(second.as_ref()).await?,
+            ActionStage::Queued,
+            "{backend:?}"
+        );
+    }
+    Ok(())
+}
 
-    MockClock::advance(Duration::from_secs(TIMEOUT_S));
-    scheduler.do_try_match_quietly_for_test().await?;
-    assert_failed_as_unsatisfiable(&stage_of(second.as_ref()).await?);
+#[nativelink_test]
+async fn a_pool_scaled_to_zero_is_waited_for() -> Result<(), Error> {
+    for backend in Backend::ALL {
+        let (on, _cpu_rx) = cpu_fleet_on(backend).await?;
+        let scheduler = &on.scheduler;
+        for name in ["gpu-a", "gpu-b"] {
+            let _rx = add_worker(scheduler, name, gpu_worker_properties(), 0).await?;
+            scheduler.remove_worker(&WorkerId(name.to_string())).await?;
+        }
+
+        // Asked for long after the pool scaled to zero.
+        MockClock::advance(Duration::from_hours(24));
+        let action = add_action(scheduler, 1, gpu_action_properties()).await?;
+        scheduler.do_try_match_for_test().await?;
+        MockClock::advance(Duration::from_secs(TIMEOUT_S * 3));
+        scheduler.do_try_match_for_test().await?;
+        assert_eq!(
+            stage_of(action.as_ref()).await?,
+            ActionStage::Queued,
+            "{backend:?}"
+        );
+
+        let _up_rx = add_worker(scheduler, "gpu-c", gpu_worker_properties(), 0).await?;
+        scheduler.do_try_match_for_test().await?;
+        assert_eq!(
+            stage_of(action.as_ref()).await?,
+            ActionStage::Executing,
+            "{backend:?}"
+        );
+    }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_drained_and_replaced_worker_is_waited_for() -> Result<(), Error> {
+    for backend in Backend::ALL {
+        let (on, _cpu_rx) = cpu_fleet_on(backend).await?;
+        let scheduler = &on.scheduler;
+        let gpu = WorkerId("gpu".to_string());
+        let _gpu_rx = add_worker(scheduler, "gpu", gpu_worker_properties(), 0).await?;
+        scheduler.set_drain_worker(&gpu, true).await?;
+
+        let action = add_action(scheduler, 1, gpu_action_properties()).await?;
+        scheduler.do_try_match_for_test().await?;
+        scheduler.remove_worker(&gpu).await?;
+        scheduler.do_try_match_for_test().await?;
+        // The replacement takes longer than the timeout to start.
+        MockClock::advance(Duration::from_secs(TIMEOUT_S * 3));
+        scheduler.do_try_match_for_test().await?;
+        assert_eq!(
+            stage_of(action.as_ref()).await?,
+            ActionStage::Queued,
+            "{backend:?}"
+        );
+
+        let _new_rx = add_worker(scheduler, "gpu-new", gpu_worker_properties(), 0).await?;
+        scheduler.do_try_match_for_test().await?;
+        assert_eq!(
+            stage_of(action.as_ref()).await?,
+            ActionStage::Executing,
+            "{backend:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A shape the fleet had that cannot run the action either does not keep
+/// it waiting.
+#[nativelink_test]
+async fn a_shape_no_worker_had_fails_at_the_timeout() -> Result<(), Error> {
+    for backend in Backend::ALL {
+        let (on, _cpu_rx) = cpu_fleet_on(backend).await?;
+        let scheduler = &on.scheduler;
+        let mut small_gpu = gpu_worker_properties();
+        small_gpu.properties.insert(
+            "memory_kb".to_string(),
+            PlatformPropertyValue::Minimum(16_777_216),
+        );
+        let _rx = add_worker(scheduler, "small-gpu", small_gpu, 0).await?;
+        scheduler
+            .remove_worker(&WorkerId("small-gpu".to_string()))
+            .await?;
+
+        let action = add_action(scheduler, 1, gpu_action_properties()).await?;
+        scheduler.do_try_match_for_test().await?;
+        MockClock::advance(Duration::from_secs(TIMEOUT_S));
+        scheduler.do_try_match_for_test().await?;
+        let message = assert_failed_as_unsatisfiable(&stage_of(action.as_ref()).await?);
+        assert!(
+            message.contains("'memory_kb' requested 37748736, largest worker total 31457280"),
+            "{backend:?}: {message}"
+        );
+    }
+    Ok(())
+}
+
+/// Once an operator removes a shape, what only it could run is judged as
+/// if it had never been, and fails at the timeout.
+#[nativelink_test]
+async fn a_removed_shape_is_judged_again() -> Result<(), Error> {
+    for backend in Backend::ALL {
+        let (on, _cpu_rx) = cpu_fleet_on(backend).await?;
+        let scheduler = &on.scheduler;
+        let _gpu_rx = add_worker(scheduler, "gpu", gpu_worker_properties(), 0).await?;
+        scheduler
+            .remove_worker(&WorkerId("gpu".to_string()))
+            .await?;
+
+        // Quiet passes, which judge from the cached verdicts.
+        let action = add_action(scheduler, 1, gpu_action_properties()).await?;
+        scheduler.do_try_match_quietly_for_test().await?;
+        MockClock::advance(Duration::from_secs(TIMEOUT_S * 3));
+        scheduler.do_try_match_quietly_for_test().await?;
+        assert_eq!(
+            stage_of(action.as_ref()).await?,
+            ActionStage::Queued,
+            "{backend:?}"
+        );
+
+        let census = scheduler
+            .census()
+            .expect("a simple scheduler keeps a census");
+        assert!(census.remove(&gpu_worker_properties()), "{backend:?}");
+        assert!(!census.remove(&gpu_worker_properties()), "{backend:?}");
+        scheduler.do_try_match_quietly_for_test().await?;
+        assert_eq!(
+            stage_of(action.as_ref()).await?,
+            ActionStage::Queued,
+            "{backend:?}"
+        );
+        MockClock::advance(Duration::from_secs(TIMEOUT_S));
+        scheduler.do_try_match_quietly_for_test().await?;
+        assert_failed_as_unsatisfiable(&stage_of(action.as_ref()).await?);
+    }
+    Ok(())
+}
+
+/// A shape no worker of which has been seen for thirty days is forgotten by
+/// the worker scan, so a retired pool's actions fail at the timeout again.
+#[nativelink_test]
+async fn a_shape_unseen_for_thirty_days_is_judged_again() -> Result<(), Error> {
+    const DAY: Duration = Duration::from_hours(24);
+    // Neither the client nor the cpu worker times out over the month.
+    let spec = SimpleSpec {
+        client_action_timeout_s: 100_000_000,
+        worker_timeout_s: 100_000_000,
+        ..make_spec(TIMEOUT_S)
+    };
+    for backend in Backend::ALL {
+        MockClock::set_time(Duration::from_secs(NOW_TIME));
+        let on = scheduler_on(backend, &spec).await?;
+        let scheduler = &on.scheduler;
+        let _cpu_rx = add_worker(scheduler, "cpu", cpu_worker_properties(), 0).await?;
+        let _gpu_rx = add_worker(scheduler, "gpu", gpu_worker_properties(), 0).await?;
+        scheduler
+            .remove_worker(&WorkerId("gpu".to_string()))
+            .await?;
+        let action = add_action(scheduler, 1, gpu_action_properties()).await?;
+        let scan = async || {
+            scheduler
+                .remove_timedout_workers(MockClock::time().as_secs())
+                .await
+        };
+
+        MockClock::advance(DAY * 29);
+        scan().await?;
+        scheduler.do_try_match_quietly_for_test().await?;
+        MockClock::advance(Duration::from_secs(TIMEOUT_S * 3));
+        scheduler.do_try_match_quietly_for_test().await?;
+        assert_eq!(
+            stage_of(action.as_ref()).await?,
+            ActionStage::Queued,
+            "{backend:?}: remembered for under thirty days"
+        );
+
+        MockClock::advance(DAY);
+        scan().await?;
+        scheduler.do_try_match_quietly_for_test().await?;
+        MockClock::advance(Duration::from_secs(TIMEOUT_S));
+        scheduler.do_try_match_quietly_for_test().await?;
+        assert_failed_as_unsatisfiable(&stage_of(action.as_ref()).await?);
+    }
+    Ok(())
+}
+
+/// The census leaves out the node a worker names, which is never what an
+/// action needs: a pool's workers on many nodes are one shape.
+#[nativelink_test]
+async fn workers_on_different_nodes_are_one_shape() -> Result<(), Error> {
+    let (on, _cpu_rx) = cpu_fleet_on(Backend::Memory).await?;
+    let census = on
+        .scheduler
+        .census()
+        .expect("a simple scheduler keeps a census");
+    for node in ["node-a", "node-b"] {
+        let mut properties = gpu_worker_properties();
+        properties.properties.insert(
+            "node_name".to_string(),
+            PlatformPropertyValue::Unknown(node.to_string()),
+        );
+        let _rx = add_worker(&on.scheduler, node, properties, 0).await?;
+    }
+    assert_eq!(census.shapes().len(), 2);
+    assert!(census.remove(&gpu_worker_properties()));
+    assert_eq!(census.shapes(), vec![cpu_worker_properties()]);
     Ok(())
 }
 

@@ -511,12 +511,14 @@ impl Worker {
     /// [`LOST_AFTER_MISSED_REPORTS`] reports in a row. An operation the
     /// worker was told to kill is on its way off and not counted; one it has
     /// not acknowledged may still be in transit, which the acknowledgement
-    /// sweep covers.
+    /// sweep covers. One the report lists is acknowledged by it.
     pub fn unreported_operations(&mut self, reported: &HashSet<OperationId>) -> Vec<OperationId> {
         let mut lost = Vec::new();
         for (operation_id, pending) in &mut self.running_action_infos {
             if reported.contains(operation_id) {
                 pending.missed_reports = 0;
+                // Its acknowledgement may have been lost; the worker runs it.
+                pending.accepted = true;
                 continue;
             }
             if !pending.accepted || pending.kill_requested_at.is_some() {

@@ -421,6 +421,11 @@ fn each_invariant_fires_on_its_mutation() -> Result<(), Error> {
     tight.max_commands_per_pass = 2;
     assert!(fires(&base, &tight, Invariant::I11), "I11");
 
+    // I13: a backstop scan judged a deadline the wheel missed.
+    let mut late = facts.clone();
+    late.backstops = 1;
+    assert!(fires(&base, &late, Invariant::I13), "I13");
+
     // I12: a second worker starts an action the first still runs.
     assert!(!fires(&base, &facts, Invariant::I12), "I12 on the real run");
     let mut records = base;
@@ -490,9 +495,10 @@ fn a_result_sent_again_until_acknowledged_is_not_a_second_result() -> Result<(),
 }
 
 /// A dispatch lost with its connection before the worker accepted it ends
-/// when the worker reconnects without it, so a second dispatch afterwards
-/// is no I2. One the worker accepted stays its own across the reconnect: a
-/// second dispatch then is.
+/// when the worker's request to reconnect without it reaches the scheduler,
+/// so a second dispatch afterwards is no I2, even one sent before the
+/// scheduler's answer reaches the worker. One the worker accepted stays its
+/// own across the reconnect: a second dispatch then is.
 #[test]
 fn a_dispatch_lost_unaccepted_ends_at_the_reconnect_and_an_accepted_one_does_not()
 -> Result<(), Error> {
@@ -534,9 +540,9 @@ fn a_dispatch_lost_unaccepted_ends_at_the_reconnect_and_an_accepted_one_does_not
             ),
             record(
                 4,
-                Event::WorkerConnected {
+                Event::WorkerConnecting {
                     worker: "w1".into(),
-                    dispatch_ack: true,
+                    running: Vec::new(),
                 },
             ),
             record(
@@ -545,6 +551,13 @@ fn a_dispatch_lost_unaccepted_ends_at_the_reconnect_and_an_accepted_one_does_not
                     worker: "w2".into(),
                     action: "a9".into(),
                     key: "a9#1".into(),
+                },
+            ),
+            record(
+                5,
+                Event::WorkerConnected {
+                    worker: "w1".into(),
+                    dispatch_ack: true,
                 },
             ),
             record(
@@ -577,6 +590,97 @@ fn a_dispatch_lost_unaccepted_ends_at_the_reconnect_and_an_accepted_one_does_not
     assert!(
         fires(&trace(true), &facts, Invariant::I2),
         "accepted: no I2"
+    );
+    Ok(())
+}
+
+/// The scheduler reads what a reconnecting worker reports before it answers,
+/// and can send what the worker did not report to another worker before
+/// that answer reaches the first: the lost dispatch ended at the request.
+/// One the worker reported is still its own there.
+#[test]
+fn a_dispatch_lost_unaccepted_ends_when_the_worker_asks_to_reconnect_without_it()
+-> Result<(), Error> {
+    let facts = passing_report()?.facts;
+    let record = |at_ms, event| Record { at_ms, event };
+    let trace = |reported: bool| {
+        vec![
+            record(
+                0,
+                Event::WorkerConnected {
+                    worker: "w1".into(),
+                    dispatch_ack: true,
+                },
+            ),
+            record(
+                1,
+                Event::Dispatch {
+                    worker: "w1".into(),
+                    action: "a9".into(),
+                    key: "a9#1".into(),
+                },
+            ),
+            record(
+                1,
+                Event::WorkerDisconnected {
+                    worker: "w1".into(),
+                },
+            ),
+            record(
+                2,
+                Event::WorkerConnecting {
+                    worker: "w1".into(),
+                    running: if reported {
+                        vec!["a9".into()]
+                    } else {
+                        Vec::new()
+                    },
+                },
+            ),
+            record(
+                2,
+                Event::Dispatch {
+                    worker: "w2".into(),
+                    action: "a9".into(),
+                    key: "a9#1".into(),
+                },
+            ),
+            record(
+                2,
+                Event::WorkerConnected {
+                    worker: "w1".into(),
+                    dispatch_ack: true,
+                },
+            ),
+            record(
+                3,
+                Event::Accept {
+                    worker: "w2".into(),
+                    action: "a9".into(),
+                },
+            ),
+            record(
+                4,
+                Event::Result {
+                    worker: "w2".into(),
+                    action: "a9".into(),
+                    ok: true,
+                },
+            ),
+            record(5, Event::Settled { quiet: true }),
+        ]
+    };
+    assert!(
+        !fires(&trace(false), &facts, Invariant::I2),
+        "unreported: I2"
+    );
+    assert!(
+        !fires(&trace(false), &facts, Invariant::I3),
+        "unreported: I3"
+    );
+    assert!(
+        fires(&trace(true), &facts, Invariant::I2),
+        "reported: no I2"
     );
     Ok(())
 }

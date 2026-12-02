@@ -16,7 +16,7 @@ use core::ops::{Bound, RangeBounds};
 use core::time::Duration;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use async_lock::Mutex;
 use async_trait::async_trait;
@@ -42,10 +42,12 @@ use crate::awaited_action_db::{
     AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, CLIENT_KEEPALIVE_DURATION,
     SortedAwaitedAction, SortedAwaitedActionState,
 };
+use crate::fleet_census::{CENSUS_FACT, FleetCensus};
 use crate::journal::{
     JournalSink, Replayed, SnapshotCursor, SnapshotSource, client_line, defer, gone_line, put_line,
 };
 use crate::leader_lease::{LeaderLease, StateReplay};
+use crate::liveness::{Due, LivenessWheel};
 use crate::pod_facts::{PodFacts, replayed_pods};
 
 /// Number of events to process per cycle.
@@ -381,6 +383,23 @@ pub struct AwaitedActionDbImpl<I: InstantWrapper, NowFn: Fn() -> I> {
 
     /// The ticket of the last record pushed, for the caller to await.
     ticket: Option<u64>,
+
+    /// Where each operation's client lease is armed, once the scheduler
+    /// says.
+    client_leases: Arc<OnceLock<ClientLeases>>,
+
+    /// The scheduler's fleet census, snapshotted and replayed with the
+    /// state.
+    census: Arc<OnceLock<Arc<FleetCensus>>>,
+}
+
+/// The wheel client leases are armed on, and how long a lease lasts.
+#[derive(Debug)]
+struct ClientLeases {
+    liveness: Arc<LivenessWheel>,
+    timeout: Duration,
+    /// Under the lease, whether this process leads; none means it always does.
+    leadership: Option<Arc<Leadership>>,
 }
 
 /// Mints operation ids; a random UUID unless a test needs them repeatable.
@@ -424,7 +443,8 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
     }
 
     /// The next slice of a snapshot of the state: every operation's `put`,
-    /// then every client entry's `client`, a slice at a time.
+    /// then every client entry's `client`, a slice at a time, then the
+    /// census in one.
     fn snapshot_slice(&self, cursor: &mut SnapshotCursor) -> Option<Vec<String>> {
         if !cursor.operations_done {
             let from = cursor
@@ -446,7 +466,15 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             return Some(lines);
         }
         if cursor.clients_done {
-            return None;
+            if cursor.census_done {
+                return None;
+            }
+            cursor.census_done = true;
+            return Some(
+                self.census
+                    .get()
+                    .map_or_else(Vec::new, |census| census.lines()),
+            );
         }
         let from = cursor
             .after_client
@@ -472,7 +500,17 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
     /// Replaces the state with `replayed`. Every operation is reachable
     /// again under each client id naming it, and each client's lease starts
     /// now, so it has a whole timeout to come back.
-    async fn load(&mut self, replayed: Replayed) {
+    /// Arms the client lease of `operation_id` a full timeout from now:
+    /// a client added or joined it, or one of its clients is still there.
+    fn arm_client_lease(&self, operation_id: &OperationId) {
+        if let Some(leases) = self.client_leases.get()
+            && let Some(at) = (self.now_fn)().now().checked_add(leases.timeout)
+        {
+            leases.liveness.arm(Due::Client(operation_id.clone()), at);
+        }
+    }
+
+    async fn load(&mut self, mut replayed: Replayed) {
         for tx in self.operation_id_to_awaited_action.values() {
             EXECUTION_METRICS.execution_active_count.add(
                 -1,
@@ -490,6 +528,9 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         self.action_info_hash_key_to_awaited_action.clear();
         self.sorted_action_info_hash_keys = SortedAwaitedActions::default();
         self.connected_clients_for_operation_id.clear();
+        if let Some(census) = self.census.get() {
+            census.seed(&replayed.take_facts(CENSUS_FACT).into_iter().collect());
+        }
         let (operations, clients) = replayed.into_state();
         for (operation_id, mut action) in operations {
             action.update_client_keep_alive(now);
@@ -517,6 +558,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
                     ExecutionStage::from(&stage),
                 )],
             );
+            self.arm_client_lease(&operation_id);
             self.operation_id_to_awaited_action
                 .insert(operation_id, watch::channel(action).0);
         }
@@ -702,6 +744,16 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
                         self.client_operation_to_awaited_action
                             .insert(client_id.clone(), client_awaited_action.clone())
                             .await;
+                    }
+                    // A standby's wheel stays empty; its takeover arms
+                    // every lease from the replay.
+                    if self.client_leases.get().is_some_and(|leases| {
+                        leases
+                            .leadership
+                            .as_ref()
+                            .is_none_or(|leadership| leadership.is_leading())
+                    }) {
+                        self.arm_client_lease(&client_awaited_action.operation_id);
                     }
                     if let Some(awaited_action_sender) = self
                         .operation_id_to_awaited_action
@@ -1058,6 +1110,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         )];
         metrics.execution_active_count.add(1, &queued_attrs);
 
+        self.arm_client_lease(&operation_id);
         self.sorted_action_info_hash_keys
             .insert_sort_map_for_stage(
                 &ActionStage::Queued,
@@ -1118,6 +1171,8 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             ));
         };
         *connected_clients += 1;
+        let operation_id = operation_id.clone();
+        self.arm_client_lease(&operation_id);
 
         // Immediately mark the keep alive, we don't need to wake anyone
         // so we always fake that it was not actually changed.
@@ -1135,7 +1190,6 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             self.generation,
             self.action_event_tx.clone(),
         ));
-        let operation_id = operation_id.clone();
         self.record(|| vec![client_line(client_operation_id, &operation_id)]);
 
         self.client_operation_to_awaited_action
@@ -1248,6 +1302,12 @@ pub struct MemoryAwaitedActionDb<I: InstantWrapper, NowFn: Fn() -> I> {
     tasks_change_notify: Arc<Notify>,
     /// Whether a journal records the state, for a new leader to replay.
     journaled: bool,
+    /// Shared with the state, which arms the leases.
+    client_leases: Arc<OnceLock<ClientLeases>>,
+    /// Shared with the state, which snapshots and seeds it.
+    census: Arc<OnceLock<Arc<FleetCensus>>>,
+    /// Where the census is journaled too.
+    journal: Option<Arc<dyn JournalSink>>,
     /// The leadership and lease of the scheduler that leads on this
     /// state, when the state is shared.
     leader_lease: Option<SharedLease>,
@@ -1297,6 +1357,8 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static>
     ) -> Self {
         let (action_event_tx, mut action_event_rx) = mpsc::unbounded_channel();
         let journaled = journal.is_some();
+        let client_leases = Arc::new(OnceLock::new());
+        let census = Arc::new(OnceLock::new());
         let inner = Arc::new(Mutex::new(AwaitedActionDbImpl {
             client_operation_to_awaited_action: EvictingMap::new(eviction_config, (now_fn)()),
             operation_id_to_awaited_action: BTreeMap::new(),
@@ -1308,14 +1370,19 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static>
             operation_id_fn,
             eviction_config: *eviction_config,
             generation: 0,
-            journal,
+            journal: journal.clone(),
             ticket: None,
+            client_leases: client_leases.clone(),
+            census: census.clone(),
         }));
         let weak_inner = Arc::downgrade(&inner);
         Self {
             inner,
             tasks_change_notify,
             journaled,
+            client_leases,
+            census,
+            journal,
             leader_lease: None,
             _handle_awaited_action_events: spawn!("handle_awaited_action_events", async move {
                 let mut dropped_operation_ids = Vec::with_capacity(MAX_ACTION_EVENTS_RX_PER_CYCLE);
@@ -1475,6 +1542,26 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> Awaite
         };
         self.tasks_change_notify.notify_one();
         self.durable(ticket, journal).await
+    }
+
+    fn set_client_leases(&self, liveness: Arc<LivenessWheel>, client_timeout: Duration) {
+        drop(
+            self.client_leases.set(ClientLeases {
+                liveness,
+                timeout: client_timeout,
+                leadership: self
+                    .leader_lease
+                    .as_ref()
+                    .map(|SharedLease(leadership, _)| leadership.clone()),
+            }),
+        );
+    }
+
+    fn set_census(&self, census: Arc<FleetCensus>) {
+        if let Some(journal) = &self.journal {
+            census.set_journal(journal.clone());
+        }
+        drop(self.census.set(census));
     }
 
     fn leader_lease(&self) -> Option<(Arc<Leadership>, Arc<dyn LeaderLease>)> {

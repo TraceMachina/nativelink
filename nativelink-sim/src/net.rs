@@ -77,6 +77,10 @@ pub enum Link {
     /// The scheduler on the far side is older: it names the worker itself
     /// and reads no report of what the worker kept.
     OlderScheduler,
+    /// The next `StartExecute` is lost with the connection: it is recorded
+    /// as sent, and the connection closes before the worker reads it, as
+    /// when a stream breaks while a dispatch is on the wire. Up after.
+    LosesNextStart,
 }
 
 /// The production worker's HTTP/2 keepalive defaults: a ping every 30 s,
@@ -522,6 +526,16 @@ impl WorkerApiClientTrait for InProcessWorkerClient {
         let mut cuts = self.net.cuts(&self.worker);
         let start_cuts = *cuts.borrow_and_update();
 
+        let running = request
+            .running_operations
+            .iter()
+            .flat_map(|running| &running.operation_ids)
+            .map(|operation_id| self.net.action_of(operation_id))
+            .collect();
+        self.net.trace.record(Event::WorkerConnecting {
+            worker: self.worker.clone(),
+            running,
+        });
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(Ok(UpdateForScheduler {
             update: Some(SchedulerUpdate::ConnectWorkerRequest(request)),
@@ -569,6 +583,13 @@ impl WorkerApiClientTrait for InProcessWorkerClient {
                             }
                             break;
                         };
+                        if net.link(&worker) == Link::LosesNextStart
+                            && matches!(update.update, Some(WorkerUpdate::StartAction(_)))
+                        {
+                            net.on_update_for_worker(&worker, &update);
+                            net.set_link(&worker, Link::Up);
+                            break;
+                        }
                         if holds(net.link(&worker)) {
                             held_down.push(update);
                             continue;

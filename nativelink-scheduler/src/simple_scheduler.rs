@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -31,12 +31,12 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     StartExecute, WorkerLoad,
 };
 use nativelink_util::action_messages::{ActionInfo, ActionState, OperationId, WorkerId};
-use nativelink_util::instant_wrapper::InstantWrapper;
-use nativelink_util::leadership::{Leadership, Role, not_leader};
+use nativelink_util::instant_wrapper::{InstantWrapper, SteadyInstant, sample_steady_clock};
+use nativelink_util::leadership::{Leadership, Role, is_not_leader, not_leader};
 use nativelink_util::metrics::{
     AgeBuckets, record_awaited_action_orphan, record_executing_ages, record_matching_pass,
     record_parked_dispatched, record_queue_ages, record_queue_depth, record_sweep_failure,
-    record_unsatisfiable_failed, record_unsatisfiable_queued,
+    record_unsatisfiable_failed, record_unsatisfiable_queued, record_unsatisfiable_remembered,
 };
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, DispatchFacts,
@@ -63,14 +63,16 @@ use uuid::Uuid;
 use crate::admin::AdminViews;
 use crate::api_worker_scheduler::{AVOID_FALLBACK_AFTER, ApiWorkerScheduler, QueuedAction};
 use crate::awaited_action_db::{AwaitedActionDb, CLIENT_KEEPALIVE_DURATION};
+use crate::fleet_census::FleetCensus;
 use crate::journal::{Deferred, deferring_durability};
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
 use crate::leader_lease::{LeaderDuties, LeaseTiming, StateReplay, run_lease};
+use crate::liveness::{Due, LivenessWheel, MAX_DUE_PER_PASS};
 use crate::match_outcome::{MatchOutcome, PropertyShape, UnsatisfiableReason};
 use crate::platform_property_manager::PlatformPropertyManager;
 use crate::resource_sketch::ResourceSketch;
 use crate::simple_scheduler_state_manager::{
-    RetryLimits, SimpleSchedulerStateManager, WorkerView, is_lost_record,
+    ExecutingSweepReport, RetryLimits, SimpleSchedulerStateManager, WorkerView, is_lost_record,
 };
 use crate::unsatisfiable_tracker::UnsatisfiableTracker;
 use crate::worker::{ActionInfoWithProps, HeldStarts, Worker, WorkerTimestamp, holding_starts};
@@ -175,6 +177,152 @@ type AbandonedSweep = Arc<dyn Fn() -> BoxFuture<'static, Result<u64, Error>> + S
 /// One pass of the executing sweep; false once the scheduler is gone.
 type ExecutingSweep = Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
 
+/// What a batch of fired keys decided to tell workers and observers: sent
+/// once the batch's changes are durable, since none of it can be undone.
+#[derive(Default)]
+struct Decided {
+    /// Ceilings: attempts ended, held results written or stale, kills.
+    sweep: ExecutingSweepReport,
+    /// Executing operations whose clients all went: their workers stop them.
+    abandoned: Vec<(WorkerId, OperationId)>,
+}
+
+/// What the timer wheel's keys are judged by, behind the state manager's
+/// generic types.
+#[async_trait]
+trait LivenessJudge: Send + Sync {
+    /// Judges one due key, inside its batch's deferral; what it decides to
+    /// tell anyone goes in `decided`. A refusal for the lease comes back as
+    /// is.
+    async fn fire(&self, key: Due, now: SystemTime, decided: &mut Decided) -> Result<(), Error>;
+    /// Tells workers and observers what a durable batch decided.
+    async fn publish(&self, decided: Decided);
+    /// Arms what a new leader's replayed state needs.
+    async fn rebuild(&self, hold: Duration) -> Result<(), Error>;
+}
+
+struct Judges<T, I, NowFn>
+where
+    T: AwaitedActionDb,
+    I: InstantWrapper,
+    NowFn: Fn() -> I + Clone + Send + Unpin + Sync + 'static,
+{
+    state_manager: Weak<SimpleSchedulerStateManager<T, I, NowFn>>,
+    worker_scheduler: Weak<ApiWorkerScheduler>,
+}
+
+#[async_trait]
+impl<T, I, NowFn> LivenessJudge for Judges<T, I, NowFn>
+where
+    T: AwaitedActionDb,
+    I: InstantWrapper,
+    NowFn: Fn() -> I + Clone + Send + Unpin + Sync + 'static,
+{
+    async fn fire(&self, key: Due, now: SystemTime, decided: &mut Decided) -> Result<(), Error> {
+        let (Some(state_manager), Some(worker_scheduler)) = (
+            self.state_manager.upgrade(),
+            self.worker_scheduler.upgrade(),
+        ) else {
+            return Ok(());
+        };
+        let now_s = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        match key {
+            Due::Lease(worker_id) => worker_scheduler.fire_lease(&worker_id, now_s).await,
+            Due::Kill(worker_id, operation_id) => {
+                worker_scheduler
+                    .fire_kill(&worker_id, &operation_id, now_s)
+                    .await
+            }
+            Due::HoldEnd(_) => worker_scheduler.fire_hold_ends(now_s).await,
+            Due::Ceiling(operation_id) => {
+                let check_scheduler = worker_scheduler.clone();
+                let running_on_worker = move |worker_id: WorkerId, operation_id: OperationId| {
+                    let worker_scheduler = check_scheduler.clone();
+                    async move {
+                        worker_scheduler
+                            .running_on_worker(&worker_id, &operation_id)
+                            .await
+                    }
+                    .boxed()
+                };
+                let report = state_manager
+                    .fire_ceiling(&operation_id, &running_on_worker)
+                    .await?;
+                decided.sweep.absorb(report);
+                Ok(())
+            }
+            Due::Client(operation_id) => {
+                if let Some(worker_id) = state_manager.fire_client(&operation_id).await? {
+                    decided.abandoned.push((worker_id, operation_id));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn publish(&self, decided: Decided) {
+        if let Some(worker_scheduler) = self.worker_scheduler.upgrade() {
+            act_on_sweep_report(&worker_scheduler, &decided.sweep).await;
+            for (worker_id, operation_id) in decided.abandoned {
+                if let Err(err) = worker_scheduler
+                    .kill_abandoned_operation(&worker_id, operation_id)
+                    .await
+                {
+                    warn!(
+                        ?worker_id,
+                        ?err,
+                        "Could not tell a worker to stop an abandoned operation"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn rebuild(&self, hold: Duration) -> Result<(), Error> {
+        match self.state_manager.upgrade() {
+            Some(state_manager) => state_manager.arm_executing_ceilings(hold).await,
+            None => Ok(()),
+        }
+    }
+}
+
+/// Sends what an executing sweep, or a fired ceiling, decided: the attempts
+/// it ended, the held results it wrote or found stale, the kills.
+async fn act_on_sweep_report(worker_scheduler: &ApiWorkerScheduler, report: &ExecutingSweepReport) {
+    for ended in &report.ended {
+        worker_scheduler
+            .report_swept_attempt(
+                &ended.worker_id,
+                &ended.operation_id,
+                ended.reason,
+                ended.detail.clone(),
+            )
+            .await;
+    }
+    for (worker_id, operation_id) in &report.results_written {
+        worker_scheduler
+            .settle_held_result(worker_id, operation_id, true)
+            .await;
+    }
+    for (worker_id, operation_id) in &report.results_stale {
+        worker_scheduler
+            .settle_held_result(worker_id, operation_id, false)
+            .await;
+    }
+    for (worker_id, operation_id, cause) in &report.kills {
+        if let Err(err) = worker_scheduler
+            .kill_overdue_operation(worker_id, operation_id.clone(), cause.clone())
+            .await
+        {
+            warn!(
+                ?worker_id,
+                ?err,
+                "Could not tell a worker to stop an overdue operation"
+            );
+        }
+    }
+}
+
 /// Engine used to manage the queued/running tasks and relationship with
 /// the worker nodes. All state on how the workers and actions are interacting
 /// should be held in this struct.
@@ -222,6 +370,15 @@ pub struct SimpleScheduler {
 
     /// One pass of that sweep, for a test to run when its clock says so.
     executing_sweep: ExecutingSweep,
+
+    /// Every deadline the scheduler keeps, and what judges them when they
+    /// come due. The task fires them while this process leads.
+    liveness: Arc<LivenessWheel>,
+    liveness_judge: Arc<dyn LivenessJudge>,
+    task_liveness_spawn: JoinHandleDropGuard<()>,
+    /// Set for a test that drives its own clock: the wheel then fires only
+    /// when the test asks, as the sweeps run only when it asks.
+    fires_by_hand: AtomicBool,
 
     /// Every duration, do logging of worker matching
     /// e.g. "worker busy", "can't find any worker"
@@ -287,6 +444,7 @@ impl core::fmt::Debug for SimpleScheduler {
                 "task_executing_sweep_spawn",
                 &self.task_executing_sweep_spawn,
             )
+            .field("task_liveness_spawn", &self.task_liveness_spawn)
             .finish_non_exhaustive()
     }
 }
@@ -394,7 +552,10 @@ impl SimpleScheduler {
             .err_tip(|| "In SimpleScheduler::get_queued_operations getting filter result")
     }
 
+    /// A pass, after the timer wheel fires what is due, as its task would
+    /// have by then.
     pub async fn do_try_match_for_test(&self) -> Result<(), Error> {
+        self.fire_due().await;
         self.do_try_match(true).await
     }
 
@@ -413,6 +574,7 @@ impl SimpleScheduler {
     /// A pass as production runs it between logging intervals: cached
     /// verdicts are used rather than recomputed.
     pub async fn do_try_match_quietly_for_test(&self) -> Result<(), Error> {
+        self.fire_due().await;
         self.do_try_match(false).await
     }
 
@@ -434,6 +596,63 @@ impl SimpleScheduler {
     /// unsatisfiable shape, if at all.
     pub fn next_wake_for_test(&self) -> Option<Duration> {
         self.next_wake((self.now_fn)())
+    }
+
+    /// How long the liveness task sleeps: until the earliest deadline on
+    /// the scheduler's clock, or until a nearer one is armed.
+    fn liveness_wait(&self) -> Option<Duration> {
+        let next = self.liveness.next_deadline()?;
+        Some(next.duration_since((self.now_fn)()).unwrap_or_default())
+    }
+
+    /// Hands every due key to its judge, a bounded batch at a time. A batch
+    /// waits once for its changes to be durable, then tells anyone what it
+    /// decided. A refusal for the lease ends the run and tells no one: the
+    /// next leader judges the rest.
+    async fn fire_due(&self) {
+        loop {
+            let now = (self.now_fn)();
+            let due = self.liveness.pop_due(now, MAX_DUE_PER_PASS);
+            if due.is_empty() {
+                return;
+            }
+            let ((refused, decided), deferred) = deferring_durability(async {
+                let mut decided = Decided::default();
+                for key in due {
+                    if let Err(err) = self
+                        .liveness_judge
+                        .fire(key.clone(), now, &mut decided)
+                        .await
+                    {
+                        if is_not_leader(&err) {
+                            return (true, decided);
+                        }
+                        warn!(
+                            ?key,
+                            ?err,
+                            "Could not judge a liveness deadline; trying again in a second"
+                        );
+                        self.liveness.arm(key, now + Duration::from_secs(1));
+                    }
+                }
+                (false, decided)
+            })
+            .await;
+            if refused || deferred.durable().await.is_err() {
+                return;
+            }
+            self.liveness_judge.publish(decided).await;
+        }
+    }
+
+    /// Fires what is due on the scheduler's clock now, as the liveness task
+    /// does when it wakes.
+    pub async fn fire_liveness_for_test(&self) {
+        self.fire_due().await;
+    }
+
+    pub const fn liveness_for_test(&self) -> &Arc<LivenessWheel> {
+        &self.liveness
     }
 
     /// How long until a pass should run without being told to: for an
@@ -957,6 +1176,7 @@ impl SimpleScheduler {
         let hold_pass = workers.begin_pass_holds().await;
         let mut capacity_seen = workers.capacity_generation();
         let mut queued_seen: u64 = 0;
+        let mut remembered_queued: u64 = 0;
         // How long each action read has waited since its client submitted
         // it, requeues included: the pass already reads every queued action,
         // so the ages cost nothing more from the store.
@@ -1078,6 +1298,9 @@ impl SimpleScheduler {
                         );
                     }
                 }
+                // A worker of a shape the fleet has had could run it; no
+                // timeout fails it while it waits for one.
+                MatchOutcome::Remembered => remembered_queued += 1,
                 MatchOutcome::Unsatisfiable(reason) => {
                     result = result.merge(
                         handle_unsatisfiable(
@@ -1150,6 +1373,7 @@ impl SimpleScheduler {
                 .end_pass(unsatisfiable_pass.now, unsatisfiable_pass.fleet_generation);
         }
         record_unsatisfiable_queued(unsatisfiable_queued);
+        record_unsatisfiable_remembered(remembered_queued);
         record_queue_depth(queued_seen);
         record_queue_ages(&queued_ages);
         if full_worker_logging {
@@ -1204,6 +1428,12 @@ impl SimpleScheduler {
         maybe_origin_event_tx: Option<mpsc::Sender<OriginEvent>>,
         resource_sketch: Option<Arc<ResourceSketch>>,
     ) -> (Arc<Self>, Arc<dyn WorkerScheduler>) {
+        let (steady, wall) = sample_steady_clock();
+        info!(
+            ?steady,
+            ?wall,
+            "The scheduler judges liveness on the steady clock, which a step of the wall clock does not move"
+        );
         Self::new_with_now_fn(
             spec,
             awaited_action_db,
@@ -1219,7 +1449,7 @@ impl SimpleScheduler {
                 tokio::time::sleep(Duration::from_millis(1))
             },
             task_change_notify,
-            SystemTime::now,
+            SteadyInstant::now,
             maybe_origin_event_tx,
             resource_sketch,
         )
@@ -1239,7 +1469,7 @@ impl SimpleScheduler {
         now_fn: NowFn,
         maybe_origin_event_tx: Option<mpsc::Sender<OriginEvent>>,
     ) -> (Arc<Self>, Arc<dyn WorkerScheduler>) {
-        Self::new_with_now_fn(
+        let (scheduler, worker_scheduler) = Self::new_with_now_fn(
             spec,
             awaited_action_db,
             on_matching_engine_run,
@@ -1247,7 +1477,10 @@ impl SimpleScheduler {
             now_fn,
             maybe_origin_event_tx,
             None,
-        )
+        );
+        // A test drives this clock by hand; see `fire_liveness_for_test`.
+        scheduler.fires_by_hand.store(true, Ordering::Relaxed);
+        (scheduler, worker_scheduler)
     }
 
     /// Same as `new_with_callback`, with the clock and the resource sketch.
@@ -1378,6 +1611,9 @@ impl SimpleScheduler {
             maybe_origin_event_tx.clone(),
             resource_sketch,
         );
+        if let Some(census) = worker_scheduler.census() {
+            state_manager.set_census(census);
+        }
         state_manager.set_worker_view({
             let running = Arc::downgrade(&worker_scheduler);
             let killing = Arc::downgrade(&worker_scheduler);
@@ -1443,6 +1679,14 @@ impl SimpleScheduler {
         );
         let worker_scheduler_clone = worker_scheduler.clone();
 
+        let liveness = Arc::new(LivenessWheel::default());
+        state_manager.set_liveness(liveness.clone());
+        worker_scheduler.set_liveness(liveness.clone());
+        let liveness_judge: Arc<dyn LivenessJudge> = Arc::new(Judges {
+            state_manager: Arc::downgrade(&state_manager),
+            worker_scheduler: Arc::downgrade(&worker_scheduler),
+        });
+
         let fallback_match_interval = match spec.fallback_match_interval_s {
             // Zero or any negative value means disabled.
             ..=0 => None,
@@ -1455,7 +1699,9 @@ impl SimpleScheduler {
         // means the cleanup stops precisely when it is needed. Sweeping on
         // the client timeout bounds how long one can sit there to roughly
         // twice that.
-        let sweep_interval = Duration::from_secs(client_action_timeout_s);
+        // The wheel retires them at their lease; this is its backstop.
+        let sweep_interval =
+            Duration::from_secs(client_action_timeout_s).max(Duration::from_mins(5));
         let abandoned_sweep: AbandonedSweep = {
             let state_manager = Arc::downgrade(&state_manager);
             let leadership = leadership.clone();
@@ -1545,38 +1791,7 @@ impl SimpleScheduler {
                     {
                         Ok(report) => {
                             record_executing_ages(&report.ages);
-                            for ended in &report.ended {
-                                worker_scheduler
-                                    .report_swept_attempt(
-                                        &ended.worker_id,
-                                        &ended.operation_id,
-                                        ended.reason,
-                                        ended.detail.clone(),
-                                    )
-                                    .await;
-                            }
-                            for (worker_id, operation_id) in &report.results_written {
-                                worker_scheduler
-                                    .settle_held_result(worker_id, operation_id, true)
-                                    .await;
-                            }
-                            for (worker_id, operation_id) in &report.results_stale {
-                                worker_scheduler
-                                    .settle_held_result(worker_id, operation_id, false)
-                                    .await;
-                            }
-                            for (worker_id, operation_id, cause) in report.kills {
-                                if let Err(err) = worker_scheduler
-                                    .kill_overdue_operation(&worker_id, operation_id, cause)
-                                    .await
-                                {
-                                    warn!(
-                                        ?worker_id,
-                                        ?err,
-                                        "Could not tell a worker to stop an overdue operation"
-                                    );
-                                }
-                            }
+                            act_on_sweep_report(&worker_scheduler, &report).await;
                             if report.retired
                                 + report.requeued
                                 + report.failed
@@ -1630,6 +1845,54 @@ impl SimpleScheduler {
         // waiting), it would read that as shutdown and never run again.
         let (built_tx, built_rx) = oneshot::channel::<()>();
         let action_scheduler = Arc::new_cyclic(move |weak_self| -> Self {
+            let weak_liveness = weak_self.clone();
+            let wheel = liveness.clone();
+            let mut roles = leadership.watch_role();
+            let task_liveness_spawn = spawn!("simple_scheduler_task_liveness", async move {
+                loop {
+                    // Nothing is due here until this process leads; its
+                    // takeover arms what is.
+                    if roles.wait_for(|role| *role == Role::Leader).await.is_err() {
+                        return;
+                    }
+                    loop {
+                        let wait = match weak_liveness.upgrade() {
+                            Some(scheduler) => scheduler.liveness_wait(),
+                            None => return,
+                        };
+                        let nearer = wheel.nearer_armed();
+                        let sleep = async {
+                            match wait {
+                                Some(wait) => tokio::time::sleep(wait).await,
+                                None => future::pending().await,
+                            }
+                        };
+                        tokio::select! {
+                            () = sleep => {}
+                            () = nearer => {}
+                            changed = roles.changed() => if changed.is_err() {
+                                return;
+                            },
+                        }
+                        let Some(scheduler) = weak_liveness.upgrade() else {
+                            return;
+                        };
+                        if scheduler.fires_by_hand.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if *roles.borrow_and_update() != Role::Leader
+                            || scheduler
+                                .leadership
+                                .while_leading(scheduler.fire_due())
+                                .await
+                                .is_none()
+                        {
+                            break;
+                        }
+                    }
+                    wheel.clear();
+                }
+            });
             let weak_inner = weak_self.clone();
             let task_worker_matching_spawn =
                 spawn!("simple_scheduler_task_worker_matching", async move {
@@ -1741,6 +2004,10 @@ impl SimpleScheduler {
                 abandoned_sweep,
                 task_executing_sweep_spawn,
                 executing_sweep,
+                liveness,
+                liveness_judge,
+                task_liveness_spawn,
+                fires_by_hand: AtomicBool::new(false),
                 worker_match_logging_interval,
                 leadership: leadership.clone(),
                 lease_task: OnceLock::new(),
@@ -1829,6 +2096,12 @@ impl LeaderDuties for SimpleScheduler {
 
     async fn take_over(&self) {
         self.worker_scheduler.take_over(self.takeover_hold).await;
+        if let Err(err) = self.liveness_judge.rebuild(self.takeover_hold).await {
+            warn!(
+                ?err,
+                "Could not arm the replayed state's deadlines; the backstop scans judge them"
+            );
+        }
         self.admin_views.took_over();
     }
 
@@ -1836,6 +2109,7 @@ impl LeaderDuties for SimpleScheduler {
         if let Some(state_replay) = &self.state_replay {
             state_replay.end().await;
         }
+        self.liveness.clear();
         self.worker_scheduler.step_down().await;
         self.admin_views.invalidate();
     }
@@ -2067,6 +2341,10 @@ impl WorkerScheduler for SimpleScheduler {
 
     async fn admin_drain_pod(&self, pod: &str, draining: bool) -> Result<String, Error> {
         self.admin_views.drain(pod, draining).await
+    }
+
+    fn census(&self) -> Option<Arc<FleetCensus>> {
+        self.worker_scheduler.census()
     }
 
     async fn set_drain_worker(&self, worker_id: &WorkerId, is_draining: bool) -> Result<(), Error> {

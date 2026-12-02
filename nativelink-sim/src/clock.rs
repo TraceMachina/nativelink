@@ -13,9 +13,12 @@
 // limitations under the License.
 
 //! One virtual clock for every component: tokio's, paused. The scheduler,
-//! its db and the servers read it through `SimInstant` and `SimClock::now`;
-//! the workers and the simulated actions sleep on it directly. A jump moves
-//! what `now` reads, the way an NTP step does, and no timer sees it.
+//! its db and the worker API read it through `SimInstant` and
+//! `SimClock::steady`, as production reads its steady clock; the execution
+//! server stamps from `SimClock::now`, as production stamps from the wall
+//! clock; the workers and the simulated actions sleep on it directly. A jump
+//! moves what `now` reads, the way an NTP step does, and neither `steady`
+//! nor any timer sees it.
 //!
 //! On the memory backend the clock moves only when every task is waiting on
 //! a timer, so work costs no virtual time and a timeout fires exactly when
@@ -97,8 +100,12 @@ impl SimClock {
         self
     }
 
+    fn steady_elapsed() -> Duration {
+        START.get().map_or(Duration::ZERO, |start| start.elapsed())
+    }
+
     fn elapsed() -> Duration {
-        START.get().map_or(Duration::ZERO, |start| start.elapsed()) + JUMPED.get()
+        Self::steady_elapsed() + JUMPED.get()
     }
 
     /// Milliseconds since the run started, jumps included.
@@ -106,9 +113,17 @@ impl SimClock {
         u64::try_from(Self::elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// What the scheduler and the servers read as now.
+    /// The wall clock: what the execution server stamps with, jumps
+    /// included.
     pub fn now() -> SystemTime {
         UNIX_EPOCH + EPOCH_OFFSET + Self::elapsed()
+    }
+
+    /// The steady clock the scheduler and the worker API judge time on, as
+    /// production's `steady_now`: the start's wall time moved on by the
+    /// timers, so a jump does not move it.
+    pub fn steady() -> SystemTime {
+        UNIX_EPOCH + EPOCH_OFFSET + Self::steady_elapsed()
     }
 
     /// One round: every task that is runnable now runs once, and time does
@@ -158,16 +173,16 @@ impl SimClock {
 }
 
 /// `InstantWrapper` over the virtual clock, for the scheduler and its db:
-/// production's `SystemTime` wrapper with `SimClock::now` in place of the
-/// wall clock, method for method. `from_secs(0)` is the epoch, so a fresh
+/// production's `SteadyInstant` with `SimClock::steady` in place of
+/// `steady_now`, method for method. `from_secs(0)` is the epoch, so a fresh
 /// subscriber's keepalive is long overdue, as in production, and `elapsed`
-/// sees a jump, as `SystemTime` sees an NTP step.
+/// does not see a jump, as the steady clock does not see an NTP step.
 #[derive(Debug, Clone, Copy)]
 pub struct SimInstant(SystemTime);
 
 impl SimInstant {
     pub fn now() -> Self {
-        Self(SimClock::now())
+        Self(SimClock::steady())
     }
 }
 
@@ -181,11 +196,13 @@ impl InstantWrapper for SimInstant {
     }
 
     fn now(&self) -> SystemTime {
-        SimClock::now()
+        SimClock::steady()
     }
 
     fn elapsed(&self) -> Duration {
-        SimClock::now().duration_since(self.0).unwrap_or_default()
+        SimClock::steady()
+            .duration_since(self.0)
+            .unwrap_or_default()
     }
 
     fn sleep(self, duration: Duration) -> impl Future<Output = ()> + Send + Sync + 'static {

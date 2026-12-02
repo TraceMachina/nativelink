@@ -14,7 +14,6 @@
 
 use core::time::Duration;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use nativelink_config::schedulers::{
     ExperimentalSimpleSchedulerBackend, PropertyType, SchedulerSpec, SimpleSpec,
@@ -24,7 +23,7 @@ use nativelink_error::{Error, ResultExt, make_input_err};
 use nativelink_proto::com::github::trace_machina::nativelink::events::OriginEvent;
 use nativelink_store::redis_store::{RedisStore, StandardRedisManager};
 use nativelink_store::store_manager::StoreManager;
-use nativelink_util::instant_wrapper::InstantWrapper;
+use nativelink_util::instant_wrapper::{InstantWrapper, SteadyInstant};
 use nativelink_util::leadership::Leadership;
 use nativelink_util::store_trait::SchedulerStore;
 use redis::aio::ConnectionManager;
@@ -77,7 +76,7 @@ async fn inner_scheduler_factory(
             simple_scheduler_factory(
                 spec,
                 store_manager,
-                SystemTime::now,
+                SteadyInstant::now,
                 maybe_origin_event_tx,
                 resource_sketch,
             )
@@ -195,11 +194,18 @@ async fn inner_scheduler_factory(
             ))
             .await
             .err_tip(|| "In nested HistoricalResourceScheduler construction")?;
-            let historical_resource_scheduler = Arc::new(HistoricalResourceScheduler::new(
-                spec,
-                action_scheduler.err_tip(|| "Nested scheduler is not an action scheduler")?,
-                sketch.clone(),
-            ));
+            let historical_resource_scheduler = Arc::new(
+                HistoricalResourceScheduler::new(
+                    spec,
+                    action_scheduler.err_tip(|| "Nested scheduler is not an action scheduler")?,
+                    sketch.clone(),
+                )
+                .with_census(
+                    worker_scheduler
+                        .as_ref()
+                        .and_then(|workers| workers.census()),
+                ),
+            );
             if spec.learn_from_workers {
                 HistoricalResourceScheduler::spawn_snapshot_writer(
                     sketch.clone(),
@@ -222,7 +228,7 @@ async fn inner_scheduler_factory(
 async fn simple_scheduler_factory(
     spec: &SimpleSpec,
     store_manager: &StoreManager,
-    now_fn: fn() -> SystemTime,
+    now_fn: fn() -> SteadyInstant,
     maybe_origin_event_tx: Option<&mpsc::Sender<OriginEvent>>,
     resource_sketch: Option<Arc<ResourceSketch>>,
 ) -> Result<SchedulerFactoryResults, Error> {
@@ -267,7 +273,7 @@ async fn simple_scheduler_factory(
             let awaited_action_db = memory_awaited_action_db_factory(
                 spec.retain_completed_for_s,
                 &task_change_notify,
-                SystemTime::now,
+                SteadyInstant::now,
             );
             let (action_scheduler, worker_scheduler) = SimpleScheduler::new_with_resource_sketch(
                 spec,

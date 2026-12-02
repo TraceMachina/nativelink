@@ -15,9 +15,12 @@
 use core::fmt::Debug;
 use core::future::Future;
 use core::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mock_instant::thread_local::MockClock;
+
+use crate::metrics::record_steady_minus_wall;
 
 /// Wrapper used to abstract away which underlying Instant impl we are using.
 /// This is needed for testing.
@@ -55,6 +58,76 @@ impl InstantWrapper for SystemTime {
 
 pub fn default_instant_wrapper() -> impl InstantWrapper {
     SystemTime::now()
+}
+
+/// The wall time this process first read, moved on by the monotonic clock
+/// since. A step of the system clock does not move it, so elapsed time judged
+/// on it can neither time out live work nor keep dead work alive.
+#[must_use]
+pub fn steady_now() -> SystemTime {
+    static ANCHOR: OnceLock<SteadyAnchor> = OnceLock::new();
+    ANCHOR
+        .get_or_init(|| SteadyAnchor {
+            wall: SystemTime::now(),
+            mono: Instant::now(),
+        })
+        .at(Instant::now())
+}
+
+/// Reads the steady clock and the wall clock together, and records how far
+/// apart they are.
+pub fn sample_steady_clock() -> (SystemTime, SystemTime) {
+    let (steady, wall) = (steady_now(), SystemTime::now());
+    record_steady_minus_wall(steady, wall);
+    (steady, wall)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SteadyAnchor {
+    wall: SystemTime,
+    mono: Instant,
+}
+
+impl SteadyAnchor {
+    fn at(&self, mono: Instant) -> SystemTime {
+        self.wall + mono.saturating_duration_since(self.mono)
+    }
+}
+
+/// A point on the steady clock (`steady_now`).
+#[derive(Debug, Clone, Copy)]
+pub struct SteadyInstant(SystemTime);
+
+impl SteadyInstant {
+    #[must_use]
+    pub fn now() -> Self {
+        Self(steady_now())
+    }
+}
+
+impl InstantWrapper for SteadyInstant {
+    fn from_secs(secs: u64) -> Self {
+        Self(UNIX_EPOCH + Duration::from_secs(secs))
+    }
+
+    fn unix_timestamp(&self) -> u64 {
+        self.0
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    fn now(&self) -> SystemTime {
+        steady_now()
+    }
+
+    fn elapsed(&self) -> Duration {
+        steady_now().duration_since(self.0).unwrap_or_default()
+    }
+
+    async fn sleep(self, duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
 }
 
 /// Our mocked out instant that we can pass to our `EvictionMap`: a point on
@@ -97,5 +170,26 @@ impl InstantWrapper for MockInstantWrapped {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steady_time_does_not_follow_a_step_of_the_wall_clock() {
+        // Anchored far from the system clock, so a reading of the system
+        // clock in place of the anchor cannot pass.
+        let mono = Instant::now();
+        let anchor = SteadyAnchor {
+            wall: UNIX_EPOCH + Duration::from_secs(1_000),
+            mono,
+        };
+        assert_eq!(
+            anchor.at(mono + Duration::from_secs(5)),
+            UNIX_EPOCH + Duration::from_secs(1_005)
+        );
+        assert_eq!(anchor.at(mono), UNIX_EPOCH + Duration::from_secs(1_000));
     }
 }
