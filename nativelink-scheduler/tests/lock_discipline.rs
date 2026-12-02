@@ -34,16 +34,19 @@ const SOURCES: &[(&str, &str)] = sources![
     "awaited_action_db/mod.rs",
     "cache_lookup_scheduler.rs",
     "default_scheduler_factory.rs",
+    "fleet_census.rs",
     "grpc_scheduler.rs",
     "historical_resource_scheduler.rs",
     "journal.rs",
     "known_platform_property_provider.rs",
     "leader_lease.rs",
     "lib.rs",
+    "liveness.rs",
     "match_outcome.rs",
     "memory_awaited_action_db.rs",
     "mock_scheduler.rs",
     "platform_property_manager.rs",
+    "pod_facts.rs",
     "property_modifier_scheduler.rs",
     "resource_sketch.rs",
     "simple_scheduler.rs",
@@ -814,11 +817,15 @@ fn no_std_lock_in_async_code() {
 }
 
 /// The list above is every source file there is. Read from the source
-/// tree, which a sandboxed build may not have; the list is checked
-/// wherever it does.
+/// tree cargo names when it runs the test, which a sandboxed build has
+/// not; the list is checked wherever it is. Read at run time: a path built
+/// into the binary would be the sandbox's.
 #[test]
 fn every_source_file_is_scanned() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") else {
+        return;
+    };
+    let root = std::path::Path::new(&manifest_dir).join("src");
     let Ok(_) = std::fs::read_dir(&root) else {
         return;
     };

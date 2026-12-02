@@ -29,6 +29,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
+use nativelink_error::Error;
 use nativelink_util::action_messages::WorkerId;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
@@ -231,6 +232,12 @@ impl FleetCensus {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.record(vec![removal_line(&shape)]);
         true
+    }
+
+    /// `remove`, for the properties as an operator writes them, typed as
+    /// the scheduler types a worker's.
+    pub fn remove_named(&self, properties: HashMap<String, String>) -> Result<bool, Error> {
+        Ok(self.remove(&self.property_manager.make_platform_properties(properties)?))
     }
 
     /// Forgets the shapes with no worker that none has been seen in for

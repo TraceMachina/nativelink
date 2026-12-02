@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::api_worker_scheduler::ApiWorkerScheduler;
+use crate::fleet_census::FleetCensus;
 use crate::pod_facts::{Drain, PodView, epoch_ms, pod_of};
 use crate::resource_sketch::{Family, ResourceSketch, SAMPLER_GENERATION, SketchKey};
 use crate::simple_scheduler_state_manager::is_lost_record;
@@ -428,6 +429,19 @@ pub fn parse_drain_request(body: &[u8]) -> Result<(String, bool), Error> {
         .map_err(|err| {
             make_input_err!("A drain is {{\"pod\": <name>, \"draining\": <bool>}}: {err}")
         })
+}
+
+/// Removes the census shape a JSON object of platform properties names,
+/// each a string as a worker sends it: `{"removed": <bool>}`, false when
+/// the census did not have it.
+pub fn remove_census_shape(census: &FleetCensus, body: &[u8]) -> Result<String, Error> {
+    let properties: HashMap<String, String> = serde_json::from_slice(body).map_err(|err| {
+        make_input_err!(
+            "A census removal is a JSON object of the shape's platform properties: {err}"
+        )
+    })?;
+    let removed = census.remove_named(properties)?;
+    Ok(format!("{{\"removed\":{removed}}}"))
 }
 
 /// A drain held in memory whose record has not landed: posted again, it

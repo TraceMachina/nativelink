@@ -112,6 +112,10 @@ pub trait SnapshotSource: Send + Sync {
 
 /// Where a snapshot's walk of the state has got to.
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per part of the state a snapshot walks, in order"
+)]
 pub struct SnapshotCursor {
     pub(crate) after_operation: Option<OperationId>,
     pub(crate) operations_done: bool,

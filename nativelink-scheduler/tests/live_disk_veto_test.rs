@@ -166,17 +166,41 @@ async fn settle(scheduler: &SimpleScheduler) -> Result<(), Error> {
 fn dispatches(rx: &mut mpsc::Receiver<UpdateForWorker>) -> Vec<(String, Option<u64>)> {
     let mut seen = Vec::new();
     while let Ok(msg) = rx.try_recv() {
-        if let Some(update_for_worker::Update::StartAction(start)) = msg.update {
-            let disk_kb = start.platform.as_ref().and_then(|platform| {
-                platform
-                    .properties
-                    .iter()
-                    .find(|p| p.name == "disk_kb")
-                    .and_then(|p| p.value.parse().ok())
-            });
-            seen.push((start.operation_id, disk_kb));
-        }
+        seen.extend(started(msg));
     }
+    seen
+}
+
+/// The operation id and the disk reserved, of a message that starts one.
+fn started(msg: UpdateForWorker) -> Option<(String, Option<u64>)> {
+    let Some(update_for_worker::Update::StartAction(start)) = msg.update else {
+        return None;
+    };
+    let disk_kb = start.platform.as_ref().and_then(|platform| {
+        platform
+            .properties
+            .iter()
+            .find(|p| p.name == "disk_kb")
+            .and_then(|p| p.value.parse().ok())
+    });
+    Some((start.operation_id, disk_kb))
+}
+
+/// The dispatches a worker receives, waiting for the first: on the journaled
+/// backend a pass, a background one too, tells its worker only once its
+/// batch has landed.
+async fn next_dispatches(rx: &mut mpsc::Receiver<UpdateForWorker>) -> Vec<(String, Option<u64>)> {
+    let mut seen = dispatches(rx);
+    let wait = tokio::time::timeout(Duration::from_secs(5), async {
+        while seen.is_empty() {
+            let Some(msg) = rx.recv().await else {
+                return;
+            };
+            seen.extend(started(msg));
+        }
+    });
+    drop(wait.await);
+    seen.extend(dispatches(rx));
     seen
 }
 
@@ -329,7 +353,7 @@ async fn a_disk_pressure_kill_is_requeued_reserving_what_it_wrote() -> Result<()
         tokio::task::yield_now().await;
         report_disk(scheduler, "worker", 50 * GIB).await?;
         settle(scheduler).await?;
-        let again = dispatches(&mut worker);
+        let again = next_dispatches(&mut worker).await;
         assert_eq!(again.len(), 1, "{backend:?}: requeued and sent again");
         assert_eq!(
             again[0].1,
@@ -415,7 +439,7 @@ async fn a_disk_pressure_kill_with_no_disk_advertised_goes_back_untried() -> Res
         report_disk_pressure_kill(&on, &sent[0].0, 0, 3 * GIB).await?;
         report_disk(scheduler, "worker", 50 * GIB).await?;
         settle(scheduler).await?;
-        let again = dispatches(&mut worker);
+        let again = next_dispatches(&mut worker).await;
         assert_eq!(again.len(), 1, "{backend:?}: requeued and sent again");
         assert_eq!(again[0].1, None, "{backend:?}: with no reservation added");
     }

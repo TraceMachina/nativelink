@@ -962,4 +962,72 @@ mod accountant {
             assert!(in_time, "the cleanup waited on the stalled count");
         });
     }
+
+    /// A filesystem store's evicted blobs still queued for their rename are
+    /// deletes the controller waits for after a step. The test holds one
+    /// blob's path, which the rename needs, as a busy evictor would.
+    #[nativelink_test]
+    async fn the_controller_waits_for_queued_cleanups() -> Result<(), nativelink_error::Error> {
+        use nativelink_config::stores::{EvictionPolicy, FilesystemSpec};
+        use nativelink_store::filesystem_store::{FileEntry, FilesystemStore};
+        use nativelink_util::common::{DigestInfo, make_temp_path};
+        use nativelink_util::store_trait::{StoreKey, StoreLike};
+
+        let store = FilesystemStore::new(&FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: make_temp_path("temp_path"),
+            eviction_policy: Some(EvictionPolicy {
+                max_count: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await?;
+        let blob = |n: u8| DigestInfo::new([n; 32], 5);
+        let disk = accountant(
+            DiskSettings {
+                dedicated: true,
+                ..Default::default()
+            },
+            vec![store.clone()],
+        );
+        disk.set_action_room_kb(disk.derived_action_room_kb(stat(100, 100)));
+        store.update_oneshot(blob(1), "first".into()).await?;
+        let now = Instant::now();
+        assert!(matches!(
+            disk.control(stat(100, 50), now).await,
+            ControlOutcome::Stepped { .. }
+        ));
+        // Back to no byte budget, so only the count evicts.
+        store.set_max_bytes(0);
+
+        store.update_oneshot(blob(2), "other".into()).await?;
+        let held = store
+            .get_evicting_map()
+            .get(&StoreKey::from(blob(2)))
+            .await
+            .expect("the second blob is in the store");
+        let path = held.get_encoded_file_path().read().await;
+        // Evicts the second blob, whose rename waits for the path.
+        store.update_oneshot(blob(3), "third".into()).await?;
+        assert_eq!(DiskConsumer::deletes_in_flight(&*store), 1);
+        assert_eq!(
+            disk.control(stat(100, 50), now + Duration::from_secs(1))
+                .await,
+            ControlOutcome::Waiting
+        );
+
+        drop(path);
+        drop(held);
+        store.get_evicting_map().settled().await;
+        while DiskConsumer::deletes_in_flight(&*store) != 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_ne!(
+            disk.control(stat(100, 61), now + Duration::from_secs(2))
+                .await,
+            ControlOutcome::Waiting
+        );
+        Ok(())
+    }
 }

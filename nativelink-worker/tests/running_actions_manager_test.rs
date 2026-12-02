@@ -13950,6 +13950,56 @@ done
         Ok(())
     }
 
+    /// An action that fails while the actions' bound refused memory, with
+    /// no kill in its own leaf, ends as aborted. The kernel kills where it
+    /// can, so the bound's refusal here is a hog's in another leaf, killed
+    /// there; the action fails on its own meanwhile, out of the kernel's
+    /// reach, as one refused an allocation would.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn a_failure_while_the_bound_refused_memory_without_a_kill_is_aborted()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use nativelink_util::action_messages::BOUND_KILL_ERROR_TIP;
+        let Some(pool) = leaf_pool("bound-refused", Some(100 * 1024 * 1024)) else {
+            return Ok(());
+        };
+        let started = format!("/tmp/bound-refused-started-{}", std::process::id());
+        let marker = format!("/tmp/bound-refused-{}", std::process::id());
+        let script = format!(
+            "echo -1000 > /proc/self/oom_score_adj; touch {started}; while [ ! -e {marker} ]; do sleep 0.05; done; exit 3"
+        );
+        // Errors as text: the joined futures hold one's while the other runs.
+        let failing = async {
+            run_in_leaves(pool.clone(), &script, None, false)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        };
+        let hog = async {
+            // Once the other action runs in its leaf, its counters taken.
+            while !Path::new(&started).exists() {
+                tokio::task::yield_now().await;
+            }
+            let usage = run_in_leaves(pool.clone(), HOG, None, false)
+                .await
+                .map(|(_, usage)| usage)
+                .map_err(|err| err.to_string());
+            std::fs::write(&marker, b"").expect("the marker is written");
+            usage
+        };
+        let (failed, hogged) = futures::join!(failing, hog);
+        drop(std::fs::remove_file(&marker));
+        drop(std::fs::remove_file(&started));
+        assert_eq!(
+            hogged?.outcome,
+            ResourceOutcome::KilledMemory as i32,
+            "the hog is killed at the bound"
+        );
+        let err = failed.expect_err("a failure while the bound refused memory ends the attempt");
+        assert!(err.contains(BOUND_KILL_ERROR_TIP), "{err}");
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[nativelink_test]
     async fn a_reserved_action_over_its_line_killed_by_the_bound_is_escalated()

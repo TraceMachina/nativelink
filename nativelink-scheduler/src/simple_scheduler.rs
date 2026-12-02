@@ -28,7 +28,7 @@ use nativelink_proto::com::github::trace_machina::nativelink::events::{
     Event, OriginEvent, RequestEvent, event, request_event,
 };
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    StartExecute, WorkerLoad,
+    ActionResourceUsage, StartExecute, WorkerLoad,
 };
 use nativelink_util::action_messages::{ActionInfo, ActionState, OperationId, WorkerId};
 use nativelink_util::instant_wrapper::{InstantWrapper, SteadyInstant, sample_steady_clock};
@@ -1862,14 +1862,14 @@ impl SimpleScheduler {
                             None => return,
                         };
                         let nearer = wheel.nearer_armed();
-                        let sleep = async {
+                        let due = async {
                             match wait {
                                 Some(wait) => tokio::time::sleep(wait).await,
                                 None => future::pending().await,
                             }
                         };
                         tokio::select! {
-                            () = sleep => {}
+                            () = due => {}
                             () = nearer => {}
                             changed = roles.changed() => if changed.is_err() {
                                 return;
@@ -2231,6 +2231,17 @@ impl WorkerScheduler for SimpleScheduler {
     ) -> Result<(), Error> {
         self.worker_scheduler
             .update_action(worker_id, operation_id, update)
+            .await
+    }
+
+    async fn record_action_resource_usage(
+        &self,
+        worker_id: &WorkerId,
+        operation_id: &OperationId,
+        resource_usage: ActionResourceUsage,
+    ) -> Result<(), Error> {
+        self.worker_scheduler
+            .record_action_resource_usage(worker_id, operation_id, resource_usage)
             .await
     }
 

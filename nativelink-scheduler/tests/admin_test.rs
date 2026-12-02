@@ -27,8 +27,12 @@ use nativelink_metric::{
     MetricFieldData, MetricKind, MetricPublishKnownKindData, MetricsComponent,
 };
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::UpdateForWorker;
-use nativelink_scheduler::admin::{QueuedDemand, queued_demand, queued_demand_json, workers_json};
+use nativelink_scheduler::admin::{
+    QueuedDemand, queued_demand, queued_demand_json, remove_census_shape, workers_json,
+};
 use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
+use nativelink_scheduler::fleet_census::FleetCensus;
+use nativelink_scheduler::platform_property_manager::PlatformPropertyManager;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::{WorkerScheduler, WorkerSummary};
@@ -317,5 +321,44 @@ async fn demand_fails_when_the_store_does() -> Result<(), Error> {
         .await
         .expect_err("a store failure fails the listing");
     assert_eq!(err.code, Code::Unavailable);
+    Ok(())
+}
+
+/// An operator removes a retired shape by its properties as a worker sends
+/// them, typed as the scheduler types a worker's; a second removal, or one
+/// of a shape never seen, finds nothing. A body that does not read, or a
+/// value that does not type, is the caller's error.
+#[nativelink_test]
+async fn a_census_shape_is_removed_by_its_properties() -> Result<(), Error> {
+    let census = FleetCensus::new(Arc::new(PlatformPropertyManager::new(HashMap::from([
+        ("cpu_count".to_string(), PropertyType::Minimum),
+        ("pool".to_string(), PropertyType::Exact),
+    ]))));
+    census.join(
+        &WorkerId("gpu-0".to_string()),
+        &PlatformProperties::new(HashMap::from([
+            ("cpu_count".to_string(), PlatformPropertyValue::Minimum(16)),
+            (
+                "pool".to_string(),
+                PlatformPropertyValue::Exact("gpu".to_string()),
+            ),
+        ])),
+        1_000,
+    );
+    census.leave(&WorkerId("gpu-0".to_string()), 2_000);
+    let gpu = br#"{"cpu_count": "16", "pool": "gpu"}"#;
+    assert_eq!(
+        remove_census_shape(&census, br#"{"pool": "arm"}"#)?,
+        r#"{"removed":false}"#
+    );
+    assert_eq!(census.shapes().len(), 1);
+    assert_eq!(remove_census_shape(&census, gpu)?, r#"{"removed":true}"#);
+    assert!(census.shapes().is_empty());
+    assert_eq!(remove_census_shape(&census, gpu)?, r#"{"removed":false}"#);
+
+    for body in [&b"pool=gpu"[..], br#"{"cpu_count": "many"}"#] {
+        let err = remove_census_shape(&census, body).expect_err("refused");
+        assert_eq!(err.code, Code::InvalidArgument, "{err:?}");
+    }
     Ok(())
 }

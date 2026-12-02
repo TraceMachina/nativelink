@@ -300,6 +300,9 @@ pub struct LeafCounters {
     /// Processes in the leaf the kernel killed for memory, whichever
     /// limit, the leaf's or one above it, ran out.
     pub oom_kill: u64,
+    /// Times a limit above the leaf, the actions' bound or the worker's,
+    /// left an allocation nowhere to go, for any of its leaves.
+    pub bound_oom: u64,
 }
 
 /// How the kernel ended an action, from its leaf's counters before and
@@ -313,6 +316,9 @@ pub enum LeafEnd {
     /// Killed at a limit above the leaf: the actions' bound, or the
     /// worker's. An allocation refused there leaves no trace in the leaf.
     AboveTheLeaf,
+    /// No kill, but a limit above the leaf refused an allocation while the
+    /// action ran: likely its own, refused for what the others hold.
+    RefusedAtTheBound,
 }
 
 pub const fn leaf_end(start: LeafCounters, end: LeafCounters) -> LeafEnd {
@@ -320,6 +326,8 @@ pub const fn leaf_end(start: LeafCounters, end: LeafCounters) -> LeafEnd {
         LeafEnd::OwnLimit
     } else if end.oom_kill > start.oom_kill {
         LeafEnd::AboveTheLeaf
+    } else if end.bound_oom > start.bound_oom {
+        LeafEnd::RefusedAtTheBound
     } else {
         LeafEnd::NoKernelKill
     }
@@ -360,9 +368,21 @@ pub fn read_counters(fs: &impl CgroupFs, leaf: &Path) -> io::Result<LeafCounters
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no memory.current in the leaf"))?;
     let stat = fs.read(&leaf.join("memory.stat"))?;
     let events = fs.read(&leaf.join("memory.events")).unwrap_or_default();
+    // Local, at the actions' bound and the worker's cgroup above it: their
+    // own refusals, not a leaf's at its own limit.
+    let bound_oom = leaf
+        .ancestors()
+        .skip(1)
+        .take(2)
+        .map(|limit| {
+            fs.read(&limit.join("memory.events.local"))
+                .map_or(0, |events| stat_field(&events, "oom"))
+        })
+        .sum();
     Ok(LeafCounters {
         oom: stat_field(&events, "oom"),
         oom_kill: stat_field(&events, "oom_kill"),
+        bound_oom,
         memory_kb: memory_figure_kb(&stat, current, number("memory.swap.current").unwrap_or(0)),
         cpu_usec: fs
             .read(&leaf.join("cpu.stat"))

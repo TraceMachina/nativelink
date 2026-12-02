@@ -4970,6 +4970,7 @@ impl RunningActionImpl {
                     );
                     let mut kernel_kill = None;
                     let mut bound_kill_within_reservation = false;
+                    let mut refused_at_the_bound = false;
                     let (outcome, enforced) = match (kill_reason, leaf_end) {
                         // An action that succeeded anyway stays a success.
                         (None, Some(crate::cgroup_leaf::LeafEnd::OwnLimit)) if !exit_status.success() => {
@@ -4994,6 +4995,11 @@ impl RunningActionImpl {
                                 bound_kill_within_reservation = true;
                                 (outcome, enforced)
                             }
+                        }
+                        // Not its failure: retried as it was, not escalated.
+                        (None, Some(crate::cgroup_leaf::LeafEnd::RefusedAtTheBound)) if !exit_status.success() => {
+                            refused_at_the_bound = true;
+                            (outcome, enforced)
                         }
                         _ => (outcome, enforced),
                     };
@@ -5111,6 +5117,13 @@ impl RunningActionImpl {
                         return Err(make_err!(
                             Code::Aborted,
                             "Action was killed within its memory reservation"
+                        )
+                        .append(BOUND_KILL_ERROR_TIP));
+                    }
+                    if refused_at_the_bound {
+                        return Err(make_err!(
+                            Code::Aborted,
+                            "Action was refused memory when the worker's actions together reached their memory bound"
                         )
                         .append(BOUND_KILL_ERROR_TIP));
                     }
@@ -5701,11 +5714,13 @@ impl RunningAction for RunningActionImpl {
     }
 
     async fn execute(self: Arc<Self>) -> Result<Arc<Self>, Error> {
+        // Boxed, as the prepare and upload state machines are: on Linux
+        // it is more than a test thread has stack for where it is pinned.
         let res = self
             .metrics()
             .clone()
             .execute
-            .wrap(Self::inner_execute(self))
+            .wrap(Box::pin(Self::inner_execute(self)))
             .await;
         if let Err(ref e) = res {
             warn!(?e, "Error during prepare_action");
@@ -5727,7 +5742,7 @@ impl RunningAction for RunningActionImpl {
         let _backlog = guard(self.upload_backlog.clone(), |backlog| backlog.clear());
         let upload_fut = metrics
             .upload_results
-            .wrap(Self::inner_upload_results(self));
+            .wrap(Box::pin(Self::inner_upload_results(self)));
 
         let stall_warn_fut = async {
             let mut elapsed_secs = 0u64;

@@ -373,6 +373,30 @@ fn the_leafs_own_oom_count_tells_its_limit_from_one_above() {
 }
 
 #[test]
+fn the_bounds_own_oom_count_tells_a_refusal_there_from_a_kill() {
+    let start = LeafCounters {
+        oom: 1,
+        oom_kill: 3,
+        bound_oom: 7,
+        ..LeafCounters::default()
+    };
+    let at = |oom, oom_kill, bound_oom| LeafCounters {
+        oom,
+        oom_kill,
+        bound_oom,
+        ..LeafCounters::default()
+    };
+    assert_eq!(
+        leaf_end(start, at(1, 3, 8)),
+        LeafEnd::RefusedAtTheBound,
+        "an allocation refused at the bound, with no kill"
+    );
+    assert_eq!(leaf_end(start, at(1, 4, 8)), LeafEnd::AboveTheLeaf);
+    assert_eq!(leaf_end(start, at(2, 3, 8)), LeafEnd::OwnLimit);
+    assert_eq!(leaf_end(start, at(1, 3, 7)), LeafEnd::NoKernelKill);
+}
+
+#[test]
 fn a_bound_kill_escalates_the_unreserved_and_those_over_their_line() {
     assert!(bound_kill_escalates(None, 0));
     assert!(bound_kill_escalates(Some((1000, 1200)), 1300));

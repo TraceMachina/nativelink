@@ -444,6 +444,7 @@ impl DiskConsumer for nativelink_store::filesystem_store::FilesystemStore {
 
     fn deletes_in_flight(&self) -> u64 {
         self.unlinks_in_flight()
+            .saturating_add(self.cleanups_in_flight())
     }
 }
 

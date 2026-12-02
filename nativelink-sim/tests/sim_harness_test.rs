@@ -219,6 +219,22 @@ fn a_worker_on_a_silent_link_connects_once_it_is_up() -> Result<(), Error> {
     Ok(())
 }
 
+/// A worker killed mid-action leaves the action held for it to come back,
+/// and the scheduler counts it as executing until the hold ends. With its
+/// client gone nothing else waits for it, so the settle waits out the hold
+/// before the ledger is read.
+#[test]
+fn the_settle_waits_out_a_lost_workers_hold() -> Result<(), Error> {
+    Scenario::new("settle-waits-out-a-hold", 105)
+        .workers(1, WorkerSpec::default())
+        .settle(Duration::from_mins(3))
+        .at(10_000, Step::execute("c0", Action::new(0).run_ms(2_000)))
+        .at(11_000, Step::KillWorker { worker: 0 })
+        .at(12_000, Step::client_gone("c0"))
+        .run()?;
+    Ok(())
+}
+
 #[test]
 fn a_wrong_expectation_fails_the_run() {
     let result = Scenario::new("wrong-expectation", 1)

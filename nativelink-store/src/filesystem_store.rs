@@ -2210,6 +2210,12 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .load(Ordering::Relaxed)
     }
 
+    /// Evicted blobs waiting for their rename into the temp path, or being
+    /// renamed.
+    pub fn cleanups_in_flight(&self) -> u64 {
+        self.evicting_map.cleanups_in_flight()
+    }
+
     /// The byte budget as configured; 0 for none.
     pub fn configured_max_bytes(&self) -> u64 {
         self.evicting_map.configured_max_bytes()

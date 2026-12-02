@@ -275,14 +275,16 @@ async fn simple_scheduler_factory(
                 &task_change_notify,
                 SteadyInstant::now,
             );
-            let (action_scheduler, worker_scheduler) = SimpleScheduler::new_with_resource_sketch(
+            let (action_scheduler, _) = SimpleScheduler::new_with_resource_sketch(
                 spec,
                 awaited_action_db,
                 task_change_notify,
                 maybe_origin_event_tx.cloned(),
                 resource_sketch,
             );
-            Ok((Some(action_scheduler), Some(worker_scheduler), None))
+            // Workers and the admin API get the scheduler itself: only its
+            // impl serves the admin API v2, the inner worker scheduler's does not.
+            Ok((Some(action_scheduler.clone()), Some(action_scheduler), None))
         }
         ExperimentalSimpleSchedulerBackend::Redis(redis_config) => {
             let store = store_manager
@@ -330,14 +332,16 @@ async fn simple_scheduler_factory(
                 Some(journal),
             )
             .with_leader_lease(leadership, Arc::new(StoreLeaderLease::new(store)));
-            let (action_scheduler, worker_scheduler) = SimpleScheduler::new_with_resource_sketch(
+            let (action_scheduler, _) = SimpleScheduler::new_with_resource_sketch(
                 spec,
                 awaited_action_db,
                 task_change_notify,
                 maybe_origin_event_tx.cloned(),
                 resource_sketch,
             );
-            Ok((Some(action_scheduler), Some(worker_scheduler), None))
+            // Workers and the admin API get the scheduler itself: only its
+            // impl serves the admin API v2, the inner worker scheduler's does not.
+            Ok((Some(action_scheduler.clone()), Some(action_scheduler), None))
         }
     }
 }

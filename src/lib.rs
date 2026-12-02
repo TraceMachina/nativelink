@@ -1056,10 +1056,12 @@ async fn construct_server(
                         },
                     ),
                 );
-            // Admin API v2: the leader's view in one read, and the drain of a
-            // worker pod that covers its later registrations.
+            // Admin API v2: the leader's view in one read, the drain of a
+            // worker pod that covers its later registrations, and the
+            // removal of a retired worker shape from the census.
             let view_schedulers = worker_schedulers.clone();
             let drain_schedulers = worker_schedulers.clone();
+            let census_schedulers = worker_schedulers.clone();
             let admin_router = admin_router
                 .route(
                     "/v2/scheduler/{instance_name}/view",
@@ -1100,6 +1102,26 @@ async fn construct_server(
                             scheduler
                                 .admin_drain_pod(&pod, draining)
                                 .await
+                                .map(json_response)
+                                .map_err(|err| admin_v2_error(&err))
+                        },
+                    ),
+                )
+                .route(
+                    "/v2/scheduler/{instance_name}/census/remove",
+                    axum::routing::post(
+                        move |params: axum::extract::Path<String>, body: axum::body::Bytes| async move {
+                            let instance_name = params.0;
+                            let Some(census) = census_schedulers
+                                .get(&instance_name)
+                                .and_then(|scheduler| scheduler.census())
+                            else {
+                                return Err((
+                                    StatusCode::NOT_FOUND,
+                                    format!("No scheduler named '{instance_name}' keeps a census"),
+                                ));
+                            };
+                            nativelink_scheduler::admin::remove_census_shape(&census, &body)
                                 .map(json_response)
                                 .map_err(|err| admin_v2_error(&err))
                         },
@@ -2297,6 +2319,122 @@ mod tests {
         assert!(message.contains("BAD_CAS"), "{message}");
         assert!(message.contains("BAD_AC"), "{message}");
         Ok(())
+    }
+
+    /// The admin API removes a census shape by its properties on the
+    /// scheduler it names, and answers whether the census had it.
+    #[nativelink_test]
+    async fn the_admin_api_removes_a_census_shape() -> Result<(), Error> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port()?;
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [],
+                schedulers: [ {{ name: "main", simple: {{}} }} ],
+                servers: [ {{
+                    name: "admin",
+                    listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                    services: {{ admin: {{}} }},
+                }} ],
+            }}"#
+        ))
+        .unwrap();
+        let server = build_server(config, shutdown_tx, scheduler_shutdown_tx).await?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        let requests = async {
+            let remove = |instance: &str| {
+                client
+                    .post(format!(
+                        "http://localhost:{port}/admin/v2/scheduler/{instance}/census/remove"
+                    ))
+                    .body(r#"{"pool": "gpu"}"#)
+                    .send()
+            };
+            let answer = remove("main").await?;
+            assert_eq!(answer.status(), 200);
+            assert_eq!(answer.text().await?, r#"{"removed":false}"#);
+            assert_eq!(remove("other").await?.status(), 404);
+            let malformed = client
+                .post(format!(
+                    "http://localhost:{port}/admin/v2/scheduler/main/census/remove"
+                ))
+                .body("pool=gpu")
+                .send()
+                .await?;
+            assert_eq!(malformed.status(), 400);
+            Ok::<(), Error>(())
+        };
+        select! {
+            result = try_join_all(server.root_futures) => result.map(|_| ()),
+            result = requests => result,
+        }
+    }
+
+    /// The scheduler a config builds serves the admin API v2 view and
+    /// drain over HTTP, not only the scheduler the tests build by hand.
+    #[nativelink_test]
+    async fn the_admin_api_serves_the_v2_view_and_drain() -> Result<(), Error> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port()?;
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [],
+                schedulers: [ {{ name: "main", simple: {{}} }} ],
+                servers: [ {{
+                    name: "admin",
+                    listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                    services: {{ admin: {{}} }},
+                }} ],
+            }}"#
+        ))
+        .unwrap();
+        let server = build_server(config, shutdown_tx, scheduler_shutdown_tx).await?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        let requests = async {
+            let view = |instance: &str| {
+                client
+                    .get(format!(
+                        "http://localhost:{port}/admin/v2/scheduler/{instance}/view"
+                    ))
+                    .send()
+            };
+            let answer = view("main").await?;
+            let status = answer.status();
+            let text = answer.text().await?;
+            assert_eq!(status, 200, "{text}");
+            assert!(text.starts_with(r#"{"api_version":2,"#), "{text}");
+            assert!(text.contains(r#""workers":["#), "{text}");
+            assert_eq!(view("other").await?.status(), 404);
+
+            let drain = |body: &'static str| {
+                client
+                    .post(format!(
+                        "http://localhost:{port}/admin/v2/scheduler/main/drain"
+                    ))
+                    .body(body)
+                    .send()
+            };
+            let answer = drain(r#"{"pod": "workers-1", "draining": true}"#).await?;
+            let status = answer.status();
+            let text = answer.text().await?;
+            assert_eq!(status, 200, "{text}");
+            assert!(
+                text.contains(r#""pod":"workers-1","draining":true,"#),
+                "{text}"
+            );
+            assert_eq!(drain("pod=workers-1").await?.status(), 400);
+            Ok::<(), Error>(())
+        };
+        select! {
+            result = try_join_all(server.root_futures) => result.map(|_| ()),
+            result = requests => result,
+        }
     }
 
     /// A server with two listeners, each serving build events as `bep`

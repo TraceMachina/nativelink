@@ -1046,24 +1046,67 @@ impl World {
             .sum()
     }
 
+    /// When every hold the scheduler may keep for a worker that lost its
+    /// connection holding an action, and has not come back, has ended: two
+    /// worker timeouts and the adoption window after its last update, and a
+    /// sweep. Until then the scheduler counts what it held as executing.
+    fn holds_end_ms(&self) -> u64 {
+        let timeout_s = if self.spec.worker_timeout_s == 0 {
+            10
+        } else {
+            self.spec.worker_timeout_s
+        };
+        let hold_ms = (2 * timeout_s + ADOPTION_WINDOW.as_secs() + 2) * 1000;
+        // Per worker, the actions dispatched to it that it has not answered.
+        let mut held: HashMap<String, Vec<String>> = HashMap::new();
+        let mut lost = HashMap::new();
+        for record in self.trace.records() {
+            match record.event {
+                Event::Dispatch { worker, action, .. } => {
+                    held.entry(worker).or_default().push(action);
+                }
+                Event::Result { worker, action, .. } | Event::Decline { worker, action } => {
+                    if let Some(actions) = held.get_mut(&worker) {
+                        actions.retain(|a| *a != action);
+                    }
+                }
+                Event::WorkerConnected { worker, .. } => {
+                    lost.remove(&worker);
+                }
+                Event::WorkerDisconnected { worker } | Event::WorkerStopped { worker }
+                    if held.get(&worker).is_some_and(|actions| !actions.is_empty()) =>
+                {
+                    lost.insert(worker, record.at_ms);
+                }
+                _ => {}
+            }
+        }
+        lost.into_values().max().map_or(0, |at| at + hold_ms)
+    }
+
     /// Advances until every client has its answer, no worker is running
-    /// anything and nothing has reached the trace for `QUIET`, or `budget`
-    /// runs out. Returns whether it got quiet.
+    /// anything, every hold for a lost worker has ended and nothing has
+    /// reached the trace for `QUIET`, or `budget` runs out. Returns whether
+    /// it got quiet.
     pub(crate) async fn settle(&self, clock: &SimClock, budget: Duration) -> bool {
         const QUIET: Duration = Duration::from_secs(2);
         let poll = Duration::from_millis(100);
         let mut waited = Duration::ZERO;
         let mut quiet_for = Duration::ZERO;
         let mut seen = self.trace.len();
+        let mut holds_end = None;
         loop {
             let idle = self.clients_waiting() == 0 && self.executions_running() == 0;
             let records = self.trace.len();
             if idle && records == seen {
-                if quiet_for >= QUIET {
+                if quiet_for >= QUIET
+                    && SimClock::now_ms() >= *holds_end.get_or_insert_with(|| self.holds_end_ms())
+                {
                     return true;
                 }
             } else {
                 quiet_for = Duration::ZERO;
+                holds_end = None;
             }
             seen = records;
             if waited >= budget {

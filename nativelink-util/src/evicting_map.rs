@@ -1027,6 +1027,11 @@ where
         }
     }
 
+    /// Evicted entries whose cleanup is queued or under way.
+    pub fn cleanups_in_flight(&self) -> u64 {
+        self.state.cleanup_items.load(Ordering::SeqCst)
+    }
+
     /// Waits until the evictor has cleaned up every entry handed to it.
     pub async fn settled(&self) {
         self.wait_for_cleanup(|map| {

@@ -48,8 +48,8 @@ use nativelink_util::metrics::{
     WorkerDisconnectReason, record_disk_floor_veto, record_dispatch_requeue,
     record_execution_cpu_time, record_execution_peak_memory, record_held_workers,
     record_matching_worker_lock_wait, record_worker_connected, record_worker_disconnected,
-    record_worker_hold, record_worker_keepalive, record_worker_keepalive_gap,
-    record_worker_state, record_worker_tripwire,
+    record_worker_hold, record_worker_keepalive, record_worker_keepalive_gap, record_worker_state,
+    record_worker_tripwire,
 };
 use nativelink_util::operation_state_manager::{
     Decline, Escalation, EscalationKind, LossEscalation, UpdateOperationType, WorkerStateManager,
@@ -4274,12 +4274,8 @@ impl WorkerScheduler for ApiWorkerScheduler {
         operation_id: &OperationId,
         mut resource_usage: ActionResourceUsage,
     ) -> Result<(), Error> {
-        // The worker API talks to this `ApiWorkerScheduler` (it is the
-        // `WorkerScheduler` returned by `SimpleScheduler::new`), so the
-        // resource-usage origin event must be published here. Previously the
-        // only override lived on `SimpleScheduler`, which this path never
-        // reaches, so the event was silently dropped by the trait's no-op
-        // default and `observed_worker_peak_memory_mib` was never recorded.
+        // The resource-usage origin event is published here, whichever of
+        // this and the `SimpleScheduler` around it the worker API holds.
         // Sampling is optional, so only record when the worker actually took a
         // reading. A zero here means "not sampled", not "used no memory".
         {
@@ -4433,7 +4429,7 @@ impl WorkerScheduler for ApiWorkerScheduler {
     }
 
     async fn add_worker(&self, mut worker: Worker) -> Result<(), Error> {
-        // The worker API calls this object, not the scheduler around it.
+        // Checked here too for what holds this object directly.
         if self
             .leadership
             .get()

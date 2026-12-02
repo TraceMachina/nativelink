@@ -37,6 +37,7 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 };
 use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
+use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_service::worker_api_server::{ConnectWorkerStream, WorkerApiServer};
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, ActionUniqueKey, ActionUniqueQualifier, OperationId,
@@ -92,7 +93,7 @@ async fn a_workers_resource_usage_report_is_published_as_an_origin_event()
     ] {
         let task_change_notify = Arc::new(Notify::new());
         let (origin_event_tx, mut origin_event_rx) = mpsc::channel(16);
-        let (scheduler, worker_scheduler) = SimpleScheduler::new_with_callback(
+        let (scheduler, _) = SimpleScheduler::new_with_callback(
             &SimpleSpec::default(),
             memory_awaited_action_db_factory(0, &task_change_notify, SystemTime::now),
             || async move {},
@@ -100,15 +101,15 @@ async fn a_workers_resource_usage_report_is_published_as_an_origin_event()
             SystemTime::now,
             Some(origin_event_tx),
         );
-        // The worker API holds what the scheduler returns for workers, as
-        // the server does.
+        // The worker API holds the scheduler itself, as the server does.
+        let workers: Arc<dyn WorkerScheduler> = scheduler.clone();
         let server = WorkerApiServer::new_with_now_fn(
             &WorkerApiConfig {
                 scheduler: "main".to_string(),
                 disable_kill_revoked_operations: true,
                 kill_revoked_operations_interval_s: 0,
             },
-            &HashMap::from([("main".to_string(), worker_scheduler)]),
+            &HashMap::from([("main".to_string(), workers)]),
             Box::new(now),
             [1u8; 6],
         )?;
