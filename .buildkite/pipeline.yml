@@ -77,6 +77,18 @@ steps:
     timeout_in_minutes: 60
     retry: *retry
 
+  # Expensive and doesn't gate merges, so as on GitHub: release pull requests,
+  # nightly (a pipeline schedule) and CI_FULL=1. Needs the trusted Docker daemon.
+  - label: ":bug: Fuzz"
+    key: fuzz
+    if: >-
+      pipeline.slug !~ /-forks$/ &&
+      (build.source == "schedule" || build.env("CI_FULL") == "1" ||
+       (build.pull_request.id != null && build.branch =~ /(^|:)release\//))
+    command: .buildkite/fuzz.sh
+    timeout_in_minutes: 45
+    retry: *retry
+
   - label: ":pre-commit: Pre-commit"
     key: pre-commit
     command: .buildkite/pre-commit.sh
