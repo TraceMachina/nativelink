@@ -15,7 +15,7 @@
 use core::cmp::Reverse;
 use core::hash::{Hash, Hasher};
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -55,7 +55,7 @@ use nativelink_util::operation_state_manager::{
 use nativelink_util::origin_event::get_node_id;
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use nativelink_util::shutdown_guard::ShutdownGuard;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tonic::async_trait;
 use tracing::{debug, error, info, trace, warn};
 
@@ -240,65 +240,162 @@ fn publish_attempt_ended(
 /// its requeue is not reported.
 const MAX_LOST_RESULTS: usize = 4096;
 
-/// A result the state manager refused: the worker that sent it, its
-/// attempt's start, and the result.
+/// Bound concurrent worker completion writes to the state manager, matching
+/// `MAX_CONCURRENT_LEASE_WRITES` (64) and staying well below Redis's default
+/// `client_permits` (500). Keeps the worker-pool mutex unlocked during store
+/// I/O while sustaining high completion throughput even under elevated store
+/// RTT without letting a synchronized burst saturate the connection pool.
+const MAX_CONCURRENT_ACTION_UPDATES: usize = 64;
+
+/// A result kept for the executing sweep: the worker that sent it, its
+/// attempt's start, the result, and whether its original writer was cancelled.
 #[derive(Debug)]
 struct LostResult {
+    cancelled: Arc<AtomicBool>,
     worker_id: WorkerId,
     action_info: ActionInfoWithProps,
     stage: ActionStage,
 }
 
-/// Results the state manager refused, oldest first, so a store that refuses
-/// everything cannot grow it without bound. The executing sweep writes each
-/// once the store takes writes again; one pushed out by the bound is
-/// requeued instead, as before results were kept.
+/// Marks an in-flight completion write as cancelled if the `update_action`
+/// future is dropped before `finish_action_update` runs, exposing its held
+/// result to the executing sweep only after cancellation or write failure.
+#[derive(Debug)]
+struct InFlightGuard {
+    cancelled: Arc<AtomicBool>,
+    disarmed: bool,
+}
+
+impl InFlightGuard {
+    fn disarm(mut self) -> Arc<AtomicBool> {
+        self.disarmed = true;
+        self.cancelled.clone()
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Results held for the executing sweep: completions whose store write is still
+/// in flight (hidden from the sweep as `Running` until cancelled so the sweep
+/// cannot double-write them), and results the store refused, bounded at
+/// `MAX_LOST_RESULTS` oldest-first so a store that refuses everything cannot
+/// grow it without bound.
+///
+/// Keeping in-flight writes separate from refused results ensures a burst of
+/// slow completions during a store stall cannot evict results that are already
+/// held because their write failed.
 ///
 /// A result belongs to one attempt, on the worker that sent it. It is only
 /// handed back for that worker, and it is dropped when the operation is
 /// dispatched again, so it never completes a later attempt.
 #[derive(Debug, Default)]
 struct LostResults {
-    by_operation: HashMap<OperationId, LostResult>,
-    order: VecDeque<OperationId>,
+    in_flight: HashMap<OperationId, LostResult>,
+    refused: HashMap<OperationId, LostResult>,
+    refused_order: VecDeque<OperationId>,
 }
 
 impl LostResults {
-    fn insert(
+    fn insert_in_flight(
         &mut self,
         operation_id: OperationId,
         worker_id: WorkerId,
         action_info: ActionInfoWithProps,
         stage: ActionStage,
-    ) {
+    ) -> InFlightGuard {
+        let cancelled = Arc::new(AtomicBool::new(false));
         let lost = LostResult {
+            cancelled: cancelled.clone(),
             worker_id,
             action_info,
             stage,
         };
-        if self
-            .by_operation
-            .insert(operation_id.clone(), lost)
-            .is_none()
-        {
-            self.order.push_back(operation_id);
+        drop(self.forget_refused(&operation_id));
+        self.in_flight.insert(operation_id, lost);
+        if self.in_flight.len() > MAX_LOST_RESULTS {
+            self.prune_cancelled_in_flight();
         }
-        while self.order.len() > MAX_LOST_RESULTS {
-            if let Some(oldest) = self.order.pop_front() {
-                self.by_operation.remove(&oldest);
+        InFlightGuard {
+            cancelled,
+            disarmed: false,
+        }
+    }
+
+    /// Moves cancelled in-flight entries (dropped writers whose sweep never
+    /// claimed them) into the bounded `refused` queue so `in_flight` cannot
+    /// grow without bound, without ever letting active writes evict refused
+    /// results.
+    fn prune_cancelled_in_flight(&mut self) {
+        let cancelled_ids: Vec<OperationId> = self
+            .in_flight
+            .iter()
+            .filter(|(_, lost)| lost.cancelled.load(Ordering::Acquire))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in cancelled_ids {
+            if let Some(lost) = self.in_flight.remove(&id) {
+                self.push_refused(id, lost);
             }
         }
     }
 
-    /// The result `worker_id` sent for `operation_id`, if one is held.
-    fn stage(&self, worker_id: &WorkerId, operation_id: &OperationId) -> Option<&ActionStage> {
-        self.by_operation
+    fn push_refused(&mut self, operation_id: OperationId, lost: LostResult) {
+        if self.refused.insert(operation_id.clone(), lost).is_none() {
+            self.refused_order.push_back(operation_id);
+        }
+        while self.refused_order.len() > MAX_LOST_RESULTS {
+            if let Some(oldest) = self.refused_order.pop_front() {
+                self.refused.remove(&oldest);
+            }
+        }
+    }
+
+    /// Moves a still-current in-flight result into the bounded refused queue
+    /// after its store write failed.
+    fn mark_refused(&mut self, operation_id: &OperationId, guard: InFlightGuard) {
+        let token = guard.disarm();
+        if !self
+            .in_flight
             .get(operation_id)
+            .is_some_and(|lost| Arc::ptr_eq(&lost.cancelled, &token))
+        {
+            return;
+        }
+        let Some(lost) = self.in_flight.remove(operation_id) else {
+            return;
+        };
+        self.push_refused(operation_id.clone(), lost);
+    }
+
+    /// True while `worker_id`'s completion write for `operation_id` is still
+    /// actively running (neither finished nor cancelled). The executing sweep
+    /// treats this as still running so it neither requeues the operation nor
+    /// writes the result concurrently with its own writer.
+    fn has_active_in_flight(&self, worker_id: &WorkerId, operation_id: &OperationId) -> bool {
+        self.in_flight.get(operation_id).is_some_and(|lost| {
+            lost.worker_id == *worker_id && !lost.cancelled.load(Ordering::Acquire)
+        })
+    }
+
+    /// The result `worker_id` sent for `operation_id`, if held for the sweep
+    /// (its write failed or was cancelled).
+    fn stage(&self, worker_id: &WorkerId, operation_id: &OperationId) -> Option<&ActionStage> {
+        self.in_flight
+            .get(operation_id)
+            .filter(|lost| lost.cancelled.load(Ordering::Acquire))
+            .or_else(|| self.refused.get(operation_id))
             .filter(|lost| lost.worker_id == *worker_id)
             .map(|lost| &lost.stage)
     }
 
-    /// Removes and returns the result `worker_id` sent for `operation_id`.
+    /// Removes and returns the sweep-visible result `worker_id` sent for
+    /// `operation_id`.
     fn take(
         &mut self,
         worker_id: &WorkerId,
@@ -309,11 +406,76 @@ impl LostResults {
             .map(|lost| (lost.action_info, lost.stage))
     }
 
+    fn forget_refused(&mut self, operation_id: &OperationId) -> Option<LostResult> {
+        let lost = self.refused.remove(operation_id)?;
+        self.refused_order.retain(|id| id != operation_id);
+        Some(lost)
+    }
+
     /// Removes whatever is held for `operation_id`, whoever sent it.
     fn forget(&mut self, operation_id: &OperationId) -> Option<LostResult> {
-        let lost = self.by_operation.remove(operation_id)?;
-        self.order.retain(|id| id != operation_id);
-        Some(lost)
+        self.in_flight
+            .remove(operation_id)
+            .or_else(|| self.forget_refused(operation_id))
+    }
+
+    /// A delayed writer must not remove a later attempt's held result.
+    fn forget_if_current(&mut self, operation_id: &OperationId, guard: InFlightGuard) -> bool {
+        let token = guard.disarm();
+        if self
+            .in_flight
+            .get(operation_id)
+            .is_some_and(|lost| Arc::ptr_eq(&lost.cancelled, &token))
+        {
+            self.in_flight.remove(operation_id);
+            return true;
+        }
+        if self
+            .refused
+            .get(operation_id)
+            .is_some_and(|lost| Arc::ptr_eq(&lost.cancelled, &token))
+        {
+            drop(self.forget_refused(operation_id));
+            return true;
+        }
+        false
+    }
+}
+
+/// Everything the store write needs after the worker ledger has settled.
+/// Owns no worker-pool lock, so unrelated completions and placement proceed
+/// while the write waits on the store.
+struct PreparedActionUpdate {
+    update: Option<UpdateOperationType>,
+    worker_node: Option<String>,
+    attempt_ended: Option<((AttemptEndReason, String), ActionInfoWithProps)>,
+    held_result: Option<InFlightGuard>,
+    completion_result: Result<(), Error>,
+}
+
+impl PreparedActionUpdate {
+    const fn has_write(&self) -> bool {
+        self.update.is_some()
+    }
+
+    async fn write(
+        &mut self,
+        manager: &dyn WorkerStateManager,
+        worker_id: &WorkerId,
+        operation_id: &OperationId,
+    ) -> Result<(), Error> {
+        match self.update.take() {
+            Some(update) => manager
+                .update_operation_on_node(
+                    operation_id,
+                    worker_id,
+                    self.worker_node.as_deref(),
+                    update,
+                )
+                .await
+                .err_tip(|| "in update_operation on SimpleScheduler::update_action"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -341,6 +503,7 @@ fn priority_matches(action: &PlatformProperties, worker: &Worker) -> usize {
 /// equally, and a dimension the worker does not advertise is ignored.
 fn fit_leftover_permille(action: &PlatformProperties, worker: &Worker) -> u64 {
     let mut leftover = 0u64;
+    let available_properties = worker.available_properties();
     for (name, value) in &action.properties {
         let PlatformPropertyValue::Minimum(needed) = value else {
             continue;
@@ -349,7 +512,7 @@ fn fit_leftover_permille(action: &PlatformProperties, worker: &Worker) -> u64 {
             Some(PlatformPropertyValue::Minimum(available)),
             Some(PlatformPropertyValue::Minimum(total)),
         ) = (
-            worker.platform_properties.properties.get(name),
+            available_properties.properties.get(name),
             worker.total_platform_properties.properties.get(name),
         )
         else {
@@ -408,8 +571,8 @@ use crate::platform_property_manager::PlatformPropertyManager;
 use crate::resource_sketch::{Observation, ResourceSketch, SketchKey};
 use crate::simple_scheduler_state_manager::OnWorker;
 use crate::worker::{
-    ActionInfoWithProps, PendingActionInfoData, TripwireState, Worker, WorkerTimestamp,
-    WorkerUpdate,
+    ActionInfoWithProps, DispatchReservation, PendingActionInfoData, TripwireState, Worker,
+    WorkerIdChosenBy, WorkerTimestamp, WorkerUpdate,
 };
 use crate::worker_capability_index::WorkerCapabilityIndex;
 use crate::worker_registry::SharedWorkerRegistry;
@@ -454,6 +617,10 @@ impl MetricsComponent for Workers {
 struct Hold {
     /// The action the worker is kept for.
     action: ActionUniqueQualifier,
+    /// The operation id of the queued action, when known, so an incomplete
+    /// listing pass can check directly whether the action is still queued
+    /// instead of holding the worker until `until`.
+    operation_id: Option<OperationId>,
     /// When the hold is given up.
     until: SystemTime,
     /// The last matching pass that read the action, by `pass_generation`.
@@ -516,6 +683,7 @@ fn node_name_of(worker: &Worker) -> Option<&str> {
 #[derive(Debug, Clone, Copy)]
 pub struct QueuedAction<'a> {
     pub unique_qualifier: &'a ActionUniqueQualifier,
+    pub operation_id: Option<&'a OperationId>,
     pub insert_timestamp: SystemTime,
     /// Workers this action failed or timed out on: any other worker that
     /// can run it is preferred, and these only when none other has taken
@@ -717,6 +885,12 @@ struct ApiWorkerSchedulerImpl {
     /// depends only on what workers registered with, so it holds until the
     /// fleet changes, at which point the map is emptied.
     static_verdicts: HashMap<PropertyShape, Option<Arc<UnsatisfiableReason>>>,
+
+    /// Shapes that could run here but found no room at this capacity
+    /// generation. Only shared decisions are cached: holds and retry
+    /// avoidance still need an individual decision for each action.
+    full_shapes: HashSet<PropertyShape>,
+    full_shapes_generation: u64,
 }
 
 /// Whether peer-absence can be trusted to fail an action, given the census
@@ -957,6 +1131,7 @@ impl ApiWorkerSchedulerImpl {
         self.fleet_shape_set = shapes;
         self.fleet_generation += 1;
         self.static_verdicts.clear();
+        self.full_shapes.clear();
     }
 
     /// Something about the fleet's room to run actions changed: a worker
@@ -1022,6 +1197,7 @@ impl ApiWorkerSchedulerImpl {
         // clocks already running were right and keep their start.
         if self.peer_fleet.is_some() != peer_fleet.is_some() {
             self.static_verdicts.clear();
+            self.full_shapes.clear();
         }
         self.peer_fleet = peer_fleet;
         self.fleet_changed();
@@ -1209,7 +1385,7 @@ impl ApiWorkerSchedulerImpl {
             }
             return;
         }
-        self.hold_worker_for(action, platform_properties, now, spec);
+        self.hold_worker_for(action, asking.operation_id, platform_properties, now, spec);
     }
 
     /// Whether `platform_properties` fits no matching worker that has an
@@ -1286,6 +1462,7 @@ impl ApiWorkerSchedulerImpl {
     fn hold_worker_for(
         &mut self,
         action: &ActionUniqueQualifier,
+        operation_id: Option<&OperationId>,
         platform_properties: &PlatformProperties,
         now: SystemTime,
         spec: ReservationHoldSpec,
@@ -1343,6 +1520,7 @@ impl ApiWorkerSchedulerImpl {
             worker_id.clone(),
             Hold {
                 action: action.clone(),
+                operation_id: operation_id.cloned(),
                 until: now.checked_add(hold_duration(spec)).unwrap_or(now),
                 seen_in: self.pass_generation,
                 dispatched: false,
@@ -1360,24 +1538,50 @@ impl ApiWorkerSchedulerImpl {
         self.pass_generation
     }
 
+    /// Unexpired, non-dispatched holds that no pass since `pass` began has met.
+    /// When a listing was incomplete, the caller checks each of these directly
+    /// in the store so holds whose action was placed by a peer or cancelled are
+    /// released promptly instead of waiting out `max_hold_s`.
+    fn unseen_held_actions(
+        &self,
+        pass: u64,
+        now: SystemTime,
+    ) -> Vec<(ActionUniqueQualifier, Option<OperationId>)> {
+        self.holds
+            .values()
+            .filter(|hold| hold.until > now && hold.seen_in < pass && !hold.dispatched)
+            .map(|hold| (hold.action.clone(), hold.operation_id.clone()))
+            .collect()
+    }
+
     /// Ends the holds past their time, whose action is then not held for
     /// again for as long (twice as long for each such expiry in a row on a
     /// worker that was idle, up to a bound: nothing kept the action off it
     /// but the action itself), and the ones no pass since `pass` began has
-    /// met, whose action is gone. A hold whose action is in flight to a
-    /// worker is not met by passes either and waits for the worker to
-    /// answer. Judged by generation rather than a flag so that two passes
-    /// in flight at once (a test entry point beside the matcher's own loop)
-    /// cannot clear each other's marks. A cooldown no pass has met since is
-    /// dropped the same way.
-    fn end_pass_holds(&mut self, pass: u64, now: SystemTime) {
+    /// met, whose action is gone (either because `listing_complete` is true
+    /// or because a direct store check placed the action in `confirmed_gone`).
+    /// A hold whose action is in flight to a worker is not met by passes
+    /// either and waits for the worker to answer. Judged by generation rather
+    /// than a flag so that two passes in flight at once (a test entry point
+    /// beside the matcher's own loop) cannot clear each other's marks. A
+    /// cooldown no pass has met since is dropped the same way.
+    fn end_pass_holds(
+        &mut self,
+        pass: u64,
+        now: SystemTime,
+        listing_complete: bool,
+        confirmed_gone: &HashSet<ActionUniqueQualifier>,
+    ) {
         let ended: Vec<(WorkerId, &'static str)> = self
             .holds
             .iter()
             .filter_map(|(worker_id, hold)| {
                 if hold.until <= now {
                     Some((worker_id.clone(), "expired"))
-                } else if hold.seen_in < pass && !hold.dispatched {
+                } else if hold.seen_in < pass
+                    && !hold.dispatched
+                    && (listing_complete || confirmed_gone.contains(&hold.action))
+                {
                     Some((worker_id.clone(), "released"))
                 } else {
                     None
@@ -1411,17 +1615,30 @@ impl ApiWorkerSchedulerImpl {
             }
             self.end_hold(&worker_id, outcome);
         }
-        self.hold_cooldowns
-            .retain(|_, cooldown| cooldown.seen_in >= pass);
+        if listing_complete {
+            self.hold_cooldowns
+                .retain(|_, cooldown| cooldown.seen_in >= pass);
+        } else if !confirmed_gone.is_empty() {
+            self.hold_cooldowns.retain(|action, cooldown| {
+                cooldown.seen_in >= pass || !confirmed_gone.contains(action)
+            });
+        }
     }
 
     /// Marks the hold and the cooldown for `action`, if any, as met by the
     /// pass under way.
-    fn note_held_action_seen(&mut self, action: &ActionUniqueQualifier) {
+    fn note_held_action_seen(
+        &mut self,
+        action: &ActionUniqueQualifier,
+        operation_id: Option<&OperationId>,
+    ) {
         if let Some(worker_id) = self.holds_by_action.get(action)
             && let Some(hold) = self.holds.get_mut(worker_id)
         {
             hold.seen_in = self.pass_generation;
+            if let Some(operation_id) = operation_id {
+                hold.operation_id = Some(operation_id.clone());
+            }
         }
         if let Some(cooldown) = self.hold_cooldowns.get_mut(action) {
             cooldown.seen_in = self.pass_generation;
@@ -1644,7 +1861,7 @@ impl ApiWorkerSchedulerImpl {
             // only keep from it the actions it is idle for.
             if let (Some(property), Some(needed_kb), Some(load)) =
                 (self.live_memory_veto.as_deref(), needed_kb, w.last_load)
-                && !(w.admits_when_idle && w.running_action_infos.is_empty())
+                && (!w.admits_when_idle || w.has_actions())
                 && needed_kb > load.free_memory_kb
                 && matches!(
                     w.total_platform_properties.properties.get(property),
@@ -1661,7 +1878,7 @@ impl ApiWorkerSchedulerImpl {
             }
 
             // Verify Minimum properties at runtime (their values are dynamic)
-            platform_properties.is_satisfied_by(&w.platform_properties, full_worker_logging)
+            platform_properties.is_satisfied_by(&w.available_properties(), full_worker_logging)
         };
 
         // Now check constraints on filtered candidates.
@@ -1688,7 +1905,7 @@ impl ApiWorkerSchedulerImpl {
                 .rev()
                 .filter(|(worker_id, _)| candidates.contains(worker_id))
                 .filter(&worker_matches)
-                .min_by_key(|(_, w)| w.running_action_infos.len())
+                .min_by_key(|(_, w)| w.inflight_actions())
                 .map(|(_, w)| w.id.clone()),
 
             WorkerAllocationStrategy::BestFit => workers_iter
@@ -1700,7 +1917,7 @@ impl ApiWorkerSchedulerImpl {
                         // More matching priority properties first.
                         usize::MAX - priority_matches(platform_properties, w),
                         fit_leftover_permille(platform_properties, w),
-                        w.running_action_infos.len(),
+                        w.inflight_actions(),
                     )
                 })
                 .map(|(_, w)| w.id.clone()),
@@ -1714,6 +1931,9 @@ impl ApiWorkerSchedulerImpl {
         now: SystemTime,
         asking: Option<QueuedAction<'_>>,
     ) -> MatchOutcome {
+        if let Some(action) = asking {
+            self.note_held_action_seen(action.unique_qualifier, action.operation_id);
+        }
         let outcome = self.match_worker_for_action(
             platform_properties,
             full_worker_logging,
@@ -1743,7 +1963,7 @@ impl ApiWorkerSchedulerImpl {
         avoidance: Avoidance<'_>,
     ) -> MatchOutcome {
         if let Some(action) = asking {
-            self.note_held_action_seen(action);
+            self.note_held_action_seen(action, None);
         }
         if self.workers.is_empty() {
             if full_worker_logging {
@@ -1751,6 +1971,29 @@ impl ApiWorkerSchedulerImpl {
             }
             return MatchOutcome::NoWorkersConnected;
         }
+
+        let generation = self.capacity_generation.load(Ordering::Relaxed);
+        if generation != self.full_shapes_generation {
+            self.full_shapes.clear();
+            self.full_shapes_generation = generation;
+        }
+        // Only an action that owns a hold can match a worker other actions
+        // cannot. Unrelated actions still share the full-shape cache while
+        // holds exist (ending any hold bumps `capacity_generation`), and an
+        // action with an avoid list can still hit the cache because avoiding
+        // workers cannot create capacity where none exists. Do not populate
+        // the cache when `avoidance` blocked free avoided workers without
+        // fallback, since another action of the same shape could use them.
+        let has_own_hold = asking.is_some_and(|action| self.holds_by_action.contains_key(action));
+        let cache_shape = (!full_worker_logging && !has_own_hold)
+            .then(|| PropertyShape::from(platform_properties));
+        if cache_shape
+            .as_ref()
+            .is_some_and(|shape| self.full_shapes.contains(shape))
+        {
+            return MatchOutcome::WaitingForCapacity;
+        }
+        let cache_on_miss = cache_shape.filter(|_| avoidance.is_empty() || avoidance.fallback_ok);
 
         // Do a fast check to see if any workers are available at all for work allocation
         let candidates = if self.workers.iter().any(|(_, w)| w.can_accept_work()) {
@@ -1804,6 +2047,12 @@ impl ApiWorkerSchedulerImpl {
         }
         if full_worker_logging && candidates.is_some() {
             warn!("No workers matched!");
+        }
+        if let Some(shape) = cache_on_miss {
+            if self.full_shapes.len() >= MAX_STATIC_VERDICTS {
+                self.full_shapes.clear();
+            }
+            self.full_shapes.insert(shape);
         }
         MatchOutcome::WaitingForCapacity
     }
@@ -2036,12 +2285,12 @@ impl ApiWorkerSchedulerImpl {
         )
     }
 
-    async fn update_action(
+    fn prepare_action_update(
         &mut self,
         worker_id: &WorkerId,
         operation_id: &OperationId,
         update: UpdateOperationType,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<PreparedActionUpdate>, Error> {
         // Any word from the worker about an action it was sent, other than
         // sending it back, is the worker taking it: a hold for it ends as
         // placed. A decline or a disconnect requeues the action, and its
@@ -2084,8 +2333,10 @@ impl ApiWorkerSchedulerImpl {
                 running_actions = worker.running_action_infos.len(),
                 "Dropping update for an operation the worker is not running"
             );
+            // The one `FailedPrecondition` this returns: the update is
+            // settled, already applied or for an operation that moved on.
             return Err(make_err!(
-                Code::Internal,
+                Code::FailedPrecondition,
                 "Operation {operation_id} should not be running on worker {worker_id} in SimpleScheduler::update_action"
             ));
         }
@@ -2133,7 +2384,7 @@ impl ApiWorkerSchedulerImpl {
                 // the worker until its result arrives, so nothing is released
                 // here; `complete_action` returns the budget and the slot
                 // together.
-                return Ok(());
+                return Ok(None);
             }
         };
 
@@ -2159,105 +2410,116 @@ impl ApiWorkerSchedulerImpl {
             _ => None,
         };
 
-        // Update the operation in the worker state manager.
-        let update_operation_res = if worker.is_kill_requested(operation_id) {
-            debug!(
-                %operation_id,
-                ?worker_id,
-                "Ignoring update for operation the worker was told to kill"
-            );
-            Ok(())
-        } else {
-            let update_operation_res = self
-                .worker_state_manager
-                .update_operation_on_node(operation_id, worker_id, worker_node.as_deref(), update)
-                .await
-                .err_tip(|| "in update_operation on SimpleScheduler::update_action");
-            match &update_operation_res {
-                Ok(()) => {
-                    if let Some(((reason, detail), action_info)) = attempt_ended {
-                        publish_attempt_ended(
-                            self.attempt_events.as_ref(),
-                            &action_info,
-                            worker_id,
-                            operation_id,
-                            reason,
-                            detail,
-                        );
-                    }
-                }
-                Err(err) => {
-                    error!(
-                        %operation_id,
-                        ?worker_id,
-                        ?err,
-                        "Failed to update_operation on update_action"
-                    );
-                    if let Some((action_info, stage)) = lost_result {
-                        self.lost_results.insert(
-                            operation_id.clone(),
-                            worker_id.clone(),
-                            action_info,
-                            stage,
-                        );
-                    }
-                }
-            }
-            update_operation_res
-        };
-
-        if !is_finished {
-            return update_operation_res;
-        }
-        // The worker is done with this action even if the state-manager update
-        // failed (e.g. the operation was already torn down after its clients
-        // timed out). The worker bookkeeping below must still run, or the
-        // worker's platform properties leak until it can never match again.
-        // A result the store refused (Redis at its memory ceiling, a
-        // failover) is kept in `lost_results`; the record stays Executing on
-        // a worker that no longer runs it, and the executing sweep writes it.
-
-        // Clear this action from the current worker if finished.
-        let complete_action_res = {
-            // Note: We need to run this before dealing with backpressure logic.
+        let ignore_update = worker.is_kill_requested(operation_id);
+        let completion_result = if is_finished {
+            // Physical completion returns the slot before the store write.
+            // Eviction now sees only actions still resident on this worker.
             let was_paused = worker.is_paused;
-            let complete_action_res = worker.complete_action(operation_id);
-
-            // Backpressure pauses the worker even when it holds nothing
-            // else: an idle worker that refuses work and is not paused is
-            // offered the same action again at once, and the pair spin
-            // until something changes. The next keepalive clears it.
+            let result = worker.complete_action(operation_id);
             if due_to_backpressure || (!worker.can_accept_work() && worker.has_actions()) {
                 worker.is_paused = true;
             }
-            // complete_action clears is_paused on its way through, so compare
-            // the state either side of it rather than testing the flag after.
-            // Testing afterwards counts a re-pause every time and never
-            // unwinds, which leaves the gauge climbing forever.
             if was_paused != worker.is_paused {
                 record_worker_state("paused", worker.is_paused);
             }
-            complete_action_res
+            self.capacity_changed();
+            if let Some(failed) = outcome {
+                self.note_worker_outcome(worker_id, failed);
+            }
+            result
+        } else {
+            Ok(())
         };
+        // Keep the result before awaiting anything. Cancellation, eviction,
+        // or a refused write leaves it available to the executing sweep.
+        let held_result = if ignore_update {
+            None
+        } else {
+            lost_result.map(|(action_info, stage)| {
+                self.lost_results.insert_in_flight(
+                    operation_id.clone(),
+                    worker_id.clone(),
+                    action_info,
+                    stage,
+                )
+            })
+        };
+        Ok(Some(PreparedActionUpdate {
+            update: (!ignore_update).then_some(update),
+            worker_node,
+            attempt_ended,
+            held_result,
+            completion_result,
+        }))
+    }
 
-        self.capacity_changed();
-
-        if let Some(failed) = outcome {
-            self.note_worker_outcome(worker_id, failed);
+    fn finish_action_update(
+        &mut self,
+        worker_id: &WorkerId,
+        operation_id: &OperationId,
+        prepared: PreparedActionUpdate,
+        written: Result<(), Error>,
+    ) -> Result<(), Error> {
+        match &written {
+            Ok(()) => {
+                // Active in-flight entries are hidden from the executing sweep
+                // until cancelled or refused, so the sweep could not have
+                // settled this attempt while this writer was alive. Drop only
+                // our own entry (a later dispatch may already have replaced
+                // it) and always report this attempt's end.
+                if let Some(guard) = prepared.held_result {
+                    let _ = self.lost_results.forget_if_current(operation_id, guard);
+                }
+                if let Some(((reason, detail), action_info)) = prepared.attempt_ended {
+                    publish_attempt_ended(
+                        self.attempt_events.as_ref(),
+                        &action_info,
+                        worker_id,
+                        operation_id,
+                        reason,
+                        detail,
+                    );
+                }
+            }
+            Err(err) => {
+                if let Some(guard) = prepared.held_result {
+                    self.lost_results.mark_refused(operation_id, guard);
+                }
+                error!(
+                    %operation_id, ?worker_id, ?err, "Failed to update_operation on update_action"
+                );
+            }
         }
+        written.merge(prepared.completion_result)
+    }
 
-        update_operation_res.merge(complete_action_res)
+    async fn update_action(
+        &mut self,
+        worker_id: &WorkerId,
+        operation_id: &OperationId,
+        update: UpdateOperationType,
+    ) -> Result<(), Error> {
+        let Some(mut prepared) = self.prepare_action_update(worker_id, operation_id, update)?
+        else {
+            return Ok(());
+        };
+        let written = prepared
+            .write(self.worker_state_manager.as_ref(), worker_id, operation_id)
+            .await;
+        self.finish_action_update(worker_id, operation_id, prepared, written)
     }
 
     /// Notifies the specified worker to run the given action and handles errors by evicting
-    /// the worker if the notification fails.
+    /// the worker if the notification fails. Returns `Ok(true)` when the run request was
+    /// actually sent to the worker, and `Ok(false)` when it was requeued without sending
+    /// (for example because the worker's channel was full or the worker was no longer present).
     async fn worker_notify_run_action(
         &mut self,
         worker_id: WorkerId,
         operation_id: OperationId,
         action_info: ActionInfoWithProps,
         dispatched_at: WorkerTimestamp,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         // A dispatch starts a new attempt. A result still held for this
         // operation is an earlier attempt's, and must not complete this one.
         self.lost_results.forget(&operation_id);
@@ -2297,7 +2559,8 @@ impl ApiWorkerSchedulerImpl {
                             }),
                         )
                         .await
-                        .err_tip(|| "requeuing a dispatch the worker's channel refused");
+                        .err_tip(|| "requeuing a dispatch the worker's channel refused")
+                        .map(|()| false);
                 }
                 warn!(
                     ?worker_id,
@@ -2306,12 +2569,11 @@ impl ApiWorkerSchedulerImpl {
                     "Worker command failed, removing worker",
                 );
 
-                // A slightly nasty way of figuring out that the worker disconnected
-                // from send_msg_to_worker without introducing complexity to the
-                // code path from here to there.
                 let is_disconnect = notify_worker_result.code == Code::Internal
-                    && notify_worker_result.messages.len() == 1
-                    && notify_worker_result.messages[0] == "Worker Disconnected";
+                    && notify_worker_result
+                        .messages
+                        .iter()
+                        .any(|msg| msg == crate::worker::WORKER_DISCONNECTED_ERR_MSG);
 
                 let err = make_err!(
                     Code::Internal,
@@ -2340,13 +2602,19 @@ impl ApiWorkerSchedulerImpl {
                         }),
                     )
                     .await;
-                return Result::<(), _>::Err(err).merge(evicted).merge(requeued);
+                if is_disconnect {
+                    return evicted.merge(requeued).map(|()| false);
+                }
+                return Result::<(), _>::Err(err)
+                    .merge(evicted)
+                    .merge(requeued)
+                    .map(|()| false);
             }
             // A worker held for the action keeps its hold until the worker
             // the action went to takes it; a decline sends the action back
             // to the queue, and the hold waits for it there again.
             self.note_hold_dispatched(&action_info.inner.unique_qualifier, true);
-            Ok(())
+            Ok(true)
         } else {
             warn!(
                 ?worker_id,
@@ -2366,6 +2634,7 @@ impl ApiWorkerSchedulerImpl {
                     UpdateOperationType::UpdateWithDisconnect(None),
                 )
                 .await
+                .map(|()| false)
         }
     }
 
@@ -2734,6 +3003,10 @@ pub struct ApiWorkerScheduler {
 
     /// Woken when a worker joins or leaves this scheduler.
     local_fleet_change_notify: Arc<Notify>,
+
+    /// Bounds concurrent worker completion store writes without holding the
+    /// worker-pool mutex across store I/O.
+    action_update_permits: Arc<Semaphore>,
 }
 
 impl ApiWorkerScheduler {
@@ -2745,10 +3018,19 @@ impl ApiWorkerScheduler {
         operation_id: &OperationId,
     ) -> Option<OnWorker> {
         let inner = self.inner.lock().await;
-        // Held whether or not the worker is still connected: its result is
-        // the attempt's outcome either way. Only for the worker that sent
-        // it, though: once the record is another worker's, that is a new
-        // attempt and the result is not its outcome.
+        // A completion write that is actively running owns the store write:
+        // report it as still running so the executing sweep neither requeues
+        // the operation nor writes the same result concurrently.
+        if inner
+            .lost_results
+            .has_active_in_flight(worker_id, operation_id)
+        {
+            return Some(OnWorker::Running);
+        }
+        // Held (failed or cancelled write) whether or not the worker is still
+        // connected: its result is the attempt's outcome either way. Only for
+        // the worker that sent it, though: once the record is another worker's,
+        // that is a new attempt and the result is not its outcome.
         if let Some(stage) = inner.lost_results.stage(worker_id, operation_id) {
             return Some(OnWorker::ResultHeld(Box::new(stage.clone())));
         }
@@ -2889,6 +3171,8 @@ impl ApiWorkerScheduler {
                 peer_fleet_last_refresh: None,
                 local_fleet_change_notify: local_fleet_change_notify.clone(),
                 static_verdicts: HashMap::new(),
+                full_shapes: HashSet::new(),
+                full_shapes_generation: 0,
             }),
             platform_property_manager,
             worker_timeout_s,
@@ -2900,6 +3184,7 @@ impl ApiWorkerScheduler {
             resource_sketch,
             memory_property,
             local_fleet_change_notify,
+            action_update_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_ACTION_UPDATES)),
             capacity_generation,
             scheduler_id,
         })
@@ -2909,6 +3194,16 @@ impl ApiWorkerScheduler {
     #[must_use]
     pub fn scheduler_id(&self) -> &str {
         &self.scheduler_id
+    }
+
+    /// Whether at least one connected worker can currently accept another task.
+    pub async fn any_worker_can_accept_work(&self) -> bool {
+        self.inner
+            .lock()
+            .await
+            .workers
+            .iter()
+            .any(|(_, w)| w.can_accept_work())
     }
 
     /// Whether no worker is connected here and, as far as a trusted census
@@ -2940,13 +3235,66 @@ impl ApiWorkerScheduler {
         action_info: ActionInfoWithProps,
         dispatched_at: WorkerTimestamp,
     ) -> Result<(), Error> {
-        self.metrics
-            .actions_dispatched
-            .fetch_add(1, Ordering::Relaxed);
         let mut inner = self.inner.lock().await;
-        inner
+        let sent = inner
             .worker_notify_run_action(worker_id, operation_id, action_info, dispatched_at)
-            .await
+            .await?;
+        if sent {
+            self.metrics
+                .actions_dispatched
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Commits the local capacity reservation only after sending to the
+    /// same worker connection that was matched. A reconnect must be matched
+    /// again against its own advertised capacity. Returns `Ok(true)` when the
+    /// worker was actually told to run the action, and `Ok(false)` when it was
+    /// cleanly requeued without sending (worker left/reconnected or channel
+    /// full).
+    pub(crate) async fn worker_notify_reserved_action(
+        &self,
+        worker_id: WorkerId,
+        operation_id: OperationId,
+        action_info: ActionInfoWithProps,
+        dispatched_at: WorkerTimestamp,
+        reservation: DispatchReservation,
+    ) -> Result<bool, Error> {
+        let mut inner = self.inner.lock().await;
+        if !inner
+            .workers
+            .peek(&worker_id)
+            .is_some_and(|worker| reservation.belongs_to(worker))
+        {
+            let reason = if inner.workers.peek(&worker_id).is_some() {
+                "worker_reconnected"
+            } else {
+                "worker_disconnected"
+            };
+            let manager = inner.worker_state_manager.clone();
+            drop(inner);
+            return manager
+                .update_operation(
+                    &operation_id,
+                    &worker_id,
+                    UpdateOperationType::UpdateWithDecline(Decline {
+                        reason: reason.to_string(),
+                    }),
+                )
+                .await
+                .map(|()| false);
+        }
+        let sent = inner
+            .worker_notify_run_action(worker_id, operation_id, action_info, dispatched_at)
+            .await?;
+        if sent {
+            reservation.commit();
+            self.metrics
+                .actions_dispatched
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(sent)
     }
 
     /// A keepalive, or another message standing in for one. Only a
@@ -3075,10 +3423,29 @@ impl ApiWorkerScheduler {
         self.inner.lock().await.begin_pass_holds()
     }
 
-    /// The pass read the whole queue: release the holds no pass since it
-    /// began has met, and the ones past their time.
-    pub async fn end_pass_holds(&self, pass: u64, now: SystemTime) {
-        self.inner.lock().await.end_pass_holds(pass, now);
+    /// Unexpired, non-dispatched holds that no pass since `pass` began has met.
+    pub async fn unseen_held_actions(
+        &self,
+        pass: u64,
+        now: SystemTime,
+    ) -> Vec<(ActionUniqueQualifier, Option<OperationId>)> {
+        self.inner.lock().await.unseen_held_actions(pass, now)
+    }
+
+    /// Releases holds past their expiry, and releases holds that no pass since
+    /// `pass` began met when `listing_complete` is true or a direct store check
+    /// placed the action in `confirmed_gone`.
+    pub async fn end_pass_holds(
+        &self,
+        pass: u64,
+        now: SystemTime,
+        listing_complete: bool,
+        confirmed_gone: &HashSet<ActionUniqueQualifier>,
+    ) {
+        self.inner
+            .lock()
+            .await
+            .end_pass_holds(pass, now, listing_complete, confirmed_gone);
     }
 
     /// `find_worker_for_action`, also returning the capacity generation read
@@ -3093,6 +3460,31 @@ impl ApiWorkerScheduler {
         now: SystemTime,
         asking: Option<QueuedAction<'_>>,
     ) -> (MatchOutcome, u64) {
+        let (outcome, generation, _) = self
+            .find_worker_and_reserve(platform_properties, full_worker_logging, now, asking, false)
+            .await;
+        (outcome, generation)
+    }
+
+    pub(crate) async fn reserve_worker_for_action(
+        &self,
+        platform_properties: &PlatformProperties,
+        full_worker_logging: bool,
+        now: SystemTime,
+        asking: Option<QueuedAction<'_>>,
+    ) -> (MatchOutcome, u64, Option<DispatchReservation>) {
+        self.find_worker_and_reserve(platform_properties, full_worker_logging, now, asking, true)
+            .await
+    }
+
+    async fn find_worker_and_reserve(
+        &self,
+        platform_properties: &PlatformProperties,
+        full_worker_logging: bool,
+        now: SystemTime,
+        asking: Option<QueuedAction<'_>>,
+        reserve: bool,
+    ) -> (MatchOutcome, u64, Option<DispatchReservation>) {
         let start = Instant::now();
         self.metrics
             .find_worker_calls
@@ -3127,7 +3519,18 @@ impl ApiWorkerScheduler {
         self.metrics
             .find_worker_time_ns
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        (result, generation)
+        let reservation = if reserve && let MatchOutcome::Matched(worker_id) = &result {
+            inner.workers.peek(worker_id).map(|worker| {
+                worker.reserve_dispatch(
+                    platform_properties,
+                    inner.capacity_generation.clone(),
+                    inner.worker_change_notify.clone(),
+                )
+            })
+        } else {
+            None
+        };
+        (result, generation, reservation)
     }
 
     /// Checks to see if the worker exists in the worker pool. Should only be used in unit tests.
@@ -3330,6 +3733,30 @@ impl WorkerScheduler for ApiWorkerScheduler {
                 "Received request to add worker while shutting down"
             ));
         }
+        // A worker that names itself reconnects under the same id, possibly
+        // before this scheduler has seen its earlier stream end. That
+        // connection is gone either way: its actions requeue as its
+        // disconnect would have requeued them.
+        if inner
+            .workers
+            .peek(&worker_id)
+            .is_some_and(|existing| existing.connection != worker.connection)
+        {
+            info!(
+                ?worker_id,
+                "Worker reconnected; ending its earlier connection"
+            );
+            drop(
+                inner
+                    .immediate_evict_worker(
+                        &worker_id,
+                        make_err!(Code::Unavailable, "Worker reconnected"),
+                        true,
+                        WorkerDisconnectReason::Disconnected,
+                    )
+                    .await,
+            );
+        }
         let result = inner
             .add_worker(worker)
             .err_tip(|| "Error while adding worker, removing from pool");
@@ -3354,12 +3781,32 @@ impl WorkerScheduler for ApiWorkerScheduler {
         operation_id: &OperationId,
         update: UpdateOperationType,
     ) -> Result<(), Error> {
-        let mut inner = self.inner.lock().await;
-        let (update, escalated) = inner.maybe_escalate(worker_id, operation_id, update);
-        if escalated {
-            record_dispatch_requeue("memory_escalation");
-        }
-        inner.update_action(worker_id, operation_id, update).await
+        let (mut prepared, manager) = {
+            let mut inner = self.inner.lock().await;
+            let (update, escalated) = inner.maybe_escalate(worker_id, operation_id, update);
+            if escalated {
+                record_dispatch_requeue("memory_escalation");
+            }
+            let Some(prepared) = inner.prepare_action_update(worker_id, operation_id, update)?
+            else {
+                return Ok(());
+            };
+            (prepared, inner.worker_state_manager.clone())
+        };
+        let written = if prepared.has_write() {
+            let _permit = self.action_update_permits.acquire().await.map_err(|err| {
+                make_err!(Code::Internal, "action update semaphore closed: {err}")
+            })?;
+            prepared
+                .write(manager.as_ref(), worker_id, operation_id)
+                .await
+        } else {
+            Ok(())
+        };
+        self.inner
+            .lock()
+            .await
+            .finish_action_update(worker_id, operation_id, prepared, written)
     }
 
     async fn worker_dispatch_accepted(
@@ -3461,10 +3908,47 @@ impl WorkerScheduler for ApiWorkerScheduler {
             .await
     }
 
-    async fn worker_disconnected(&self, worker_id: &WorkerId) -> Result<(), Error> {
-        self.worker_registry.remove_worker(worker_id).await;
-
+    async fn worker_result_settled(
+        &self,
+        worker_id: &WorkerId,
+        operation_id: &OperationId,
+    ) -> Result<(), Error> {
         let mut inner = self.inner.lock().await;
+        let Some(worker) = inner.workers.peek_mut(worker_id) else {
+            return Ok(());
+        };
+        if worker.id_chosen_by != WorkerIdChosenBy::Worker {
+            return Ok(());
+        }
+        // A worker that does not hear it sends the result again later, and
+        // is acknowledged then.
+        if let Err(err) = worker
+            .notify_update(WorkerUpdate::ResultAccepted(operation_id.clone()))
+            .await
+        {
+            debug!(?worker_id, %operation_id, ?err, "Could not acknowledge a result");
+        }
+        Ok(())
+    }
+
+    async fn worker_disconnected(
+        &self,
+        worker_id: &WorkerId,
+        connection: u64,
+    ) -> Result<(), Error> {
+        let mut inner = self.inner.lock().await;
+        if inner
+            .workers
+            .peek(worker_id)
+            .is_some_and(|worker| worker.connection != connection)
+        {
+            debug!(
+                ?worker_id,
+                connection, "An earlier connection of a reconnected worker ended"
+            );
+            return Ok(());
+        }
+        self.worker_registry.remove_worker(worker_id).await;
         inner
             .immediate_evict_worker(
                 worker_id,
@@ -3504,6 +3988,11 @@ impl WorkerScheduler for ApiWorkerScheduler {
         let timeout = Duration::from_secs(self.worker_timeout_s);
         let now = UNIX_EPOCH + Duration::from_secs(now_timestamp);
         let timeout_threshold = now_timestamp.saturating_sub(self.worker_timeout_s);
+        // Runs every second; the leases are renewed every third of the
+        // worker timeout.
+        self.worker_registry
+            .renew_leases(&self.scheduler_id, timeout, now)
+            .await;
 
         let workers_to_check: Vec<(WorkerId, bool, bool)> = {
             let inner = self.inner.lock().await;
@@ -3837,5 +4326,200 @@ mod peer_census_trusted_tests {
             TTL,
             at(100)
         ));
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn full_shapes_cache_stays_active_with_holds_and_avoidance() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use async_trait::async_trait;
+        use nativelink_config::schedulers::{PropertyType, WorkerAllocationStrategy};
+        use nativelink_error::Error;
+        use nativelink_metric::MetricsComponent;
+        use nativelink_util::action_messages::{
+            ActionUniqueKey, ActionUniqueQualifier, OperationId, WorkerId,
+        };
+        use nativelink_util::common::DigestInfo;
+        use nativelink_util::digest_hasher::DigestHasherFunc;
+        use nativelink_util::operation_state_manager::{UpdateOperationType, WorkerStateManager};
+        use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
+        use tokio::sync::{Notify, mpsc};
+
+        use super::{
+            ApiWorkerScheduler, Avoidance, Hold, MatchOutcome, PlatformPropertyManager,
+            PropertyShape, Worker,
+        };
+        use crate::worker_registry::WorkerRegistry;
+
+        #[derive(MetricsComponent)]
+        struct NoopWorkerStateManager {}
+
+        #[async_trait]
+        impl WorkerStateManager for NoopWorkerStateManager {
+            async fn update_operation(
+                &self,
+                _operation_id: &OperationId,
+                _worker_id: &WorkerId,
+                _update: UpdateOperationType,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+
+            async fn is_executing_on_worker(
+                &self,
+                _operation_id: &OperationId,
+                _worker_id: &WorkerId,
+            ) -> Result<bool, Error> {
+                Ok(true)
+            }
+        }
+
+        let scheduler = ApiWorkerScheduler::new(
+            Arc::new(NoopWorkerStateManager {}),
+            Arc::new(PlatformPropertyManager::new(HashMap::from([(
+                "cpu_count".into(),
+                PropertyType::Minimum,
+            )]))),
+            WorkerAllocationStrategy::default(),
+            None,
+            None,
+            None,
+            None,
+            Arc::new(Notify::new()),
+            10,
+            3,
+            0,
+            Arc::new(WorkerRegistry::new()),
+            None,
+            None,
+            false,
+            Duration::from_secs(15),
+            "scheduler".into(),
+        );
+
+        let make_props = |cpu: u64| {
+            PlatformProperties::new(HashMap::from([(
+                "cpu_count".into(),
+                PlatformPropertyValue::Minimum(cpu),
+            )]))
+        };
+        let make_qualifier = |byte: u8| {
+            ActionUniqueQualifier::Cacheable(ActionUniqueKey {
+                execution_scope: None,
+                instance_name: "default".into(),
+                digest_function: DigestHasherFunc::Sha256,
+                digest: DigestInfo::new([byte; 32], 1),
+            })
+        };
+
+        let w1 = WorkerId::from(String::from("w1"));
+        let (tx1, _rx1) = mpsc::channel(8);
+        let worker1 = Worker::new(w1.clone(), make_props(4), tx1, 0, 1);
+
+        let mut inner = scheduler.inner.lock().await;
+        inner
+            .capability_index
+            .add_worker(&w1, &worker1.platform_properties);
+        inner.workers.put(w1.clone(), worker1);
+        inner.fleet_changed();
+
+        let held_action = make_qualifier(1);
+        let other_action = make_qualifier(2);
+        let small_shape = make_props(1);
+        let now = at(100);
+
+        // Hold w1 for `held_action`.
+        inner.holds.insert(
+            w1.clone(),
+            Hold {
+                action: held_action.clone(),
+                operation_id: None,
+                until: at(200),
+                seen_in: 1,
+                dispatched: false,
+            },
+        );
+        inner
+            .holds_by_action
+            .insert(held_action.clone(), w1.clone());
+
+        // 1. An unrelated action cannot match w1 and populates `full_shapes`
+        //    even though a hold exists.
+        assert_eq!(
+            inner.match_worker_for_action(
+                &small_shape,
+                false,
+                now,
+                Some(&other_action),
+                Avoidance::NONE,
+            ),
+            MatchOutcome::WaitingForCapacity
+        );
+        assert!(
+            inner
+                .full_shapes
+                .contains(&PropertyShape::from(&small_shape)),
+            "unrelated actions must still populate full_shapes while another action holds a worker"
+        );
+
+        // 2. The action that owns the hold bypasses `full_shapes` and matches w1.
+        assert_eq!(
+            inner.match_worker_for_action(
+                &small_shape,
+                false,
+                now,
+                Some(&held_action),
+                Avoidance::NONE,
+            ),
+            MatchOutcome::Matched(w1.clone())
+        );
+
+        // 3. Ending the hold bumps `capacity_generation` and invalidates `full_shapes`.
+        inner.end_hold(&w1, "released");
+        assert_eq!(
+            inner.match_worker_for_action(
+                &small_shape,
+                false,
+                now,
+                Some(&other_action),
+                Avoidance::NONE,
+            ),
+            MatchOutcome::Matched(w1.clone())
+        );
+
+        // 4. Avoiding w1 without fallback must NOT populate `full_shapes`, so a
+        //    non-avoiding action of the same shape still matches w1 immediately.
+        let avoid = [w1.clone()];
+        assert_eq!(
+            inner.match_worker_for_action(
+                &small_shape,
+                false,
+                now,
+                Some(&other_action),
+                Avoidance {
+                    workers: &avoid,
+                    nodes: &[],
+                    fallback_ok: false,
+                },
+            ),
+            MatchOutcome::WaitingForCapacity
+        );
+        assert!(
+            !inner
+                .full_shapes
+                .contains(&PropertyShape::from(&small_shape)),
+            "avoidance without fallback must not pollute full_shapes"
+        );
+        assert_eq!(
+            inner.match_worker_for_action(
+                &small_shape,
+                false,
+                now,
+                Some(&other_action),
+                Avoidance::NONE,
+            ),
+            MatchOutcome::Matched(w1)
+        );
     }
 }

@@ -240,6 +240,12 @@ pub(crate) fn update_eq(
             }
             _ => false,
         },
+        update_for_worker::Update::ExecuteResultAccepted(actual_update) => match expected_update {
+            update_for_worker::Update::ExecuteResultAccepted(expected_update) => {
+                expected_update == actual_update
+            }
+            _ => false,
+        },
         update_for_worker::Update::ConnectionResult(actual_update) => match expected_update {
             update_for_worker::Update::ConnectionResult(expected_update) => {
                 expected_update == actual_update
@@ -407,11 +413,9 @@ impl<A: AwaitedActionDb> AwaitedActionDb for GatedQueueDb<A> {
         let items = self
             .inner
             .get_range_of_actions(state, start, end, desc)
-            .await?
-            .collect::<Vec<_>>()
-            .await;
+            .await?;
         let gate = matches!(state, SortedAwaitedActionState::Queued).then(|| self.gate.clone());
-        Ok(futures::stream::iter(items).then(move |item| {
+        Ok(items.then(move |item| {
             let gate = gate.clone();
             async move {
                 if let Some(gate) = gate {
