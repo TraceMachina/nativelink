@@ -6,7 +6,7 @@ set -euo pipefail
 : "${DOCKER_HOST:?This agent has no Docker daemon.}"
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'pkill -f "docker events --filter type=container" || true; rm -rf "$work"' EXIT
 
 endpoint=grpcs://ci.nativelink.com:443
 worker_image=docker.io/library/node:22-bookworm@sha256:0e5f906573693feaa1e21057ebdcfdb5bd5021f050b2dc7c9deceb629c7da2a8
@@ -75,6 +75,16 @@ export PERL SHIMS
 # Upload-dependent tests (chunking_cache_test, simple_cache_test) skip unless 1.
 NL_LOCAL_UPLOADS=$([ "$upload" = true ] && echo 1 || echo 0)
 export NL_LOCAL_UPLOADS
+
+# A Compose container that fails, such as the worker, leaves its test waiting
+# for ever, and the runner removes it with its log. Print the log as it exits.
+docker events --filter type=container --filter event=die \
+    --format '{{.Actor.Attributes.name}} {{.Actor.Attributes.exitCode}}' |
+    while read -r name code; do
+        case $code in 0 | 137 | 143) continue ;; esac
+        echo "+++ :warning: $name exited with status $code"
+        docker logs --tail 50 "$name" 2>&1 || true
+    done &
 
 echo "+++ :docker: Integration tests"
 # Expands inside the dev shell. Host Bazel must not load its C++ libraries.
