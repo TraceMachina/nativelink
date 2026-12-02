@@ -78,6 +78,22 @@ commit_parsers = [
 
   # Custom rules for specific commits.
 
+  # v1.9.2: pinned by subject, since their bodies trip the generic word rules.
+  { message = "Add Buildkite steps for the nativelink-ci pipelines", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Add the advanced version of the bazel retry script", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Build the Compose image without a separate Bazel output base.", group = "<!-- 6 -->⚙️ Miscellaneous" },
+  { message = "Fix a scheduler startup race that can stop all dispatch, and a missed finish notice", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Redis store: reconnect and retry EXPIRE in update_data::noversion", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Reduce scheduler dispatch latency under deep queues", group = "<!-- 1 -->⛰️  Features" },
+  { message = "Refresh the Compose image ca-certificates pin.", group = "<!-- 7 -->⬆️ Bumps & Version Updates" },
+  { message = "Report nightly and release sanitizer and fuzz failures as issues", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run CI / Cargo's Linux job and asan on Buildkite", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run CodeQL on merge groups", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run integration tests on release pull requests.", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run the RBE toolchain tests, installation check and Redis store tester on Buildkite", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "grant owner access on non-searchable output directories before upload", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "ignore .claude and .worktrees in .bazelignore", group = "<!-- 6 -->⚙️ Miscellaneous" },
+
   # v1.9.1: pinned by subject, since their bodies trip the generic word rules.
   { message = "Accept padded base64 in binary request headers", group = "<!-- 2 -->🐛 Bug Fixes" },
   { message = "Add --check for offline config validation", group = "<!-- 1 -->⛰️  Features" },
