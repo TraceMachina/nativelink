@@ -21,6 +21,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::compositions::CompositionConfig;
 use crate::schedulers::{ExperimentalSimpleSchedulerBackend, SchedulerSpec};
 use crate::serde_utils::{
     convert_boolean_with_shellexpand, convert_data_size_with_shellexpand,
@@ -2127,9 +2128,57 @@ pub struct GlobalConfig {
     /// Default: 1024*1024 (1MiB)
     #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
     pub default_digest_size_health_check: usize,
+
+    /// Requests this process keeps in flight to one object store provider
+    /// (Azure, the S3-compatible ones, GCS, ONTAP), summed over every store
+    /// of that provider. A third of these may be downloads. Set it when the
+    /// node's outbound SNAT allocation is smaller than the pod's own local
+    /// port range, which the process cannot see. Values from 1 to 15 are
+    /// refused: one upload alone stages 10 blocks at once.
+    ///
+    /// Default: 0, a third of the local port range
+    /// (`net.ipv4.ip_local_port_range`).
+    #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
+    pub object_store_max_requests: usize,
+
+    /// Bytes the CAS service holds in memory for transfers at once:
+    /// `BatchReadBlobs` responses and `ByteStream` reads and writes. A
+    /// request waits up to 30 s for its share and is then answered
+    /// `UNAVAILABLE`; a `BatchReadBlobs` larger than the whole budget is
+    /// refused. Set it on a pod without a memory limit.
+    ///
+    /// Default: 0, a quarter of the process's memory limit, or of the host's
+    /// memory when there is none, and at least 64 MiB.
+    #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
+    pub transfer_budget_bytes: u64,
 }
 
 pub type StoreConfig = NamedConfig<StoreSpec>;
+
+/// Whether the store named `name` keeps data in a cloud object store
+/// anywhere in its tree, following `ref_store` names through `stores`.
+pub fn store_reaches_object_store(stores: &[StoreConfig], name: &str) -> bool {
+    let named = |name: &str| -> Vec<&StoreSpec> {
+        stores
+            .iter()
+            .filter(|store| store.name == name)
+            .map(|store| &store.spec)
+            .collect()
+    };
+    let mut seen = HashSet::from([name.to_string()]);
+    let mut pending = named(name);
+    while let Some(spec) = pending.pop() {
+        match spec {
+            StoreSpec::ExperimentalCloudObjectStore(_) => return true,
+            StoreSpec::RefStore(reference) if seen.insert(reference.name.clone()) => {
+                pending.extend(named(&reference.name));
+            }
+            _ => {}
+        }
+        pending.extend(spec.children());
+    }
+    false
+}
 pub type SchedulerConfig = NamedConfig<SchedulerSpec>;
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -2139,6 +2188,23 @@ pub struct CasConfig {
     /// List of stores available to use in this config.
     /// The keys can be used in other configs when needing to reference a store.
     pub stores: Vec<StoreConfig>,
+
+    /// Stores declared by their role: `cas_cloud`, `cas_local`,
+    /// `worker_cache` and `ac`. Each is built from typed inputs in a fixed
+    /// order of tiers, expands at load into the store entries it stands for,
+    /// and is referred to by its name like any store. Its helper entries are
+    /// named `<name>.verified`, `<name>.objects`, `<name>.cached` and
+    /// `<name>.cas`; a worker's `historical_results_store` names
+    /// `<name>.cas` of its `worker_cache`.
+    #[serde(default)]
+    pub compositions: Vec<CompositionConfig>,
+
+    /// An entry of `stores` that wraps other stores is a store tree composed
+    /// by hand. It loads as it always has, with one warning at load that
+    /// names it; set this to true to keep such trees without the warning.
+    /// They are never refused. Default: false.
+    #[serde(default)]
+    pub experimental_tree: bool,
 
     /// Worker configurations used to execute jobs.
     pub workers: Option<Vec<WorkerConfig>>,
@@ -2175,6 +2241,9 @@ impl CasConfig {
 
     pub fn try_from_json5_str(json_contents: &str) -> Result<Self, Error> {
         let mut config: Self = serde_json5::from_str(json_contents)?;
+        let written = config.stores.len();
+        config.expand_compositions()?;
+        crate::store_warnings::warn_free_tree(&config.stores[..written], config.experimental_tree);
         for server in &config.servers {
             if let Some(services) = &server.services {
                 Self::check_store_conflict(services)?;
@@ -2182,9 +2251,35 @@ impl CasConfig {
         }
         config.validate_single_use_worker()?;
         config.check_segment_stores()?;
+        config.check_object_store_max_requests()?;
         config.bound_existence_cache_ttls();
+        crate::store_warnings::warn_ignored_object_fields(&config.stores);
+        crate::store_warnings::warn_deprecated_fields(&config.stores);
+        crate::store_warnings::warn_redis_beyond_a_cache(&config);
+        crate::store_warnings::mark_volume_floor(&mut config);
         config.apply_zstd_grpc_store_defaults();
         Ok(config)
+    }
+
+    fn check_object_store_max_requests(&self) -> Result<(), Error> {
+        let requests = self
+            .global
+            .map_or(0, |global| global.object_store_max_requests);
+        if (1..16).contains(&requests) {
+            return Err(make_input_err!(
+                "global.object_store_max_requests is {requests}; it must be 0 (derived) or at least 16, since one upload stages 10 blocks at once"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Appends the store entries `compositions` stand for, so every later
+    /// pass sees only stores. Taken out of `compositions` once expanded.
+    fn expand_compositions(&mut self) -> Result<(), Error> {
+        let compositions = core::mem::take(&mut self.compositions);
+        let expanded = crate::compositions::expand(&compositions, &self.stores)?;
+        self.stores.extend(expanded);
+        Ok(())
     }
 
     /// Gives every existence cache a TTL no longer than a tenth of the

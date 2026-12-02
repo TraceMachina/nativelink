@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::time::Duration;
 use std::sync::{Arc, Weak};
 
 use async_lock::Mutex;
@@ -58,6 +59,9 @@ pub(crate) struct MockRunningActionsManager {
     /// been seen, as a real one waits for the processes it killed.
     pub(crate) kill_all_holds: core::sync::atomic::AtomicBool,
     pub(crate) kill_all_release: tokio::sync::Notify,
+    /// How `cache_action_result` goes: after this long (tokio time), and
+    /// failing having set the result's message to the string, when set.
+    pub(crate) cache_save: std::sync::Mutex<(Duration, Option<String>)>,
 }
 
 impl Default for MockRunningActionsManager {
@@ -87,6 +91,7 @@ impl MockRunningActionsManager {
             owners_at_kill_all: std::sync::Mutex::new(Vec::new()),
             kill_all_holds: core::sync::atomic::AtomicBool::new(false),
             kill_all_release: tokio::sync::Notify::new(),
+            cache_save: std::sync::Mutex::new((Duration::ZERO, None)),
         }
     }
 }
@@ -224,6 +229,14 @@ impl RunningActionsManager for MockRunningActionsManager {
                 do_not_cache,
             ))))
             .expect("Could not send request to mpsc");
+        let (delay, failure) = self.cache_save.lock().unwrap().clone();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        if let Some(message) = failure {
+            action_result.message = message;
+            return Err(make_input_err!("the Action Cache refused the write"));
+        }
         Ok(())
     }
 

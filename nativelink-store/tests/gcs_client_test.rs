@@ -780,3 +780,77 @@ async fn read_object_content_sends_an_inclusive_range() -> Result<(), Error> {
 
     Ok(())
 }
+
+/// Requests wait for the process's GCS request pool, and a download holds
+/// its download and request permits for as long as its stream lives.
+#[nativelink_test]
+async fn requests_and_downloads_take_the_process_pools() -> Result<(), Error> {
+    use core::time::Duration;
+
+    use nativelink_config::stores::ExperimentalGcsSpec;
+    use nativelink_store::gcs_client::GcsClient;
+    use nativelink_util::admission::ObjectStorePools;
+    use nativelink_util::background_spawn;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // A download is answered with ten bytes, anything else "not found", on
+    // a connection that stays open.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    background_spawn!("gcs_endpoint", async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            background_spawn!("gcs_endpoint_connection", async move {
+                let not_found = r#"{"error": {"code": 404, "message": "Error", "errors": [{"message": "Error", "domain": "global", "reason": "notFound"}]}}"#;
+                let mut request = Vec::new();
+                let mut buf = [0; 1024];
+                loop {
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(read) if read > 0 => request.extend_from_slice(&buf[..read]),
+                            _ => return,
+                        }
+                    }
+                    let response = if String::from_utf8_lossy(&request).contains("alt=media") {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789".to_string()
+                    } else {
+                        format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{not_found}",
+                            not_found.len()
+                        )
+                    };
+                    request.clear();
+                    if socket.write_all(response.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let pools = ObjectStorePools::new("gcs", 1, 1, false);
+    let client =
+        GcsClient::new_mock(&ExperimentalGcsSpec::default(), endpoint)?.with_pools(pools.clone());
+    let object = ObjectPath::new("test-bucket".to_string(), "o");
+
+    let held = pools.request().await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            client.read_object_metadata(&object)
+        )
+        .await
+        .is_err(),
+        "a request went out while the pool had no permit"
+    );
+    drop(held);
+    assert!(client.read_object_metadata(&object).await?.is_none());
+
+    let stream = client.read_object_content(&object, 0, None).await?;
+    assert_eq!(pools.downloads_available(), 0);
+    assert_eq!(pools.requests_available(), 0);
+    drop(stream);
+    assert_eq!(pools.downloads_available(), 1);
+    assert_eq!(pools.requests_available(), 1);
+    Ok(())
+}

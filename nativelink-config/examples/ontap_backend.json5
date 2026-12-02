@@ -1,4 +1,7 @@
 {
+  // The stores are composed by hand to show compression and content-defined chunking, which no
+  // named composition offers.
+  experimental_tree: true,
   stores: [
     {
       name: "CAS_MAIN_STORE",

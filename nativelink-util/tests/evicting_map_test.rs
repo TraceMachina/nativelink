@@ -12,19 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::fmt::Debug;
+use core::future::Future;
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::FutureExt;
 use mock_instant::thread_local::MockClock;
 use nativelink_config::stores::EvictionPolicy;
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
 use nativelink_util::common::DigestInfo;
-use nativelink_util::evicting_map::{EvictingMap, LenEntry};
+use nativelink_util::evicting_map::{EvictingMap, LenEntry, RemoveItemCallback};
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use pretty_assertions::assert_eq;
+use tokio::sync::Semaphore;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct BytesWrapper(Bytes);
@@ -1376,5 +1381,604 @@ async fn snapshot_display_info() -> Result<(), Error> {
         format!("{snapshot}"),
         "Bytes: 3 of 11 (27.273%); Items: 1 of 6 (16.667%); Timeout: unlimited"
     );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn insert_returns_the_replaced_entry_and_never_a_victim() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, CountedUnref, MockInstantWrapped>::new(
+        &EvictionPolicy {
+            max_bytes: 10,
+            ..Default::default()
+        },
+        MockInstantWrapped::default(),
+    );
+    let unrefs = Arc::new(AtomicU64::new(0));
+    let entry = |size| CountedUnref {
+        size,
+        unref_count: unrefs.clone(),
+    };
+    let key1 = DigestInfo::try_new(HASH1, 0)?;
+    let key2 = DigestInfo::try_new(HASH2, 0)?;
+    let key3 = DigestInfo::try_new(HASH3, 0)?;
+
+    assert!(map.insert(key1, entry(5)).await.is_none());
+    assert!(map.insert(key2, entry(4)).await.is_none());
+    // Evicts key1 and replaces nothing.
+    assert!(
+        map.insert(key3, entry(5)).await.is_none(),
+        "an insert that only evicts must not hand back its victim"
+    );
+    assert_eq!(map.size_for_key(&key1).await, None);
+    assert_eq!(unrefs.load(Ordering::SeqCst), 1);
+
+    // Replaces key2 (4 bytes) and evicts key3.
+    let replaced = map.insert(key2, entry(6)).await;
+    assert_eq!(replaced.map(|entry| entry.size), Some(4));
+    assert_eq!(map.size_for_key(&key3).await, None);
+    assert_eq!(unrefs.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn evict_bytes_at_max_bytes_still_bounds_the_map() -> Result<(), Error> {
+    for evict_bytes in [10, 25] {
+        let map = EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::new(
+            &EvictionPolicy {
+                max_bytes: 10,
+                evict_bytes,
+                ..Default::default()
+            },
+            MockInstantWrapped::default(),
+        );
+        for hash in [HASH1, HASH2, HASH3, HASH4] {
+            map.insert(
+                DigestInfo::try_new(hash, 0)?,
+                Bytes::from_static(b"12345").into(),
+            )
+            .await;
+        }
+        assert_eq!(
+            map.len_for_test(),
+            1,
+            "evict_bytes {evict_bytes} must not turn size eviction off"
+        );
+        assert_eq!(
+            map.size_for_key(&DigestInfo::try_new(HASH4, 0)?).await,
+            Some(5)
+        );
+    }
+    Ok(())
+}
+
+/// An entry whose `unref` waits on a gate, counting how many run at once.
+#[derive(Clone, Debug)]
+struct GatedUnref {
+    size: u64,
+    gate: Arc<Semaphore>,
+    in_flight: Arc<AtomicU64>,
+    max_in_flight: Arc<AtomicU64>,
+    done: Arc<AtomicU64>,
+}
+
+impl LenEntry for GatedUnref {
+    fn len(&self) -> u64 {
+        self.size
+    }
+
+    fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+
+    async fn unref(&self) {
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+        self.gate.acquire().await.unwrap().forget();
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.done.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CountedCallback(Arc<AtomicU64>);
+
+impl RemoveItemCallback<DigestInfo> for CountedCallback {
+    fn callback(&self, _key: &DigestInfo) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let count = self.0.clone();
+        Box::pin(async move {
+            count.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+}
+
+type GatedMap =
+    EvictingMap<DigestInfo, DigestInfo, GatedUnref, MockInstantWrapped, CountedCallback>;
+
+struct Gated {
+    map: Arc<GatedMap>,
+    gate: Arc<Semaphore>,
+    in_flight: Arc<AtomicU64>,
+    max_in_flight: Arc<AtomicU64>,
+    done: Arc<AtomicU64>,
+    callbacks: Arc<AtomicU64>,
+}
+
+impl Gated {
+    fn new(policy: EvictionPolicy) -> Self {
+        let map = Arc::new(GatedMap::new(&policy, MockInstantWrapped::default()));
+        map.defer_unref();
+        let callbacks = Arc::new(AtomicU64::new(0));
+        map.add_remove_callback(CountedCallback(callbacks.clone()));
+        Self {
+            map,
+            gate: Arc::new(Semaphore::new(0)),
+            in_flight: Arc::new(AtomicU64::new(0)),
+            max_in_flight: Arc::new(AtomicU64::new(0)),
+            done: Arc::new(AtomicU64::new(0)),
+            callbacks,
+        }
+    }
+
+    fn entry(&self, size: u64) -> GatedUnref {
+        GatedUnref {
+            size,
+            gate: self.gate.clone(),
+            in_flight: self.in_flight.clone(),
+            max_in_flight: self.max_in_flight.clone(),
+            done: self.done.clone(),
+        }
+    }
+}
+
+fn digest(n: u64) -> DigestInfo {
+    let mut hash = [0u8; 32];
+    hash[..8].copy_from_slice(&n.to_le_bytes());
+    DigestInfo::new(hash, n)
+}
+
+#[nativelink_test]
+async fn an_insert_returns_before_its_victims_are_cleaned_up() -> Result<(), Error> {
+    let gated = Gated::new(EvictionPolicy {
+        max_bytes: 10,
+        ..Default::default()
+    });
+    gated.map.insert(digest(1), gated.entry(6)).await;
+    // Evicts digest 1, whose cleanup cannot finish until the gate opens.
+    assert!(
+        gated
+            .map
+            .insert(digest(2), gated.entry(6))
+            .now_or_never()
+            .is_some(),
+        "the insert must not wait for its victim's unref"
+    );
+    assert_eq!(
+        gated.callbacks.load(Ordering::SeqCst),
+        1,
+        "remove callbacks run on the caller"
+    );
+    assert_eq!(gated.map.size_for_key(&digest(1)).await, None);
+    let snapshot = gated.map.get_snapshot();
+    assert_eq!(snapshot.cleanup_bytes(), 6);
+    assert_eq!(
+        snapshot.current_bytes(),
+        12,
+        "the victim's bytes count until its cleanup finishes"
+    );
+
+    gated.gate.add_permits(1);
+    gated.map.settled().await;
+    assert_eq!(gated.done.load(Ordering::SeqCst), 1);
+    assert_eq!(gated.map.get_snapshot().current_bytes(), 6);
+    assert_eq!(gated.map.get_snapshot().cleanup_bytes(), 0);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn the_evictor_cleans_at_most_eight_at_once() -> Result<(), Error> {
+    let gated = Gated::new(EvictionPolicy {
+        max_count: 1,
+        ..Default::default()
+    });
+    for n in 0..21 {
+        gated.map.insert(digest(n), gated.entry(1)).await;
+    }
+    for _ in 0..1000 {
+        if gated.in_flight.load(Ordering::SeqCst) == 8 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(gated.in_flight.load(Ordering::SeqCst), 8);
+
+    gated.gate.add_permits(20);
+    gated.map.settled().await;
+    assert_eq!(gated.done.load(Ordering::SeqCst), 20);
+    assert_eq!(gated.max_in_flight.load(Ordering::SeqCst), 8);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_dropped_map_finishes_its_queue() -> Result<(), Error> {
+    let gated = Gated::new(EvictionPolicy {
+        max_count: 1,
+        ..Default::default()
+    });
+    for n in 0..4 {
+        gated.map.insert(digest(n), gated.entry(1)).await;
+    }
+    drop(gated.map);
+    gated.gate.add_permits(3);
+    for _ in 0..10_000 {
+        if gated.done.load(Ordering::SeqCst) == 3 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(gated.done.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn wait_for_room_waits_only_on_cleanup_at_the_budget() -> Result<(), Error> {
+    let gated = Gated::new(EvictionPolicy {
+        max_bytes: 10,
+        ..Default::default()
+    });
+    // Leased entries over the budget: nothing is being cleaned up, so no wait.
+    gated.map.lease_key(digest(1));
+    gated.map.lease_key(digest(2));
+    gated.map.insert(digest(1), gated.entry(6)).await;
+    gated.map.insert(digest(2), gated.entry(6)).await;
+    assert!(
+        gated
+            .map
+            .wait_for_room(Duration::from_secs(30))
+            .now_or_never()
+            .is_some(),
+        "a lease is not a reason to wait"
+    );
+
+    // Releasing evicts digest 1 to the gated evictor: 12 bytes still count.
+    gated.map.release_key(&digest(1)).await;
+    gated.map.release_key(&digest(2)).await;
+    assert_eq!(gated.map.get_snapshot().cleanup_bytes(), 6);
+    assert!(
+        gated
+            .map
+            .wait_for_room(Duration::from_secs(30))
+            .now_or_never()
+            .is_none(),
+        "cleanup holding the map at max_bytes is waited for"
+    );
+
+    gated.gate.add_permits(1);
+    gated.map.wait_for_room(Duration::from_secs(30)).await;
+    assert_eq!(gated.map.get_snapshot().cleanup_bytes(), 0);
+    Ok(())
+}
+
+/// A remove callback that waits on a gate.
+#[derive(Clone, Debug)]
+struct HeldCallback(Arc<Semaphore>);
+
+impl RemoveItemCallback<DigestInfo> for HeldCallback {
+    fn callback(&self, _key: &DigestInfo) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let gate = self.0.clone();
+        Box::pin(async move {
+            gate.acquire().await.unwrap().forget();
+        })
+    }
+}
+
+#[nativelink_test]
+async fn a_reap_cancelled_during_its_callbacks_still_hands_over_its_victim() -> Result<(), Error> {
+    let gated = Gated::new(EvictionPolicy::default());
+    gated.gate.add_permits(10);
+    let map = Arc::new(EvictingMap::<
+        DigestInfo,
+        DigestInfo,
+        GatedUnref,
+        MockInstantWrapped,
+        HeldCallback,
+    >::new(
+        &EvictionPolicy {
+            max_seconds: 10,
+            ..Default::default()
+        },
+        MockInstantWrapped::default(),
+    ));
+    map.defer_unref();
+    map.add_remove_callback(HeldCallback(Arc::new(Semaphore::new(0))));
+    map.insert(digest(1), gated.entry(6)).await;
+    MockClock::advance(Duration::from_secs(20));
+
+    // The read reaps the expired entry and is dropped while its callback waits.
+    assert!(map.get(&digest(1)).now_or_never().is_none());
+    yield_until(|| gated.done.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(
+        gated.done.load(Ordering::SeqCst),
+        1,
+        "the victim was cleaned up"
+    );
+    map.settled().await;
+    assert_eq!(map.get_snapshot().cleanup_bytes(), 0);
+    assert_eq!(map.get_snapshot().current_bytes(), 0);
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct PanicsOnUnref {
+    panics: bool,
+    done: Arc<AtomicU64>,
+}
+
+impl LenEntry for PanicsOnUnref {
+    fn len(&self) -> u64 {
+        1
+    }
+
+    fn is_empty(&self) -> bool {
+        false
+    }
+
+    async fn unref(&self) {
+        assert!(!self.panics, "an unref that panics");
+        self.done.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[nativelink_test]
+async fn a_panicking_unref_does_not_stop_the_evictor() -> Result<(), Error> {
+    let done = Arc::new(AtomicU64::new(0));
+    let entry = |panics| PanicsOnUnref {
+        panics,
+        done: done.clone(),
+    };
+    let map = Arc::new(EvictingMap::<
+        DigestInfo,
+        DigestInfo,
+        PanicsOnUnref,
+        MockInstantWrapped,
+    >::new(
+        &EvictionPolicy {
+            max_count: 1,
+            ..Default::default()
+        },
+        MockInstantWrapped::default(),
+    ));
+    map.defer_unref();
+    map.insert(digest(1), entry(true)).await;
+    // Evicts digest 1, whose unref panics on the evictor.
+    map.insert(digest(2), entry(false)).await;
+    yield_until(|| map.get_snapshot().cleanup_bytes() == 0).await;
+    assert_eq!(map.get_snapshot().cleanup_bytes(), 0);
+
+    // Evicts digest 2, which a new evictor cleans up.
+    map.insert(digest(3), entry(false)).await;
+    yield_until(|| done.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(done.load(Ordering::SeqCst), 1);
+    map.settled().await;
+    assert_eq!(map.get_snapshot().current_bytes(), 1);
+    Ok(())
+}
+
+async fn yield_until(mut done: impl FnMut() -> bool) {
+    for _ in 0..10_000 {
+        if done() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+#[nativelink_test]
+async fn the_evictor_sweeps_to_the_low_watermark_in_batches() -> Result<(), Error> {
+    let gated = Gated::new(EvictionPolicy {
+        max_bytes: 1000,
+        evict_bytes: 600,
+        ..Default::default()
+    });
+    for n in 0..1000 {
+        gated.map.insert(digest(n), gated.entry(1)).await;
+    }
+    // Reaching max_bytes popped one entry, not the 600 down to the low watermark.
+    assert_eq!(gated.map.len_for_test(), 999);
+
+    yield_until(|| gated.in_flight.load(Ordering::SeqCst) == 1).await;
+    gated.gate.add_permits(1);
+    // The evictor's first sweep batch is popped and held at the gate.
+    yield_until(|| gated.in_flight.load(Ordering::SeqCst) == 8).await;
+    assert_eq!(gated.in_flight.load(Ordering::SeqCst), 8);
+    assert_eq!(gated.map.len_for_test(), 999 - 256);
+
+    gated.gate.add_permits(10_000);
+    gated.map.settled().await;
+    assert_eq!(gated.map.len_for_test(), 399);
+    assert_eq!(gated.map.get_snapshot().current_bytes(), 399);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn expired_entries_beyond_a_batch_are_swept_by_the_evictor() -> Result<(), Error> {
+    let gated = Gated::new(EvictionPolicy {
+        max_seconds: 10,
+        ..Default::default()
+    });
+    gated.gate.add_permits(10_000);
+    for n in 0..600 {
+        gated.map.insert(digest(n), gated.entry(1)).await;
+    }
+    MockClock::advance(Duration::from_secs(20));
+    gated.map.insert(digest(600), gated.entry(1)).await;
+    assert_eq!(gated.map.len_for_test(), 601 - 256);
+    gated.map.settled().await;
+    assert_eq!(gated.map.len_for_test(), 1);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn evict_to_stops_at_the_target_keeps_leased_entries_and_waits_for_cleanup()
+-> Result<(), Error> {
+    let gated = Gated::new(EvictionPolicy::default());
+    gated.map.lease_key(digest(0));
+    for n in 0..10 {
+        gated.map.insert(digest(n), gated.entry(1)).await;
+    }
+    let mut evict = core::pin::pin!(gated.map.evict_to(3));
+    assert!(
+        futures::poll!(evict.as_mut()).is_pending(),
+        "evict_to returns once its victims are cleaned up"
+    );
+    assert_eq!(gated.map.len_for_test(), 3);
+    gated.gate.add_permits(100);
+    assert_eq!(evict.await, 7);
+    assert_eq!(gated.done.load(Ordering::SeqCst), 7);
+    assert_eq!(gated.map.size_for_key(&digest(0)).await, Some(1));
+    assert_eq!(gated.map.get_snapshot().current_bytes(), 3);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_sharded_map_keeps_one_budget_and_evicts_across_shards() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::with_shards(
+        &EvictionPolicy {
+            max_bytes: 100,
+            ..Default::default()
+        },
+        MockInstantWrapped::default(),
+        4,
+    );
+    for n in 0..20 {
+        map.insert(digest(n), Bytes::from_static(b"0123456789").into())
+            .await;
+        assert!(map.get_snapshot().current_bytes() < 100);
+    }
+    // Larger than a quarter of the budget: one budget keeps it, where a
+    // budget per shard could not.
+    map.insert(digest(100), Bytes::from(vec![0u8; 60]).into())
+        .await;
+    assert_eq!(map.size_for_key(&digest(100)).await, Some(60));
+    assert!(map.get_snapshot().current_bytes() < 100);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_sharded_batch_keeps_its_order() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::with_shards(
+        &EvictionPolicy::default(),
+        MockInstantWrapped::default(),
+        4,
+    );
+    for n in 1..=16u8 {
+        map.insert(
+            digest(u64::from(n)),
+            Bytes::from(vec![0u8; usize::from(n)]).into(),
+        )
+        .await;
+    }
+    let keys: Vec<_> = [9, 3, 100, 16, 1, 12].into_iter().map(digest).collect();
+    let mut results = vec![None; keys.len()];
+    map.sizes_for_keys(keys.iter(), &mut results, false).await;
+    assert_eq!(
+        results,
+        vec![Some(9), Some(3), None, Some(16), Some(1), Some(12)]
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_sharded_range_is_in_key_order() -> Result<(), Error> {
+    let map = EvictingMap::<String, String, BytesWrapper, MockInstantWrapped>::with_shards(
+        &EvictionPolicy::default(),
+        MockInstantWrapped::default(),
+        4,
+    );
+    for key in ["d", "a", "c", "e", "b"] {
+        map.insert(key.to_string(), Bytes::from_static(b"x").into())
+            .await;
+    }
+    let mut seen = Vec::new();
+    map.range("b".to_string().."e".to_string(), |key, _| {
+        seen.push(key.clone());
+        true
+    });
+    assert_eq!(seen, vec!["b", "c", "d"]);
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct Blob(u64);
+
+impl LenEntry for Blob {
+    fn len(&self) -> u64 {
+        self.0
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Which of `digest(0)` to `digest(below - 1)` the map holds, without
+/// touching their recency.
+async fn resident<T: LenEntry + Debug + Clone + Send + Sync>(
+    map: &EvictingMap<DigestInfo, DigestInfo, T, MockInstantWrapped>,
+    below: u64,
+) -> Vec<u64> {
+    let keys: Vec<_> = (0..below).map(digest).collect();
+    let mut sizes = vec![None; keys.len()];
+    map.sizes_for_keys(keys.iter(), &mut sizes, true).await;
+    (0..below)
+        .zip(sizes)
+        .filter(|(_, size)| size.is_some())
+        .map(|(n, _)| n)
+        .collect()
+}
+
+#[nativelink_test]
+async fn a_map_with_only_a_byte_budget_keeps_one_lru() -> Result<(), Error> {
+    // 1 GiB blobs in 16 GiB, all used in the same second: a budget that alone
+    // does not split the map, so eviction is exactly least recently used.
+    let map = EvictingMap::<DigestInfo, DigestInfo, Blob, MockInstantWrapped>::new(
+        &EvictionPolicy {
+            max_bytes: 16 << 30,
+            ..Default::default()
+        },
+        MockInstantWrapped::default(),
+    );
+    for n in 0..40 {
+        map.insert(digest(n), Blob(1 << 30)).await;
+        assert_eq!(
+            resident(&map, 40).await,
+            (n.saturating_sub(14)..=n).collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_sharded_map_evicts_the_older_of_two_shards_entries() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, Blob, MockInstantWrapped>::with_shards(
+        &EvictionPolicy {
+            max_count: 8,
+            ..Default::default()
+        },
+        MockInstantWrapped::default(),
+        2,
+    );
+    for n in 0..40 {
+        map.insert(digest(n), Blob(1)).await;
+        MockClock::advance(Duration::from_secs(1));
+        // Of two shards the older is the oldest of all, and never the entry
+        // just inserted.
+        assert_eq!(
+            resident(&map, 40).await,
+            (n.saturating_sub(7)..=n).collect::<Vec<_>>()
+        );
+    }
     Ok(())
 }

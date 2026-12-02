@@ -40,6 +40,7 @@ use nativelink_config::stores::ExperimentalAwsSpec;
 // ie: Don't import make_input_err!() to help prevent this.
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::MetricsComponent;
+use nativelink_util::admission::ObjectStorePools;
 use nativelink_util::buf_channel::{
     DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair,
 };
@@ -118,6 +119,8 @@ pub struct S3Store<NowFn> {
     multipart_max_concurrent_uploads: usize,
 
     remove_callbacks: Mutex<Vec<RemoveCallback>>,
+    /// The process's pools for the S3-compatible providers.
+    pools: ObjectStorePools,
 }
 
 impl<I, NowFn> S3Store<NowFn>
@@ -154,6 +157,7 @@ where
 
             let loader = aws_config::defaults(BehaviorVersion::latest())
                 .app_name(AppName::new("nativelink").expect("valid app name"))
+                .retry_config(crate::common_s3_utils::sdk_retry_config(&spec.common.retry))
                 .timeout_config(
                     aws_config::timeout::TimeoutConfig::builder()
                         .connect_timeout(Duration::from_secs(15))
@@ -205,6 +209,19 @@ where
         jitter_fn: Arc<dyn Fn(Duration) -> Duration + Send + Sync>,
         now_fn: NowFn,
     ) -> Result<Arc<Self>, Error> {
+        let pools = ObjectStorePools::shared("s3", &spec.bucket, false);
+        Self::new_with_pools(spec, s3_client, jitter_fn, now_fn, pools)
+    }
+
+    /// As [`Self::new_with_client_and_jitter`], taking from `pools` instead of
+    /// the process's.
+    pub fn new_with_pools(
+        spec: &ExperimentalAwsSpec,
+        s3_client: Client,
+        jitter_fn: Arc<dyn Fn(Duration) -> Duration + Send + Sync>,
+        now_fn: NowFn,
+        pools: ObjectStorePools,
+    ) -> Result<Arc<Self>, Error> {
         Ok(Arc::new(Self {
             s3_client: Arc::new(s3_client),
             now_fn,
@@ -231,6 +248,7 @@ where
                 .multipart_max_concurrent_uploads
                 .unwrap_or(DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS),
             remove_callbacks: Mutex::new(Vec::new()),
+            pools,
         }))
     }
 
@@ -244,6 +262,7 @@ where
             .retry(unfold((), move |state| {
                 let local_digest = digest_clone.clone();
                 async move {
+                    let _request = self.pools.request().await;
                     let result = self
                         .s3_client
                         .head_object()
@@ -406,6 +425,7 @@ where
                     if let Err(err) = tx.send_eof() {
                         return Some((RetryResult::Err(err), reader));
                     }
+                    let _request = self.pools.request().await;
                     let result = self.s3_client
                         .put_object()
                         .bucket(&self.bucket)
@@ -447,6 +467,7 @@ where
         let upload_id = &self
             .retrier
             .retry(unfold((), move |()| async move {
+                let _request = self.pools.request().await;
                 let retry_result = self
                     .s3_client
                     .create_multipart_upload()
@@ -505,6 +526,7 @@ where
 
                     tx.send(retrier.retry(unfold(write_buf, move |write_buf| {
                         async move {
+                            let _request = self.pools.request().await;
                             let retry_result = self
                                 .s3_client
                                 .upload_part()
@@ -577,6 +599,7 @@ where
 
             self.retrier
                 .retry(unfold(completed_parts, move |completed_parts| async move {
+                    let _request = self.pools.request().await;
                     Some((
                         self.s3_client
                             .complete_multipart_upload()
@@ -608,21 +631,16 @@ where
         // Upload our parts and complete the multipart upload.
         // If we fail attempt to abort the multipart upload (cleanup).
         upload_parts()
-            .or_else(move |mut e| async move {
-                let abort_res = self
-                    .s3_client
-                    .abort_multipart_upload()
-                    .bucket(&self.bucket)
-                    .key(s3_path)
-                    .upload_id(upload_id)
-                    .send()
-                    .await;
-                if let Err(abort_err) = abort_res {
-                    let err = Error::from_std_err(Code::Aborted, &abort_err)
-                        .append("Failed to abort multipart upload in S3 store");
-                    info!(?err, "Multipart upload error");
-                    e = e.merge(err);
-                }
+            .or_else(move |e| async move {
+                crate::common_s3_utils::abort_multipart_upload(
+                    "S3",
+                    Arc::clone(&self.s3_client),
+                    self.retrier.clone(),
+                    self.pools.clone(),
+                    self.bucket.clone(),
+                    s3_path.clone(),
+                    upload_id.clone(),
+                );
                 Err(e)
             })
             .await
@@ -649,6 +667,10 @@ where
 
         self.retrier
             .retry(unfold(writer, move |writer| async move {
+                // Held through the body, so what is in flight is what the
+                // download cap says.
+                let _download = self.pools.download().await;
+                let _request = self.pools.request().await;
                 let result = self
                     .s3_client
                     .get_object()

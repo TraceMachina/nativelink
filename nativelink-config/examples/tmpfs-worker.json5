@@ -26,6 +26,9 @@
 // - Set max_bytes in eviction_policy to ~80% of tmpfs size
 // - Monitor memory usage and adjust as needed
 {
+  // The stores are composed by hand to show a CAS and its workers in one process, which no
+  // named composition offers.
+  experimental_tree: true,
   stores: [
     {
       name: "AC_MAIN_STORE",

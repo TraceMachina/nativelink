@@ -26,6 +26,7 @@ use mimalloc::MiMalloc;
 use nativelink_config::cas_server::{CasConfig, GlobalConfig};
 use nativelink_config::stores::ConfigDigestHashFunction;
 use nativelink_error::{Code, Error, ResultExt, make_err};
+use nativelink_util::admission::{Budgets, pod_memory_bytes, set_budgets};
 use nativelink_util::common::fs::set_open_file_limit;
 use nativelink_util::digest_hasher::{DigestHasherFunc, set_default_digest_hasher_func};
 use nativelink_util::fs;
@@ -161,9 +162,12 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
             max_open_files: fs::DEFAULT_OPEN_FILE_LIMIT,
             default_digest_hash_function: None,
             default_digest_size_health_check: DEFAULT_DIGEST_SIZE_HEALTH_CHECK_CFG,
+            object_store_max_requests: 0,
+            transfer_budget_bytes: 0,
         }
     };
     set_open_file_limit(global_cfg.max_open_files);
+    set_admission_budgets(&global_cfg);
     set_default_digest_hasher_func(DigestHasherFunc::from(
         global_cfg
             .default_digest_hash_function
@@ -255,4 +259,37 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         })
         .err_tip(|| "main() function failed")?;
     Ok(())
+}
+
+/// Derives the object store and transfer budgets from the pod's port range
+/// and memory limit, before any store or service is built.
+fn set_admission_budgets(global_cfg: &GlobalConfig) {
+    let port_range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").ok();
+    let memory_bytes = pod_memory_bytes(
+        nativelink_worker::capacity::observe_cgroup().map(|observed| observed.memory_kb),
+        std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+            .ok()
+            .as_deref(),
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|meminfo| nativelink_worker::capacity::parse_meminfo_total_kb(&meminfo)),
+    );
+    let budgets = Budgets::derive(
+        port_range.as_deref(),
+        memory_bytes,
+        global_cfg.object_store_max_requests,
+        global_cfg.transfer_budget_bytes,
+    );
+    set_budgets(budgets);
+    tracing::info!(
+        object_store_requests = budgets.object_store_requests,
+        object_store_downloads = budgets.object_store_downloads(),
+        find_missing_in_flight = budgets.find_missing_in_flight(),
+        transfer_bytes = budgets.transfer_bytes,
+        port_range = port_range.as_deref().map(str::trim),
+        memory_bytes,
+        requests_configured = global_cfg.object_store_max_requests > 0,
+        transfer_configured = global_cfg.transfer_budget_bytes > 0,
+        "Admission budgets: requests and downloads per object store provider, transfer bytes for the CAS service"
+    );
 }

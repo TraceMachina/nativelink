@@ -7,6 +7,9 @@
 // values, or with shellexpand refs like "${S3_ACCESS_KEY_ID}". Omit both to
 // fall back to the AWS default credential chain.
 {
+  // The stores are composed by hand to show compression and content-defined chunking, which no
+  // named composition offers.
+  experimental_tree: true,
   stores: [
     {
       name: "CAS_MAIN_STORE",

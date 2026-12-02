@@ -14,6 +14,7 @@
 
 pub mod action_messages;
 pub mod adaptive_permits;
+pub mod admission;
 pub mod buf_channel;
 pub mod channel_body_for_tests;
 pub mod chunked_stream;
@@ -43,6 +44,7 @@ pub mod telemetry;
 pub mod telemetry_segment;
 pub mod telemetry_spool;
 pub mod tls_utils;
+pub mod volume_floor;
 pub mod wire_compression;
 
 // Re-export tracing mostly for use in macros.

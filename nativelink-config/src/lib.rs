@@ -14,6 +14,8 @@
 
 pub mod backcompat;
 pub mod cas_server;
+pub mod compositions;
 pub mod schedulers;
 pub mod serde_utils;
+mod store_warnings;
 pub mod stores;

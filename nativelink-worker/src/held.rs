@@ -20,11 +20,12 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use futures::Future;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::ExecuteResult;
 use parking_lot::Mutex;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -54,7 +55,12 @@ pub struct Held {
     // Not cleared when the runtime recovers: that runtime handles the loss
     // only once it runs again, after the GoingAway that gave the work up.
     forfeited: AtomicBool,
+    /// Action Cache saves still going; a completion waits for a slot.
+    pub(crate) ac_saves: Arc<Semaphore>,
 }
+
+/// How many Action Cache saves a worker keeps going at once.
+const AC_SAVES_IN_FLIGHT: usize = 64;
 
 impl Default for Held {
     fn default() -> Self {
@@ -64,6 +70,7 @@ impl Default for Held {
             actions: Mutex::default(),
             spent: AtomicBool::new(false),
             forfeited: AtomicBool::new(false),
+            ac_saves: Arc::new(Semaphore::new(AC_SAVES_IN_FLIGHT)),
         }
     }
 }

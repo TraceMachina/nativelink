@@ -16,7 +16,8 @@ use core::convert::Into;
 use core::pin::{Pin, pin};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use fastcdc::v2020::{AsyncStreamCDC, Normalization};
@@ -41,11 +42,12 @@ use nativelink_proto::google::rpc::Status as GrpcStatus;
 use nativelink_store::ac_utils::get_and_decode_digest;
 use nativelink_store::grpc_store::GrpcStore;
 use nativelink_store::store_manager::StoreManager;
+use nativelink_util::admission::{self, Budgets, TransferBudget};
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, make_ctx_for_hash_func};
 use nativelink_util::spawn_blocking;
-use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo, blob_presence};
+use nativelink_util::store_trait::{Store, StoreKey, StoreLike, UploadSizeInfo, blob_presence};
 use opentelemetry::context::FutureExt;
 use prost::Message;
 use tokio_util::io::StreamReader;
@@ -176,7 +178,21 @@ pub struct CasServer {
     remote_cache_compression_instances: RemoteCacheCompressionInstances,
     chunking_instances: HashMap<InstanceName, ChunkingInstance>,
     chunking_metrics: ChunkingMetrics,
+    budgets: Budgets,
+    transfers: Arc<TransferBudget>,
+    /// The CAS store each instance serves, by name.
+    cas_stores: HashMap<InstanceName, String>,
+    /// Instances whose store draws on an object store's request pool, the
+    /// only ones whose `FindMissingBlobs` is asked in chunks.
+    chunked_instances: HashSet<InstanceName>,
 }
+
+/// What one digest of a `BatchReadBlobs` costs beyond its bytes.
+const BATCH_READ_ENTRY_OVERHEAD_BYTES: u64 = 256;
+
+/// The chunks of one `FindMissingBlobs` in flight at once. Several smaller
+/// ones keep the backend busy where one chunk would wait on its slowest key.
+const FIND_MISSING_CHUNKS_IN_FLIGHT: usize = 8;
 
 type GetTreeStream = Pin<Box<dyn Stream<Item = Result<GetTreeResponse, Status>> + Send + 'static>>;
 
@@ -276,7 +292,42 @@ impl CasServer {
             remote_cache_compression_instances: remote_cache_compression_instances.clone(),
             chunking_instances,
             chunking_metrics: ChunkingMetrics::default(),
+            budgets: admission::budgets(),
+            transfers: TransferBudget::shared(),
+            cas_stores: configs
+                .iter()
+                .map(|config| (config.instance_name.clone(), config.cas_store.clone()))
+                .collect(),
+            chunked_instances: HashSet::new(),
         })
+    }
+
+    /// Asks `FindMissingBlobs` in chunks for the instances whose store
+    /// `object_store_backed` says has an object store in its tree. Others
+    /// (a `GrpcStore` forwarding upstream, a filesystem) get one call.
+    #[must_use]
+    pub fn with_object_store_backed(mut self, object_store_backed: impl Fn(&str) -> bool) -> Self {
+        self.chunked_instances = self
+            .cas_stores
+            .iter()
+            .filter(|(_, cas_store)| object_store_backed(cas_store))
+            .map(|(instance, _)| instance.clone())
+            .collect();
+        self
+    }
+
+    /// Charges transfers to `transfers` instead of the process's budget.
+    #[must_use]
+    pub fn with_transfer_budget(mut self, transfers: Arc<TransferBudget>) -> Self {
+        self.transfers = transfers;
+        self
+    }
+
+    /// Uses `budgets` instead of the process's.
+    #[must_use]
+    pub const fn with_budgets(mut self, budgets: Budgets) -> Self {
+        self.budgets = budgets;
+        self
     }
 
     pub fn into_service(self) -> Server<Self> {
@@ -299,16 +350,35 @@ impl CasServer {
             .ok_or_else(|| make_input_err!("'instance_name' not configured for '{instance_name}'"))?
             .clone();
 
-        let mut requested_blobs = Vec::with_capacity(request.blob_digests.len());
+        let mut requested_blobs: Vec<StoreKey<'_>> = Vec::with_capacity(request.blob_digests.len());
         for digest in &request.blob_digests {
             requested_blobs.push(DigestInfo::try_from(digest.clone())?.into());
         }
-        let sizes = store
-            .has_many(&requested_blobs)
+        // However the store fans out below (a shard store asks every shard
+        // at once), one request holds at most this many keys of an object
+        // store's request pool in flight.
+        let (chunk, chunks_in_flight) = if self.chunked_instances.contains(instance_name) {
+            let in_flight = self.budgets.find_missing_in_flight();
+            let chunk = (in_flight / FIND_MISSING_CHUNKS_IN_FLIGHT).max(1);
+            (
+                chunk,
+                (in_flight / chunk).clamp(1, FIND_MISSING_CHUNKS_IN_FLIGHT),
+            )
+        } else {
+            (requested_blobs.len().max(1), 1)
+        };
+        let lookups: Vec<_> = requested_blobs
+            .chunks(chunk)
+            .map(|keys| store.has_many(keys))
+            .collect();
+        let sizes = futures::stream::iter(lookups)
+            .buffered(chunks_in_flight)
+            .try_collect::<Vec<_>>()
             .await
             .err_tip(|| "In find_missing_blobs")?;
         let missing_blob_digests = sizes
             .into_iter()
+            .flatten()
             .zip(&requested_blobs)
             .zip(request.blob_digests)
             .filter_map(|((maybe_size, key), digest)| {
@@ -408,14 +478,14 @@ impl CasServer {
             .ok_or_else(|| make_input_err!("'instance_name' not configured for '{instance_name}'"))?
             .clone();
 
-        // If we are a GrpcStore we shortcut here, as this is a special store.
-        // Note: We don't know the digests here, so we try perform a very shallow
-        // check to see if it's a grpc store.
-        if let Some(grpc_store) = store.downcast_ref::<GrpcStore>(None) {
-            return grpc_store.batch_read_blobs(Request::new(request)).await;
-        }
-
-        let store_ref = &store;
+        // Every blob is held whole while the response is built, and a read
+        // that fills the memory tier holds a copy beside it; a compressed
+        // response holds a third.
+        let declared = request.digests.iter().fold(0u64, |total, digest| {
+            total
+                .saturating_add(u64::try_from(digest.size_bytes).unwrap_or(0))
+                .saturating_add(BATCH_READ_ENTRY_OVERHEAD_BYTES)
+        });
         let remote_cache_compression_enabled = self
             .remote_cache_compression_instances
             .enabled_for(instance_name);
@@ -424,13 +494,27 @@ impl CasServer {
                 compressor::Value::try_from(*compressor_i32)
                     .is_ok_and(|compressor| compressor == compressor::Value::Zstd)
             });
+        let copies = if client_accepts_zstd { 3 } else { 2 };
+        let _charge = self
+            .transfers
+            .charge(declared.saturating_mul(copies))
+            .await
+            .err_tip(|| "In BatchReadBlobs")?;
+
+        // If we are a GrpcStore we shortcut here, as this is a special store.
+        // Note: We don't know the digests here, so we try perform a very shallow
+        // check to see if it's a grpc store.
+        if let Some(grpc_store) = store.downcast_ref::<GrpcStore>(None) {
+            return grpc_store.batch_read_blobs(Request::new(request)).await;
+        }
+
+        let store_ref = &store;
         let read_futures: FuturesUnordered<_> = request
             .digests
             .into_iter()
             .map(|digest| {
                 async move {
                     let digest_copy = DigestInfo::try_from(digest.clone())?;
-                    // TODO(palfrey) There is a security risk here of someone taking all the memory on the instance.
                     // Apply a per-blob deadline so one slow read does not
                     // make the whole batch hit the client's overall deadline.
                     let result = match tokio::time::timeout(

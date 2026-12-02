@@ -15,6 +15,9 @@
 //               --remote_default_exec_properties=cpu_count=1 \
 //               //some:target
 {
+  // The stores are composed by hand to show a CAS and its workers in one process, which no
+  // named composition offers.
+  experimental_tree: true,
   stores: [
     {
       name: "CAS_MAIN_STORE",

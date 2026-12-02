@@ -14,7 +14,7 @@
 
 use core::fmt::{Debug, Formatter};
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
@@ -40,6 +40,7 @@ use nativelink_util::common::{DigestInfo, fs, make_temp_path};
 use nativelink_util::evicting_map::LenEntry;
 use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
 use nativelink_util::store_trait::{Store, StoreKey, StoreLike, UploadSizeInfo};
+use nativelink_util::volume_floor::VolumeSpace;
 use nativelink_util::{background_spawn, spawn};
 use opentelemetry::context::{Context, FutureExt as OtelFutureExt};
 use parking_lot::Mutex;
@@ -670,8 +671,8 @@ async fn file_gets_cleans_up_on_cache_eviction() -> Result<(), Error> {
     // Insert new content. This will evict the old item.
     store.update_oneshot(digest2, VALUE2.into()).await?;
 
-    // Ensure we let any background tasks finish.
-    tokio::task::yield_now().await;
+    // The rename into the temp path runs on the map's evictor.
+    store.get_evicting_map().settled().await;
 
     {
         // Now ensure we only have 1 file in our temp path - we know it is a digest.
@@ -1965,8 +1966,18 @@ async fn evicting_digest_deletes_its_executable_variant() -> Result<(), Error> {
         .err_tip(|| "Executable variant should exist right after creation")?;
 
     // max_count: 1 means inserting a second digest evicts the first from the
-    // primary evicting_map, which must also delete digest1's `.exec` sibling.
+    // primary evicting_map, which must also delete digest1's `.exec` sibling,
+    // on the evictor: while digest1's path lock is held, the upload returns
+    // with the variant still there.
+    let entry = store.get_file_entry_for_digest(&digest1).await?;
+    let held = entry.get_encoded_file_path().read().await;
     store.update_oneshot(digest2, VALUE2.into()).await?;
+    fs::metadata(&variant_path)
+        .await
+        .err_tip(|| "The variant is deleted by the evictor, not the upload")?;
+    drop(held);
+    drop(entry);
+    store.get_evicting_map().settled().await;
 
     let err = fs::metadata(&variant_path)
         .await
@@ -3259,5 +3270,166 @@ async fn incomplete_whole_file_does_not_replace_existing_blob() -> Result<(), Er
         .unwrap_err();
     assert_eq!(error.code, Code::InvalidArgument);
     assert_eq!(store.get_part_unchunked(key, 0, None).await?, good);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn an_upload_that_trips_eviction_returns_before_the_rename() -> Result<(), Error> {
+    static GATE: Semaphore = Semaphore::const_new(0);
+    struct LocalHooks {}
+    impl FileEntryHooks for LocalHooks {
+        async fn on_unref_async<Fe: FileEntry>(_entry: &Fe) {
+            GATE.acquire().await.unwrap().forget();
+        }
+    }
+
+    let digest1 = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let digest2 = DigestInfo::try_new(HASH2, VALUE2.len())?;
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<TestFileEntry<LocalHooks>>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: Some(EvictionPolicy {
+            max_count: 1,
+            ..Default::default()
+        }),
+        block_size: 1,
+        ..Default::default()
+    })
+    .await?;
+    store.update_oneshot(digest1, VALUE1.into()).await?;
+
+    // A hang guard only: the upload must not wait on the gated rename.
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        store.update_oneshot(digest2, VALUE2.into()),
+    )
+    .await
+    .map_err(|_| make_err!(Code::Internal, "the upload waited for its victim's rename"))??;
+
+    assert_eq!(store.has(digest1).await?, None);
+    assert!(
+        content_file_exists(&content_path, &digest1.into()).await?,
+        "the victim is renamed by the evictor, not the upload"
+    );
+    assert_eq!(
+        store.get_eviction_snapshot().cleanup_bytes(),
+        VALUE1.len() as u64
+    );
+
+    GATE.add_permits(1);
+    store.get_evicting_map().settled().await;
+    assert!(!content_file_exists(&content_path, &digest1.into()).await?);
+    assert_eq!(store.get_eviction_snapshot().cleanup_bytes(), 0);
+    Ok(())
+}
+
+#[nativelink_test(start_paused = true)]
+async fn an_upload_waits_for_cleanup_at_the_budget_and_then_publishes() -> Result<(), Error> {
+    static GATE: Semaphore = Semaphore::const_new(0);
+    struct LocalHooks {}
+    impl FileEntryHooks for LocalHooks {
+        async fn on_unref_async<Fe: FileEntry>(_entry: &Fe) {
+            GATE.acquire().await.unwrap().forget();
+        }
+    }
+
+    const HASH3: &str = "0123456789abcdef000000000000000000030000000000000123456789abcdef";
+    let digest1 = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let digest2 = DigestInfo::try_new(HASH2, VALUE2.len())?;
+    let digest3 = DigestInfo::try_new(HASH3, VALUE1.len())?;
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<TestFileEntry<LocalHooks>>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: Some(EvictionPolicy {
+            max_bytes: 20,
+            ..Default::default()
+        }),
+        block_size: 1,
+        ..Default::default()
+    })
+    .await?;
+    store.update_oneshot(digest1, VALUE1.into()).await?;
+    // Reaches max_bytes and evicts digest 1, whose rename is held at the gate.
+    store.update_oneshot(digest2, VALUE2.into()).await?;
+    assert_eq!(store.get_eviction_snapshot().cleanup_bytes(), 10);
+
+    let start = tokio::time::Instant::now();
+    store.update_oneshot(digest2, VALUE2.into()).await?;
+    assert_eq!(start.elapsed(), Duration::ZERO, "a duplicate adds no bytes");
+
+    store.update_oneshot(digest3, VALUE1.into()).await?;
+    assert!(
+        start.elapsed() >= Duration::from_secs(30),
+        "the upload waits for cleanup"
+    );
+    assert_eq!(store.has(digest3).await?, Some(VALUE1.len() as u64));
+    assert!(content_file_exists(&content_path, &digest3.into()).await?);
+    assert!(logs_contain("writing over the budget"));
+
+    GATE.add_permits(2);
+    store.get_evicting_map().settled().await;
+    assert_eq!(store.get_eviction_snapshot().cleanup_bytes(), 0);
+    Ok(())
+}
+
+#[nativelink_test(start_paused = true)]
+async fn the_volume_floor_evicts_the_store_share_and_stops_when_that_frees_little()
+-> Result<(), Error> {
+    static FREE: AtomicU64 = AtomicU64::new(1000);
+    #[expect(clippy::unnecessary_wraps, reason = "the volume reader's signature")]
+    fn volume(_path: &str) -> Option<VolumeSpace> {
+        Some(VolumeSpace {
+            size: 1000,
+            free: FREE.load(Ordering::SeqCst),
+        })
+    }
+    async fn until(store: &FilesystemStore, stopped: bool) {
+        for _ in 0..600 {
+            if store.volume_floor_stopped() == stopped {
+                return;
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: make_temp_path("content_path"),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: Some(EvictionPolicy {
+            max_bytes: 1_000_000,
+            ..Default::default()
+        }),
+        block_size: 1,
+        ..Default::default()
+    })
+    .await?;
+    for n in 0..48u8 {
+        let mut hash = [0u8; 32];
+        hash[0] = n + 1;
+        store
+            .update_oneshot(DigestInfo::new(hash, 10), VALUE1.into())
+            .await?;
+    }
+    store.start_volume_floor(volume);
+
+    // 4 percent free: 20 bytes short of 6 percent, and the store holds half of
+    // the 960 in use, so each step evicts one 10-byte blob. Free space never
+    // rises, so the second step stops it.
+    FREE.store(40, Ordering::SeqCst);
+    until(&store, true).await;
+    store.get_evicting_map().settled().await;
+    assert!(store.volume_floor_stopped());
+    assert_eq!(store.get_eviction_snapshot().current_bytes(), 460);
+
+    // Above 6 percent it starts again, and evicts again once short.
+    FREE.store(61, Ordering::SeqCst);
+    until(&store, false).await;
+    assert!(!store.volume_floor_stopped());
+    FREE.store(40, Ordering::SeqCst);
+    until(&store, true).await;
+    store.get_evicting_map().settled().await;
+    assert_eq!(store.get_eviction_snapshot().current_bytes(), 440);
     Ok(())
 }

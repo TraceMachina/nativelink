@@ -4,6 +4,9 @@
 // so objects are compressed, deduplicated and uses some in-memory
 // optimizations for certain hot paths.
 {
+  // The stores are composed by hand to show compression, which no
+  // named composition offers.
+  experimental_tree: true,
   stores: [
     {
       name: "CAS_MAIN_STORE",

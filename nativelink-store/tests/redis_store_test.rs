@@ -20,7 +20,9 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use futures::TryStreamExt;
-use nativelink_config::stores::{ExistenceCacheSpec, RedisMode, RedisSpec, StoreSpec};
+use nativelink_config::stores::{
+    ExistenceCacheSpec, FastSlowSpec, MemorySpec, RedisMode, RedisSpec, StoreDirection, StoreSpec,
+};
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_redis_tester::{
@@ -29,14 +31,19 @@ use nativelink_redis_tester::{
     fake_redis_sentinel_stream, fake_redis_stream, make_fake_redis_with_multiple_responses,
     make_fake_redis_with_responses, make_fake_redis_with_shared_responses,
 };
+use nativelink_store::ac_utils::compute_buf_digest;
 use nativelink_store::cas_utils::ZERO_BYTE_DIGESTS;
 use nativelink_store::existence_cache_store::ExistenceCacheStore;
+use nativelink_store::fast_slow_store::FastSlowStore;
+use nativelink_store::memory_store::MemoryStore;
 use nativelink_store::redis_store::{
     ClusterRedisManager, DEFAULT_MAX_CHUNK_UPLOADS_PER_UPDATE, DEFAULT_MAX_COUNT_PER_CURSOR,
-    LUA_VERSION_SET_SCRIPT, RedisStore, RedisSubscriptionManager, decode_key,
+    LUA_DELETE_IF_NOT_LENGTH_SCRIPT, LUA_VERSION_SET_SCRIPT, RedisStore, RedisSubscriptionManager,
+    decode_key,
 };
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::DigestInfo;
+use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::health_utils::HealthStatus;
 use nativelink_util::store_trait::{
     FalseValue, RemoveItemCallback, SchedulerCurrentVersionProvider, SchedulerIndexProvider,
@@ -153,8 +160,8 @@ async fn make_mock_store_with_prefix(
     make_mock_store_with_prefix_and_subscriber_channel(commands, key_prefix, None, rx).await
 }
 
-/// Lifetime `RedisStore` gives an upload's temp key when `key_ttl_s` is not
-/// set: `TEMP_KEY_TTL` in the store, one hour.
+/// Lifetime `RedisStore` gives an upload's temp key, whatever `key_ttl_s`
+/// is: `TEMP_KEY_TTL` in the store, one hour.
 const TEMP_TTL: i64 = 60 * 60;
 
 /// The first command of every upload: the temp key created with its
@@ -800,6 +807,126 @@ async fn an_empty_value_under_a_digest_is_missing() -> Result<(), Error> {
     Ok(())
 }
 
+// A copy shorter than its digest fails the read, and so does the read again,
+// so the store drops it, as the copy's length is not the digest's: it is then
+// missing and gets uploaded again, rather than failing every read until it is
+// evicted.
+#[nativelink_test]
+async fn a_short_copy_that_fails_its_read_is_dropped() -> Result<(), Error> {
+    let digest = DigestInfo::try_new(VALID_HASH1, 100)?;
+    let real_key = format!("{digest}");
+    let short_read = || {
+        MockCmd::new(
+            redis::cmd("GETRANGE")
+                .arg(real_key.clone())
+                .arg(0)
+                .arg(DEFAULT_READ_CHUNK_SIZE.try_into().unwrap_or(i64::MAX) - 1),
+            Ok(Value::BulkString(vec![b'a'; 50])),
+        )
+    };
+
+    let commands = vec![
+        short_read(),
+        short_read(),
+        MockCmd::new(
+            redis::cmd("EVAL")
+                .arg(LUA_DELETE_IF_NOT_LENGTH_SCRIPT)
+                .arg(1)
+                .arg(real_key.clone())
+                .arg(100),
+            Ok(Value::Int(1)),
+        ),
+        MockCmd::with_values(
+            redis::pipe()
+                .cmd("STRLEN")
+                .arg(real_key.clone())
+                .cmd("EXISTS")
+                .arg(real_key),
+            Ok(vec![Value::Int(0), Value::Boolean(false)]),
+        ),
+    ];
+    let store = make_mock_store(commands).await;
+
+    let result = store.get_part_unchunked(digest, 0, None).await;
+    assert_eq!(
+        result.as_ref().unwrap_err().code,
+        Code::DataLoss,
+        "{result:?}"
+    );
+    assert_eq!(store.has(digest).await?, None);
+    Ok(())
+}
+
+/// Skipped unless `NATIVELINK_TEST_REDIS_URL` names a Redis. A short copy in
+/// a Redis cache tier fails the read that finds it and is replaced from the
+/// slow tier, so the next read gets the whole blob.
+#[nativelink_test]
+async fn a_short_copy_in_a_redis_cache_tier_is_replaced_from_the_slow_tier() -> Result<(), Error> {
+    let Ok(url) = std::env::var("NATIVELINK_TEST_REDIS_URL") else {
+        eprintln!("NATIVELINK_TEST_REDIS_URL is not set; skipping");
+        return Ok(());
+    };
+    let blob = Bytes::from(vec![7u8; 32 * 1024]);
+    let digest = compute_buf_digest(&blob, &mut DigestHasherFunc::Sha256.hasher());
+    let prefix = format!("short-copy-test-{}-", uuid::Uuid::new_v4().simple());
+    let key = format!("{prefix}{digest}");
+    let mut raw = redis::Client::open(url.as_str())
+        .and_then(|client| client.get_connection())
+        .map_err(|err| make_err!(Code::Internal, "{err}"))?;
+    redis::cmd("SET")
+        .arg(&key)
+        .arg(&blob[..16 * 1024])
+        .exec(&mut raw)
+        .map_err(|err| make_err!(Code::Internal, "{err}"))?;
+    let strlen = |raw: &mut redis::Connection| -> Result<u64, Error> {
+        redis::cmd("STRLEN")
+            .arg(&key)
+            .query(raw)
+            .map_err(|err| make_err!(Code::Internal, "{err}"))
+    };
+
+    let redis = Store::new(
+        RedisStore::new_standard(RedisSpec {
+            addresses: vec![url.clone()],
+            key_prefix: prefix,
+            ..Default::default()
+        })
+        .await?,
+    );
+    let slow = Store::new(MemoryStore::new(&MemorySpec::default()));
+    slow.update_oneshot(digest, blob.clone()).await?;
+    let store = Store::new(FastSlowStore::new_verifying_fills(
+        &FastSlowSpec {
+            fast: StoreSpec::Memory(MemorySpec::default()),
+            slow: StoreSpec::Memory(MemorySpec::default()),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        redis.clone(),
+        slow,
+    ));
+
+    let first = store.get_part_unchunked(digest, 0, None).await;
+    assert_eq!(
+        first.as_ref().unwrap_err().code,
+        Code::DataLoss,
+        "{first:?}"
+    );
+    assert_eq!(strlen(&mut raw)?, digest.size_bytes());
+    assert_eq!(store.get_part_unchunked(digest, 0, None).await?, blob);
+    // A whole copy is never dropped.
+    assert!(!redis.as_store_driver_pin().remove(digest.into()).await?);
+    assert_eq!(strlen(&mut raw)?, digest.size_bytes());
+    redis::cmd("DEL")
+        .arg(&key)
+        .exec(&mut raw)
+        .map_err(|err| make_err!(Code::Internal, "{err}"))?;
+    Ok(())
+}
+
 // The key was evicted between two GETRANGEs: the second comes back empty,
 // which is also what the end of a value on a chunk boundary looks like. The
 // store asks STRLEN, sees the key is gone, and fails the read instead of
@@ -1108,11 +1235,8 @@ async fn test_deprecated_broadcast_channel_capacity() {
         broadcast_channel_capacity: 1,
         ..Default::default()
     };
+    // Ignored, and warned about when the configuration is loaded.
     RedisStore::new_standard(spec).await.expect("Working spec");
-
-    assert!(logs_contain(
-        "broadcast_channel_capacity in Redis spec is deprecated and ignored"
-    ));
 }
 
 #[nativelink_test]
@@ -3482,11 +3606,12 @@ async fn update_sets_a_ttl_when_configured() -> Result<(), Error> {
 
     let store = make_mock_store_with_ttl(
         vec![
-            // The temp key carries the store's TTL from the moment it exists,
-            // so an update that dies before the rename cannot orphan it.
-            stage(&temp_key, ttl_arg),
-            chunk(&temp_key, 0, &data, ttl_arg, 0),
-            length_check(&temp_key, data.len(), ttl_arg),
+            // The temp key lives an hour from the moment it exists, whatever
+            // the store keeps values for, so an update that dies before the
+            // rename cannot orphan it for long.
+            stage(&temp_key, TEMP_TTL),
+            chunk(&temp_key, 0, &data, TEMP_TTL, 0),
+            length_check(&temp_key, data.len(), TEMP_TTL),
             // Re-set with the rename so the retention window starts at
             // completion rather than at the first byte.
             publish_with_ttl(&temp_key, &real_key, ttl_arg),
@@ -3525,9 +3650,9 @@ async fn update_retries_the_publish_after_a_failover() -> Result<(), Error> {
     let real_key = packed_hash_hex;
     let store = make_mock_store_with_ttl(
         vec![
-            stage(&temp_key, ttl_arg),
-            chunk(&temp_key, 0, &data, ttl_arg, 0),
-            length_check(&temp_key, data.len(), ttl_arg),
+            stage(&temp_key, TEMP_TTL),
+            chunk(&temp_key, 0, &data, TEMP_TTL, 0),
+            length_check(&temp_key, data.len(), TEMP_TTL),
             // The master goes away right as the key is published.
             MockCmd::with_values(
                 publish_with_ttl_pipe(&temp_key, &real_key, ttl_arg),
@@ -4070,4 +4195,65 @@ async fn a_failed_announcement_is_reported_and_can_be_sent_again() -> Result<(),
     .await;
     assert!(store.announce(&a_segment_pointer()).await.is_err());
     store.announce(&a_segment_pointer()).await
+}
+
+/// Redis declares itself a cache tier, and a store that wraps it says so
+/// for it.
+#[nativelink_test]
+async fn redis_declares_itself_a_cache_tier_and_wrappers_forward_it() -> Result<(), Error> {
+    use nativelink_util::store_trait::StoreOptimizations;
+    let store = Store::new(Arc::new(make_mock_store(vec![]).await));
+    assert!(
+        store
+            .inner_store(None::<StoreKey<'_>>)
+            .optimized_for(StoreOptimizations::CacheTier)
+    );
+    assert!(!store.optimized_for(StoreOptimizations::NoopUpdates));
+    Ok(())
+}
+
+/// An unverified value (an action result under a string or digest key) is
+/// replaced between two GETRANGEs by one of another length: the short
+/// second chunk is checked against the value's length and the read fails,
+/// rather than ending a value spliced from two writes. When the length
+/// agrees the read completes.
+#[nativelink_test]
+async fn an_unverified_value_changed_under_a_read_is_not_found() -> Result<(), Error> {
+    let key = "action-result";
+    let chunk_end = i64::try_from(DEFAULT_READ_CHUNK_SIZE).unwrap() - 1;
+    let commands = |now_holds: usize| {
+        vec![
+            MockCmd::new(
+                redis::cmd("GETRANGE").arg(key).arg(0).arg(chunk_end),
+                Ok(Value::BulkString(vec![b'a'; DEFAULT_READ_CHUNK_SIZE])),
+            ),
+            MockCmd::new(
+                redis::cmd("GETRANGE")
+                    .arg(key)
+                    .arg(chunk_end + 1)
+                    .arg(chunk_end * 2 + 1),
+                Ok(Value::BulkString(vec![b'b'; 10])),
+            ),
+            MockCmd::new(
+                redis::cmd("STRLEN").arg(key),
+                Ok(Value::Int(i64::try_from(now_holds).unwrap())),
+            ),
+        ]
+    };
+    let store = make_mock_store(commands(DEFAULT_READ_CHUNK_SIZE * 2)).await;
+    let result = store
+        .get_part_unchunked(StoreKey::new_str(key), 0, None)
+        .await;
+    assert_eq!(
+        result.as_ref().unwrap_err().code,
+        Code::NotFound,
+        "{result:?}"
+    );
+
+    let store = make_mock_store(commands(DEFAULT_READ_CHUNK_SIZE + 10)).await;
+    let data = store
+        .get_part_unchunked(StoreKey::new_str(key), 0, None)
+        .await?;
+    assert_eq!(data.len(), DEFAULT_READ_CHUNK_SIZE + 10);
+    Ok(())
 }

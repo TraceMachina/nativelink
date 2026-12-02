@@ -149,12 +149,6 @@ impl ExperimentalMongoStore {
             spec.command_timeout_ms = DEFAULT_COMMAND_TIMEOUT_MS;
         }
 
-        if spec.max_concurrent_uploads != 0 {
-            warn!(
-                "max_concurrent_uploads was set for Mongo, and it's a deprecated value we don't use anymore"
-            );
-        }
-
         if let Some(max_permits) = spec.max_requests
             && max_permits == 0
         {

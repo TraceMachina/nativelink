@@ -23,9 +23,10 @@ use bytes::Bytes;
 use clap::{Parser, ValueEnum};
 use futures::TryStreamExt;
 use nativelink_config::stores::{RedisMode, RedisSpec};
-use nativelink_error::{Code, Error, ResultExt};
+use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_store::redis_store::RedisStore;
 use nativelink_util::buf_channel::make_buf_channel_pair;
+use nativelink_util::common::DigestInfo;
 use nativelink_util::store_trait::{
     RemoveItemCallback, SchedulerCurrentVersionProvider, SchedulerIndexProvider, SchedulerStore,
     SchedulerStoreDataProvider, SchedulerStoreDecodeTo, SchedulerStoreKeyProvider, StoreDriver,
@@ -162,12 +163,36 @@ struct Args {
     mode: TestMode,
 }
 
+/// `remove` deletes a digest's value only while its length is not the
+/// digest's; the guard is a script the server runs, so only a real Redis
+/// shows it.
+async fn check_remove_keeps_a_whole_copy<S: StoreDriver>(store: &Arc<S>) -> Result<(), Error> {
+    let digest = DigestInfo::new([7; 32], 8);
+    store
+        .update_oneshot(digest, Bytes::from_static(b"1234"))
+        .await?;
+    if !Pin::new(store.as_ref()).remove(digest.into()).await? || store.has(digest).await?.is_some()
+    {
+        return Err(make_err!(Code::Internal, "remove kept a short copy"));
+    }
+    store
+        .update_oneshot(digest, Bytes::from_static(b"12345678"))
+        .await?;
+    if Pin::new(store.as_ref()).remove(digest.into()).await? || store.has(digest).await? != Some(8)
+    {
+        return Err(make_err!(Code::Internal, "remove deleted a whole copy"));
+    }
+    info!("remove drops a short copy and keeps a whole one");
+    Ok(())
+}
+
 async fn run<S: StoreDriver + SchedulerStore>(
     store: Arc<S>,
     max_loops: usize,
     failed: Arc<RwLock<bool>>,
     mode: TestMode,
 ) -> Result<(), Error> {
+    check_remove_keeps_a_whole_copy(&store).await?;
     let mut count = 0;
     let in_flight = Arc::new(AtomicUsize::new(0));
     let fixed_action_value = if let Ok(str_action_value) = env::var("ACTION_VALUE") {

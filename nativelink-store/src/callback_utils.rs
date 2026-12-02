@@ -20,7 +20,7 @@ use nativelink_util::store_trait::{RemoveCallback, StoreKey};
 
 // Generic struct to hold a RemoveCallback ref for the purposes
 // of a RemoveStateCallback call
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct RemoveCallbackHolder {
     callback: RemoveCallback,
 }

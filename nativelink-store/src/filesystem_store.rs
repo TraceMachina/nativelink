@@ -45,11 +45,10 @@ use nativelink_util::fs::FileSlot;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
 #[cfg(unix)]
 use nativelink_util::spawn_blocking;
-#[cfg(unix)]
-use nativelink_util::store_trait::RemoveItemCallback;
 use nativelink_util::store_trait::{
     RemoveCallback, StoreDriver, StoreKey, StoreKeyBorrow, StoreOptimizations, UploadSizeInfo,
 };
+use nativelink_util::volume_floor::{VolumeFloor, VolumeSpace, read_volume_space};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Take};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -89,6 +88,17 @@ const EXECUTABLE_DIR_SUFFIX: &str = ".exec";
 
 const MAX_CONCURRENT_VARIANT_LOOKUPS: usize = 32;
 
+/// How long an upload waits for eviction's cleanup to bring the store back
+/// under `max_bytes` before it publishes anyway.
+const CLEANUP_WAIT: Duration = Duration::from_secs(30);
+
+/// How often the volume floor reads its volume.
+const VOLUME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long the volume floor waits for deletes in flight before it reads the
+/// volume anyway.
+const DELETE_WAIT: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Copy, Debug)]
 pub enum FileType {
     Digest,
@@ -107,6 +117,9 @@ pub struct SharedContext {
     temp_path: String,
     #[metric(help = "Path to the configured content path")]
     content_path: String,
+    /// Whether an entry's `unref` deletes its digest's executable variant.
+    #[cfg(unix)]
+    executable_variants: bool,
 }
 
 #[derive(Eq, PartialEq, Debug)]
@@ -758,6 +771,17 @@ impl LenEntry for FileEntryImpl {
             );
             return;
         }
+        // The variant goes with the entry, on whatever runs this `unref`.
+        #[cfg(unix)]
+        let variant_path = match &encoded_file_path.key {
+            StoreKey::Digest(digest) if encoded_file_path.shared_context.executable_variants => {
+                Some(format!(
+                    "{}{EXECUTABLE_DIR_SUFFIX}/{DIGEST_FOLDER_V2}/{digest}",
+                    encoded_file_path.shared_context.content_path
+                ))
+            }
+            _ => None,
+        };
         let from_path = encoded_file_path.get_file_path();
         let new_key = make_temp_key(&encoded_file_path.key);
 
@@ -818,6 +842,20 @@ impl LenEntry for FileEntryImpl {
             encoded_file_path.path_type = PathType::Temp;
             encoded_file_path.key = new_key;
             encoded_file_path.version = Version::V2;
+        }
+        drop(encoded_file_path);
+        #[cfg(unix)]
+        if let Some(variant_path) = variant_path {
+            match fs::remove_file(&variant_path).await {
+                Ok(()) => debug!(?variant_path, "Deleted executable variant of removed entry"),
+                // Common case: no variant was ever materialized for this digest.
+                Err(err) if err.code == Code::NotFound => {}
+                Err(err) => warn!(
+                    ?variant_path,
+                    ?err,
+                    "Failed to delete executable variant of removed entry"
+                ),
+            }
         }
     }
 }
@@ -1289,50 +1327,6 @@ where
     Ok(false)
 }
 
-/// Deletes a digest's `.exec` variant (see
-/// [`FilesystemStore::get_executable_hardlink_source`]) when that digest is
-/// evicted or replaced in the primary CAS `evicting_map`. Without this, the
-/// `.exec` directory is invisible to `max_bytes` and is only ever cleared by
-/// the startup `remove_dir_all`, so it grows without bound at runtime (#2474).
-/// Tying its lifetime to the primary entry instead bounds total disk use to
-/// roughly `2 * max_bytes` in the worst case (every blob also executable).
-#[cfg(unix)]
-#[derive(Debug)]
-struct ExecutableVariantRemover {
-    content_path: String,
-}
-
-#[cfg(unix)]
-impl RemoveItemCallback for ExecutableVariantRemover {
-    fn callback<'a>(
-        &'a self,
-        store_key: StoreKey<'a>,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(async move {
-            let StoreKey::Digest(digest) = store_key else {
-                return;
-            };
-            let variant_path = format!(
-                "{}{EXECUTABLE_DIR_SUFFIX}/{DIGEST_FOLDER_V2}/{digest}",
-                self.content_path
-            );
-            match fs::remove_file(&variant_path).await {
-                Ok(()) => debug!(
-                    ?variant_path,
-                    "Deleted executable variant for evicted digest"
-                ),
-                // Common case: no variant was ever materialized for this digest.
-                Err(err) if err.code == Code::NotFound => {}
-                Err(err) => warn!(
-                    ?variant_path,
-                    ?err,
-                    "Failed to delete executable variant for evicted digest"
-                ),
-            }
-        })
-    }
-}
-
 #[derive(Debug, MetricsComponent)]
 pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     #[metric]
@@ -1370,6 +1364,10 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     /// available, but executable hardlink sources must not reuse stale files.
     #[cfg(unix)]
     executable_variants_enabled: bool,
+    #[metric(
+        help = "1 while the volume floor has stopped after evictions that freed little of the volume"
+    )]
+    volume_floor_stopped: AtomicU64,
 }
 
 impl<Fe: FileEntry> FilesystemStore<Fe> {
@@ -1402,6 +1400,9 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let empty_policy = nativelink_config::stores::EvictionPolicy::default();
         let eviction_policy = spec.eviction_policy.as_ref().unwrap_or(&empty_policy);
         let evicting_map = Arc::new(EvictingMap::new(eviction_policy, now));
+        // An eviction's renames run on the map's evictor, not on the upload
+        // that crossed `max_bytes`.
+        evicting_map.defer_unref();
 
         // Create the generation-aware temp and content directories.
 
@@ -1427,16 +1428,6 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     "Executable directory is not writable; serving CAS reads with executable variants disabled"
                 );
             }
-            if enabled {
-                // Only register cleanup when executable variants are enabled.
-                // Otherwise surviving variants are deliberately quarantined,
-                // and repeated deletion warnings would obscure the fallback.
-                evicting_map.add_remove_callback(RemoveCallbackHolder::new(Arc::new(
-                    ExecutableVariantRemover {
-                        content_path: spec.content_path.clone(),
-                    },
-                )));
-            }
             enabled
         };
 
@@ -1444,6 +1435,11 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             active_drop_spawns: AtomicU64::new(0),
             temp_path: spec.temp_path.clone(),
             content_path: spec.content_path.clone(),
+            // Only when enabled: otherwise surviving variants are deliberately
+            // quarantined, and repeated deletion warnings would obscure the
+            // fallback.
+            #[cfg(unix)]
+            executable_variants: executable_variants_enabled,
         });
 
         let block_size = if spec.block_size == 0 {
@@ -1451,6 +1447,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         } else {
             spec.block_size
         };
+        // Before the scan: evictions during it rename files into the temp path.
+        prune_temp_path(&shared_context.temp_path).await?;
         let next_generation = add_files_to_cache(
             evicting_map.as_ref(),
             &now,
@@ -1460,7 +1458,6 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             migrate,
         )
         .await?;
-        prune_temp_path(&shared_context.temp_path).await?;
 
         let read_buffer_size = if spec.read_buffer_size == 0 {
             DEFAULT_BUFF_SIZE
@@ -1486,7 +1483,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             })
             .ok();
 
-        Ok(Arc::new_cyclic(|weak_self| Self {
+        let store = Arc::new_cyclic(|weak_self| Self {
             shared_context,
             evicting_map,
             block_size,
@@ -1502,7 +1499,97 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             executable_locks: std::sync::Mutex::new(HashMap::new()),
             #[cfg(unix)]
             executable_variants_enabled,
-        }))
+            volume_floor_stopped: AtomicU64::new(0),
+        });
+        if spec.keep_volume_free {
+            store.start_volume_floor(read_volume_space);
+        }
+        Ok(store)
+    }
+
+    /// Below 5 percent of its volume free, evicts its share of what brings the
+    /// volume back to 6 percent, once a second; stops after two steps that
+    /// freed little until free space is back above 6 percent or the store
+    /// grows by more than those steps evicted. `new` starts it for a store in
+    /// a CAS or AC tree with a budget.
+    pub fn start_volume_floor(self: &Arc<Self>, read: fn(&str) -> Option<VolumeSpace>) {
+        let store = Arc::downgrade(self);
+        drop(background_spawn!(
+            "filesystem_store_volume_floor",
+            async move {
+                let mut floor = VolumeFloor::default();
+                let mut waited = Duration::ZERO;
+                loop {
+                    tokio::time::sleep(VOLUME_CHECK_INTERVAL).await;
+                    let Some(store) = store.upgrade() else {
+                        return;
+                    };
+                    let snapshot = store.evicting_map.get_snapshot();
+                    if store.deletes_in_flight(&snapshot) && waited < DELETE_WAIT {
+                        waited += VOLUME_CHECK_INTERVAL;
+                        continue;
+                    }
+                    waited = Duration::ZERO;
+                    let Some(before) = store.read_volume(read).await else {
+                        continue;
+                    };
+                    let bytes = snapshot.current_bytes();
+                    let share = floor.plan(before, bytes);
+                    store
+                        .volume_floor_stopped
+                        .store(u64::from(floor.stopped()), Ordering::Relaxed);
+                    let Some(share) = share else {
+                        continue;
+                    };
+                    let indexed = bytes.saturating_sub(snapshot.cleanup_bytes());
+                    let evicted = store
+                        .evicting_map
+                        .evict_to(indexed.saturating_sub(share))
+                        .await;
+                    let deadline = tokio::time::Instant::now() + DELETE_WAIT;
+                    while store.deletes_in_flight(&store.evicting_map.get_snapshot())
+                        && tokio::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    let Some(after) = store.read_volume(read).await else {
+                        continue;
+                    };
+                    let store_bytes = store.evicting_map.get_snapshot().current_bytes();
+                    if floor.record(evicted, before.free, after.free, store_bytes) {
+                        store.volume_floor_stopped.store(1, Ordering::Relaxed);
+                        warn!(
+                            content_path = %store.shared_context.content_path,
+                            evicted,
+                            freed = after.free.saturating_sub(before.free),
+                            "Evicting from this filesystem store freed little of its volume twice in a row; it stops evicting for free space until the volume is above 6 percent free or the store grows by more than those steps evicted"
+                        );
+                    }
+                }
+            }
+        ));
+    }
+
+    async fn read_volume(&self, read: fn(&str) -> Option<VolumeSpace>) -> Option<VolumeSpace> {
+        let path = self.shared_context.content_path.clone();
+        spawn_blocking!("filesystem_store_read_volume", move || read(&path))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    fn deletes_in_flight(&self, snapshot: &EvictionSnapshot) -> bool {
+        snapshot.cleanup_bytes() > 0
+            || self
+                .shared_context
+                .active_drop_spawns
+                .load(Ordering::Relaxed)
+                > 0
+    }
+
+    /// Whether the volume floor has stopped after steps that freed little.
+    pub fn volume_floor_stopped(&self) -> bool {
+        self.volume_floor_stopped.load(Ordering::Relaxed) == 1
     }
 
     pub fn get_arc(&self) -> Option<Arc<Self>> {
@@ -1917,6 +2004,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             if check_duplicate_files(&evicting_map, &key, &entry).await? {
                 return Ok(());
             }
+            // After the duplicate check: a duplicate adds no bytes.
+            evicting_map.wait_for_room(CLEANUP_WAIT).await;
 
             let mut encoded_file_path = entry.get_encoded_file_path().write().await;
 

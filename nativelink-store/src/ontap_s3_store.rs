@@ -40,6 +40,7 @@ use hyper_rustls::ConfigBuilderExt;
 use nativelink_config::stores::ExperimentalOntapS3Spec;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::MetricsComponent;
+use nativelink_util::admission::ObjectStorePools;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
 use nativelink_util::instant_wrapper::InstantWrapper;
@@ -86,6 +87,8 @@ pub struct OntapS3Store<NowFn> {
     multipart_max_concurrent_uploads: usize,
 
     remove_callbacks: Mutex<Vec<RemoveCallback>>,
+    /// The process's pools for ONTAP.
+    pools: ObjectStorePools,
 }
 
 pub fn load_custom_certs(cert_path: &str) -> Result<Arc<ClientConfig>, Error> {
@@ -161,6 +164,7 @@ where
             .http_client(http_client)
             .force_path_style(true)
             .behavior_version(BehaviorVersion::latest())
+            .retry_config(crate::common_s3_utils::sdk_retry_config(&spec.common.retry))
             .timeout_config(
                 aws_config::timeout::TimeoutConfig::builder()
                     .connect_timeout(Duration::from_secs(30))
@@ -185,6 +189,7 @@ where
         jitter_fn: Arc<dyn (Fn(Duration) -> Duration) + Send + Sync>,
         now_fn: NowFn,
     ) -> Result<Arc<Self>, Error> {
+        let pools = ObjectStorePools::shared("ontap", &spec.bucket, false);
         Ok(Arc::new(Self {
             s3_client: Arc::new(s3_client),
             now_fn,
@@ -211,6 +216,7 @@ where
                 .multipart_max_concurrent_uploads
                 .unwrap_or(DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS),
             remove_callbacks: Mutex::new(vec![]),
+            pools,
         }))
     }
 
@@ -224,6 +230,7 @@ where
             .retry(unfold((), move |state| {
                 let local_digest = digest_clone.clone();
                 async move {
+                    let _request = self.pools.request().await;
                     let result = self
                         .s3_client
                         .head_object()
@@ -301,6 +308,7 @@ where
         if is_zero_digest(key.borrow()) {
             return Ok(false);
         }
+        let _request = self.pools.request().await;
         self.s3_client
             .delete_object()
             .bucket(&self.bucket)
@@ -407,6 +415,7 @@ where
                         return Some((RetryResult::Err(err), reader));
                     }
                     let hash = Sha256::digest(&body_bytes);
+                    let _request = self.pools.request().await;
                     let result = self.s3_client.put_object()
                         .bucket(&self.bucket).key(s3_path.clone())
                         .content_length(sz.try_into().unwrap_or(i64::MAX))
@@ -459,6 +468,7 @@ where
         let upload_id = &self
             .retrier
             .retry(unfold((), move |()| async move {
+                let _request = self.pools.request().await;
                 let retry_result = self
                     .s3_client
                     .create_multipart_upload()
@@ -520,6 +530,7 @@ where
                             .send(
                                 retrier.retry(
                                     unfold(write_buf, move |write_buf| async move {
+                                        let _request = self.pools.request().await;
                                         let retry_result = self.s3_client
                                             .upload_part()
                                             .bucket(&self.bucket)
@@ -587,6 +598,7 @@ where
 
             self.retrier
                 .retry(unfold(completed_parts, move |completed_parts| async move {
+                    let _request = self.pools.request().await;
                     Some((
                         self.s3_client
                             .complete_multipart_upload()
@@ -617,21 +629,16 @@ where
         };
 
         upload_parts()
-            .or_else(move |mut e| async move {
-                let abort_res = self
-                    .s3_client
-                    .abort_multipart_upload()
-                    .bucket(&self.bucket)
-                    .key(s3_path)
-                    .upload_id(upload_id)
-                    .send()
-                    .await;
-                if let Err(abort_err) = abort_res {
-                    let err = Error::from_std_err(Code::Aborted, &abort_err)
-                        .append("Failed to abort multipart upload in ONTAP S3 store");
-                    event!(Level::INFO, ?err, "Multipart upload error");
-                    e = e.merge(err);
-                }
+            .or_else(move |e| async move {
+                crate::common_s3_utils::abort_multipart_upload(
+                    "ONTAP S3",
+                    Arc::clone(&self.s3_client),
+                    self.retrier.clone(),
+                    self.pools.clone(),
+                    self.bucket.clone(),
+                    s3_path.clone(),
+                    upload_id.clone(),
+                );
                 Err(e)
             })
             .await
@@ -659,6 +666,9 @@ where
 
         self.retrier
             .retry(unfold(writer, move |writer| async move {
+                // Held through the body, as on S3.
+                let _download = self.pools.download().await;
+                let _request = self.pools.request().await;
                 let result = self
                     .s3_client
                     .get_object()

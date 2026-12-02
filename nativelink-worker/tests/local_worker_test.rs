@@ -69,7 +69,7 @@ use utils::local_worker_test_utils::{
     TestContext, setup_grpc_stream, setup_local_worker, setup_local_worker_customized,
     setup_local_worker_with_config,
 };
-use utils::mock_running_actions_manager::MockRunningAction;
+use utils::mock_running_actions_manager::{MockRunningAction, MockRunningActionsManager};
 
 const INSTANCE_NAME: &str = "foo";
 
@@ -2367,7 +2367,6 @@ async fn registration_flag_follows_the_scheduler_connection() -> Result<(), Erro
 #[nativelink_test]
 async fn reconnect_backoff_takes_its_jitter_from_the_jitter_fn() -> Result<(), Error> {
     use utils::local_worker_test_utils::MockWorkerApiClient;
-    use utils::mock_running_actions_manager::MockRunningActionsManager;
 
     let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -2408,7 +2407,6 @@ async fn reconnect_backoff_takes_its_jitter_from_the_jitter_fn() -> Result<(), E
 #[nativelink_test]
 async fn startup_scheduler_connect_failure_logs_a_warning() -> Result<(), Error> {
     use utils::local_worker_test_utils::MockWorkerApiClient;
-    use utils::mock_running_actions_manager::MockRunningActionsManager;
 
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let done_tx = std::sync::Mutex::new(Some(done_tx));
@@ -3130,7 +3128,6 @@ async fn silence_from_the_scheduler_is_a_lost_connection() -> Result<(), Error> 
 #[nativelink_test]
 async fn a_worker_that_keeps_actions_retries_within_five_seconds() -> Result<(), Error> {
     use utils::local_worker_test_utils::MockWorkerApiClient;
-    use utils::mock_running_actions_manager::MockRunningActionsManager;
 
     let client = MockWorkerApiClient::new();
     let manager = Arc::new(MockRunningActionsManager::new());
@@ -3422,7 +3419,6 @@ async fn a_second_dispatch_of_a_running_operation_starts_nothing() -> Result<(),
 #[nativelink_test]
 async fn a_not_leader_refusal_is_retried_at_once_on_a_new_connection() -> Result<(), Error> {
     use utils::local_worker_test_utils::MockWorkerApiClient;
-    use utils::mock_running_actions_manager::MockRunningActionsManager;
 
     let client = MockWorkerApiClient::new();
     let manager = Arc::new(MockRunningActionsManager::new());
@@ -3522,7 +3518,6 @@ async fn a_registration_without_an_answer_is_given_up_after_the_endpoint_timeout
 #[nativelink_test]
 async fn not_leader_answers_back_off_no_more_than_five_seconds() -> Result<(), Error> {
     use utils::local_worker_test_utils::MockWorkerApiClient;
-    use utils::mock_running_actions_manager::MockRunningActionsManager;
 
     let client = MockWorkerApiClient::new();
     let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3567,5 +3562,136 @@ async fn not_leader_answers_back_off_no_more_than_five_seconds() -> Result<(), E
         delays.iter().all(|delay| *delay <= Duration::from_secs(5)),
         "{delays:?}"
     );
+    Ok(())
+}
+
+/// A slow Action Cache save is waited for at most the bound, and carries on
+/// in the background past it; a quick one is waited for whole.
+#[nativelink_test(start_paused = true)]
+async fn an_action_cache_save_is_waited_for_at_most_the_bound() -> Result<(), Error> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use nativelink_util::background_spawn;
+    use nativelink_worker::local_worker::wait_at_most;
+
+    let saved = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&saved);
+    let slow = background_spawn!("slow_save", async move {
+        sleep(Duration::from_mins(1)).await;
+        flag.store(true, Ordering::Release);
+    });
+    let start = tokio::time::Instant::now();
+    assert!(wait_at_most(Duration::from_secs(15), slow).await.is_none());
+    assert_eq!(start.elapsed(), Duration::from_secs(15));
+    sleep(Duration::from_mins(1)).await;
+    assert!(saved.load(Ordering::Acquire), "the save carried on");
+
+    let quick = background_spawn!("quick_save", async { 7 });
+    assert_eq!(
+        wait_at_most(Duration::from_secs(15), quick)
+            .await
+            .map(Result::ok),
+        Some(Some(7))
+    );
+    Ok(())
+}
+
+fn saving_manager(delay: Duration, failure: Option<&str>) -> Arc<MockRunningActionsManager> {
+    let manager = Arc::new(MockRunningActionsManager::new());
+    *manager.cache_save.lock().unwrap() = (delay, failure.map(str::to_string));
+    manager
+}
+
+/// A save the Action Cache refuses still hands back the message it set on
+/// the result, as when the worker saved inline.
+#[nativelink_test]
+async fn a_refused_action_cache_save_keeps_its_message() -> Result<(), Error> {
+    use nativelink_worker::local_worker::save_action_result;
+    let slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let saved = save_action_result(
+        Arc::clone(&slots),
+        saving_manager(Duration::ZERO, Some("see the results page")),
+        DigestInfo::new([1u8; 32], 10),
+        ActionResult::default(),
+        DigestHasherFunc::Sha256,
+        false,
+    )
+    .await;
+    assert_eq!(saved.message, "see the results page");
+    Ok(())
+}
+
+/// A save that fails after the completion stopped waiting for it is still
+/// logged, by its own task.
+#[nativelink_test(start_paused = true)]
+async fn an_action_cache_save_failing_after_the_wait_is_logged() -> Result<(), Error> {
+    use nativelink_worker::local_worker::save_action_result;
+    let slots = Arc::new(tokio::sync::Semaphore::new(4));
+    save_action_result(
+        Arc::clone(&slots),
+        saving_manager(Duration::from_mins(1), Some("late")),
+        DigestInfo::new([1u8; 32], 10),
+        ActionResult::default(),
+        DigestHasherFunc::Sha256,
+        false,
+    )
+    .await;
+    assert!(!logs_contain("Error saving action in store"));
+    sleep(Duration::from_mins(1)).await;
+    assert!(logs_contain("Error saving action in store"));
+    Ok(())
+}
+
+/// Saves still going hold their slots; with every slot taken, the next
+/// completion waits for one before starting its save.
+#[nativelink_test(start_paused = true)]
+async fn an_action_cache_save_waits_for_a_free_slot() -> Result<(), Error> {
+    use nativelink_worker::local_worker::save_action_result;
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let manager = saving_manager(Duration::from_secs(20), None);
+    let save = || {
+        save_action_result(
+            Arc::clone(&slots),
+            Arc::clone(&manager),
+            DigestInfo::new([1u8; 32], 10),
+            ActionResult::default(),
+            DigestHasherFunc::Sha256,
+            false,
+        )
+    };
+    let start = tokio::time::Instant::now();
+    save().await;
+    assert_eq!(start.elapsed(), Duration::from_secs(15));
+    save().await;
+    assert_eq!(
+        start.elapsed(),
+        Duration::from_secs(35),
+        "the second save started before the first gave its slot back"
+    );
+    Ok(())
+}
+
+/// With every slot still taken once the wait is up, the completion is
+/// reported without saving the result.
+#[nativelink_test(start_paused = true)]
+async fn an_action_cache_save_with_no_free_slot_is_skipped() -> Result<(), Error> {
+    use nativelink_worker::local_worker::save_action_result;
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let manager = saving_manager(Duration::from_mins(1), None);
+    let save = || {
+        save_action_result(
+            Arc::clone(&slots),
+            Arc::clone(&manager),
+            DigestInfo::new([1u8; 32], 10),
+            ActionResult::default(),
+            DigestHasherFunc::Sha256,
+            false,
+        )
+    };
+    let start = tokio::time::Instant::now();
+    save().await;
+    save().await;
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
+    assert!(logs_contain("Every Action Cache save slot is taken"));
     Ok(())
 }

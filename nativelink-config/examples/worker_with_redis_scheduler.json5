@@ -1,4 +1,7 @@
 {
+  // The stores are composed by hand to show a CAS and its workers in one process, which no
+  // named composition offers.
+  experimental_tree: true,
   stores: [
     {
       name: "AC_MAIN_STORE",

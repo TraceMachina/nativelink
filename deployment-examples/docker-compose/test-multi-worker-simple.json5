@@ -1,5 +1,8 @@
 // Simple all-in-one config for testing multi-worker
 {
+  // The stores are composed by hand to show a CAS and its workers in one process, which no
+  // named composition offers.
+  experimental_tree: true,
   stores: [
     {
       name: "CAS_FS",

@@ -1926,6 +1926,11 @@ pub static STORE_METRICS: LazyLock<StoreMetrics> = LazyLock::new(|| {
             .with_description("Object store requests of any kind that found every request permit taken (max_concurrent_requests) and waited for one, by provider")
             .with_unit("{request}")
             .build(),
+        transfer_waits: meter
+            .u64_counter("cas.transfer_budget.waits")
+            .with_description("Transfers that found the transfer byte budget short, by outcome: served after waiting, timed_out, or refused as larger than the whole budget")
+            .with_unit("{request}")
+            .build(),
     }
 });
 
@@ -1940,6 +1945,8 @@ pub struct StoreMetrics {
     pub object_read_waits: metrics::Counter<u64>,
     /// Requests that waited for a request permit, by provider.
     pub object_request_waits: metrics::Counter<u64>,
+    /// Transfers that waited for, or were refused, a transfer budget charge.
+    pub transfer_waits: metrics::Counter<u64>,
 }
 
 /// Records the read limit an object store's permit pool settled on.
@@ -1962,6 +1969,13 @@ pub fn record_object_store_request_wait(provider: &'static str) {
     STORE_METRICS
         .object_request_waits
         .add(1, &[KeyValue::new(STORE_OBJECT_PROVIDER, provider)]);
+}
+
+/// Records a transfer that waited for the transfer budget, or was refused.
+pub fn record_transfer_wait(outcome: &'static str) {
+    STORE_METRICS
+        .transfer_waits
+        .add(1, &[KeyValue::new("outcome", outcome)]);
 }
 
 /// Records a response from an object store that asked the client to slow down.

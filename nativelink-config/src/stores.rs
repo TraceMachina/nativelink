@@ -946,6 +946,12 @@ pub struct FilesystemSpec {
     /// Default: false
     #[serde(default)]
     pub evict_page_cache: bool,
+
+    /// Set at load, never read from a file: the store sits in the tree of a
+    /// store a CAS or AC role names and has a `max_bytes`, so it evicts to
+    /// keep 5 percent of its volume free.
+    #[serde(skip)]
+    pub keep_volume_free: bool,
 }
 
 // NetApp ONTAP S3 Spec
@@ -1188,7 +1194,7 @@ pub struct FastSlowSpec {
     /// existence check (`has`, which serves `FindMissingBlobs` and upload
     /// checks) answers from the slow store at once and never waits on a
     /// write in flight: a blob is present once the slow store holds it.
-    /// The store logs a warning when this is set.
+    /// A warning is logged at load when this is set.
     /// Default: 0
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
     pub has_slow_write_wait_timeout_s: usize,
@@ -1419,6 +1425,7 @@ pub struct EvictionPolicy {
     /// When eviction starts based on hitting `max_bytes`, continue until
     /// `max_bytes - evict_bytes` is met to create a low watermark. This stops
     /// operations from thrashing when the store is close to the limit.
+    /// A value at or above `max_bytes` acts as 0, with a warning at startup.
     /// Default: 0
     #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
     pub evict_bytes: usize,
@@ -1451,6 +1458,154 @@ pub enum ExperimentalCloudObjectSpec {
 impl Default for ExperimentalCloudObjectSpec {
     fn default() -> Self {
         Self::Aws(ExperimentalAwsSpec::default())
+    }
+}
+
+impl ExperimentalCloudObjectSpec {
+    /// The `provider` this spec names.
+    #[must_use]
+    pub const fn provider(&self) -> &'static str {
+        match self {
+            Self::Aws(_) => "aws",
+            Self::Gcs(_) => "gcs",
+            Self::Azure(_) => "azure",
+            Self::Ontap(_) => "ontap",
+            Self::R2(_) => "r2",
+            Self::Oci(_) => "oci",
+            Self::Oss(_) => "oss",
+        }
+    }
+
+    /// The shared settings, which every provider but OSS has.
+    #[must_use]
+    pub const fn common(&self) -> Option<&CommonObjectSpec> {
+        match self {
+            Self::Aws(spec) => Some(&spec.common),
+            Self::Gcs(spec) => Some(&spec.common),
+            Self::Azure(spec) => Some(&spec.common),
+            Self::Ontap(spec) => Some(&spec.common),
+            Self::R2(spec) => Some(&spec.common),
+            Self::Oci(spec) => Some(&spec.common),
+            Self::Oss(_) => None,
+        }
+    }
+
+    pub(crate) const fn common_mut(&mut self) -> Option<&mut CommonObjectSpec> {
+        match self {
+            Self::Aws(spec) => Some(&mut spec.common),
+            Self::Gcs(spec) => Some(&mut spec.common),
+            Self::Azure(spec) => Some(&mut spec.common),
+            Self::Ontap(spec) => Some(&mut spec.common),
+            Self::R2(spec) => Some(&mut spec.common),
+            Self::Oci(spec) => Some(&mut spec.common),
+            Self::Oss(_) => None,
+        }
+    }
+
+    /// The bucket or container written to: two specs with the same identity
+    /// share one namespace of keys.
+    #[must_use]
+    pub fn identity(&self) -> String {
+        match self {
+            Self::Aws(spec) => format!(
+                "aws {} {}",
+                spec.endpoint.as_deref().unwrap_or_default(),
+                spec.bucket
+            ),
+            Self::Gcs(spec) => format!("gcs {}", spec.bucket),
+            Self::Azure(spec) => format!("azure {} {}", spec.account_name, spec.container),
+            Self::Ontap(spec) => format!("ontap {} {}", spec.endpoint, spec.bucket),
+            Self::R2(spec) => format!("r2 {} {}", spec.account_id, spec.bucket),
+            Self::Oci(spec) => format!("oci {} {}", spec.namespace, spec.bucket),
+            Self::Oss(spec) => format!("oss {}", spec.bucket),
+        }
+    }
+
+    /// The shared settings set on this spec that its provider never reads.
+    #[must_use]
+    pub fn ignored_fields(&self) -> Vec<&'static str> {
+        match self {
+            Self::Aws(spec) => spec.common.ignored_fields(true, false),
+            Self::R2(spec) => spec.common.ignored_fields(true, false),
+            Self::Oci(spec) => spec.common.ignored_fields(true, false),
+            Self::Ontap(spec) => spec.common.ignored_fields(false, false),
+            Self::Gcs(spec) => spec.common.ignored_fields(false, false),
+            Self::Azure(spec) => spec.common.ignored_fields(false, true),
+            Self::Oss(_) => Vec::new(),
+        }
+    }
+}
+
+impl CommonObjectSpec {
+    /// Whether the throttle settings are at their defaults.
+    pub(crate) fn throttle_is_default(&self) -> bool {
+        let defaults = Self::default();
+        [
+            (self.throttle_retry_delay_s, defaults.throttle_retry_delay_s),
+            (
+                self.throttle_retry_max_delay_s,
+                defaults.throttle_retry_max_delay_s,
+            ),
+            (
+                self.throttle_retry_budget_s,
+                defaults.throttle_retry_budget_s,
+            ),
+        ]
+        .into_iter()
+        .all(|(value, default)| (value - default).abs() <= f32::EPSILON)
+    }
+
+    /// The settings set here that a provider ignores: the two HTTP switches
+    /// where it does not build the S3 client's connector (`reads_http`), and
+    /// the throttle and concurrency settings where it has no request pool
+    /// (`reads_admission`). A setting counts as set when it differs from its
+    /// default.
+    pub(crate) fn ignored_fields(
+        &self,
+        reads_http: bool,
+        reads_admission: bool,
+    ) -> Vec<&'static str> {
+        let defaults = Self::default();
+        let moved = |value: f32, default: f32| (value - default).abs() > f32::EPSILON;
+        let mut set = Vec::new();
+        if !reads_http {
+            set.extend([
+                ("insecure_allow_http", self.insecure_allow_http),
+                ("disable_http2", self.disable_http2),
+            ]);
+        }
+        if !reads_admission {
+            set.extend([
+                (
+                    "throttle_retry_delay_s",
+                    moved(self.throttle_retry_delay_s, defaults.throttle_retry_delay_s),
+                ),
+                (
+                    "throttle_retry_max_delay_s",
+                    moved(
+                        self.throttle_retry_max_delay_s,
+                        defaults.throttle_retry_max_delay_s,
+                    ),
+                ),
+                (
+                    "throttle_retry_budget_s",
+                    moved(
+                        self.throttle_retry_budget_s,
+                        defaults.throttle_retry_budget_s,
+                    ),
+                ),
+                ("max_concurrent_reads", self.max_concurrent_reads != 0),
+                ("adaptive_read_concurrency", self.adaptive_read_concurrency),
+                (
+                    "min_concurrent_reads",
+                    self.min_concurrent_reads != defaults.min_concurrent_reads,
+                ),
+                ("max_concurrent_requests", self.max_concurrent_requests != 0),
+            ]);
+        }
+        set.into_iter()
+            .filter_map(|(name, is_set)| is_set.then_some(name))
+            .collect()
     }
 }
 
@@ -1614,6 +1769,7 @@ pub struct CommonObjectSpec {
     pub multipart_max_concurrent_uploads: Option<usize>,
 
     /// Allow unencrypted HTTP connections. Only use this for local testing.
+    /// Read by the S3, R2 and OCI stores; others warn at load and ignore it.
     ///
     /// Default: false
     #[serde(default, deserialize_with = "convert_boolean_with_shellexpand")]
@@ -1624,6 +1780,7 @@ pub struct CommonObjectSpec {
     /// schemes. HTTP/2 should be disabled if environments have poor support
     /// or performance related to HTTP/2. Safe to keep default unless
     /// underlying network environment, S3, or GCS API servers specify otherwise.
+    /// Read by the S3, R2 and OCI stores; others warn at load and ignore it.
     ///
     /// Default: false
     #[serde(default, deserialize_with = "convert_boolean_with_shellexpand")]
@@ -1632,6 +1789,7 @@ pub struct CommonObjectSpec {
     /// Minimum number of seconds to wait after a response that asked the
     /// client to slow down (HTTP 503 `ServerBusy` or 429) when it carries no
     /// `Retry-After` header.
+    /// Read by the Azure store only; others warn at load and ignore it.
     ///
     /// Default: 2.0
     #[serde(default = "default_throttle_retry_delay_s")]
@@ -1640,6 +1798,7 @@ pub struct CommonObjectSpec {
     /// Longest wait honoured from a `Retry-After` header. A server or proxy
     /// asking for more waits this long instead, and the capped wait is
     /// logged. Must not be less than `throttle_retry_delay_s`.
+    /// Read by the Azure store only; others warn at load and ignore it.
     ///
     /// Default: 60.0
     #[serde(default = "default_throttle_retry_max_delay_s")]
@@ -1653,6 +1812,7 @@ pub struct CommonObjectSpec {
     /// than failed on the seventh try. Once it is used up, throttles spend
     /// attempts and backoff like any other transient error. 0 turns the
     /// budget off.
+    /// Read by the Azure store only; others warn at load and ignore it.
     ///
     /// Default: 120.0
     #[serde(default = "default_throttle_retry_budget_s")]
@@ -1667,6 +1827,7 @@ pub struct CommonObjectSpec {
     /// they never wait behind a body going to a slow client, and a
     /// throttled `HEAD` does not move the limit. 0 (the default) leaves
     /// downloads unbounded, as before.
+    /// Read by the Azure store only; others warn at load and ignore it.
     ///
     /// Default: 0
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
@@ -1678,12 +1839,14 @@ pub struct CommonObjectSpec {
     /// by one back toward `max_concurrent_reads`. Many processes behind one
     /// account then converge on a share of its limit. Off, the bound is
     /// fixed at `max_concurrent_reads`.
+    /// Read by the Azure store only; others warn at load and ignore it.
     ///
     /// Default: false
     #[serde(default, deserialize_with = "convert_boolean_with_shellexpand")]
     pub adaptive_read_concurrency: bool,
 
     /// Floor for the adaptive read bound.
+    /// Read by the Azure store only; others warn at load and ignore it.
     ///
     /// Default: 4
     #[serde(
@@ -1708,6 +1871,7 @@ pub struct CommonObjectSpec {
     /// Every store in a `shard` has a limit of its own, so N shards hold up
     /// to N times this. 0 (the default) leaves requests unbounded, as
     /// before.
+    /// Read by the Azure store only; others warn at load and ignore it.
     ///
     /// Default: 0
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
@@ -2070,10 +2234,9 @@ pub struct RedisSpec {
     #[serde(deserialize_with = "convert_vec_string_with_shellexpand")]
     pub addresses: Vec<String>,
 
-    /// DEPRECATED: use `command_timeout_ms`
-    /// The response timeout for the Redis connection in seconds.
-    ///
-    /// Default: 10
+    /// Deprecated and ignored: use `command_timeout_ms`. Kept so
+    /// configurations that set it still load; a warning is logged at load
+    /// when it is set.
     #[serde(default)]
     pub response_timeout_s: u64,
 
@@ -2116,7 +2279,9 @@ pub struct RedisSpec {
     #[serde(default)]
     pub mode: RedisMode,
 
-    /// Deprecated as redis-rs doesn't use it
+    /// Deprecated and ignored: the Redis client does not use it. Kept so
+    /// configurations that set it still load; a warning is logged at load
+    /// when it is set.
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub broadcast_channel_capacity: usize,
 
@@ -2159,9 +2324,9 @@ pub struct RedisSpec {
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub read_chunk_size: usize,
 
-    /// The number of connections to keep open to the redis servers.
-    ///
-    /// Default: 3
+    /// Deprecated and ignored: the client keeps the connections it needs.
+    /// Kept so configurations that set it still load; a warning is logged
+    /// at load when it is set.
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub connection_pool_size: usize,
 
@@ -2372,9 +2537,8 @@ pub struct ExperimentalMongoSpec {
     #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
     pub read_chunk_size: usize,
 
-    /// Deprecated, unused
-    /// Maximum number of concurrent uploads allowed.
-    /// Default: 10
+    /// Deprecated and ignored. Kept so configurations that set it still
+    /// load; a warning is logged at load when it is set.
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub max_concurrent_uploads: usize,
 

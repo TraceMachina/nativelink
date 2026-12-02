@@ -28,6 +28,7 @@ use nativelink_config::stores::{CommonObjectSpec, ExperimentalAzureSpec, Retry};
 use nativelink_error::{Code, Error, ResultExt};
 use nativelink_macro::nativelink_test;
 use nativelink_store::azure_blob_store::{AzureBlobStore, is_out_of_local_ports};
+use nativelink_util::admission::ObjectStorePools;
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
@@ -313,6 +314,15 @@ fn create_test_store_with_common(
     mock: Arc<MockTransport>,
     common: CommonObjectSpec,
 ) -> Result<TestStore, Error> {
+    create_test_store_with_pools(mock, common, None)
+}
+
+/// With `pools`, the store takes from them instead of the process's.
+fn create_test_store_with_pools(
+    mock: Arc<MockTransport>,
+    common: CommonObjectSpec,
+    pools: Option<ObjectStorePools>,
+) -> Result<TestStore, Error> {
     let mut options = BlobContainerClientOptions::default();
     // NativeLink's own `Retrier` wraps each operation, so disable the SDK's retry
     // policy to keep request counts deterministic.
@@ -333,12 +343,22 @@ fn create_test_store_with_common(
         ..Default::default()
     };
 
-    AzureBlobStore::new_with_client_and_jitter(
-        &spec,
-        client,
-        Arc::new(|_| Duration::from_secs(0)),
-        MockInstantWrapped::default,
-    )
+    let jitter = Arc::new(|_| Duration::from_secs(0));
+    match pools {
+        Some(pools) => AzureBlobStore::new_with_pools(
+            &spec,
+            client,
+            jitter,
+            MockInstantWrapped::default,
+            pools,
+        ),
+        None => AzureBlobStore::new_with_client_and_jitter(
+            &spec,
+            client,
+            jitter,
+            MockInstantWrapped::default,
+        ),
+    }
 }
 
 fn create_test_digest() -> Result<DigestInfo, Error> {
@@ -1821,7 +1841,7 @@ async fn max_concurrent_requests_bounds_uploads() -> Result<(), Error> {
 /// setting that bounds them, once a minute per store rather than once per
 /// failed request: under exhaustion nearly every request fails alike.
 #[nativelink_test]
-async fn running_out_of_local_ports_names_max_concurrent_requests() -> Result<(), Error> {
+async fn running_out_of_local_ports_names_the_request_pools() -> Result<(), Error> {
     let unbounded_mock = MockTransport::new();
     unbounded_mock.out_of_ports.store(true, Ordering::SeqCst);
     let unbounded = create_test_store(Arc::clone(&unbounded_mock), None, None)?;
@@ -1835,13 +1855,13 @@ async fn running_out_of_local_ports_names_max_concurrent_requests() -> Result<()
     logs_assert(|lines: &[&str]| {
         let count = |text: &str| lines.iter().filter(|line| line.contains(text)).count();
         let hints = count("Out of local ports toward the Azure endpoint");
-        let set_it = count("Set max_concurrent_requests on it");
-        let lower_it = count("Lower max_concurrent_requests");
-        if (hints, set_it, lower_it) == (2, 1, 1) {
+        let process = count("at most global.object_store_max_requests Azure requests");
+        let store = count("this store at most max_concurrent_requests");
+        if (hints, process, store) == (2, 2, 1) {
             Ok(())
         } else {
             Err(format!(
-                "{hints} port hints, {set_it} to set the limit, {lower_it} to lower it"
+                "{hints} port hints, {process} naming the process pool, {store} the store's"
             ))
         }
     });
@@ -1882,5 +1902,113 @@ async fn out_of_local_ports_is_recognized_through_the_http_client() -> Result<()
             raw_response: None,
         }
     )));
+    Ok(())
+}
+
+/// The shards of an account draw on the process's Azure request pool, so
+/// however many stores the composition builds, the requests in flight stay
+/// at the pool's size.
+#[nativelink_test(start_paused = true)]
+async fn shards_share_the_process_request_pool() -> Result<(), Error> {
+    let mock = MockTransport::new();
+    mock.hold_each_request(HOLD);
+    let pools = ObjectStorePools::new("azure", 4, 1, false);
+    let shards = [
+        create_test_store_with_pools(
+            Arc::clone(&mock),
+            CommonObjectSpec::default(),
+            Some(pools.clone()),
+        )?,
+        create_test_store_with_pools(
+            Arc::clone(&mock),
+            CommonObjectSpec::default(),
+            Some(pools.clone()),
+        )?,
+    ];
+    let checks = futures::future::join_all((0..20).map(|i| {
+        let shard = Arc::clone(&shards[i % 2]);
+        async move { shard.has(numbered_digest(i, 100)?).await }
+    }));
+    for found in checks.await {
+        found?;
+    }
+    assert_eq!(mock.max_in_flight(), 4);
+    assert_eq!(pools.requests_available(), 4, "every permit came back");
+    Ok(())
+}
+
+/// A store's own request pool still caps its shard under the process's,
+/// and whichever is smaller binds.
+#[nativelink_test(start_paused = true)]
+async fn a_store_pool_caps_its_shard_under_the_process_pool() -> Result<(), Error> {
+    for (store_requests, process_requests, expected) in [(2, 8, 4), (8, 2, 2)] {
+        let mock = MockTransport::new();
+        mock.hold_each_request(HOLD);
+        let pools = ObjectStorePools::new("azure", process_requests, 1, false);
+        let common = CommonObjectSpec {
+            max_concurrent_reads: 1,
+            max_concurrent_requests: store_requests,
+            ..Default::default()
+        };
+        let shards = [
+            create_test_store_with_pools(Arc::clone(&mock), common.clone(), Some(pools.clone()))?,
+            create_test_store_with_pools(Arc::clone(&mock), common.clone(), Some(pools.clone()))?,
+        ];
+        let checks = futures::future::join_all((0..20).map(|i| {
+            let shard = Arc::clone(&shards[i % 2]);
+            async move { shard.has(numbered_digest(i, 100)?).await }
+        }));
+        for found in checks.await {
+            found?;
+        }
+        assert_eq!(
+            mock.max_in_flight(),
+            expected,
+            "store pool {store_requests}, process pool {process_requests}"
+        );
+    }
+    Ok(())
+}
+
+/// Downloads stop at the process's download cap, a third of its requests,
+/// and an existence check still finds a request permit behind them.
+#[nativelink_test(start_paused = true)]
+async fn downloads_stop_at_the_process_download_cap() -> Result<(), Error> {
+    const DOWNLOADS: usize = 8;
+    let mock = MockTransport::new();
+    mock.hold_each_request(HOLD);
+    for _ in 0..DOWNLOADS {
+        mock.push_download(download_ok(StatusCode::Ok, vec![1u8; 100]));
+    }
+    mock.push_properties(properties_ok(100));
+    let pools = ObjectStorePools::new("azure", 3, 2, false);
+    let store = create_test_store_with_pools(
+        Arc::clone(&mock),
+        CommonObjectSpec::default(),
+        Some(pools.clone()),
+    )?;
+    let downloads = futures::future::join_all((0..DOWNLOADS).map(|i| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .get_part_unchunked(numbered_digest(i, 100)?, 0, None)
+                .await
+        }
+    }));
+    let check = async {
+        tokio::task::yield_now().await;
+        let start = tokio::time::Instant::now();
+        let found = store.has(numbered_digest(DOWNLOADS, 100)?).await?;
+        Ok::<_, Error>((found, start.elapsed()))
+    };
+    let (downloaded, checked) = tokio::join!(downloads, check);
+    for result in downloaded {
+        assert_eq!(result?.len(), 100);
+    }
+    let (found, waited) = checked?;
+    assert_eq!(found, Some(100));
+    assert!(waited < 2 * HOLD, "the existence check waited {waited:?}");
+    assert_eq!(mock.max_in_flight(), 3, "two downloads and the check");
+    assert_eq!(pools.downloads_available(), 2);
     Ok(())
 }

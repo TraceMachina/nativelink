@@ -12,9 +12,11 @@ load(
 _CONFIG_SRCS = [
     "src/backcompat.rs",
     "src/cas_server.rs",
+    "src/compositions.rs",
     "src/lib.rs",
     "src/schedulers.rs",
     "src/serde_utils.rs",
+    "src/store_warnings.rs",
     "src/stores.rs",
 ]
 
@@ -83,12 +85,17 @@ rust_test_suite(
     name = "integration",
     timeout = "short",
     srcs = [
+        "tests/compositions_test.rs",
         "tests/deserialization_test.rs",
         "tests/duplicate_servers_test.rs",
         "tests/json5_test.rs",
+        "tests/loads_unchanged_test.rs",
     ],
     data = glob(
-        ["examples/*.json5"],
+        [
+            "examples/*.json5",
+            "tests/chart_renders/*.json5",
+        ],
     ) + [
         "tests/duplicate_servers.json5",
         "//:checked_configs",

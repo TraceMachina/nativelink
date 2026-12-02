@@ -1,0 +1,236 @@
+// Rendered by `helm template` from the NativeLink Helm chart at 8c67de4b2
+// (templates/cas/config.yaml, cas.json) over examples/test-values-stage2-single-worker.yaml with:
+//   --set cas.cloudProvider=gcs
+//   --set cas.gcs.storeNumShards=2
+//   --set cas.redis.enabled=false
+//   --set cas.existenceCache.enabled=true
+{
+  "stores": [
+    {
+      "name": "AC_FAST_SLOW_STORE",
+      "fast_slow": {
+        "fast": {
+          "memory": {
+            "eviction_policy": {
+              "max_bytes": "100mb",
+              "evict_bytes": "20mb",
+              "max_count": 150000
+            }
+          }
+        },
+        "slow": {
+          "experimental_cloud_object_store": {
+            "provider": "gcs",
+            "bucket": "${NATIVE_LINK_GCS_BUCKET}",
+            "key_prefix": "ac/",
+            "retry": {"max_retries": 6, "delay": 0.3, "jitter": 0.5},
+            "multipart_max_concurrent_uploads": 10
+          }
+        }
+      }
+    },
+    {
+      "name": "AC_STORE",
+      "completeness_checking": {
+        "backend": {
+          "ref_store": {
+            "name": "AC_FAST_SLOW_STORE"
+          }
+        },
+        "cas_store": {
+          "ref_store": {
+            "name": "CAS_STORE"
+          }
+        }
+      }
+    },
+    {
+      "name": "CAS_FAST_SLOW_STORE",
+      "verify": {
+        "verify_size": true,
+        "verify_hash": true,
+        "backend": {
+          "fast_slow": {
+            "fast": {
+              "size_partitioning": {
+                "size": "16mb",
+                "lower_store": {
+                  "memory": {
+                    "eviction_policy": {
+                      "max_bytes": "1gb",
+                      "evict_bytes": "200mb",
+                      "max_count": 100000
+                    }
+                  }
+                },
+                "upper_store": { "noop": {} }
+              }
+            },
+            "slow": {
+              "fast_slow": {
+                "fast": {
+                  "filesystem": {
+                    "content_path": "/tmp/nativelink/data/cas-upper-content",
+                    "temp_path": "/tmp/nativelink/data/cas-upper-tmp",
+                    "eviction_policy": {
+                      "max_bytes": "8gb",
+                      "evict_bytes": "2gb"
+                    },
+                    "max_concurrent_writes": 50
+                  }
+                },
+                "slow": {
+                  "shard": {
+                    "stores": [
+                      {
+                        "store": {
+                          "experimental_cloud_object_store": {
+                            "provider": "gcs",
+                            "bucket": "${NATIVE_LINK_GCS_BUCKET}",
+                            "key_prefix": "cas/0/",
+                            "retry": {"max_retries": 6, "delay": 0.3, "jitter": 0.5},
+                            "multipart_max_concurrent_uploads": 10
+                          }
+                        },
+                        "weight": 1
+                      },
+                      {
+                        "store": {
+                          "experimental_cloud_object_store": {
+                            "provider": "gcs",
+                            "bucket": "${NATIVE_LINK_GCS_BUCKET}",
+                            "key_prefix": "cas/1/",
+                            "retry": {"max_retries": 6, "delay": 0.3, "jitter": 0.5},
+                            "multipart_max_concurrent_uploads": 10
+                          }
+                        },
+                        "weight": 1
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "CAS_STORE",
+      "existence_cache": {
+        "backend": {
+          "ref_store": {
+            "name": "CAS_FAST_SLOW_STORE"
+          }
+        },
+        "eviction_policy": {
+          "max_count": 322122,
+          "max_seconds": 600
+        }
+      }
+    }
+  ],
+  "schedulers": [
+    {
+      "name": "MAIN_SCHEDULER",
+      "grpc": {
+        "endpoint": {"address": "grpc://t-nativelink-scheduler:50053"},
+        "connections_per_endpoint": 4,
+        "retry": {"max_retries": 6, "delay": 1.0, "jitter": 0.5}
+      }
+    }
+  ],
+  "servers": [
+    {
+      "name": "CAS_SERVER",
+      "listener": {
+        "http": {
+          "socket_address": "0.0.0.0:50051",
+          "compression": {
+            "send_compression_algorithm": "none",
+            "accepted_compression_algorithms": ["gzip"]
+          },
+          "advanced_http": {
+            "experimental_http2_adaptive_window": true,
+            "experimental_http2_max_frame_size": 65536,
+            "experimental_http2_max_send_buf_size": 2097152
+          }
+        }
+      },
+      "services": {
+        "cas": [
+          {
+            "instance_name": "main",
+            "cas_store": "CAS_STORE"
+          },
+          {
+            "instance_name": "",
+            "cas_store": "CAS_STORE"
+          }
+        ],
+        "ac": [
+          {
+            "instance_name": "main",
+            "ac_store": "AC_STORE"
+          },
+          {
+            "instance_name": "",
+            "ac_store": "AC_STORE"
+          }
+        ],
+        "capabilities": [
+          {
+            "instance_name": "main",
+            "remote_execution": {
+              "scheduler": "MAIN_SCHEDULER"
+            }
+          },
+          {
+            "instance_name": "",
+            "remote_execution": {
+              "scheduler": "MAIN_SCHEDULER"
+            }
+          }
+        ],
+        "execution": [
+          {
+            "instance_name": "main",
+            "cas_store": "CAS_STORE",
+            "scheduler": "MAIN_SCHEDULER"
+          },
+          {
+            "instance_name": "",
+            "cas_store": "CAS_STORE",
+            "scheduler": "MAIN_SCHEDULER"
+          }
+        ],
+        "bytestream": [
+          {
+            "instance_name": "main",
+            "cas_store": "CAS_STORE",
+            "persist_stream_on_disconnect_timeout_s": 60
+          },
+          {
+            "instance_name": "",
+            "cas_store": "CAS_STORE",
+            "persist_stream_on_disconnect_timeout_s": 60
+          }
+        ],
+        "health": {}
+      }
+    },
+    {
+      "name": "METRICS_SERVER",
+      "listener": {
+        "http": {
+          "socket_address": "0.0.0.0:9090"
+        }
+      },
+      "services": {
+        "health": {
+          "path": "/metrics"
+        }
+      }
+    }
+  ]
+}

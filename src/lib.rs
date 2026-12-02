@@ -39,7 +39,7 @@ use hyper_util::service::TowerToHyperService;
 use nativelink_config::cas_server::{
     BepSegmentsConfig, CasConfig, CasStoreConfig, ConfigProblem, HttpCompressionAlgorithm,
     ListenerConfig, SchedulerConfig, ServerConfig, ServicesConfig, Severity, StoreConfig,
-    WithInstanceName, WorkerConfig,
+    WithInstanceName, WorkerConfig, store_reaches_object_store,
 };
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_scheduler::default_scheduler_factory::scheduler_factory;
@@ -521,6 +521,12 @@ async fn construct_server(
     let mut worker_registrations: Vec<Arc<WorkerRegistration>> = Vec::new();
 
     let store_manager = Arc::new(StoreManager::new());
+    let object_store_backed: HashSet<String> = cfg
+        .stores
+        .iter()
+        .map(|store| store.name.clone())
+        .filter(|name| store_reaches_object_store(&cfg.stores, name))
+        .collect();
     {
         let mut health_registry_lock = health_registry_builder.lock().await;
 
@@ -707,6 +713,11 @@ async fn construct_server(
                     .as_deref()
                     .map_or(Ok(None), |cfg| {
                         CasServer::new(cfg, &store_manager, &remote_cache_compression_instances)
+                            .map(|v| {
+                                v.with_object_store_backed(|cas_store| {
+                                    object_store_backed.contains(cas_store)
+                                })
+                            })
                             .map(|v| Some(service_setup!(v.into_service(), http_config)))
                     })
                     .err_tip(|| "Could not create CAS service")?,
@@ -746,6 +757,11 @@ async fn construct_server(
                             &store_manager,
                             &remote_cache_compression_instances,
                         )
+                        .map(|v| {
+                            v.with_object_store_backed(|cas_store| {
+                                object_store_backed.contains(cas_store)
+                            })
+                        })
                         .map(|v| Some(service_setup!(v.into_service(), http_config)))
                     })
                     .err_tip(|| "Could not create ByteStream service")?,

@@ -1,4 +1,7 @@
 {
+  // The stores are composed by hand to show a worker cache that keeps only what it reads (`fast_direction: "get"`), which no
+  // named composition offers.
+  experimental_tree: true,
   stores: [
     {
       name: "GRPC_LOCAL_STORE",

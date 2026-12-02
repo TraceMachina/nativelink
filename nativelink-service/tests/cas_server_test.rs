@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use core::pin::Pin;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -39,6 +39,7 @@ use nativelink_service::wire_compression::RemoteCacheCompressionInstances;
 use nativelink_store::ac_utils::serialize_and_upload_message;
 use nativelink_store::default_store_factory::store_factory;
 use nativelink_store::store_manager::StoreManager;
+use nativelink_util::admission::TransferBudget;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
@@ -775,6 +776,147 @@ async fn batch_update_blobs_two_items_existence_with_third_missing()
 #[derive(Debug, MetricsComponent)]
 struct StallStore {
     delay: Duration,
+}
+
+/// Answers every key missing after a pause, counting the keys it holds at
+/// once across every instance that shares the counters.
+#[derive(Debug, Default, MetricsComponent)]
+struct CountingStore {
+    in_flight: Arc<AtomicUsize>,
+    most_in_flight: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl StoreDriver for CountingStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        digests: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let now = self.in_flight.fetch_add(digests.len(), Ordering::SeqCst) + digests.len();
+        self.most_in_flight.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        self.in_flight.fetch_sub(digests.len(), Ordering::SeqCst);
+        results.fill(None);
+        Ok(())
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        _key: StoreKey<'_>,
+        _reader: DropCloserReadHalf,
+        _size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        Ok(0)
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        _key: StoreKey<'_>,
+        _writer: &mut DropCloserWriteHalf,
+        _offset: u64,
+        _length: Option<u64>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    fn inner_store(&self, _digest: Option<StoreKey>) -> &'_ dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(CountingStore);
+
+/// One `FindMissingBlobs` keeps at most a quarter of the object store
+/// request budget in flight, even over a shard store that asks every shard
+/// at once.
+#[nativelink_test(start_paused = true)]
+async fn find_missing_blobs_keeps_a_quarter_of_the_request_budget_in_flight()
+-> Result<(), Box<dyn core::error::Error>> {
+    let counters = CountingStore::default();
+    let shards: Vec<Store> = (0..10)
+        .map(|_| {
+            Store::new(Arc::new(CountingStore {
+                in_flight: Arc::clone(&counters.in_flight),
+                most_in_flight: Arc::clone(&counters.most_in_flight),
+                calls: Arc::clone(&counters.calls),
+            }))
+        })
+        .collect();
+    let spec = nativelink_config::stores::ShardSpec {
+        stores: (0..10)
+            .map(|_| nativelink_config::stores::ShardConfig {
+                store: StoreSpec::Noop(nativelink_config::stores::NoopSpec::default()),
+                weight: None,
+            })
+            .collect(),
+    };
+    let store_manager = StoreManager::new();
+    store_manager.add_store(
+        "main_cas",
+        Store::new(nativelink_store::shard_store::ShardStore::new(
+            &spec, shards,
+        )?),
+    )?;
+    let cas_server = CasServer::new(
+        &[WithInstanceName {
+            instance_name: INSTANCE_NAME.to_string(),
+            config: nativelink_config::cas_server::CasStoreConfig {
+                cas_store: "main_cas".to_string(),
+                experimental_chunking: None,
+            },
+        }],
+        &store_manager,
+        &RemoteCacheCompressionInstances::default(),
+    )?
+    .with_budgets(nativelink_util::admission::Budgets::derive(
+        None, None, 160, 0,
+    ))
+    .with_object_store_backed(|_| true);
+
+    let digests: Vec<Digest> = (0..1_000)
+        .map(|i| Digest {
+            hash: format!("{i:064x}"),
+            size_bytes: 1,
+        })
+        .collect();
+    let response = cas_server
+        .find_missing_blobs(Request::new(FindMissingBlobsRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digests: digests.clone(),
+            digest_function: digest_function::Value::Sha256.into(),
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(
+        response.missing_blob_digests, digests,
+        "every key, in order"
+    );
+    let most = counters.most_in_flight.load(Ordering::SeqCst);
+    assert!(most <= 40, "{most} keys in flight against a cap of 40");
+    Ok(())
 }
 
 #[async_trait]
@@ -1962,5 +2104,140 @@ async fn chunking_infers_blake3_when_digest_function_unset()
         .await?
         .into_inner();
     assert_eq!(split_response.chunk_digests, vec![other_digest]);
+    Ok(())
+}
+
+fn batch_read_of(size_bytes: i64) -> BatchReadBlobsRequest {
+    BatchReadBlobsRequest {
+        instance_name: INSTANCE_NAME.to_string(),
+        digests: vec![Digest {
+            hash: HASH1.to_string(),
+            size_bytes,
+        }],
+        acceptable_compressors: vec![],
+        digest_function: digest_function::Value::Sha256.into(),
+    }
+}
+
+/// Batches whose blobs together pass the transfer budget take turns: the
+/// second starts reading when the first has returned.
+#[nativelink_test(start_paused = true)]
+async fn batch_reads_take_turns_on_the_transfer_budget() -> Result<(), Box<dyn core::error::Error>>
+{
+    let cas_server = make_cas_server_with_stall_store(Duration::from_secs(10))?
+        .with_transfer_budget(TransferBudget::new(2 * 1024 * 1024));
+    let start = tokio::time::Instant::now();
+    cas_server
+        .batch_read_blobs(Request::new(batch_read_of(600 * 1024)))
+        .await?;
+    let alone = start.elapsed();
+    let start = tokio::time::Instant::now();
+    let (first, second) = tokio::join!(
+        cas_server.batch_read_blobs(Request::new(batch_read_of(600 * 1024))),
+        cas_server.batch_read_blobs(Request::new(batch_read_of(600 * 1024))),
+    );
+    first?;
+    second?;
+    assert_eq!(start.elapsed(), 2 * alone, "one after the other");
+    Ok(())
+}
+
+/// A batch that needs more than the whole budget is refused at once, with
+/// the budget named, and nothing is read.
+#[nativelink_test(start_paused = true)]
+async fn a_batch_read_over_the_whole_transfer_budget_is_refused_unread()
+-> Result<(), Box<dyn core::error::Error>> {
+    let cas_server = make_cas_server_with_stall_store(Duration::from_secs(10))?
+        .with_transfer_budget(TransferBudget::new(1024 * 1024));
+    let start = tokio::time::Instant::now();
+    let status = cas_server
+        .batch_read_blobs(Request::new(batch_read_of(1024 * 1024)))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert!(
+        status.message().contains("1048576 bytes in all"),
+        "{status:?}"
+    );
+    assert_eq!(start.elapsed(), Duration::ZERO, "nothing was read");
+    Ok(())
+}
+
+/// A CAS server over a counting store, the given request budget, and the
+/// store taken as object-store-backed or not.
+fn counted_cas_server(
+    counters: &CountingStore,
+    requests: usize,
+    object_store_backed: bool,
+) -> Result<CasServer, Box<dyn core::error::Error>> {
+    let store_manager = StoreManager::new();
+    store_manager.add_store(
+        "main_cas",
+        Store::new(Arc::new(CountingStore {
+            in_flight: Arc::clone(&counters.in_flight),
+            most_in_flight: Arc::clone(&counters.most_in_flight),
+            calls: Arc::clone(&counters.calls),
+        })),
+    )?;
+    Ok(CasServer::new(
+        &[WithInstanceName {
+            instance_name: INSTANCE_NAME.to_string(),
+            config: nativelink_config::cas_server::CasStoreConfig {
+                cas_store: "main_cas".to_string(),
+                experimental_chunking: None,
+            },
+        }],
+        &store_manager,
+        &RemoteCacheCompressionInstances::default(),
+    )?
+    .with_budgets(nativelink_util::admission::Budgets::derive(
+        None, None, requests, 0,
+    ))
+    .with_object_store_backed(|_| object_store_backed))
+}
+
+async fn find_missing(
+    cas_server: &CasServer,
+    count: usize,
+) -> Result<Vec<Digest>, Box<dyn core::error::Error>> {
+    let digests: Vec<Digest> = (0..count)
+        .map(|i| Digest {
+            hash: format!("{i:064x}"),
+            size_bytes: 1,
+        })
+        .collect();
+    Ok(cas_server
+        .find_missing_blobs(Request::new(FindMissingBlobsRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digests: digests,
+            digest_function: digest_function::Value::Sha256.into(),
+        }))
+        .await?
+        .into_inner()
+        .missing_blob_digests)
+}
+
+/// A store with no object store underneath (a `GrpcStore` forwarding to an
+/// upstream CAS, say) is asked once, not in chunks.
+#[nativelink_test(start_paused = true)]
+async fn find_missing_blobs_without_an_object_store_is_one_call()
+-> Result<(), Box<dyn core::error::Error>> {
+    let counters = CountingStore::default();
+    let cas_server = counted_cas_server(&counters, 160, false)?;
+    assert_eq!(find_missing(&cas_server, 1_000).await?.len(), 1_000);
+    assert_eq!(counters.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// Under the smallest request budget (16, so 4 keys in flight) the chunks
+/// in flight still hold no more than that.
+#[nativelink_test(start_paused = true)]
+async fn find_missing_blobs_stays_within_a_small_budget() -> Result<(), Box<dyn core::error::Error>>
+{
+    let counters = CountingStore::default();
+    let cas_server = counted_cas_server(&counters, 16, true)?;
+    assert_eq!(find_missing(&cas_server, 100).await?.len(), 100);
+    let most = counters.most_in_flight.load(Ordering::SeqCst);
+    assert!(most <= 4, "{most} keys in flight against a cap of 4");
     Ok(())
 }

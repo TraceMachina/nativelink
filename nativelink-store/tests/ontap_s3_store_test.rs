@@ -1011,6 +1011,13 @@ async fn exact_size_upload_past_the_minimum_part_size_plans_the_same_parts() -> 
         .await;
     assert_eq!(result.unwrap_err().code, Code::InvalidArgument);
     assert_eq!(uploaded_part_sizes(&mock), [6 * MIB, 6 * MIB, 50]);
+    // The abort runs on a task of its own.
+    for _ in 0..1_000 {
+        if mock.actual_requests().count() >= 5 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
     let methods: Vec<_> = mock
         .actual_requests()
         .map(|request| request.method().to_string())

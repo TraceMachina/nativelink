@@ -1,0 +1,178 @@
+// Rendered by `helm template` from the NativeLink Helm chart at 8c67de4b2
+// (templates/workers/config.yaml, worker.json) over examples/test-values-stage2-single-worker.yaml with:
+//   --set cas.cloudProvider=aws
+//   --set cas.aws.region=us-east-1
+//   --set cas.aws.s3StoreNumShards=2
+//   --set workers.storeMode=grpc
+//   --set cas.sharded.enabled=true
+//   --set cas.replicaCount=3
+//   --set cas.persistentVolume.enabled=false
+//   --set cas.rbe.enabled=true
+//   --set cas.redis.enabled=true
+//   --set redis.enabled=true
+{
+  "servers": [
+    {
+      "listener": {
+        "http": {
+          "socket_address": "0.0.0.0:50061"
+        }
+      },
+      "name": "private_workers_servers",
+      "services": {
+        "health": {
+          "path": "/metrics"
+        }
+      }
+    }
+  ],
+  "stores": [
+    {
+      "name": "AC_STORE",
+      "grpc": {
+        "instance_name": "main",
+        "endpoints": [
+          {"address": "grpc://${CAS_ENDPOINT:-127.0.0.1}:50051"}
+        ],
+        "connections_per_endpoint": 5,
+        "rpc_timeout_s": 1200,
+        "retry": {"max_retries": 8, "delay": 0.3, "jitter": 0.5},
+        "store_type": "ac"
+      }
+    },
+    {
+      "name": "CAS_STORE",
+      "shard": {
+        "stores": [
+          {
+            "store": {
+              "grpc": {
+                "instance_name": "main",
+                "endpoints": [
+                  {"address": "grpc://t-nativelink-cas-0:50051"}
+                ],
+                "connections_per_endpoint": 5,
+                "rpc_timeout_s": 1200,
+                "retry": {"max_retries": 8, "delay": 0.3, "jitter": 0.5},
+                "store_type": "cas"
+              }
+            },
+            "weight": 1
+          },
+          {
+            "store": {
+              "grpc": {
+                "instance_name": "main",
+                "endpoints": [
+                  {"address": "grpc://t-nativelink-cas-1:50051"}
+                ],
+                "connections_per_endpoint": 5,
+                "rpc_timeout_s": 1200,
+                "retry": {"max_retries": 8, "delay": 0.3, "jitter": 0.5},
+                "store_type": "cas"
+              }
+            },
+            "weight": 1
+          },
+          {
+            "store": {
+              "grpc": {
+                "instance_name": "main",
+                "endpoints": [
+                  {"address": "grpc://t-nativelink-cas-2:50051"}
+                ],
+                "connections_per_endpoint": 5,
+                "rpc_timeout_s": 1200,
+                "retry": {"max_retries": 8, "delay": 0.3, "jitter": 0.5},
+                "store_type": "cas"
+              }
+            },
+            "weight": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "WORKER_FAST_SLOW_STORE",
+      "fast_slow": {
+        "fast": {
+          "filesystem": {
+            "content_path": "/tmp/nativelink/content_path-cas",
+            "eviction_policy": {
+              "evict_bytes": "2G",
+              "max_bytes": "20G"
+            },
+            "temp_path": "/tmp/nativelink/tmp_path-cas"
+          }
+        },
+        "slow": {
+          "verify": {
+            "verify_size": true,
+            "verify_hash": true,
+            "backend": {
+              "ref_store": {
+                "name": "CAS_STORE"
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "workers": [
+    {
+      "local": {
+        "name": "${HOSTNAME}",
+        "cas_fast_slow_store": "WORKER_FAST_SLOW_STORE",
+        "platform_properties": {
+          "OSFamily": {
+            "values": ["${PP_OS_FAMILY}"]
+          },
+          "container-image": {
+            "values": ["${PP_CONTAINER_IMAGE}"]
+          },
+          "cpu_count": {
+            "values": ["${PP_CPU}"]
+          },
+          "cpu_arch": {
+            "values": ["${PP_CPU_ARCH}"]
+          },
+          "memory_kb": {
+            "values": ["${PP_MEMORY_KB}"]
+          },
+          "disk_kb": {
+            "values": ["${PP_DISK_KB:-0}"]
+          },
+          "gpu_count": {
+            "values": ["${PP_GPU}"]
+          },
+          "ISA": {
+            "values": ["${PP_ISA}"]
+          }
+        },
+        "max_action_timeout": 3600,
+        "max_inflight_tasks": "${MAX_INFLIGHT_TASKS}",
+        "drain_on_shutdown": true,
+        "resource_enforcement": {
+          "memory": "soft",
+          "memory_property_name": "memory_kb",
+          "memory_headroom_percent": 20,
+          "disk": "none",
+          "disk_property_name": "disk_kb",
+          "disk_headroom_percent": 20,
+          "memory_pressure_kill_percent": 40,
+          "memory_pressure_kill_after_s": 30
+        },
+        "upload_action_result": {
+          "ac_store": "AC_STORE",
+          "historical_results_store": "CAS_STORE"
+        },
+        "work_directory": "/tmp/nativelink/work",
+        "worker_api_endpoint": {
+          "uri": "grpc://${SCHEDULER_ENDPOINT:-127.0.0.1}:50052",
+          "timeout": 5
+        }
+      }
+    }
+  ]
+}

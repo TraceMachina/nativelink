@@ -44,7 +44,7 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 };
 use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId};
-use nativelink_util::common::fs;
+use nativelink_util::common::{DigestInfo, fs};
 use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
@@ -1067,6 +1067,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
 
                             let make_result = {
                                 let running_actions_manager = self.running_actions_manager.clone();
+                                let ac_saves = Arc::clone(&self.held.ac_saves);
                                 let worker_id = self.worker_id.clone();
                                 let operation_id = operation_id.clone();
                                 move |res: Result<FinishedActionResult, Error>| async move {
@@ -1077,14 +1078,9 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                     let (result, resource_usage) = match res {
                                         Ok(FinishedActionResult { mut action_result, resource_usage, do_not_cache }) => {
                                             // Save in the action cache before notifying the scheduler that we've completed.
-                                            if let Some(digest_info) = action_digest.clone().and_then(|action_digest| action_digest.try_into().ok()) &&
-                                                let Err(err) = running_actions_manager.cache_action_result(digest_info, &mut action_result, digest_hasher, do_not_cache).await {
-                                                    error!(
-                                                        ?err,
-                                                        ?action_digest,
-                                                        "Error saving action in store",
-                                                    );
-                                                }
+                                            if let Some(digest_info) = action_digest.clone().and_then(|action_digest| action_digest.try_into().ok()) {
+                                                action_result = save_action_result(Arc::clone(&ac_saves), Arc::clone(&running_actions_manager), digest_info, action_result, digest_hasher, do_not_cache).await;
+                                            }
                                             let resource_usage = resource_usage.map(|mut resource_usage| {
                                                 resource_usage.operation_id.clone_from(&operation_id);
                                                 resource_usage.worker_id.clone_from(&worker_id);
@@ -1451,6 +1447,71 @@ impl CgroupFacts {
             memory_limited: crate::capacity::memory_is_limited(),
         }
     }
+}
+
+/// How long a worker waits for its Action Cache save before it reports the
+/// action complete: above a healthy save's few hundred milliseconds, below
+/// an object store's retries through an outage.
+const AC_SAVE_WAIT: Duration = Duration::from_secs(15);
+
+/// Saves `action_result` to the Action Cache on a task of its own, holding
+/// one of `slots` (waiting at most [`AC_SAVE_WAIT`] for one, and not saving
+/// when none frees), and waits for it at most [`AC_SAVE_WAIT`]: an object store retrying through an outage must
+/// not hold up every completion, and the save carries on past it. The task
+/// logs a failure, since it can outlive the wait. Returns the result as the
+/// save left it, its message set even when the write failed, or as given
+/// while the save is still going.
+pub async fn save_action_result<U: RunningActionsManager>(
+    slots: Arc<tokio::sync::Semaphore>,
+    manager: Arc<U>,
+    digest: DigestInfo,
+    action_result: ActionResult,
+    hasher: DigestHasherFunc,
+    do_not_cache: bool,
+) -> ActionResult {
+    let Ok(slot) = time::timeout(AC_SAVE_WAIT, slots.acquire_owned()).await else {
+        warn!(
+            ?digest,
+            wait_s = AC_SAVE_WAIT.as_secs(),
+            "Every Action Cache save slot is taken; reporting completion without saving the result",
+        );
+        return action_result;
+    };
+    let mut to_save = action_result.clone();
+    let save = background_spawn!("worker_cache_action_result", async move {
+        let _slot = slot;
+        if let Err(err) = manager
+            .cache_action_result(digest, &mut to_save, hasher, do_not_cache)
+            .await
+        {
+            error!(?err, ?digest, "Error saving action in store");
+        }
+        to_save
+    });
+    match wait_at_most(AC_SAVE_WAIT, save).await {
+        Some(Ok(saved)) => saved,
+        Some(Err(err)) => {
+            error!(?err, ?digest, "The task saving the action result failed");
+            action_result
+        }
+        None => {
+            warn!(
+                ?digest,
+                wait_s = AC_SAVE_WAIT.as_secs(),
+                "Saving the action result is slow; reporting completion while the save carries on",
+            );
+            action_result
+        }
+    }
+}
+
+/// The task's output if it finishes within `wait`; otherwise `None`, and the
+/// task carries on in the background.
+pub async fn wait_at_most<T>(
+    wait: Duration,
+    task: tokio::task::JoinHandle<T>,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    time::timeout(wait, task).await.ok()
 }
 
 pub struct LocalWorker<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> {

@@ -41,6 +41,7 @@ use nativelink_proto::google::bytestream::{
 };
 use nativelink_store::grpc_store::GrpcStore;
 use nativelink_store::store_manager::StoreManager;
+use nativelink_util::admission::{TransferBudget, TransferCharge};
 use nativelink_util::buf_channel::{
     DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair,
 };
@@ -298,6 +299,10 @@ pub struct InstanceInfo {
     _sweeper_handle: Arc<JoinHandleDropGuard<()>>,
     /// Whether this instance supports Bazel remote cache compression.
     remote_cache_compression_enabled: bool,
+    /// The store uploads go to, by name.
+    cas_store: String,
+    /// The most of the transfer budget one upload takes.
+    write_charge_cap: u64,
     /// See [`ByteStreamConfig::recover_unknown_uuid_resumes`].
     recover_unknown_uuid_resumes: bool,
 }
@@ -388,7 +393,10 @@ async fn process_compressed_client_stream(
     bytes_received: &Arc<AtomicU64>,
 ) -> Result<(), Error> {
     loop {
-        match stream.next().await {
+        let next = tokio::time::timeout(IDLE_CLIENT, stream.next())
+            .await
+            .map_err(|_| idle_writer())?;
+        match next {
             Some(Ok(write_request)) => {
                 if write_request.write_offset < 0 {
                     return Err(make_input_err!(
@@ -444,6 +452,9 @@ struct StreamState {
     /// EOF: from then on the store's update needs nothing more from the
     /// client, only time to commit.
     eof_sent: Arc<AtomicBool>,
+    /// The upload's share of the transfer budget, kept while it is parked
+    /// so a resume carries on with it.
+    charge: Option<TransferCharge>,
 }
 
 impl Debug for StreamState {
@@ -511,6 +522,7 @@ impl Drop for ActiveStreamGuard {
                 store_update_fut,
                 digest_function,
                 eof_sent,
+                charge,
             } = stream_state;
             let commit = background_spawn!("bytestream_finish_upload", async move {
                 tokio::time::timeout(BACKGROUND_COMMIT_TIMEOUT, store_update_fut)
@@ -538,6 +550,7 @@ impl Drop for ActiveStreamGuard {
                 }),
                 digest_function,
                 eof_sent,
+                charge,
             }
         } else {
             stream_state
@@ -578,6 +591,182 @@ impl IdleStream {
 pub struct ByteStreamServer {
     instance_infos: HashMap<InstanceName, InstanceInfo>,
     reported_digest_function_mismatches: Mutex<HashSet<(DigestHasherFunc, DigestHasherFunc)>>,
+    transfers: Arc<TransferBudget>,
+}
+
+/// A read that fills the memory tier holds the whole blob, and the tier
+/// takes blobs up to this size; a larger one streams through a few chunks.
+const MEMORY_TIER_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+/// What a streamed read holds: the channel's chunks, the one in flight and
+/// the response being encoded.
+const STREAMED_READ_BYTES: u64 = 256 * 1024;
+/// How long a client may leave a transfer without moving it before the
+/// transfer is dropped and its share of the budget given back. On HTTP/2 a
+/// healthy client's stream can stall behind a sibling stream that holds the
+/// connection's window (one waiting up to 30 s for its charge, then up to
+/// 120 s on a throttled store), so the bound sits above both.
+const IDLE_CLIENT: Duration = Duration::from_mins(3);
+
+/// What an upload to an object store holds: ten parts or blocks of 5 MiB
+/// in flight.
+const OBJECT_STORE_WRITE_BYTES: u64 = 50 * 1024 * 1024;
+
+const fn read_charge(size: u64) -> u64 {
+    if size <= MEMORY_TIER_BLOB_BYTES {
+        size
+    } else {
+        STREAMED_READ_BYTES
+    }
+}
+
+fn idle_writer() -> Error {
+    make_err!(
+        Code::DeadlineExceeded,
+        "The client sent nothing for {} s; the upload is kept for a resume",
+        IDLE_CLIENT.as_secs()
+    )
+}
+
+/// When a read last handed its client a message, and whether the client is
+/// waiting on it now.
+#[derive(Debug)]
+struct ReadClock {
+    start: tokio::time::Instant,
+    last_ms: AtomicU64,
+    waiting: AtomicBool,
+}
+
+impl ReadClock {
+    fn mark(&self) {
+        let elapsed = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.store(elapsed, Ordering::Release);
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.start
+            .elapsed()
+            .saturating_sub(Duration::from_millis(self.last_ms.load(Ordering::Acquire)))
+    }
+}
+
+type ChargedRead = Arc<Mutex<Option<(ReadStream, TransferCharge)>>>;
+
+/// Passes a read's wake on, and marks the client as no longer waiting: a
+/// read that has its next message waits on its client from the wake on,
+/// whether or not the client ever polls again.
+struct ClockWaker {
+    clock: Arc<ReadClock>,
+    inner: core::task::Waker,
+}
+
+impl futures::task::ArcWake for ClockWaker {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        arc_self.clock.waiting.store(false, Ordering::Release);
+        arc_self.clock.mark();
+        arc_self.inner.wake_by_ref();
+    }
+}
+
+/// A read that holds its charge while its client keeps reading. Once the
+/// client has asked for nothing for [`IDLE_CLIENT`], a watchdog drops the
+/// read, its buffers and its charge, and the next poll answers
+/// `DeadlineExceeded`. Time the client spends waiting on the store does not
+/// count.
+struct IdleBoundedRead {
+    read: ChargedRead,
+    clock: Arc<ReadClock>,
+    /// The waker last passed on, reused while the task's waker is the same.
+    waker: Option<Arc<ClockWaker>>,
+    ended: bool,
+    _watchdog: JoinHandleDropGuard<()>,
+}
+
+impl IdleBoundedRead {
+    fn new(stream: ReadStream, charge: TransferCharge) -> Self {
+        let read: ChargedRead = Arc::new(Mutex::new(Some((stream, charge))));
+        let clock = Arc::new(ReadClock {
+            start: tokio::time::Instant::now(),
+            last_ms: AtomicU64::new(0),
+            waiting: AtomicBool::new(false),
+        });
+        let watched = Arc::downgrade(&read);
+        let watch_clock = Arc::clone(&clock);
+        let watchdog = spawn!("bytestream_read_idle_watchdog", async move {
+            loop {
+                let idle = watch_clock.idle_for();
+                if idle < IDLE_CLIENT {
+                    sleep(IDLE_CLIENT.saturating_sub(idle)).await;
+                    continue;
+                }
+                let Some(read) = watched.upgrade() else {
+                    return;
+                };
+                // A client marks itself waiting before it takes the lock, so
+                // one seen idle here cannot be parked on the read dropped.
+                let mut read = read.lock();
+                if watch_clock.waiting.load(Ordering::Acquire) {
+                    drop(read);
+                    sleep(IDLE_CLIENT).await;
+                    continue;
+                }
+                drop(read.take());
+                return;
+            }
+        });
+        Self {
+            read,
+            clock,
+            waker: None,
+            ended: false,
+            _watchdog: watchdog,
+        }
+    }
+}
+
+impl Stream for IdleBoundedRead {
+    type Item = Result<ReadResponse, Status>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.ended {
+            return core::task::Poll::Ready(None);
+        }
+        this.clock.waiting.store(true, Ordering::Release);
+        let mut read = this.read.lock();
+        let Some((stream, _charge)) = read.as_mut() else {
+            this.ended = true;
+            return core::task::Poll::Ready(Some(Err(Status::deadline_exceeded(format!(
+                "The client read nothing for {} s; the read was dropped",
+                IDLE_CLIENT.as_secs()
+            )))));
+        };
+        let clock_waker = this
+            .waker
+            .take()
+            .filter(|waker| waker.inner.will_wake(cx.waker()))
+            .unwrap_or_else(|| {
+                Arc::new(ClockWaker {
+                    clock: Arc::clone(&this.clock),
+                    inner: cx.waker().clone(),
+                })
+            });
+        let waker = futures::task::waker_ref(this.waker.insert(clock_waker));
+        let item = core::task::ready!(
+            stream
+                .as_mut()
+                .poll_next(&mut core::task::Context::from_waker(&waker))
+        );
+        this.clock.waiting.store(false, Ordering::Release);
+        this.clock.mark();
+        if item.is_none() {
+            *read = None;
+            this.ended = true;
+        }
+        core::task::Poll::Ready(item)
+    }
 }
 
 impl ByteStreamServer {
@@ -629,7 +818,28 @@ impl ByteStreamServer {
         Ok(Self {
             instance_infos,
             reported_digest_function_mismatches: Mutex::new(HashSet::new()),
+            transfers: TransferBudget::shared(),
         })
+    }
+
+    /// Charges transfers to `transfers` instead of the process's budget.
+    #[must_use]
+    pub fn with_transfer_budget(mut self, transfers: Arc<TransferBudget>) -> Self {
+        self.transfers = transfers;
+        self
+    }
+
+    /// Charges an upload what an object store upload holds when
+    /// `object_store_backed` says the instance's store has one in its tree,
+    /// and no more than a memory tier fill otherwise, the default.
+    #[must_use]
+    pub fn with_object_store_backed(mut self, object_store_backed: impl Fn(&str) -> bool) -> Self {
+        for instance in self.instance_infos.values_mut() {
+            if object_store_backed(&instance.cas_store) {
+                instance.write_charge_cap = OBJECT_STORE_WRITE_BYTES;
+            }
+        }
+        self
     }
 
     pub fn new_with_timeout(
@@ -710,6 +920,8 @@ impl ByteStreamServer {
             metrics,
             _sweeper_handle: Arc::new(sweeper_handle),
             remote_cache_compression_enabled,
+            cas_store: config.cas_store.clone(),
+            write_charge_cap: MEMORY_TIER_BLOB_BYTES,
             recover_unknown_uuid_resumes: config.recover_unknown_uuid_resumes,
         })
     }
@@ -849,6 +1061,7 @@ impl ByteStreamServer {
                 store_update_fut,
                 digest_function,
                 eof_sent: Arc::new(AtomicBool::new(false)),
+                charge: None,
             }),
             bytes_received,
             active_uploads: instance.active_uploads.clone(),
@@ -998,7 +1211,10 @@ impl ByteStreamServer {
             expected_size: u64,
         ) -> Result<(), Error> {
             loop {
-                let write_request = match stream.next().await {
+                let next = tokio::time::timeout(IDLE_CLIENT, stream.next())
+                    .await
+                    .map_err(|_| idle_writer())?;
+                let write_request = match next {
                     // Code path for when client tries to gracefully close the stream.
                     // If this happens it means there's a problem with the data sent,
                     // because we always close the stream from our end before this point
@@ -1099,6 +1315,20 @@ impl ByteStreamServer {
             write_offset,
         )?;
         let expected_size = stream.resource_info.expected_size as u64;
+        if active_stream_guard
+            .stream_state
+            .as_ref()
+            .is_some_and(|state| state.charge.is_none())
+        {
+            let charge = self
+                .transfers
+                .charge_at_most_all(expected_size.min(instance_info.write_charge_cap))
+                .await
+                .err_tip(|| "In ByteStreamServer::write")?;
+            if let Some(state) = active_stream_guard.stream_state.as_mut() {
+                state.charge = Some(charge);
+            }
+        }
 
         let active_stream = active_stream_guard.stream_state.as_mut().unwrap();
         let eof_sent = active_stream.eof_sent.clone();
@@ -1257,6 +1487,11 @@ impl ByteStreamServer {
             .as_deref()
             .ok_or_else(|| make_input_err!("UUID must be set if writing compressed data"))?;
         let uuid_key = parse_uuid_to_key(uuid_str);
+        let _charge = self
+            .transfers
+            .charge_at_most_all(digest.size_bytes().min(instance.write_charge_cap))
+            .await
+            .err_tip(|| "In ByteStreamServer::write_compressed")?;
         let (bytes_received, _guard) = instance.track_compressed_upload(uuid_key);
 
         let (compressed_tx, compressed_rx) = make_buf_channel_pair();
@@ -1605,6 +1840,11 @@ impl ByteStream for ByteStreamServer {
             instance.remote_cache_compression_enabled,
         )?;
 
+        let charge = self
+            .transfers
+            .charge_at_most_all(read_charge(expected_size))
+            .await
+            .err_tip(|| "In ByteStreamServer::read")?;
         let resp = if wire_compressor == compressor::Value::Identity {
             // Uncompressed path — use the existing streaming read.
             self.inner_read(instance, digest, read_request)
@@ -1615,7 +1855,9 @@ impl ByteStream for ByteStreamServer {
                 )
                 .await
                 .err_tip(|| "In ByteStreamServer::read")
-                .map(|stream| -> Response<Self::ReadStream> { Response::new(Box::pin(stream)) })
+                .map(|stream| -> Response<Self::ReadStream> {
+                    Response::new(Box::pin(IdleBoundedRead::new(Box::pin(stream), charge)))
+                })
         } else {
             // Compressed path — stream the requested raw range through zstd.
             self.inner_read_compressed(instance, digest, wire_compressor, read_request)
@@ -1626,7 +1868,9 @@ impl ByteStream for ByteStreamServer {
                 )
                 .await
                 .err_tip(|| "In ByteStreamServer::read_compressed")
-                .map(|stream| -> Response<Self::ReadStream> { Response::new(Box::pin(stream)) })
+                .map(|stream| -> Response<Self::ReadStream> {
+                    Response::new(Box::pin(IdleBoundedRead::new(Box::pin(stream), charge)))
+                })
         };
 
         // Track metrics based on result

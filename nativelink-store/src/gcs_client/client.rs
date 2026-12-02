@@ -30,6 +30,7 @@ use gcloud_storage::http::objects::upload::{Media, UploadObjectRequest, UploadTy
 use gcloud_storage::http::resumable_upload_client::{ChunkSize, UploadStatus};
 use nativelink_config::stores::ExperimentalGcsSpec;
 use nativelink_error::{Code, Error, ResultExt, make_err};
+use nativelink_util::admission::{DownloadPermit, ObjectStorePools};
 use nativelink_util::buf_channel::DropCloserReadHalf;
 use rand::Rng;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -121,6 +122,8 @@ pub struct GcsClient {
     probe_client: Client,
     resumable_chunk_size: usize,
     semaphore: Arc<Semaphore>,
+    /// The process's pools for GCS, under the client's own limit.
+    pools: ObjectStorePools,
 }
 
 impl GcsClient {
@@ -199,6 +202,7 @@ impl GcsClient {
             probe_client,
             resumable_chunk_size,
             semaphore: Arc::new(Semaphore::new(max_connections)),
+            pools: ObjectStorePools::shared("gcs", &spec.bucket, false),
         })
     }
 
@@ -220,7 +224,15 @@ impl GcsClient {
             probe_client: create_client(endpoint)?,
             resumable_chunk_size,
             semaphore: Arc::new(Semaphore::new(max_connections)),
+            pools: ObjectStorePools::shared("gcs", &spec.bucket, false),
         })
+    }
+
+    /// Takes from `pools` instead of the process's.
+    #[must_use]
+    pub fn with_pools(mut self, pools: ObjectStorePools) -> Self {
+        self.pools = pools;
+        self
     }
 
     /// Generic method to execute operations with connection limiting
@@ -232,6 +244,7 @@ impl GcsClient {
         let permit = self.semaphore.acquire().await.map_err(|e| {
             Error::from_std_err(Code::Internal, &e).append("Failed to acquire connection permit")
         })?;
+        let _request = self.pools.request().await;
 
         let result = operation().await;
         drop(permit);
@@ -458,7 +471,7 @@ impl GcsOperations for GcsClient {
         type StreamItem = Result<Bytes, gcloud_storage::http::Error>;
         struct ReadStream<T: Stream<Item = StreamItem> + Send + Unpin> {
             stream: T,
-            permit: Option<OwnedSemaphorePermit>,
+            permit: Option<(OwnedSemaphorePermit, DownloadPermit, OwnedSemaphorePermit)>,
         }
 
         impl<T: Stream<Item = StreamItem> + Send + Unpin> Stream for ReadStream<T> {
@@ -495,6 +508,11 @@ impl GcsOperations for GcsClient {
         let permit = self.semaphore.clone().acquire_owned().await.map_err(|e| {
             Error::from_std_err(Code::Internal, &e).append("Failed to acquire connection permit")
         })?;
+        let permit = (
+            permit,
+            self.pools.download().await,
+            self.pools.request().await,
+        );
         let request = GetObjectRequest {
             bucket: object_path.bucket.clone(),
             object: object_path.path.clone(),

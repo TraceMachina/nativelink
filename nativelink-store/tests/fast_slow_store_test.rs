@@ -46,7 +46,7 @@ use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::store_trait::{
-    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
+    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, StoreOptimizations, UploadSizeInfo,
 };
 use pretty_assertions::assert_eq;
 use rand::rngs::SmallRng;
@@ -800,14 +800,8 @@ fn make_stores_with_lazy_slow_over(fast_store: Store) -> (Store, Store, Store) {
                 .await
         }
 
-        fn optimized_for(
-            &self,
-            optimization: nativelink_util::store_trait::StoreOptimizations,
-        ) -> bool {
-            matches!(
-                optimization,
-                nativelink_util::store_trait::StoreOptimizations::LazyExistenceOnSync
-            )
+        fn optimized_for(&self, optimization: StoreOptimizations) -> bool {
+            matches!(optimization, StoreOptimizations::LazyExistenceOnSync)
         }
 
         fn max_upload_size(&self) -> u64 {
@@ -3405,5 +3399,671 @@ async fn a_truncated_file_in_the_filesystem_tier_is_dropped_and_refilled() -> Re
     // The failed read dropped the short file and refilled the tier.
     assert_eq!(fast.get_part_unchunked(digest, 0, None).await?, content);
     assert_eq!(store.get_part_unchunked(digest, 0, None).await?, content);
+    Ok(())
+}
+
+/// A memory store that says whether it is a cache tier, and fails every call
+/// while `failing` is set, the way a Redis outage does. With
+/// `fail_reads_after`, a read sends that many bytes and then fails.
+#[derive(Debug, MetricsComponent)]
+struct FailingCache {
+    inner: Store,
+    cache_tier: bool,
+    failing: Arc<AtomicBool>,
+    /// Fails only writes, as `OOM command not allowed` does.
+    failing_writes: Arc<AtomicBool>,
+    fail_reads_after: Option<usize>,
+    /// Calls the store was asked to answer.
+    calls: Arc<AtomicUsize>,
+    /// While set, every call waits, as one waits for a Redis client permit
+    /// that slow transfers hold.
+    busy: Arc<AtomicBool>,
+}
+
+impl FailingCache {
+    async fn wait_while_busy(&self) {
+        if self.busy.load(Ordering::Acquire) {
+            core::future::pending::<()>().await;
+        }
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        if self.failing.load(Ordering::Acquire) {
+            return Err(make_err!(Code::Unavailable, "the cache is down"));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl StoreDriver for FailingCache {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        self.wait_while_busy().await;
+        self.check()?;
+        self.inner.has_with_results(keys, results).await
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        self.wait_while_busy().await;
+        self.check()?;
+        if self.failing_writes.load(Ordering::Acquire) {
+            return Err(make_err!(Code::Unavailable, "OOM command not allowed"));
+        }
+        self.inner.update(key, reader, size_info).await
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.wait_while_busy().await;
+        if let Some(sent) = self.fail_reads_after {
+            let data = self
+                .inner
+                .get_part_unchunked_unverified(key, offset, length)
+                .await?;
+            writer.send(data.slice(..sent)).await?;
+            return Err(make_err!(Code::Unavailable, "the cache failed mid-read"));
+        }
+        self.check()?;
+        self.inner.get_part(key, writer, offset, length).await
+    }
+
+    async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        self.check()?;
+        self.inner.as_store_driver_pin().remove(key).await
+    }
+
+    async fn remove_cached(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        self.inner.as_store_driver_pin().remove_cached(key).await
+    }
+
+    fn optimized_for(&self, optimization: StoreOptimizations) -> bool {
+        self.cache_tier && optimization == StoreOptimizations::CacheTier
+    }
+
+    fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(FailingCache);
+
+struct CacheOverMemory {
+    fast_slow: Store,
+    cache: Store,
+    slow: Store,
+    failing: Arc<AtomicBool>,
+    failing_writes: Arc<AtomicBool>,
+    calls: Arc<AtomicUsize>,
+    busy: Arc<AtomicBool>,
+}
+
+fn cache_over_memory(
+    cache_tier: bool,
+    slow_direction: StoreDirection,
+    fail_reads_after: Option<usize>,
+) -> CacheOverMemory {
+    let cache = Store::new(MemoryStore::new(&MemorySpec::default()));
+    let slow = Store::new(MemoryStore::new(&MemorySpec::default()));
+    let failing = Arc::new(AtomicBool::new(false));
+    let failing_writes = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let busy = Arc::new(AtomicBool::new(false));
+    let fast = Store::new(Arc::new(FailingCache {
+        inner: cache.clone(),
+        cache_tier,
+        failing: Arc::clone(&failing),
+        failing_writes: Arc::clone(&failing_writes),
+        fail_reads_after,
+        calls: Arc::clone(&calls),
+        busy: Arc::clone(&busy),
+    }));
+    let fast_slow = Store::new(FastSlowStore::new(
+        &FastSlowSpec {
+            fast: StoreSpec::Memory(MemorySpec::default()),
+            slow: StoreSpec::Memory(MemorySpec::default()),
+            fast_direction: StoreDirection::default(),
+            slow_direction,
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        fast,
+        slow.clone(),
+    ));
+    CacheOverMemory {
+        fast_slow,
+        cache,
+        slow,
+        failing,
+        failing_writes,
+        calls,
+        busy,
+    }
+}
+
+const CACHED: &[u8] = b"a blob the cache tier and the slow tier both hold";
+
+fn cached_digest() -> DigestInfo {
+    compute_buf_digest(CACHED, &mut DigestHasherFunc::Sha256.hasher())
+}
+
+/// A cache tier that fails is a miss: the read comes from the slow tier,
+/// and the fill the cache cannot take costs the read nothing.
+#[nativelink_test]
+async fn a_failing_cache_tier_is_a_miss() -> Result<(), Error> {
+    let stores = cache_over_memory(true, StoreDirection::default(), None);
+    let digest = cached_digest();
+    stores.slow.update_oneshot(digest, CACHED.into()).await?;
+    stores.failing.store(true, Ordering::Release);
+    assert_eq!(
+        stores.fast_slow.get_part_unchunked(digest, 0, None).await?,
+        CACHED
+    );
+    assert_eq!(
+        stores.fast_slow.has(digest).await?,
+        Some(CACHED.len() as u64)
+    );
+    Ok(())
+}
+
+/// A cache tier failing after part of a read: a read checked against its
+/// digest resumes from the slow tier at the next byte; an unverified one
+/// (an action result) fails rather than splice two values.
+#[nativelink_test]
+async fn a_cache_tier_failing_mid_read_resumes_only_a_verified_read() -> Result<(), Error> {
+    let digest = cached_digest();
+    // A store each: the first failure starts the cool-off.
+    let read = |unverified: bool| async move {
+        let stores = cache_over_memory(true, StoreDirection::default(), Some(10));
+        stores.cache.update_oneshot(digest, CACHED.into()).await?;
+        stores.slow.update_oneshot(digest, CACHED.into()).await?;
+        if unverified {
+            stores
+                .fast_slow
+                .get_part_unchunked_unverified(digest, 0, None)
+                .await
+        } else {
+            stores.fast_slow.get_part_unchunked(digest, 0, None).await
+        }
+    };
+    assert_eq!(read(false).await?, CACHED);
+    assert!(read(true).await.is_err());
+    Ok(())
+}
+
+/// Under a slow tier that takes no writes, the cache tier is asked first;
+/// when it fails, the slow tier answers.
+#[nativelink_test]
+async fn a_read_only_slow_tier_answers_for_a_failing_cache_tier() -> Result<(), Error> {
+    let stores = cache_over_memory(true, StoreDirection::ReadOnly, None);
+    let digest = cached_digest();
+    stores.slow.update_oneshot(digest, CACHED.into()).await?;
+    stores.failing.store(true, Ordering::Release);
+    assert_eq!(
+        stores.fast_slow.has(digest).await?,
+        Some(CACHED.len() as u64)
+    );
+    Ok(())
+}
+
+/// A fast tier that is not a cache tier keeps failing the read when it
+/// fails, as before.
+#[nativelink_test]
+async fn a_failing_fast_tier_that_is_not_a_cache_still_fails() -> Result<(), Error> {
+    let stores = cache_over_memory(false, StoreDirection::default(), None);
+    let digest = cached_digest();
+    stores.slow.update_oneshot(digest, CACHED.into()).await?;
+    stores.failing.store(true, Ordering::Release);
+    assert!(
+        stores
+            .fast_slow
+            .get_part_unchunked(digest, 0, None)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+/// An upload goes on when the cache tier fails, and the slow tier decides
+/// its result: it succeeds, and the slow tier holds the blob.
+#[nativelink_test]
+async fn an_upload_succeeds_when_only_the_cache_tier_fails() -> Result<(), Error> {
+    let stores = cache_over_memory(true, StoreDirection::default(), None);
+    let digest = cached_digest();
+    stores.failing.store(true, Ordering::Release);
+    stores
+        .fast_slow
+        .update_oneshot(digest, CACHED.into())
+        .await?;
+    assert_eq!(stores.slow.has(digest).await?, Some(CACHED.len() as u64));
+    assert_eq!(stores.cache.has(digest).await?, None);
+    Ok(())
+}
+
+/// A failing slow tier still fails the upload, whatever the cache did.
+#[nativelink_test]
+async fn an_upload_fails_when_the_slow_tier_fails() -> Result<(), Error> {
+    let failing = Arc::new(AtomicBool::new(true));
+    let fast = Store::new(MemoryStore::new(&MemorySpec::default()));
+    let slow = Store::new(Arc::new(FailingCache {
+        inner: Store::new(MemoryStore::new(&MemorySpec::default())),
+        cache_tier: false,
+        failing: Arc::clone(&failing),
+        failing_writes: Arc::new(AtomicBool::new(false)),
+        fail_reads_after: None,
+        calls: Arc::new(AtomicUsize::new(0)),
+        busy: Arc::new(AtomicBool::new(false)),
+    }));
+    let cache = Store::new(Arc::new(FailingCache {
+        inner: fast,
+        cache_tier: true,
+        failing: Arc::new(AtomicBool::new(false)),
+        failing_writes: Arc::new(AtomicBool::new(false)),
+        fail_reads_after: None,
+        calls: Arc::new(AtomicUsize::new(0)),
+        busy: Arc::new(AtomicBool::new(false)),
+    }));
+    let fast_slow = Store::new(FastSlowStore::new(
+        &FastSlowSpec {
+            fast: StoreSpec::Memory(MemorySpec::default()),
+            slow: StoreSpec::Memory(MemorySpec::default()),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        cache,
+        slow,
+    ));
+    assert!(
+        fast_slow
+            .update_oneshot(cached_digest(), CACHED.into())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+/// A write the cache tier refuses must not leave the older value it held
+/// served: an action result can be replaced. The key is dropped from the
+/// cache, and the next read comes from the slow tier.
+#[nativelink_test]
+async fn a_write_the_cache_missed_drops_its_older_value() -> Result<(), Error> {
+    let stores = cache_over_memory(true, StoreDirection::default(), None);
+    let key = StoreKey::new_str("action-result");
+    stores
+        .cache
+        .update_oneshot(key.borrow(), "old".into())
+        .await?;
+    stores
+        .slow
+        .update_oneshot(key.borrow(), "old".into())
+        .await?;
+    stores.failing_writes.store(true, Ordering::Release);
+    stores
+        .fast_slow
+        .update_oneshot(key.borrow(), "new".into())
+        .await?;
+    for _ in 0..100 {
+        if stores.cache.has(key.borrow()).await?.is_none() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        stores.cache.has(key.borrow()).await?,
+        None,
+        "the older value is gone"
+    );
+    assert_eq!(
+        stores
+            .fast_slow
+            .get_part_unchunked(key.borrow(), 0, None)
+            .await?,
+        "new"
+    );
+    Ok(())
+}
+
+/// After a cache tier fails it is skipped for a short cool-off, reads and
+/// writes alike, and tried again after it.
+#[nativelink_test(start_paused = true)]
+async fn a_failed_cache_tier_is_skipped_for_a_cool_off() -> Result<(), Error> {
+    let stores = cache_over_memory(true, StoreDirection::default(), None);
+    let digest = cached_digest();
+    stores.slow.update_oneshot(digest, CACHED.into()).await?;
+    stores.failing.store(true, Ordering::Release);
+    stores.fast_slow.get_part_unchunked(digest, 0, None).await?;
+    let after_failure = stores.calls.load(Ordering::Acquire);
+    assert!(after_failure > 0);
+    stores.fast_slow.get_part_unchunked(digest, 0, None).await?;
+    stores
+        .fast_slow
+        .update_oneshot(digest, CACHED.into())
+        .await?;
+    assert_eq!(
+        stores.calls.load(Ordering::Acquire),
+        after_failure,
+        "skipped during the cool-off"
+    );
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    stores.fast_slow.get_part_unchunked(digest, 0, None).await?;
+    assert!(
+        stores.calls.load(Ordering::Acquire) > after_failure,
+        "tried again after it"
+    );
+    Ok(())
+}
+
+/// An Action Cache miss over an object store: the fill starts, the slow
+/// tier has no such key, and the cache loses its input. That is not the
+/// cache failing, so the next write still reaches it.
+#[nativelink_test]
+async fn an_action_cache_miss_over_an_object_store_leaves_the_cache_tier_on() -> Result<(), Error> {
+    let cache = Store::new(MemoryStore::new(&MemorySpec::default()));
+    let fast = Store::new(Arc::new(FailingCache {
+        inner: cache.clone(),
+        cache_tier: true,
+        failing: Arc::new(AtomicBool::new(false)),
+        failing_writes: Arc::new(AtomicBool::new(false)),
+        fail_reads_after: None,
+        calls: Arc::new(AtomicUsize::new(0)),
+        busy: Arc::new(AtomicBool::new(false)),
+    }));
+    let (fast_slow, _fast, _slow) = make_stores_with_lazy_slow_over(fast);
+    let err = fast_slow
+        .get_part_unchunked_unverified(StoreKey::new_str("missing-action"), 0, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
+    let key = StoreKey::new_str("action");
+    fast_slow
+        .update_oneshot(key.borrow(), "result".into())
+        .await?;
+    assert!(
+        cache.has(key).await?.is_some(),
+        "the cache tier was skipped after a miss"
+    );
+    Ok(())
+}
+
+/// A client that breaks its upload fails the write, and the cache's side
+/// with it; that is not the cache failing either.
+#[nativelink_test]
+async fn an_upload_its_client_breaks_leaves_the_cache_tier_on() -> Result<(), Error> {
+    let stores = cache_over_memory(true, StoreDirection::default(), None);
+    let (mut tx, rx) = make_buf_channel_pair();
+    tx.send("part of it".into()).await?;
+    drop(tx);
+    assert!(
+        stores
+            .fast_slow
+            .update(cached_digest(), rx, UploadSizeInfo::MaxSize(1024))
+            .await
+            .is_err()
+    );
+    let key = StoreKey::new_str("action");
+    stores
+        .fast_slow
+        .update_oneshot(key.borrow(), "result".into())
+        .await?;
+    assert!(
+        stores.cache.has(key).await?.is_some(),
+        "the cache tier was skipped after a broken upload"
+    );
+    Ok(())
+}
+
+/// A Redis cache tier that takes connections and never answers. A read and
+/// a write each wait on it at most the cache's short bound at a time, not
+/// Redis's own timeouts and retries, and the slow tier serves them.
+#[nativelink_test]
+async fn a_hung_redis_cache_tier_holds_a_read_or_write_up_only_briefly() -> Result<(), Error> {
+    use nativelink_config::stores::RedisSpec;
+    use nativelink_redis_tester::FakeRedisBackend;
+    use nativelink_store::redis_store::{RedisStore, RedisSubscriptionManager};
+
+    let fake: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
+    let port = fake.clone().run().await;
+    let redis = Store::new(
+        RedisStore::new_standard(RedisSpec {
+            addresses: vec![format!("redis://127.0.0.1:{port}/")],
+            ..Default::default()
+        })
+        .await?,
+    );
+    let slow = Store::new(MemoryStore::new(&MemorySpec::default()));
+    let over_redis = || {
+        Store::new(FastSlowStore::new(
+            &FastSlowSpec {
+                fast: StoreSpec::Memory(MemorySpec::default()),
+                slow: StoreSpec::Memory(MemorySpec::default()),
+                fast_direction: StoreDirection::default(),
+                slow_direction: StoreDirection::default(),
+                bypass_dedup_threshold_bytes: 0,
+                has_slow_write_wait_timeout_s: 0,
+                leader_inactivity_timeout_s: 0,
+            },
+            redis.clone(),
+            slow.clone(),
+        ))
+    };
+    let digest = cached_digest();
+    slow.update_oneshot(digest, CACHED.into()).await?;
+    fake.silence_listener(port);
+    tokio::time::pause();
+
+    // Ten chunks: the cache takes none, so the tee's third send to it waits.
+    let chunk = Bytes::from(vec![7u8; 1024]);
+    let written = DigestInfo::try_new(&format!("{:064x}", 5), 10 * chunk.len())?;
+    let start = tokio::time::Instant::now();
+    let (mut tx, rx) = make_buf_channel_pair();
+    let writer = over_redis();
+    let write = writer.update(written, rx, UploadSizeInfo::ExactSize(10 * 1024));
+    let send = async {
+        for _ in 0..10 {
+            tx.send(chunk.clone()).await?;
+        }
+        tx.send_eof()
+    };
+    let (write, send) = tokio::time::timeout(Duration::from_mins(5), async {
+        futures::join!(write, send)
+    })
+    .await
+    .expect("the write hung");
+    send?;
+    write?;
+    assert!(
+        start.elapsed() < Duration::from_secs(6),
+        "the write waited {:?}",
+        start.elapsed()
+    );
+    assert_eq!(slow.has(written).await?, Some(10 * 1024));
+
+    let start = tokio::time::Instant::now();
+    let read = tokio::time::timeout(
+        Duration::from_mins(5),
+        over_redis().get_part_unchunked(digest, 0, None),
+    )
+    .await
+    .expect("the read hung")?;
+    assert_eq!(read, CACHED);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "the read waited {:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
+
+/// A reader that goes away during a read the cache tier serves ends the
+/// read; that is not the cache failing, so the next read still asks it.
+#[nativelink_test]
+async fn a_reader_that_goes_away_leaves_the_cache_tier_on() -> Result<(), Error> {
+    let stores = cache_over_memory(true, StoreDirection::default(), None);
+    let digest = cached_digest();
+    stores.cache.update_oneshot(digest, CACHED.into()).await?;
+    stores.slow.update_oneshot(digest, CACHED.into()).await?;
+    let (tx, rx) = make_buf_channel_pair();
+    drop(rx);
+    assert!(
+        stores
+            .fast_slow
+            .get_part(digest, tx, 0, None)
+            .await
+            .is_err()
+    );
+    let calls = stores.calls.load(Ordering::Acquire);
+    assert_eq!(
+        stores.fast_slow.get_part_unchunked(digest, 0, None).await?,
+        CACHED
+    );
+    assert!(
+        stores.calls.load(Ordering::Acquire) > calls,
+        "the cache tier was skipped after its reader went"
+    );
+    Ok(())
+}
+
+/// A cache tier that is busy rather than failing (a Redis whose client
+/// permits are all held by transfers paced by slow clients) takes longer
+/// than the bound: the read misses it this once and the slow tier serves
+/// it, and the cache is not skipped, so the next write still reaches it.
+#[nativelink_test(start_paused = true)]
+async fn a_busy_cache_tier_is_a_miss_without_a_cool_off() -> Result<(), Error> {
+    let stores = cache_over_memory(true, StoreDirection::default(), None);
+    let digest = cached_digest();
+    stores.slow.update_oneshot(digest, CACHED.into()).await?;
+    stores.busy.store(true, Ordering::Release);
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        stores.fast_slow.get_part_unchunked(digest, 0, None).await?,
+        CACHED
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    stores.busy.store(false, Ordering::Release);
+    let key = StoreKey::new_str("action");
+    stores
+        .fast_slow
+        .update_oneshot(key.borrow(), "result".into())
+        .await?;
+    assert!(
+        stores.cache.has(key).await?.is_some(),
+        "the busy cache tier was skipped"
+    );
+    Ok(())
+}
+
+/// A cache tier that fails after part of a read is a failure like any other:
+/// the read resumes from the slow tier, and the cache is skipped after it.
+#[nativelink_test]
+async fn a_cache_tier_failing_mid_read_starts_the_cool_off() -> Result<(), Error> {
+    let stores = cache_over_memory(true, StoreDirection::default(), Some(10));
+    let digest = cached_digest();
+    stores.cache.update_oneshot(digest, CACHED.into()).await?;
+    stores.slow.update_oneshot(digest, CACHED.into()).await?;
+    assert_eq!(
+        stores.fast_slow.get_part_unchunked(digest, 0, None).await?,
+        CACHED
+    );
+    let key = StoreKey::new_str("action");
+    stores
+        .fast_slow
+        .update_oneshot(key.borrow(), "result".into())
+        .await?;
+    assert_eq!(
+        stores.cache.has(key).await?,
+        None,
+        "the cache tier was not skipped after it failed mid-read"
+    );
+    Ok(())
+}
+
+/// A hung cache tier answers nothing: after five waits over the bound in a
+/// row it is skipped, as a failing one is, so a read no longer pays the
+/// bound.
+#[nativelink_test(start_paused = true)]
+async fn a_hung_cache_tier_is_skipped_after_five_slow_waits() -> Result<(), Error> {
+    let stores = cache_over_memory(true, StoreDirection::default(), None);
+    let digest = cached_digest();
+    stores.slow.update_oneshot(digest, CACHED.into()).await?;
+    stores.busy.store(true, Ordering::Release);
+    for _ in 0..5 {
+        stores.fast_slow.get_part_unchunked(digest, 0, None).await?;
+    }
+    stores.busy.store(false, Ordering::Release);
+    let key = StoreKey::new_str("action");
+    stores
+        .fast_slow
+        .update_oneshot(key.borrow(), "result".into())
+        .await?;
+    assert_eq!(
+        stores.cache.has(key).await?,
+        None,
+        "the hung cache tier was not skipped"
+    );
+    Ok(())
+}
+
+/// A busy cache tier answers some calls: slow waits between answered ones
+/// never add up to a streak, and it is never skipped.
+#[nativelink_test(start_paused = true)]
+async fn a_busy_cache_tier_that_answers_some_calls_is_never_skipped() -> Result<(), Error> {
+    let stores = cache_over_memory(true, StoreDirection::default(), None);
+    let digest = cached_digest();
+    stores.slow.update_oneshot(digest, CACHED.into()).await?;
+    for _ in 0..3 {
+        stores.busy.store(true, Ordering::Release);
+        for _ in 0..4 {
+            stores.fast_slow.get_part_unchunked(digest, 0, None).await?;
+        }
+        stores.busy.store(false, Ordering::Release);
+        stores.fast_slow.get_part_unchunked(digest, 0, None).await?;
+    }
+    let key = StoreKey::new_str("action");
+    stores
+        .fast_slow
+        .update_oneshot(key.borrow(), "result".into())
+        .await?;
+    assert!(
+        stores.cache.has(key).await?.is_some(),
+        "the busy cache tier was skipped"
+    );
     Ok(())
 }

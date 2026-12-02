@@ -43,7 +43,7 @@ use nativelink_util::store_trait::{
     BoolValue, LeaseAnswer, RemoveCallback, SchedulerCurrentVersionProvider,
     SchedulerIndexProvider, SchedulerStore, SchedulerStoreDataProvider, SchedulerStoreDecodeTo,
     SchedulerStoreKeyProvider, SchedulerSubscription, SchedulerSubscriptionManager, Store,
-    StoreDriver, StoreKey, UploadSizeInfo, is_not_the_master, not_the_master,
+    StoreDriver, StoreKey, StoreOptimizations, UploadSizeInfo, is_not_the_master, not_the_master,
 };
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::telemetry_spool::{SegmentPointer, SegmentPointers};
@@ -85,10 +85,6 @@ use crate::redis_utils::{
 /// The default size of the read chunk when reading data from Redis.
 /// Note: If this changes it should be updated in the config documentation.
 const DEFAULT_READ_CHUNK_SIZE: usize = 64 * 1024;
-
-/// The default size of the connection pool if not specified.
-/// Note: If this changes it should be updated in the config documentation.
-const DEFAULT_CONNECTION_POOL_SIZE: usize = 3;
 
 /// The default delay between retries if not specified.
 /// Note: If this changes it should be updated in the config documentation.
@@ -157,9 +153,9 @@ fn ttl_seconds(key_ttl: Duration) -> i64 {
     i64::try_from(key_ttl.as_secs()).unwrap_or(i64::MAX).max(1)
 }
 
-/// Lifetime of an upload's temp key on a store without `key_ttl_s`. Every
-/// chunk arms it again, so it bounds the gap between two chunks, not the
-/// upload.
+/// Lifetime of an upload's temp key, whatever `key_ttl_s` is: that is how
+/// long a value is kept, not how long an abandoned upload is. Every chunk
+/// arms it again, so it bounds the gap between two chunks, not the upload.
 ///
 /// Longer than any pause a client is allowed between chunks (Bazel's
 /// `--remote_timeout` is 60 s by default, and a resumed upload waits at most
@@ -1094,14 +1090,6 @@ where
             ));
         }
 
-        if spec.broadcast_channel_capacity != 0 {
-            warn!("broadcast_channel_capacity in Redis spec is deprecated and ignored");
-        }
-        if spec.response_timeout_s != 0 {
-            warn!(
-                "response_timeout_s in Redis spec is deprecated and ignored, use command_timeout_ms"
-            );
-        }
         if spec.connection_timeout_s != 0 {
             if spec.connection_timeout_ms != 0 {
                 return Err(make_err!(
@@ -1120,9 +1108,6 @@ where
         }
         if spec.health_check_timeout_ms == 0 {
             spec.health_check_timeout_ms = DEFAULT_HEALTH_CHECK_TIMEOUT_MS;
-        }
-        if spec.connection_pool_size == 0 {
-            spec.connection_pool_size = DEFAULT_CONNECTION_POOL_SIZE;
         }
         if spec.read_chunk_size == 0 {
             spec.read_chunk_size = DEFAULT_READ_CHUNK_SIZE;
@@ -1561,8 +1546,8 @@ where
     /// client went away, this process did) leaves a key Redis removes on its
     /// own. Nothing else cleans temp keys up: on a store without `key_ttl_s`
     /// they lived forever, and a CAS that failed or restarted under load left
-    /// them in numbers. The lifetime is `key_ttl_s` when set, else
-    /// [`TEMP_KEY_TTL`]; a key that expired or was lost in a failover and was
+    /// them in numbers. The lifetime is [`TEMP_KEY_TTL`]; a key that expired
+    /// or was lost in a failover and was
     /// recreated by a later chunk is refused rather than published, see the
     /// TTL checks on each chunk and after them. The caller's [`TempKeyGuard`]
     /// deletes the key when this does not publish.
@@ -1576,8 +1561,8 @@ where
     ) -> Result<u64, Error> {
         let mut client = self.get_client().await?;
 
-        let temp_ttl_secs = self.key_ttl.unwrap_or(TEMP_KEY_TTL).as_secs().max(1);
-        let temp_ttl = ttl_seconds(self.key_ttl.unwrap_or(TEMP_KEY_TTL));
+        let temp_ttl_secs = TEMP_KEY_TTL.as_secs();
+        let temp_ttl = ttl_seconds(TEMP_KEY_TTL);
         let staged = SetOptions::default().with_expiration(SetExpiry::EX(temp_ttl_secs));
         match client
             .connection_manager
@@ -1960,6 +1945,10 @@ where
     C: ConnectionLike + Clone + Send + Sync + Unpin + 'static,
     M: RedisManager<C> + Unpin + Send + Sync + 'static,
 {
+    fn optimized_for(&self, optimization: StoreOptimizations) -> bool {
+        optimization == StoreOptimizations::CacheTier
+    }
+
     async fn post_init(self: Arc<Self>) -> Result<(), Error> {
         Ok(())
     }
@@ -2287,6 +2276,22 @@ where
 
             if didnt_receive_full_chunk || reached_end_of_data {
                 if !chunk.is_empty() {
+                    // A value read unverified (an action result) can be
+                    // replaced by a shorter one between two GETRANGEs; a
+                    // short chunk is its end only if the value ends there.
+                    if bytes_read > 0 && !reached_end_of_data && writer.is_unverified() {
+                        let value_len = self.strlen(&mut client, encoded_key).await?;
+                        let read_end = u64::try_from(data_start)
+                            .unwrap_or(0)
+                            .saturating_add(bytes_read)
+                            .saturating_add(chunk.len() as u64);
+                        if value_len != read_end {
+                            return Err(make_err!(
+                                Code::NotFound,
+                                "Data for {key:?} changed under the read in the Redis store: read {read_end} bytes up to a short chunk, the key now holds {value_len}"
+                            ));
+                        }
+                    }
                     writer
                         .send(chunk)
                         .await
@@ -2379,6 +2384,30 @@ where
         writer
             .send_eof()
             .err_tip(|| "Failed to write EOF in redis store get_part")
+    }
+
+    /// Deletes a digest's value only while its length is not the digest's,
+    /// so it cannot be the blob. A tier above that keeps Redis as its cache
+    /// drops a short copy that failed its read check this way, and the next
+    /// read refills it from the slow tier. A value of the right length, and
+    /// any other key, is kept, so a repair never deletes a durable copy of
+    /// the blob; see [`LUA_DELETE_IF_NOT_LENGTH_SCRIPT`] for where that
+    /// does not hold.
+    async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        let StoreKey::Digest(digest) = key.borrow() else {
+            return Ok(false);
+        };
+        let encoded_key = self.encode_key(&key);
+        let mut client = self.get_client().await?;
+        let deleted: u64 = redis::cmd("EVAL")
+            .arg(LUA_DELETE_IF_NOT_LENGTH_SCRIPT)
+            .arg(1)
+            .arg(encoded_key.as_ref())
+            .arg(digest.size_bytes())
+            .query_async(&mut client.connection_manager)
+            .await
+            .err_tip(|| "In RedisStore::remove")?;
+        Ok(deleted > 0)
     }
 
     /// A single copy: whether it is a cache is for the store above to say.
@@ -2569,6 +2598,15 @@ where
         }
     }
 }
+
+/// Deletes `KEYS[1]` unless its length is `ARGV[1]`; returns how many keys
+/// it deleted. Atomic, so a whole copy written meanwhile is kept.
+///
+/// The guard holds only where the value under a digest is that digest's
+/// blob. Under a `CompressionStore` or a `DedupStore` over Redis it is not
+/// (compressed bytes, or an index of chunks), so there its length never
+/// matches and a copy is deleted whenever a read check above asks.
+pub const LUA_DELETE_IF_NOT_LENGTH_SCRIPT: &str = "if redis.call('STRLEN', KEYS[1]) ~= tonumber(ARGV[1]) then return redis.call('DEL', KEYS[1]) end return 0";
 
 // -------------------------------------------------------------------
 // Below this line are specific to the redis scheduler implementation.

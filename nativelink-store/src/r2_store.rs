@@ -51,6 +51,7 @@ impl R2Store {
 
         let mut config_loader = aws_config::defaults(BehaviorVersion::latest())
             .app_name(AppName::new("nativelink").expect("valid app name"))
+            .retry_config(crate::common_s3_utils::sdk_retry_config(&spec.common.retry))
             .timeout_config(
                 aws_config::timeout::TimeoutConfig::builder()
                     .connect_timeout(Duration::from_secs(15))

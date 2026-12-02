@@ -2,6 +2,9 @@
 // `~/.cache/nativelink`. When this location is mounted as a PersistentVolume
 // it persists the cache across restarts.
 {
+  // The stores are composed by hand to show compression, which no
+  // named composition offers.
+  experimental_tree: true,
   stores: [
     {
       name: "CAS_MAIN_STORE",

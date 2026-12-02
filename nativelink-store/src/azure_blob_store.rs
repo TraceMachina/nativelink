@@ -37,6 +37,7 @@ use nativelink_config::stores::ExperimentalAzureSpec;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::MetricsComponent;
 use nativelink_util::adaptive_permits::{AdaptivePermit, AdaptivePermits};
+use nativelink_util::admission::{DownloadPermit, ObjectStorePools};
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
 use nativelink_util::instant_wrapper::InstantWrapper;
@@ -105,6 +106,8 @@ pub struct AzureBlobStore<NowFn> {
     /// Bounds every request in flight, of any kind; `None` leaves them
     /// unbounded. See `CommonObjectSpec::max_concurrent_requests`.
     request_permits: Option<Arc<Semaphore>>,
+    /// The process's pools for Azure, shared with every other Azure store.
+    pools: ObjectStorePools,
     #[metric(help = "The most requests this store keeps in flight at once, 0 for unbounded")]
     max_concurrent_requests: usize,
     /// When this store last warned that the host ran out of local ports.
@@ -143,6 +146,7 @@ const STAGED_BLOCK_DISCARD_DELAY: Duration = Duration::from_secs(5);
 struct StagedBlocksGuard {
     client: Arc<BlobContainerClient>,
     requests: Option<Arc<Semaphore>>,
+    pools: ObjectStorePools,
     blob_path: String,
     armed: bool,
 }
@@ -160,10 +164,11 @@ impl Drop for StagedBlocksGuard {
         }
         let client = Arc::clone(&self.client);
         let requests = self.requests.take();
+        let pools = self.pools.clone();
         let blob_path = mem::take(&mut self.blob_path);
         background_spawn!("azure_discard_staged_blocks", async move {
             sleep(STAGED_BLOCK_DISCARD_DELAY).await;
-            discard_staged_blocks(&client, requests.as_ref(), &blob_path).await;
+            discard_staged_blocks(&client, requests.as_ref(), &pools, &blob_path).await;
         });
     }
 }
@@ -181,11 +186,12 @@ impl Drop for StagedBlocksGuard {
 async fn discard_staged_blocks(
     client: &BlobContainerClient,
     requests: Option<&Arc<Semaphore>>,
+    pools: &ObjectStorePools,
     blob_path: &str,
 ) {
     let blob_client = client.blob_client(blob_path);
     let block_list_result = {
-        let _request_permit = request_permit(requests).await;
+        let _request_permit = request_permit(requests, pools).await;
         blob_client
             .block_blob_client()
             .get_block_list(BlockListType::All, None)
@@ -226,7 +232,7 @@ async fn discard_staged_blocks(
         .into_iter()
         .filter_map(|block| block.name)
         .collect();
-    let _request_permit = request_permit(requests).await;
+    let _request_permit = request_permit(requests, pools).await;
     let result = if committed.is_empty() {
         blob_client.delete(None).await.map(|_| ())
     } else {
@@ -261,20 +267,30 @@ async fn discard_staged_blocks(
 }
 
 /// A permit from the store's request pool when requests are bounded,
-/// counted on `store.object.request_waits` when none was free. Every path
-/// takes it after the read permit and before the process-wide open-file
-/// permit, so no two requests wait on each other's pools in opposite order.
-async fn request_permit(requests: Option<&Arc<Semaphore>>) -> Option<OwnedSemaphorePermit> {
-    let requests = requests?;
-    if requests.available_permits() == 0 {
-        record_object_store_request_wait("azure");
-    }
-    Some(
-        Arc::clone(requests)
-            .acquire_owned()
-            .await
-            .expect("The request permit pool is never closed"),
-    )
+/// counted on `store.object.request_waits` when none was free, then one from
+/// the process's Azure request pool. Every path takes the store's read
+/// permit, the process's download permits, these two, and the open-file
+/// permit in that order, so no two requests wait on each other's pools in
+/// opposite order.
+async fn request_permit(
+    requests: Option<&Arc<Semaphore>>,
+    pools: &ObjectStorePools,
+) -> (Option<OwnedSemaphorePermit>, OwnedSemaphorePermit) {
+    let store = match requests {
+        Some(requests) => {
+            if requests.available_permits() == 0 {
+                record_object_store_request_wait("azure");
+            }
+            Some(
+                Arc::clone(requests)
+                    .acquire_owned()
+                    .await
+                    .expect("The request permit pool is never closed"),
+            )
+        }
+        None => None,
+    };
+    (store, pools.request().await)
 }
 
 /// Whether `err` failed because this host had no local port left to
@@ -381,6 +397,23 @@ where
         jitter_fn: Arc<dyn Fn(Duration) -> Duration + Send + Sync>,
         now_fn: NowFn,
     ) -> Result<Arc<Self>, Error> {
+        let pools = ObjectStorePools::shared(
+            "azure",
+            &spec.account_name,
+            spec.common.adaptive_read_concurrency,
+        );
+        Self::new_with_pools(spec, client, jitter_fn, now_fn, pools)
+    }
+
+    /// As [`Self::new_with_client_and_jitter`], taking from `pools` instead of
+    /// the process's.
+    pub fn new_with_pools(
+        spec: &ExperimentalAzureSpec,
+        client: BlobContainerClient,
+        jitter_fn: Arc<dyn Fn(Duration) -> Duration + Send + Sync>,
+        now_fn: NowFn,
+        pools: ObjectStorePools,
+    ) -> Result<Arc<Self>, Error> {
         let throttle_retry_delay = Duration::try_from_secs_f32(spec.common.throttle_retry_delay_s)
             .map_err(|e| make_err!(Code::InvalidArgument, "Invalid throttle_retry_delay_s: {e}"))?;
         let throttle_retry_max_delay =
@@ -461,6 +494,7 @@ where
             throttle_retry_max_delay,
             read_permits,
             request_permits,
+            pools,
             max_concurrent_requests,
             last_port_hint: Mutex::new(None),
         }))
@@ -477,16 +511,17 @@ where
     /// `get_part` takes one: a `HEAD` moves no bytes and must not wait
     /// behind a body still being sent to a slow client, and a throttle
     /// on either side says nothing about the other.
-    async fn read_permit(&self) -> Option<AdaptivePermit> {
-        match &self.read_permits {
+    async fn read_permit(&self) -> (Option<AdaptivePermit>, DownloadPermit) {
+        let store = match &self.read_permits {
             Some(pool) => Some(pool.acquire().await),
             None => None,
-        }
+        };
+        (store, self.pools.download().await)
     }
 
-    /// A request permit when requests are bounded; see [`request_permit`].
-    async fn request_permit(&self) -> Option<OwnedSemaphorePermit> {
-        request_permit(self.request_permits.as_ref()).await
+    /// Request permits; see [`request_permit`].
+    async fn request_permit(&self) -> (Option<OwnedSemaphorePermit>, OwnedSemaphorePermit) {
+        request_permit(self.request_permits.as_ref(), &self.pools).await
     }
 
     /// Names the likely cause, and the setting that bounds it, when a
@@ -508,20 +543,21 @@ where
             event!(
                 Level::WARN,
                 container = %self.container,
-                "Out of local ports toward the Azure endpoint (AddrNotAvailable), and this store's requests are unbounded. Set max_concurrent_requests on it to cap its connections; idle connections and ones in TIME_WAIT hold ports too"
+                "Out of local ports toward the Azure endpoint (AddrNotAvailable). This process keeps at most global.object_store_max_requests Azure requests in flight; lower it when the node's outbound SNAT allocation is smaller than the pod's port range. Idle connections and ones in TIME_WAIT hold ports too"
             );
         } else {
             event!(
                 Level::WARN,
                 container = %self.container,
                 max_concurrent_requests = self.max_concurrent_requests,
-                "Out of local ports toward the Azure endpoint (AddrNotAvailable). Lower max_concurrent_requests, and count every store in a shard, each of which holds up to that many; idle connections and ones in TIME_WAIT hold ports too"
+                "Out of local ports toward the Azure endpoint (AddrNotAvailable). This process keeps at most global.object_store_max_requests Azure requests in flight, and this store at most max_concurrent_requests; lower the first when the node's outbound SNAT allocation is smaller than the pod's port range. Idle connections and ones in TIME_WAIT hold ports too"
             );
         }
     }
 
     /// A read was answered (found or not): one toward growing the limit.
     fn note_read_ok(&self) {
+        self.pools.record_read_ok();
         if let Some(pool) = &self.read_permits {
             pool.record_success();
         }
@@ -529,6 +565,7 @@ where
 
     /// A read was throttled: the limit is cut.
     fn note_read_throttled(&self) {
+        self.pools.record_read_throttled();
         if let Some(pool) = &self.read_permits {
             pool.record_throttle();
         }
@@ -1080,6 +1117,7 @@ where
         let mut guard = StagedBlocksGuard {
             client: Arc::clone(&self.client),
             requests: self.request_permits.clone(),
+            pools: self.pools.clone(),
             blob_path: blob_path.clone(),
             armed: true,
         };
@@ -1144,7 +1182,7 @@ where
                     // read limit says, not only what has been started.
                     let _read_permit = self.read_permit().await;
                     let _request_permit = self.request_permit().await;
-                    let _permit = match fs::get_permit().await {
+                    let open_file_permit = match fs::get_permit().await {
                         Ok(permit) => permit,
                         Err(e) => {
                             return Some((
@@ -1183,6 +1221,10 @@ where
                                     )
                                 }
                             })?;
+                        // The body is sent on into a channel whose reader may
+                        // itself wait for an open-file permit (a filesystem
+                        // fill), so it must not hold one.
+                        drop(open_file_permit);
 
                         let mut body = response.body;
                         while let Some(chunk) = body.try_next().await.map_err(|e| {

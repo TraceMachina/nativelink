@@ -1090,11 +1090,7 @@ async fn incomplete_multipart_upload_aborts_before_s3_commit() -> Result<(), Err
         )
         .await;
     assert_eq!(result.unwrap_err().code, Code::InvalidArgument);
-    let methods: Vec<_> = mock
-        .actual_requests()
-        .map(|request| request.method().to_string())
-        .collect();
-    assert_eq!(methods, vec!["POST", "DELETE"]);
+    assert_eq!(answered(&mock, 2).await, vec!["POST", "DELETE"]);
     Ok(())
 }
 
@@ -1335,11 +1331,10 @@ async fn exact_size_upload_past_the_minimum_part_size_plans_the_same_parts() -> 
         .await;
     assert_eq!(result.unwrap_err().code, Code::InvalidArgument);
     assert_eq!(uploaded_part_sizes(&mock), [6 * MIB, 6 * MIB, 50]);
-    let methods: Vec<_> = mock
-        .actual_requests()
-        .map(|request| request.method().to_string())
-        .collect();
-    assert_eq!(methods, vec!["POST", "PUT", "PUT", "PUT", "DELETE"]);
+    assert_eq!(
+        answered(&mock, 5).await,
+        vec!["POST", "PUT", "PUT", "PUT", "DELETE"]
+    );
     Ok(())
 }
 
@@ -1474,5 +1469,286 @@ async fn get_part_resumes_after_a_body_that_fails_or_ends_early() -> Result<(), 
             }
         }
     }
+    Ok(())
+}
+
+/// Answers every request after `hold`, counting how many it answers at once.
+#[derive(Debug, Clone, Default)]
+struct CountingClient {
+    in_flight: Arc<core::sync::atomic::AtomicUsize>,
+    max_in_flight: Arc<core::sync::atomic::AtomicUsize>,
+}
+
+impl aws_smithy_runtime_api::client::http::HttpConnector for CountingClient {
+    fn call(
+        &self,
+        request: aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+    ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
+        use core::sync::atomic::Ordering;
+        let this = self.clone();
+        let is_get = request.method() == "GET";
+        aws_smithy_runtime_api::client::http::HttpConnectorFuture::new(async move {
+            let now = this.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            this.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            this.in_flight.fetch_sub(1, Ordering::SeqCst);
+            let body = if is_get {
+                SdkBody::from(vec![1u8; 100])
+            } else {
+                SdkBody::empty()
+            };
+            let response = http::Response::builder()
+                .header(header::CONTENT_LENGTH, "100")
+                .body(body)
+                .unwrap();
+            Ok(aws_smithy_runtime_api::http::Response::try_from(response).unwrap())
+        })
+    }
+}
+
+impl aws_smithy_runtime_api::client::http::HttpClient for CountingClient {
+    fn http_connector(
+        &self,
+        _settings: &aws_smithy_runtime_api::client::http::HttpConnectorSettings,
+        _components: &aws_smithy_runtime_api::client::runtime_components::RuntimeComponents,
+    ) -> aws_smithy_runtime_api::client::http::SharedHttpConnector {
+        aws_smithy_runtime_api::client::http::SharedHttpConnector::new(self.clone())
+    }
+}
+
+/// Existence checks and downloads draw on the process's pools: at most the
+/// request pool in flight, and at most the download cap of them downloads.
+#[nativelink_test(start_paused = true)]
+async fn requests_and_downloads_take_the_process_pools() -> Result<(), Error> {
+    use core::sync::atomic::Ordering;
+
+    use nativelink_util::admission::ObjectStorePools;
+    for (gets, expected) in [(false, 4), (true, 2)] {
+        let client = CountingClient::default();
+        let config = Builder::new()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::from_static(REGION))
+            .http_client(client.clone())
+            .build();
+        let store = S3Store::new_with_pools(
+            &ExperimentalAwsSpec {
+                bucket: BUCKET_NAME.to_string(),
+                ..Default::default()
+            },
+            aws_sdk_s3::Client::from_conf(config),
+            Arc::new(move |_delay| Duration::from_secs(0)),
+            MockInstantWrapped::default,
+            ObjectStorePools::new("s3", 4, 2, false),
+        )?;
+        let requests = futures::future::join_all((0..20).map(|i| {
+            let store = Arc::clone(&store);
+            async move {
+                let digest = DigestInfo::try_new(&format!("{i:064x}"), 100)?;
+                if gets {
+                    store.get_part_unchunked(digest, 0, None).await.map(|_| ())
+                } else {
+                    store.has(digest).await.map(|_| ())
+                }
+            }
+        }));
+        for result in requests.await {
+            result?;
+        }
+        assert_eq!(
+            client.max_in_flight.load(Ordering::SeqCst),
+            expected,
+            "downloads: {gets}"
+        );
+    }
+    Ok(())
+}
+
+/// A failed connection is retried by the store alone: one attempt per store
+/// retry, not one per retry of each layer below it multiplied together.
+#[nativelink_test]
+async fn a_failed_connection_is_tried_once_per_store_attempt() -> Result<(), Error> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use nativelink_config::stores::Retry;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted);
+    let _endpoint = spawn!("s3_endpoint_that_hangs_up", async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+    let store = S3Store::new(
+        &ExperimentalAwsSpec {
+            bucket: BUCKET_NAME.to_string(),
+            region: REGION.to_string(),
+            endpoint: Some(endpoint),
+            force_path_style: true,
+            access_key_id: Some("id".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            common: CommonObjectSpec {
+                insecure_allow_http: true,
+                retry: Retry {
+                    max_retries: 2,
+                    delay: 0.0,
+                    jitter: 0.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        },
+        MockInstantWrapped::default,
+    )
+    .await?;
+    let digest = DigestInfo::try_new(VALID_HASH1, 100)?;
+    assert!(store.has(digest).await.is_err());
+    assert_eq!(accepted.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
+/// A store without a `retry` block keeps the SDK's three attempts: the SDK
+/// gives its own up only when the store retries.
+#[nativelink_test]
+async fn a_store_without_a_retry_block_keeps_the_sdk_attempts() -> Result<(), Error> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted);
+    let _endpoint = spawn!("s3_endpoint_that_hangs_up", async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+    let store = S3Store::new(
+        &ExperimentalAwsSpec {
+            bucket: BUCKET_NAME.to_string(),
+            region: REGION.to_string(),
+            endpoint: Some(endpoint),
+            force_path_style: true,
+            access_key_id: Some("id".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            common: CommonObjectSpec {
+                insecure_allow_http: true,
+                ..Default::default()
+            },
+        },
+        MockInstantWrapped::default,
+    )
+    .await?;
+    assert!(
+        store
+            .has(DigestInfo::try_new(VALID_HASH1, 100)?)
+            .await
+            .is_err()
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
+/// The methods `mock` answered, once `n` are in or the other tasks have
+/// had their turns: a failed upload's abort runs on a task of its own.
+async fn answered(mock: &StaticReplayClient, n: usize) -> Vec<String> {
+    for _ in 0..1_000 {
+        if mock.actual_requests().count() >= n {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    mock.actual_requests()
+        .map(|request| request.method().to_string())
+        .collect()
+}
+
+/// A failed multipart upload whose abort fails once, the store retrying
+/// after 10 s, and a second abort that succeeds or finds the upload gone.
+async fn upload_failing_with_abort_answers(
+    first_abort: http::Response<SdkBody>,
+    second_abort: http::Response<SdkBody>,
+) -> Result<(StaticReplayClient, Result<u64, Error>), Error> {
+    use nativelink_config::stores::Retry;
+    let mock = StaticReplayClient::new(vec![
+        ReplayEvent::new(http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder().status(StatusCode::OK).body(SdkBody::from(
+                "<InitiateMultipartUploadResult><UploadId>abort-retried</UploadId></InitiateMultipartUploadResult>"
+            )).unwrap()),
+        ReplayEvent::new(http::Request::builder().body(SdkBody::empty()).unwrap(), first_abort),
+        ReplayEvent::new(http::Request::builder().body(SdkBody::empty()).unwrap(), second_abort),
+    ]);
+    let mut spec = compatible_endpoint_spec(true);
+    spec.common.retry = Retry {
+        max_retries: 2,
+        delay: 10.0,
+        jitter: 0.0,
+        ..Default::default()
+    };
+    let store = store_with(&spec, mock.clone()).await?;
+    let (mut tx, rx) = make_buf_channel_pair();
+    tx.send_eof()?;
+    let result = store
+        .update(
+            DigestInfo::try_new(VALID_HASH1, 8 * 1024 * 1024)?,
+            rx,
+            UploadSizeInfo::ExactSize(8 * 1024 * 1024),
+        )
+        .await;
+    Ok((mock, result))
+}
+
+fn no_content() -> http::Response<SdkBody> {
+    http::Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .body(SdkBody::empty())
+        .unwrap()
+}
+
+/// A failed multipart upload returns its error at once; aborting it is
+/// retried on a task of its own.
+#[nativelink_test(start_paused = true)]
+async fn a_failed_upload_returns_before_its_abort_is_retried() -> Result<(), Error> {
+    let start = tokio::time::Instant::now();
+    let (mock, result) = upload_failing_with_abort_answers(
+        http::Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(SdkBody::empty())
+            .unwrap(),
+        no_content(),
+    )
+    .await?;
+    assert_eq!(result.unwrap_err().code, Code::InvalidArgument);
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "the upload waited {:?} for its abort",
+        start.elapsed()
+    );
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    assert_eq!(answered(&mock, 3).await, vec!["POST", "DELETE", "DELETE"]);
+    Ok(())
+}
+
+/// An abort that finds the upload gone does not ask again.
+#[nativelink_test(start_paused = true)]
+async fn an_abort_that_finds_the_upload_gone_is_not_retried() -> Result<(), Error> {
+    let (mock, result) = upload_failing_with_abort_answers(
+        http::Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(SdkBody::from(
+                "<Error><Code>NoSuchUpload</Code><Message>The specified upload does not exist.</Message></Error>",
+            ))
+            .unwrap(),
+        no_content(),
+    )
+    .await?;
+    assert!(result.is_err());
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    assert_eq!(answered(&mock, 3).await, vec!["POST", "DELETE"]);
     Ok(())
 }
