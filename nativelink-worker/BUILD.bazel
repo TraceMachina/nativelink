@@ -10,11 +10,13 @@ load(
 rust_library(
     name = "nativelink-worker",
     srcs = [
+        "src/blocking.rs",
         "src/buck2_file_capture.rs",
         "src/capacity.rs",
         "src/directory_cache.rs",
         "src/input_mounts.rs",
         "src/lib.rs",
+        "src/liveness.rs",
         "src/local_worker.rs",
         "src/persistent_worker/live_worker.rs",
         "src/persistent_worker/mod.rs",
@@ -75,6 +77,7 @@ rust_test_suite(
         "tests/capacity_test.rs",
         "tests/directory_cache_stress_test.rs",
         "tests/directory_cache_test.rs",
+        "tests/liveness_test.rs",
         "tests/local_worker_test.rs",
         "tests/namespace_utils_test.rs",
         "tests/process_table_test.rs",

@@ -197,11 +197,20 @@ impl InputMounts {
             return Ok(None);
         };
         let candidate = self.root.join(relative);
-        for (target, directory) in self.prepared.lock().iter() {
+        // Resolving walks the filesystem, so the paths are copied out and
+        // the lock released first; the pins stay where they are.
+        crate::blocking::enter();
+        let prepared: Vec<(PathBuf, PathBuf)> = self
+            .prepared
+            .lock()
+            .iter()
+            .map(|(target, directory)| (target.clone(), directory.path().to_owned()))
+            .collect();
+        for (target, directory) in &prepared {
             let Ok(suffix) = candidate.strip_prefix(target) else {
                 continue;
             };
-            let source = directory.path().canonicalize()?;
+            let source = directory.canonicalize()?;
             let executable = source.join(suffix).canonicalize().err_tip(|| {
                 format!(
                     "Could not resolve executable in read-only input mount: {}",

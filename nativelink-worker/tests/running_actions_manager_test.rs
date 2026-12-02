@@ -11337,6 +11337,7 @@ done
         info!(?relative_bash, ?cwd, "Canonicalise input");
         let canonical_path = running_action_impl
             .canonicalise_path(relative_bash.as_os_str(), &cwd.to_string_lossy().into())
+            .await
             .err_tip(|| {
                 format!(
                     "Canonicalising with {} and {}",
@@ -12642,6 +12643,209 @@ done
         assert!(
             (10..120_000).contains(&resource_usage.cpu_time_ms),
             "expected plausible CPU time (10ms..120s), got {resource_usage:?}"
+        );
+        Ok(())
+    }
+
+    /// Whether a process this test started is gone: exited (a zombie
+    /// waiting for whoever adopted it counts) or reaped.
+    #[cfg(target_family = "unix")]
+    fn job_is_gone(pid: i32) -> bool {
+        #[cfg(target_os = "linux")]
+        return u32::try_from(pid).is_ok_and(|pid| process_has_terminated(pid).unwrap_or(false));
+        // SAFETY: a probe with signal 0 delivers nothing.
+        #[cfg(not(target_os = "linux"))]
+        return unsafe { libc::kill(pid, 0) } != 0;
+    }
+
+    /// A kill reaches a job that `set -m` moved to a process group of its
+    /// own while its parent stayed in the action's. The job is found by
+    /// following parent pids, so the scan has to come before any signal:
+    /// with the parent killed first, the job is reparented and missed. Six
+    /// rounds, since a sample that recorded the job's group first would hide
+    /// the order.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn a_kill_reaches_a_job_that_left_the_action_group()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+        let (_, _, cas_store, _ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        let running_actions_manager = enforcing_manager(
+            &root_action_directory,
+            &cas_store,
+            ExecutionConfiguration::default(),
+        )
+        .await?;
+        for round in 0..6 {
+            let pid_file = format!("{root_action_directory}/job-{round}.pid");
+            let action_digest = upload_action(
+                &cas_store,
+                &Command {
+                    arguments: vec![
+                        "bash".to_string(),
+                        "-c".to_string(),
+                        format!("set -m; sleep 30 & echo $! > {pid_file}; wait"),
+                    ],
+                    working_directory: ".".to_string(),
+                    environment_variables: vec![EnvironmentVariable {
+                        name: "PATH".to_string(),
+                        value: env::var("PATH").unwrap(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let action = running_actions_manager
+                .create_and_add_action(
+                    WORKER_ID.to_string(),
+                    dispatch_with_properties(action_digest, &[]),
+                )
+                .await?;
+            let run = nativelink_util::spawn!("job_action", run_action(action));
+            let give_up = std::time::Instant::now() + Duration::from_secs(20);
+            let job_pid = loop {
+                if let Ok(text) = std::fs::read_to_string(&pid_file)
+                    && let Ok(pid) = text.trim().parse::<i32>()
+                {
+                    break pid;
+                }
+                assert!(
+                    std::time::Instant::now() < give_up,
+                    "round {round}: the job never started"
+                );
+                tokio::task::yield_now().await;
+            };
+            running_actions_manager.kill_all().await;
+            drop(run.await?);
+            while !job_is_gone(job_pid) {
+                if std::time::Instant::now() > give_up {
+                    // SAFETY: ending a process this test started.
+                    unsafe { libc::kill(job_pid, libc::SIGKILL) };
+                    panic!("round {round}: the job outlived the kill");
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(())
+    }
+
+    /// A whole action (admitted against its disk reservation, its program
+    /// resolved, forked, sampled, killed, uploaded and cleaned up) with the
+    /// thread that polls every task marked: none of the worker's blocking
+    /// calls (`/proc` reads, `statvfs`, the stamp, the program's path, the
+    /// fork, the `/proc` scan of a kill) may run there, or it delays every
+    /// other task on the worker.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn an_action_makes_no_blocking_call_on_the_runtime_thread()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (_, _, cas_store, _ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory: root_action_directory.clone(),
+                execution_configuration: ExecutionConfiguration {
+                    resource_enforcement: Some(ResourceEnforcement {
+                        memory: Some(MemoryLimit {
+                            property_name: "memory_kb".to_string(),
+                            headroom_percent: 20,
+                        }),
+                        disk_property_name: Some("disk_kb".to_string()),
+                        disk_soft: true,
+                        disk_headroom_percent: 20,
+                        pressure_kill: None,
+                    }),
+                    ..Default::default()
+                },
+                cas_store: cas_store.clone(),
+                ac_store: None,
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: true,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            })?);
+
+        // From here on: this test's runtime has one thread, this one. The
+        // manager above was built before the mark because it reads the
+        // cgroup once at startup, before any task depends on the thread.
+        nativelink_worker::blocking::mark_async_thread();
+
+        let started_directory = make_temp_path("started");
+        fs::create_dir_all(&started_directory).await?;
+        let started = format!("{started_directory}/started");
+        let action_digest = upload_action(
+            &cas_store,
+            &Command {
+                // Named by path, so the program is resolved on the filesystem.
+                arguments: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    format!("touch {started} && sleep 24h"),
+                ],
+                working_directory: ".".to_string(),
+                environment_variables: vec![EnvironmentVariable {
+                    name: "PATH".to_string(),
+                    value: env::var("PATH").unwrap(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+        let action = running_actions_manager
+            .create_and_add_action(
+                "foo_worker_id".to_string(),
+                dispatch_with_properties(
+                    action_digest,
+                    &[
+                        ("memory_kb", "4194304".to_string()),
+                        ("disk_kb", "1024".to_string()),
+                    ],
+                ),
+            )
+            .await?;
+        let action = action.prepare_action().await?;
+        let run = action
+            .clone()
+            .execute()
+            .and_then(RunningAction::upload_results)
+            .and_then(RunningAction::get_finished_result)
+            .then(|result| async move {
+                action.cleanup().await?;
+                result
+            });
+        tokio::pin!(run);
+        // Until the command runs; each look is file work, which yields.
+        let give_up = std::time::Instant::now() + Duration::from_secs(30);
+        while fs::metadata(&started).await.is_err() {
+            assert_eq!(futures::poll!(&mut run), Poll::Pending);
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the command never started"
+            );
+        }
+        let (result, ()) = futures::join!(run, running_actions_manager.kill_all());
+        result?;
+
+        assert_eq!(
+            nativelink_worker::blocking::calls_on_this_thread(),
+            0,
+            "blocking calls ran on the thread that polls the worker's tasks"
         );
         Ok(())
     }

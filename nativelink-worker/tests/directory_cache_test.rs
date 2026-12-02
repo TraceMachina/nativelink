@@ -1711,9 +1711,17 @@ async fn prepared_mount_tree_is_shared_and_pinned_until_release() -> Result<(), 
     assert!(path.exists());
     drop(last);
     let third = cache.prepare_for_mount(digests[2], None).await?;
-    // Eviction renames the old source under the cache lock; deletion may follow
-    // asynchronously. The other two still-pinned trees must remain accessible.
-    assert!(!path.exists());
+    // Eviction takes the old source out of the cache at once and deletes its
+    // tree after the cache's lock is released. The other two still-pinned
+    // trees must remain accessible.
+    let give_up = std::time::Instant::now() + Duration::from_secs(20);
+    while path.exists() {
+        assert!(
+            std::time::Instant::now() < give_up,
+            "the evicted source was never deleted"
+        );
+        tokio::task::yield_now().await;
+    }
     assert!(other.path().join("sdk-b").is_dir());
     assert!(third.path().join("sdk-c").is_dir());
     Ok(())

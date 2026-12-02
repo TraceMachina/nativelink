@@ -448,7 +448,12 @@ impl World {
                 }),
                 Box::new(|duration| Box::pin(tokio::time::sleep(duration))),
             )
-            .with_jitter_fn(Box::new(move || jitter.fetch_add(379, Ordering::AcqRel)));
+            .with_jitter_fn(Box::new(move || jitter.fetch_add(379, Ordering::AcqRel)))
+            // Nothing read from the host, nothing on a thread outside this
+            // runtime: the run depends on its seed alone.
+            .with_observed_capacity(None)
+            .with_memory_limited(false)
+            .with_fixed_free_memory(None);
             let (shutdown, shutdown_rx) = broadcast::channel(1);
             let trace = self.trace.clone();
             let stopped_name = name.clone();

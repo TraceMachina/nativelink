@@ -62,12 +62,9 @@ const DEFAULT_MAX_CONCURRENT_FETCHES: usize = 64;
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tracing::{debug, info, trace, warn};
 
-/// Prefix for in-progress construction trees under `cache_root`. Cache-entry
-/// names are digest strings (hex), so dot-prefixed scratch names can never
-/// collide with a published entry.
-const TEMP_PREFIX: &str = ".tmp-";
-
-/// Prefix for eviction tombstones awaiting background deletion.
+/// Prefix for what the startup sweep moves aside for background deletion.
+/// Cache-entry names start with a digest (hex), so a dot-prefixed name can
+/// never collide with an entry.
 const TOMBSTONE_PREFIX: &str = ".del-";
 
 /// Name of the file the `experimental_clone_executables` startup probe
@@ -200,7 +197,7 @@ impl PreparedDirectory {
     }
 }
 
-/// Drop guard for an in-progress temp construction tree: if the owning
+/// Drop guard for an entry's tree while it is being constructed: if the owning
 /// future is dropped before [`Self::disarm`] (cancellation — e.g.
 /// `buffer_unordered` drops sibling constructions on the first error), the
 /// partial tree is deleted in the background. Error paths instead disarm and
@@ -295,9 +292,12 @@ pub struct DirectoryCache {
     /// small for the workload — especially with subtree caching enabled,
     /// which multiplies the entry count).
     evictions: AtomicU64,
-    /// Monotonic counter for process-unique scratch names (temp construction
-    /// trees and eviction tombstones) under `cache_root`.
+    /// Monotonic counter for process-unique names under `cache_root`: every
+    /// entry's tree and every tombstone of the startup sweep.
     scratch_seq: AtomicU64,
+    /// Random, in every name this cache gives out, so that no name repeats
+    /// one an earlier process gave: the counter restarts at 0 with each.
+    nonce: u64,
     /// Mirror of the map's entry count, maintained at insert/evict/invalidate
     /// so the sync `MetricsComponent::publish` and the rate-limited log
     /// summary can read it without touching the async `RwLock`.
@@ -387,6 +387,7 @@ impl DirectoryCache {
             subtree_misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             scratch_seq: AtomicU64::new(0),
+            nonce: uuid::Uuid::new_v4().as_u64_pair().0,
             map_entries: AtomicU64::new(0),
             map_size_bytes: AtomicU64::new(0),
             last_summary_log: AtomicU64::new(0),
@@ -446,13 +447,11 @@ impl DirectoryCache {
     }
 
     /// Sweeps pre-existing content of `cache_root`. The in-memory map starts
-    /// empty, so anything already on disk is orphaned: entries from a
-    /// previous process (unusable — they are not in the map, and a partial
-    /// one would poison re-construction of its digest), plus stale temp
-    /// trees and tombstones. Each orphan is renamed to a tombstone
-    /// synchronously — after `new` returns, a fresh construction could
-    /// otherwise publish to the very canonical path a detached deletion is
-    /// about to remove — and the tombstones are deleted in the background.
+    /// empty, so anything already on disk is orphaned: entries and
+    /// tombstones of a previous process. Each orphan is renamed to a
+    /// tombstone and the tombstones are deleted in the background; one that
+    /// cannot be renamed is deleted where it is, which is safe because its
+    /// name carries another process's nonce and this one never gives it out.
     async fn sweep_cache_root(&self) {
         let mut orphans = Vec::new();
         match fs::read_dir(&self.config.cache_root).await {
@@ -759,13 +758,14 @@ impl DirectoryCache {
         prefetch_on_miss: bool,
         lease: Option<&dyn DigestLease>,
     ) -> Result<PreparedDirectory, Error> {
-        // Construct the directory into a UNIQUE temp path first, then
-        // atomically publish it to the canonical `cache_root/<digest>` path
-        // via rename. Constructing at the canonical path directly would
-        // poison the digest on failure: the partial tree left behind makes
-        // every future construction of the digest fail on its leftovers —
-        // and subtree digests are stable across builds, so one poisoned
-        // popular subtree would fail every subsequent build.
+        // Construct the directory at a path of its own, unique for the
+        // process, and leave it there: the entry is published by inserting
+        // it into the map, with no rename. A path named for the digest alone
+        // would be reused by the next construction of that digest, so a
+        // failed construction's leftovers would poison it, and the tree of
+        // an evicted entry could only be deleted safely while the map lock
+        // was held. A path nothing else is ever given can be deleted at
+        // any time after its entry has left the map.
         //
         // `construct_directory` returns the total tree size accumulated from
         // `FileNode.digest.size_bytes` as it builds — no post-hoc filesystem
@@ -778,7 +778,6 @@ impl DirectoryCache {
         // `create_file`), and chmoding such a file mutates the inode shared
         // with the CAS and every other in-flight action that hardlinked the
         // same blob — the inode-corruption bug PR #2347 fixed.
-        let cache_path = self.get_cache_path(&digest);
         // Root-level cold miss: prefetch the whole tree's `Directory` protos
         // with one logical `GetTree` traversal, following server pagination.
         // Subtree flights never prefetch — they inherit the root's map (or
@@ -789,39 +788,25 @@ impl DirectoryCache {
             None
         };
         let protos = prefetched.as_ref().or(protos);
-        let temp_path = self.allocate_scratch_path(TEMP_PREFIX);
-        let mut temp_guard = ScratchGuard::new(temp_path.clone());
+        let cache_path = self.allocate_entry_path(&digest);
+        let mut entry_guard = ScratchGuard::new(cache_path.clone());
         let size = match self
-            .construct_directory(digest, &temp_path, protos, lease)
+            .construct_directory(digest, &cache_path, protos, lease)
             .await
         {
             Ok(size) => size,
             Err(e) => {
-                temp_guard.disarm();
-                Self::remove_tree_best_effort(&temp_path).await;
+                entry_guard.disarm();
+                Self::remove_tree_best_effort(&cache_path).await;
                 return Err(e);
             }
         };
+        entry_guard.disarm();
 
-        // Publish. A pre-existing canonical dir can only be crash leftovers
-        // from a previous process that the startup sweep has not yet
-        // removed: live entries are tracked in the map (this digest has no
-        // entry — we hold its construction lock and just re-checked), and
-        // eviction renames trees to tombstones under the cache write lock
-        // before deleting them.
-        Self::remove_tree_best_effort(&cache_path).await;
-        temp_guard.disarm();
-        if let Err(e) = fs::rename(&temp_path, &cache_path).await {
-            Self::remove_tree_best_effort(&temp_path).await;
-            return Err(e)
-                .err_tip(|| format!("Failed to publish cache entry: {}", cache_path.display()));
-        }
-
-        // Insert into the cache. The in-memory map mutation and the
-        // metadata-cheap tombstone renames of evicted victims run under the
-        // write lock (see `tombstone_victims` for why the renames must);
-        // the expensive filesystem deletion is dispatched off the lock so
-        // eviction I/O never serializes other callers.
+        // Insert into the cache. The write lock is held for the in-memory
+        // map only: the trees of the entries evicted to make room are
+        // deleted after it is released, so eviction I/O never serializes
+        // other callers.
         //
         // Publish already pinned: a concurrent insertion must not evict the
         // tree before its caller has finished copying or mounting it. The
@@ -830,9 +815,9 @@ impl DirectoryCache {
         let pin = EntryPin {
             ref_count: Arc::clone(&ref_count),
         };
-        let tombstones = {
+        let evicted = {
             let mut cache = self.cache.write().await;
-            let victims = self.evict_if_needed(size, &mut cache);
+            let mut evicted = self.evict_if_needed(size, &mut cache);
             let replaced = cache.insert(
                 digest,
                 CachedDirectoryMetadata {
@@ -844,16 +829,18 @@ impl DirectoryCache {
             );
             // Maintain the lock-free metric mirrors. A replaced entry cannot
             // happen (we hold the construction lock and just re-checked), but
-            // account for it defensively so the mirrors can never drift.
+            // account for it defensively so the mirrors can never drift and
+            // its tree is not left behind.
             if let Some(old) = replaced {
                 self.map_size_bytes.fetch_sub(old.size, Ordering::Relaxed);
+                evicted.push(old.path);
             } else {
                 self.map_entries.fetch_add(1, Ordering::Relaxed);
             }
             self.map_size_bytes.fetch_add(size, Ordering::Relaxed);
-            self.tombstone_victims(victims).await
+            evicted
         };
-        Self::dispatch_evictions(tombstones);
+        Self::dispatch_evictions(evicted);
 
         Ok(PreparedDirectory {
             path: cache_path,
@@ -863,8 +850,8 @@ impl DirectoryCache {
     }
 
     /// Removes a cache entry whose on-disk tree failed to materialize
-    /// (missing or corrupt), renames the tree to a tombstone, and deletes it
-    /// in the background — the same mechanism eviction uses. Without this, a
+    /// (missing or corrupt) and deletes the tree in the background, after
+    /// the map lock is released, as eviction does. Without this, a
     /// damaged entry would stay in the map and fail every future request for
     /// its digest until it happened to be evicted.
     ///
@@ -874,7 +861,7 @@ impl DirectoryCache {
     /// by refcount-handle pointer identity.
     /// Returns `false` if another caller still pins the entry.
     async fn invalidate_entry(&self, digest: &DigestInfo, pin: &EntryPin) -> bool {
-        let tombstones = {
+        let removed = {
             let mut cache = self.cache.write().await;
             let is_same_entry = cache
                 .get(digest)
@@ -894,9 +881,9 @@ impl DirectoryCache {
             self.map_entries.fetch_sub(1, Ordering::Relaxed);
             self.map_size_bytes
                 .fetch_sub(metadata.size, Ordering::Relaxed);
-            self.tombstone_victims(vec![metadata.path]).await
+            metadata.path
         };
-        Self::dispatch_evictions(tombstones);
+        Self::dispatch_evictions(vec![removed]);
         true
     }
 
@@ -912,27 +899,34 @@ impl DirectoryCache {
         }
     }
 
-    /// Allocates a process-unique scratch path under `cache_root` (temp
-    /// construction trees, eviction tombstones). Unique within the process
-    /// via a monotonic counter; leftovers from previous processes are
-    /// removed by the startup sweep in [`Self::new`].
+    /// Allocates a process-unique tombstone path under `cache_root`. Unique
+    /// within the process via a monotonic counter.
     fn allocate_scratch_path(&self, prefix: &str) -> PathBuf {
         let seq = self.scratch_seq.fetch_add(1, Ordering::Relaxed);
-        self.config.cache_root.join(format!("{prefix}{seq}"))
+        self.config
+            .cache_root
+            .join(format!("{prefix}{:016x}-{seq}", self.nonce))
     }
 
-    /// Renames each evicted tree to a unique tombstone path and returns the
-    /// tombstones for background deletion.
+    /// The path of a new entry for `digest`: named for the digest so a
+    /// listing can be read, and numbered so that no two constructions in
+    /// this process, of this digest or any other, are ever given the same
+    /// one, nor one an earlier process left. Leftovers of previous
+    /// processes are moved aside by the startup sweep in [`Self::new`].
+    fn allocate_entry_path(&self, digest: &DigestInfo) -> PathBuf {
+        let seq = self.scratch_seq.fetch_add(1, Ordering::Relaxed);
+        self.config
+            .cache_root
+            .join(format!("{digest}.{:016x}.{seq}", self.nonce))
+    }
+
+    /// Renames each tree the startup sweep found to a unique tombstone path
+    /// and returns the tombstones for background deletion.
     ///
-    /// MUST be called while still holding the cache write lock that removed
-    /// the victims from the map (or before the cache is shared, as in the
-    /// startup sweep). That ordering is what makes eviction race-free
-    /// against re-construction of an evicted digest: a constructor only
-    /// constructs after a cache re-check, the re-check needs the read lock,
-    /// so it is ordered after these renames — the background deletion can
-    /// therefore never touch a canonical path a fresh construction publishes
-    /// to. The rename itself is metadata-only and cheap; the expensive
-    /// `remove_dir_all` still happens off-lock in the background.
+    /// Only for the startup sweep, before the cache is shared: nothing can
+    /// construct an entry yet, so no lock orders the renames. Entries
+    /// evicted later are never renamed; their paths are their own (see
+    /// [`Self::allocate_entry_path`]), so they are deleted where they are.
     async fn tombstone_victims(&self, victims: Vec<PathBuf>) -> Vec<PathBuf> {
         let mut tombstones = Vec::with_capacity(victims.len());
         for path in victims {
@@ -1684,9 +1678,16 @@ impl DirectoryCache {
         });
     }
 
-    /// Gets the cache path for a digest
-    fn get_cache_path(&self, digest: &DigestInfo) -> PathBuf {
-        self.config.cache_root.join(format!("{digest}"))
+    /// Where the cached tree of `digest` is on disk.
+    #[cfg(test)]
+    async fn entry_path(&self, digest: &DigestInfo) -> PathBuf {
+        self.cache
+            .read()
+            .await
+            .get(digest)
+            .expect("the digest is cached")
+            .path
+            .clone()
     }
 
     /// Returns cache statistics
@@ -2353,8 +2354,8 @@ mod tests {
         assert!(!hit, "first access is a miss");
 
         // The cache entry's file (not yet the dest, which is a clone on macOS)
-        // must share the CAS inode. The cache entry path is cache_root/<digest>.
-        let cache_entry_file = cache.get_cache_path(&dir_digest).join("test.txt");
+        // must share the CAS inode.
+        let cache_entry_file = cache.entry_path(&dir_digest).await.join("test.txt");
         let entry_ino = fs::metadata(&cache_entry_file).await?.ino();
         assert_eq!(
             entry_ino, cas_ino,
@@ -2430,7 +2431,7 @@ mod tests {
         let dest = temp_dir.path().join("dest");
         cache.get_or_create(dir_digest, &dest).await?;
 
-        let cache_entry_file = cache.get_cache_path(&dir_digest).join("run.sh");
+        let cache_entry_file = cache.entry_path(&dir_digest).await.join("run.sh");
         let entry_meta = fs::metadata(&cache_entry_file).await?;
         let entry_mode = entry_meta.permissions().mode() & 0o777;
 
@@ -2608,7 +2609,7 @@ mod tests {
         let dest = temp_dir.path().join("dest");
         cache.get_or_create(root_digest, &dest).await?;
 
-        let entry_root = cache.get_cache_path(&root_digest);
+        let entry_root = cache.entry_path(&root_digest).await;
         for dir in [entry_root.clone(), entry_root.join("sub")] {
             let mode = fs::metadata(&dir).await?.permissions().mode() & 0o777;
             assert_eq!(
@@ -2751,6 +2752,161 @@ mod tests {
         Ok(())
     }
 
+    /// A directory holding one file, `name`, with `content`.
+    async fn upload_one_file_directory(slow_store: &Store, tag: u8, name: &str) -> DigestInfo {
+        let content = format!("content of {name}");
+        let file_digest = upload_blob(slow_store, tag, content.as_bytes()).await;
+        let directory = ProtoDirectory {
+            files: vec![FileNode {
+                name: name.to_string(),
+                digest: Some(file_digest.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut dir_data = Vec::new();
+        directory.encode(&mut dir_data).unwrap();
+        upload_blob(slow_store, tag + 1, &dir_data).await
+    }
+
+    /// Taking an entry out of the cache holds the cache's lock for the map
+    /// only. With the one thread that can do file work occupied, the
+    /// invalidation still completes at once and the cache still answers; a
+    /// rename awaited under the lock would leave both waiting.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test needs a runtime whose blocking pool it can fill"
+    )]
+    #[test]
+    fn invalidation_does_not_wait_for_file_work_under_the_cache_lock() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let temp_dir = TempDir::new().unwrap();
+            let (store, digest) = setup_test_store(&temp_dir).await;
+            let cache = DirectoryCache::new(
+                DirectoryCacheConfig {
+                    cache_root: temp_dir.path().join("cache"),
+                    ..Default::default()
+                },
+                store,
+            )
+            .await
+            .unwrap();
+            cache
+                .get_or_create(digest, &temp_dir.path().join("dest"))
+                .await
+                .unwrap();
+            let pin = cache.acquire_entry(&digest).await.unwrap().pin;
+
+            // The pool's only thread, held until the checks are done.
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = nativelink_util::spawn_blocking!("hold_the_blocking_pool", move || {
+                entered_tx.send(()).unwrap();
+                let _released = release_rx.recv();
+            });
+            entered_rx.await.unwrap();
+
+            let invalidated =
+                futures::poll!(core::pin::pin!(cache.invalidate_entry(&digest, &pin)));
+            let answered = futures::poll!(core::pin::pin!(cache.stats())).is_ready();
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+
+            assert_eq!(
+                invalidated,
+                core::task::Poll::Ready(true),
+                "the invalidation waited for file work"
+            );
+            assert!(answered, "the cache's lock was held across file work");
+            assert!(cache.acquire_entry(&digest).await.is_none());
+        });
+    }
+
+    /// Every process numbers its names from 0, so without something of its
+    /// own in them a restarted worker would give out the names the previous
+    /// process gave, whose trees may still be on their way out.
+    #[nativelink_test]
+    async fn a_restarted_cache_never_reuses_an_earlier_processs_names() -> Result<(), Error> {
+        let temp_dir = TempDir::new().unwrap();
+        let (store, digest) = setup_test_store(&temp_dir).await;
+        let first_names = async || {
+            let cache = DirectoryCache::new(
+                DirectoryCacheConfig {
+                    cache_root: temp_dir.path().join("cache"),
+                    ..Default::default()
+                },
+                store.clone(),
+            )
+            .await?;
+            Ok::<_, Error>((
+                cache.allocate_entry_path(&digest),
+                cache.allocate_scratch_path(TOMBSTONE_PREFIX),
+            ))
+        };
+        let (entry, tombstone) = first_names().await?;
+        let (entry_after, tombstone_after) = first_names().await?;
+        assert_ne!(entry, entry_after);
+        assert_ne!(tombstone, tombstone_after);
+        Ok(())
+    }
+
+    /// The tree of an evicted entry is deleted after the cache's lock is
+    /// released, so by then the same digest may have been built again. The
+    /// rebuilt entry has a path of its own, and the late deletion of the
+    /// evicted tree leaves it whole.
+    #[nativelink_test]
+    async fn a_rebuilt_entry_survives_the_deletion_of_the_evicted_one() -> Result<(), Error> {
+        let temp_dir = TempDir::new().unwrap();
+        let (store, slow_store) = make_fast_slow_store(&temp_dir).await;
+        let first = upload_one_file_directory(&slow_store, 10, "first.txt").await;
+        let second = upload_one_file_directory(&slow_store, 20, "second.txt").await;
+        // Room for one entry: each construction evicts the one before.
+        let cache = DirectoryCache::new(
+            DirectoryCacheConfig {
+                max_entries: 1,
+                cache_root: temp_dir.path().join("cache"),
+                ..Default::default()
+            },
+            store,
+        )
+        .await?;
+        let dest = |name: &str| temp_dir.path().join(name);
+
+        cache.get_or_create(first, &dest("first-1")).await?;
+        let evicted_path = cache.entry_path(&first).await;
+        cache.get_or_create(second, &dest("second")).await?;
+        // At once, while the first tree may still be on its way out.
+        assert!(!cache.get_or_create(first, &dest("first-2")).await?);
+        let rebuilt_path = cache.entry_path(&first).await;
+        assert_ne!(evicted_path, rebuilt_path, "an evicted path was reused");
+
+        let give_up = std::time::Instant::now() + core::time::Duration::from_secs(20);
+        while evicted_path.exists() {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the evicted tree was never deleted"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            fs::read(rebuilt_path.join("first.txt")).await?,
+            b"content of first.txt"
+        );
+        assert!(
+            cache.get_or_create(first, &dest("first-3")).await?,
+            "the rebuilt entry serves a hit"
+        );
+        assert_eq!(
+            fs::read(dest("first-3").join("first.txt")).await?,
+            b"content of first.txt"
+        );
+        Ok(())
+    }
+
     #[nativelink_test]
     async fn failed_materialization_preserves_mounted_entry() -> Result<(), Error> {
         let temp_dir = TempDir::new().unwrap();
@@ -2878,7 +3034,7 @@ mod tests {
 
         // Both the cache entry and the action's materialized tree.
         for file in [
-            cache.get_cache_path(&dir_digest).join("tool"),
+            cache.entry_path(&dir_digest).await.join("tool"),
             dest.join("tool"),
         ] {
             let got = stat_blob(&file).await;
@@ -2923,7 +3079,7 @@ mod tests {
         let dest = temp_dir.path().join("dest");
         cache.get_or_create(dir_digest, &dest).await?;
         assert_eq!(cache.stats().await.executable_clone_hits, 1);
-        let clone = cache.get_cache_path(&dir_digest).join("tool");
+        let clone = cache.entry_path(&dir_digest).await.join("tool");
 
         // chmod the clone.
         fs::set_permissions(&clone, std::fs::Permissions::from_mode(0o700)).await?;
@@ -3040,7 +3196,7 @@ mod tests {
         assert_eq!(blob_files_left, 0, "the evicted blob must be unlinked");
 
         for file in [
-            cache.get_cache_path(&dir_digest).join("tool"),
+            cache.entry_path(&dir_digest).await.join("tool"),
             dest.join("tool"),
         ] {
             let got = stat_blob(&file).await;
@@ -3208,7 +3364,7 @@ mod tests {
         let stats = cache.stats().await;
         assert_eq!(stats.executable_clone_hits, 0, "nothing may be cloned");
         assert_eq!(stats.file_copy_hits, 1, "the executable must be copied");
-        let got = stat_blob(&cache.get_cache_path(&dir_digest).join("tool")).await;
+        let got = stat_blob(&cache.entry_path(&dir_digest).await.join("tool")).await;
         assert_eq!(got.mode, 0o555);
         assert_eq!(got.content, content);
         assert_ne!(got.ino, cas_before.ino);
@@ -3342,7 +3498,7 @@ mod tests {
         assert_eq!(stats.executable_clone_hits, 0, "there was nothing to clone");
         assert_eq!(stats.file_copy_hits, 1, "the copy must have run");
         for file in [
-            cache.get_cache_path(&dir_digest).join("tool"),
+            cache.entry_path(&dir_digest).await.join("tool"),
             dest.join("tool"),
         ] {
             let got = stat_blob(&file).await;
@@ -3400,7 +3556,7 @@ mod tests {
         );
         assert_eq!(stats.file_copy_hits, 1, "it is copied");
         for file in [
-            cache.get_cache_path(&dir_digest).join("tool"),
+            cache.entry_path(&dir_digest).await.join("tool"),
             dest.join("tool"),
         ] {
             let got = stat_blob(&file).await;
@@ -3454,7 +3610,7 @@ mod tests {
             assert_eq!(stats.executable_clone_misses, 1, "{name}: miss counted");
             assert_eq!(stats.file_copy_hits, 1, "{name}: copied");
             for file in [
-                cache.get_cache_path(&dir_digest).join("tool"),
+                cache.entry_path(&dir_digest).await.join("tool"),
                 dest.join("tool"),
             ] {
                 let got = stat_blob(&file).await;

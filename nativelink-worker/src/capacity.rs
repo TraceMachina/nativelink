@@ -21,6 +21,7 @@
 //! enforces, so the advertisement is derived from it here.
 
 use core::hash::BuildHasher;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -431,6 +432,7 @@ pub fn pressure_file_among(
 /// never the host's (see [`pressure_file_among`]).
 #[cfg(target_os = "linux")]
 pub fn memory_pressure_file() -> Result<PathBuf, NoPressureFile> {
+    crate::blocking::enter();
     let mount_root = Path::new("/sys/fs/cgroup");
     let own = cgroup_dir();
     let limited = find_limit(&own, mount_root, "memory.max", read_file).map(|(dir, _)| dir);
@@ -478,6 +480,7 @@ fn read_file(path: &Path) -> Option<String> {
 /// limit applies at any level (not Linux, cgroup v1, no permission, or a
 /// host where nothing is limited), so the configured properties stand.
 pub fn observe_cgroup() -> Option<ObservedCapacity> {
+    crate::blocking::enter();
     let host_cpus = host_cores();
     let host_memory_kb = std::fs::read_to_string("/proc/meminfo")
         .ok()
@@ -646,6 +649,7 @@ pub fn own_memory_limit_in(dir: &Path, read: impl Fn(&Path) -> Option<String>) -
 /// `own_memory_limit_in` for this process's cgroup.
 #[cfg(target_os = "linux")]
 pub fn memory_is_limited() -> bool {
+    crate::blocking::enter();
     own_memory_limit_in(&cgroup_dir(), read_file)
 }
 
@@ -654,10 +658,42 @@ pub const fn memory_is_limited() -> bool {
     false
 }
 
+/// The worker's free memory as last read. Reading it is several cgroup
+/// file reads, so one task reads it off the async runtime and stores it
+/// here, and the keepalive and admission, which must not wait on a file,
+/// load it. A reader sees a figure at most one refresh old, which is what
+/// the scheduler's own copy from the last keepalive already is.
+#[derive(Debug)]
+pub struct FreeMemory(AtomicU64);
+
+impl FreeMemory {
+    /// Stands for "not readable"; no worker has this many KiB free.
+    const UNREADABLE: u64 = u64::MAX;
+
+    pub fn get(&self) -> Option<u64> {
+        let kb = self.0.load(Ordering::Relaxed);
+        (kb != Self::UNREADABLE).then_some(kb)
+    }
+
+    pub fn set(&self, free_kb: Option<u64>) {
+        self.0
+            .store(free_kb.unwrap_or(Self::UNREADABLE), Ordering::Relaxed);
+    }
+}
+
+/// Not readable until the first reading is stored.
+impl Default for FreeMemory {
+    fn default() -> Self {
+        Self(AtomicU64::new(Self::UNREADABLE))
+    }
+}
+
 /// What the worker reports on each keepalive. Linux only; elsewhere the
-/// worker reports nothing and is never vetoed.
+/// worker reports nothing and is never vetoed. Blocking; run it on the
+/// blocking pool.
 #[cfg(target_os = "linux")]
 pub fn free_memory_kb() -> Option<u64> {
+    crate::blocking::enter();
     // The limit and the usage counted against it come from the same level:
     // the nearest limited ancestor, which charges everything below it.
     let limited = find_limit(

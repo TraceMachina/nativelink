@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod blocking;
 pub mod buck2_file_capture;
 pub mod capacity;
 pub mod directory_cache;
 pub mod input_mounts;
+pub mod liveness;
 pub mod local_worker;
 #[cfg(target_os = "linux")]
 pub mod namespace_utils;

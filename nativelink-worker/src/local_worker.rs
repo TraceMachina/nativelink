@@ -58,6 +58,8 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Streaming, async_trait};
 use tracing::{Level, debug, error, event, info, info_span, instrument, trace, warn};
 
+use crate::capacity::FreeMemory;
+use crate::liveness::{FreeMemoryFn, LivenessRuntime};
 use crate::running_actions_manager::{
     DEFAULT_INPUT_DOWNLOADS, DEFAULT_MAX_CAPTURED_OUTPUT_BYTES, ExecutionConfiguration,
     MISSING_INPUT_ERROR_TIP, Metrics as RunningActionManagerMetrics, ResourceEnforcement,
@@ -118,9 +120,6 @@ fn wall_clock_jitter() -> u32 {
 }
 
 type JitterFn = Box<dyn Fn() -> u32 + Send + Sync>;
-
-/// What the worker's cgroup allows, as `capacity::observe_cgroup` reads it.
-type CapacityFn = Box<dyn Fn() -> Option<crate::capacity::ObservedCapacity> + Send + Sync>;
 
 /// Default endpoint timeout. If this value gets modified the documentation in
 /// `cas_server.rs` must also be updated.
@@ -209,6 +208,8 @@ struct LocalWorkerImpl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsM
     /// as every earlier release did.
     dispatch_ack: bool,
     memory: MemoryAdmission,
+    /// Where the keepalive runs, apart from the actions.
+    liveness: LivenessRuntime,
     metrics: Arc<Metrics>,
 }
 
@@ -227,6 +228,8 @@ struct MemoryAdmission {
     /// decided once at registration and sent to the scheduler then, so the
     /// two never disagree.
     admits_when_idle: bool,
+    /// The worker's free memory as last read, off this runtime.
+    free: Arc<FreeMemory>,
 }
 
 /// Why this worker will not run an action it was just sent.
@@ -312,16 +315,22 @@ pub async fn preconditions_met<H: BuildHasher + Sync>(
         }
     };
 
-    let precondition_process = process::Command::new(command)
+    let mut precondition_command = process::Command::new(command);
+    precondition_command
         .args(args)
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .env_clear()
-        .envs(extra_envs)
-        .spawn()
-        .err_tip(|| format!("Could not execute precondition command {precondition_script:?}"))?;
+        .envs(extra_envs);
+    // The fork runs on the blocking pool, like an action's.
+    let precondition_process = crate::blocking::off_runtime("precondition_spawn", move || {
+        crate::blocking::enter();
+        precondition_command.spawn()
+    })
+    .await?
+    .err_tip(|| format!("Could not execute precondition command {precondition_script:?}"))?;
     let _owned = crate::reaper::OwnedChild::new(precondition_process.id());
     // Bounded: a script that hangs held the action forever, and
     // `kill_on_drop` ends the script when the timeout drops it.
@@ -350,12 +359,17 @@ pub async fn preconditions_met<H: BuildHasher + Sync>(
 }
 
 impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorkerImpl<'a, T, U> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the connection's constructor: one argument per thing it is given"
+    )]
     fn new(
         config: &'a LocalWorkerConfig,
         grpc_client: T,
         worker_id: String,
         dispatch_ack: bool,
         memory: MemoryAdmission,
+        liveness: LivenessRuntime,
         running_actions_manager: Arc<U>,
         metrics: Arc<Metrics>,
     ) -> Self {
@@ -365,6 +379,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
             worker_id,
             dispatch_ack,
             memory,
+            liveness,
             running_actions_manager,
             // Number of actions that have been received in `Update::StartAction`, but
             // not yet processed by running_actions_manager's spawn. This number should
@@ -384,7 +399,6 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         if in_flight >= max {
             return Some(Refusal::AtCapacity { in_flight, max });
         }
-        // The cgroup is read only for an action that reserves memory.
         let needed_kb = memory_reservation_kb(start_execute, &self.memory.property)?;
         // With nothing else in flight under a cgroup limit, waiting frees
         // nothing: what the worker reads free now is the most it will ever
@@ -398,7 +412,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         if in_flight == 0 && self.memory.admits_when_idle {
             return None;
         }
-        if let Some(free_kb) = crate::capacity::free_memory_kb()
+        if let Some(free_kb) = self.memory.free.get()
             && free_kb < needed_kb
         {
             return Some(Refusal::Load { needed_kb, free_kb });
@@ -462,6 +476,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         // According to tonic's documentation this call should be cheap and is the same stream.
         let mut grpc_client = self.grpc_client.clone();
         let running_actions_manager = self.running_actions_manager.clone();
+        let free_memory = self.memory.free.clone();
         let timeout = self
             .config
             .worker_api_endpoint
@@ -472,25 +487,36 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
 
         // We always send 2 keep alive requests per timeout. Http2 should manage most of our
         // timeout issues, this is a secondary check to ensure we can still send data.
-        let mut interval = time::interval(Duration::from_secs_f32(timeout) / 2);
-        interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let period = crate::liveness::keepalive_period(Duration::from_secs_f32(timeout));
 
-        // Skip the first interval as it happens immediately and we don't need a keep alive until timeout/2 has passed
-        interval.tick().await;
-
-        // Explicitly spawn the keep alive loop so it goes onto a different thread from the execute commands.
+        // The keep alive loop runs on the liveness runtime, which the
+        // execute commands cannot keep busy; its interval is made there so
+        // that runtime's timer drives it.
         // Its failure is this worker's failure: a worker whose keepalives
         // stop reaching the scheduler is evicted `worker_timeout_s` later
         // with every action it holds requeued, so ending the stream now and
         // reconnecting is the cheaper outcome. Before, the task died quietly
         // and the worker ran on without keepalives.
-        spawn!("keep alives", async move {
+        let liveness = self.liveness.clone();
+        let keep_alives = self.liveness.spawn("keep alives", async move {
+            let mut stall = liveness.stall_watch();
+            let mut interval = time::interval(period);
+            interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+            // Skip the first interval as it happens immediately and we don't need a keep alive until timeout/2 has passed
+            interval.tick().await;
             loop {
                 interval.tick().await;
+                // A worker whose runtime is stuck reads no dispatch and
+                // finishes nothing; it stops saying it is alive.
+                if stall.stuck(time::Instant::now()) {
+                    continue;
+                }
                 // What the worker has to spare rides on the keepalive, so a
                 // scheduler with `live_memory_veto` can skip a worker whose
-                // actions declared less than they use.
-                let load = crate::capacity::free_memory_kb()
+                // actions declared less than they use. The figure is the
+                // last one read; a keepalive never waits on a file.
+                let load = free_memory
+                    .get()
                     .map(|free_memory_kb| WorkerLoad { free_memory_kb });
                 let operation_ids = running_operations.lock().iter().cloned().collect();
                 // Each running action's sampled peak, so a scheduler that
@@ -517,9 +543,10 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                 }
                 debug!("Sent KeepAlive");
             }
-        })
-        .await
-        .map_err(|e| make_err!(Code::Internal, "KeepAlive task ended: {e:?}"))?
+        });
+        keep_alives
+            .await
+            .map_err(|e| make_err!(Code::Internal, "KeepAlive task ended: {e:?}"))?
     }
 
     async fn run(
@@ -1152,13 +1179,53 @@ pub fn unstated_defaults(
 
 type ConnectionFactory<T> = Box<dyn Fn() -> BoxFuture<'static, Result<T, Error>> + Send + Sync>;
 
+/// What a registration needs from the cgroup, read once when the worker is
+/// built: the limits do not change under a running process, and reading
+/// them is blocking file work, which no registration waits on.
+#[derive(Debug, Clone)]
+struct CgroupFacts {
+    /// The properties to advertise, with a `capacity` block's figures
+    /// applied, or the error of a block that cannot be met.
+    platform_properties: Result<HashMap<String, WorkerProperty>, Error>,
+    observed: Option<crate::capacity::ObservedCapacity>,
+    /// Whether the worker's own memory is limited; see `admits_when_idle`.
+    memory_limited: bool,
+}
+
+impl CgroupFacts {
+    fn read(config: &LocalWorkerConfig) -> Self {
+        let mut platform_properties = config.platform_properties.clone();
+        let platform_properties = match &config.capacity {
+            Some(capacity) => crate::capacity::apply(
+                capacity,
+                crate::capacity::advertised_memory_headroom_percent(config),
+                &mut platform_properties,
+            )
+            .err_tip(|| "Advertising capacity from the cgroup")
+            .map(|_| platform_properties),
+            None => Ok(platform_properties),
+        };
+        Self {
+            platform_properties,
+            observed: crate::capacity::observe_cgroup(),
+            memory_limited: crate::capacity::memory_is_limited(),
+        }
+    }
+}
+
 pub struct LocalWorker<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> {
     config: Arc<LocalWorkerConfig>,
     running_actions_manager: Arc<U>,
     connection_factory: ConnectionFactory<T>,
     sleep_fn: Option<Box<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>>,
     jitter_fn: JitterFn,
-    capacity_fn: CapacityFn,
+    cgroup: CgroupFacts,
+    /// Refreshes `free_memory`; `None` for a figure that never changes.
+    free_memory_fn: Option<FreeMemoryFn>,
+    free_memory: Arc<FreeMemory>,
+    /// The runtime for the keepalive and the scheduler connection; the
+    /// one `run` is called on when none was given.
+    liveness: Option<LivenessRuntime>,
     metrics: Arc<Metrics>,
     registration: Arc<WorkerRegistration>,
 }
@@ -1569,7 +1636,8 @@ pub async fn new_local_worker(
             Box::pin(async move { connect_to_scheduler(&config).await })
         }),
         Box::new(move |d| Box::pin(time::sleep(d))),
-    );
+    )
+    .with_liveness_runtime(LivenessRuntime::dedicated()?);
     Ok(local_worker)
 }
 
@@ -1628,23 +1696,71 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             running_actions_manager.metrics(),
         )));
         let registration = WorkerRegistration::new(&config.name);
+        // Startup work, before anything depends on the thread: the first
+        // admission and registration then wait on no file.
+        let free_memory = Arc::new(FreeMemory::default());
+        free_memory.set(crate::capacity::free_memory_kb());
         Self {
+            cgroup: CgroupFacts::read(&config),
             config,
             running_actions_manager,
             connection_factory,
             sleep_fn: Some(sleep_fn),
             jitter_fn: Box::new(wall_clock_jitter),
-            capacity_fn: Box::new(crate::capacity::observe_cgroup),
+            free_memory_fn: Some(Arc::new(crate::capacity::free_memory_kb)),
+            free_memory,
+            liveness: None,
             metrics,
             registration,
         }
     }
 
-    /// Takes the cgroup's limits from `capacity_fn` instead of reading
-    /// them, for tests that must not depend on where they run.
+    /// Runs the keepalive and the scheduler connection on `liveness`
+    /// instead of the runtime `run` is called on, so that a busy worker
+    /// still reports itself alive.
     #[must_use]
-    pub fn with_capacity_fn(mut self, capacity_fn: CapacityFn) -> Self {
-        self.capacity_fn = capacity_fn;
+    pub fn with_liveness_runtime(mut self, liveness: LivenessRuntime) -> Self {
+        self.liveness = Some(liveness);
+        self
+    }
+
+    /// Takes the worker's free memory from `free_memory_fn` instead of
+    /// reading the cgroup, for tests. Read once now and then refreshed on
+    /// the blocking pool like the real figure.
+    #[must_use]
+    pub fn with_free_memory_fn(mut self, free_memory_fn: FreeMemoryFn) -> Self {
+        self.free_memory.set(free_memory_fn());
+        self.free_memory_fn = Some(free_memory_fn);
+        self
+    }
+
+    /// A free memory figure that never changes and is never read again,
+    /// for the simulator, whose workers must touch neither the host nor a
+    /// thread outside its runtime.
+    #[must_use]
+    pub fn with_fixed_free_memory(mut self, free_memory_kb: Option<u64>) -> Self {
+        self.free_memory.set(free_memory_kb);
+        self.free_memory_fn = None;
+        self
+    }
+
+    /// Takes the cgroup's limits as `observed` instead of the ones read,
+    /// for tests that must not depend on where they run.
+    #[must_use]
+    pub const fn with_observed_capacity(
+        mut self,
+        observed: Option<crate::capacity::ObservedCapacity>,
+    ) -> Self {
+        self.cgroup.observed = observed;
+        self
+    }
+
+    /// Whether the worker's memory counts as limited (see
+    /// `admits_when_idle`), instead of reading the cgroup, for a run that
+    /// must not depend on the host.
+    #[must_use]
+    pub const fn with_memory_limited(mut self, memory_limited: bool) -> Self {
+        self.cgroup.memory_limited = memory_limited;
         self
     }
 
@@ -1706,16 +1822,12 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             }
         }
 
-        let mut platform_properties = self.config.platform_properties.clone();
-        let memory_headroom_percent =
-            crate::capacity::advertised_memory_headroom_percent(&self.config);
-        if let Some(capacity) = &self.config.capacity {
-            crate::capacity::apply(capacity, memory_headroom_percent, &mut platform_properties)
-                .err_tip(|| "Advertising capacity from the cgroup")?;
-        }
-        // Decided once, so what admission does and what the scheduler is
-        // told always agree.
-        let admits_when_idle = crate::capacity::memory_is_limited();
+        // Read when the worker was built. `admits_when_idle` is decided
+        // once, so what admission does and what the scheduler is told
+        // always agree.
+        let platform_properties = self.cgroup.platform_properties.clone()?;
+        let observed = self.cgroup.observed;
+        let admits_when_idle = self.cgroup.memory_limited;
         let mut connect_worker_request = make_connect_worker_request(
             self.config.name.clone(),
             &platform_properties,
@@ -1728,7 +1840,6 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             admits_when_idle,
         )
         .await?;
-        let observed = (self.capacity_fn)();
         for lowered in crate::capacity::finish_registration(
             &mut connect_worker_request,
             observed,
@@ -1775,6 +1886,7 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
                 max_inflight_tasks,
                 property: memory_property,
                 admits_when_idle,
+                free: self.free_memory.clone(),
             },
             update_for_worker_stream,
         ))
@@ -1792,6 +1904,14 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
         // case it was spawned by a path that bypassed `on_thread_start`.
         // No-op on non-macOS.
         let _ = crate::qos::set_user_initiated();
+
+        let liveness = self
+            .liveness
+            .take()
+            .unwrap_or_else(LivenessRuntime::current);
+        let _free_memory_refresh = self.free_memory_fn.clone().map(|read| {
+            crate::liveness::spawn_free_memory_refresh(&liveness, self.free_memory.clone(), read)
+        });
 
         let sleep_fn = self
             .sleep_fn
@@ -1830,8 +1950,10 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
         });
 
         loop {
-            // First connect to our endpoint.
-            let mut client = match (self.connection_factory)().await {
+            // First connect to our endpoint, on the liveness runtime, so
+            // the tasks that drive the connection run where the keepalive
+            // does and a keepalive reaches the socket without this runtime.
+            let mut client = match liveness.run("connect", (self.connection_factory)()).await {
                 Ok(client) => client,
                 Err(e) => {
                     (error_handler)(e, "connect").await;
@@ -1854,6 +1976,7 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
                         worker_id,
                         dispatch_ack,
                         memory,
+                        liveness.clone(),
                         self.running_actions_manager.clone(),
                         self.metrics.clone(),
                     ),

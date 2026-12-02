@@ -87,6 +87,7 @@ impl ProcessTableCache {
 /// [`ticks_to_millis`]). Blocking; a process that cannot be read is left
 /// out, and its ticks are `None` when only they cannot be read.
 pub fn live_process_table() -> Vec<(ProcEntry, Option<u64>)> {
+    crate::blocking::enter();
     platform::live_process_table()
 }
 
@@ -95,6 +96,7 @@ pub fn live_process_table() -> Vec<(ProcEntry, Option<u64>)> {
 /// footprint on macOS, the private commit charge on Windows. `None` when
 /// the process cannot be read.
 pub fn read_process_memory_kb(pid: u32) -> Option<u64> {
+    crate::blocking::enter();
     platform::read_process_memory_kb(pid)
 }
 
@@ -111,6 +113,7 @@ pub const EXACT_MEMORY_READ_WALKS_PAGES: bool = cfg!(target_os = "linux");
 /// elsewhere the exact figure, itself a counter read. `None` when the
 /// process cannot be read.
 pub fn read_process_memory_bound_kb(pid: u32) -> Option<u64> {
+    crate::blocking::enter();
     #[cfg(target_os = "linux")]
     return platform::read_process_resident_kb(pid);
     #[cfg(not(target_os = "linux"))]
@@ -121,6 +124,7 @@ pub fn read_process_memory_bound_kb(pid: u32) -> Option<u64> {
 /// snapshot (see [`ticks_to_millis`]). `None` when the process cannot be
 /// read.
 pub fn read_process_cpu_ticks(pid: u32) -> Option<u64> {
+    crate::blocking::enter();
     platform::read_process_cpu_ticks(pid)
 }
 
@@ -134,6 +138,7 @@ pub fn ticks_to_millis(ticks: u64) -> u64 {
 /// Whether `pid` is still a process on the host: on unix including one that
 /// has exited but not yet been waited for, on Windows only a running one.
 pub fn process_exists(pid: u32) -> bool {
+    crate::blocking::enter();
     platform::process_exists(pid)
 }
 

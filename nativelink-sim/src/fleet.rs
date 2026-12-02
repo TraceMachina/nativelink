@@ -208,7 +208,11 @@ pub fn spawn_worker(
             })
         }),
         Box::new(|duration| Box::pin(tokio::time::sleep(duration))),
-    );
+    )
+    // Nothing read from the host, nothing on a thread outside this runtime.
+    .with_observed_capacity(None)
+    .with_memory_limited(false)
+    .with_fixed_free_memory(None);
     let (shutdown, shutdown_rx) = broadcast::channel(1);
     let task = background_spawn!("fleet_worker", local_worker.run(shutdown_rx));
     RunningWorker {

@@ -204,7 +204,7 @@ type SpawnedChild = process::Child;
 async fn hard_kill(child: &mut SpawnedChild, watch: &ActionMemoryWatch, why: &str) {
     #[cfg(target_family = "unix")]
     if let Some(pgid) = child.id() {
-        signal_action(pgid, watch, libc::SIGKILL);
+        signal_action(pgid, watch, libc::SIGKILL).await;
     }
     #[cfg(not(target_family = "unix"))]
     let _ = watch;
@@ -227,7 +227,7 @@ async fn stop_action(
     if !grace.is_zero()
         && let Some(pgid) = child.id()
     {
-        signal_action(pgid, watch, libc::SIGTERM);
+        signal_action(pgid, watch, libc::SIGTERM).await;
         return tokio::time::sleep(grace).boxed().fuse();
     }
     hard_kill(child, watch, why).await;
@@ -482,6 +482,7 @@ fn start_action_resource_usage_sampler(
 /// run it on the blocking pool.
 #[cfg(target_family = "unix")]
 pub fn directory_private_kb(directory: &Path, since: SystemTime) -> u64 {
+    crate::blocking::enter();
     let mut total_blocks: u64 = 0;
     let mut pending = vec![directory.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -520,6 +521,7 @@ pub fn directory_private_kb(_directory: &Path, _since: SystemTime) -> u64 {
 #[cfg(target_family = "unix")]
 pub fn directory_stamp(directory: &Path) -> Result<SystemTime, Error> {
     use std::os::unix::io::AsRawFd;
+    crate::blocking::enter();
     let dir = std::fs::File::open(directory)
         .err_tip(|| format!("Opening {} to stamp it", directory.display()))?;
     // SAFETY: a zeroed timespec is valid; only tv_nsec is set.
@@ -575,17 +577,28 @@ fn signal_process_group(pgid: u32, signal: i32) -> bool {
 /// now (see [`action_membership`]). The action's own group alone misses a
 /// test that `set -m` moved to a group of its own, which would survive the
 /// kill and keep its memory. Returns whether any process got it.
+///
+/// A group that left the action's is found by following parent pids from
+/// it, so the scan comes before any signal: a parent killed first lets its
+/// job be reparented, and then nothing leads to it. The scan reads every
+/// process on the host, so it and the signals run on the blocking pool;
+/// without a pool (the runtime is shutting down) only the action's own group
+/// is signalled.
 #[cfg(target_family = "unix")]
-fn signal_action(action_pgid: u32, watch: &ActionMemoryWatch, signal: i32) -> bool {
+async fn signal_action(action_pgid: u32, watch: &ActionMemoryWatch, signal: i32) -> bool {
     let mut seeds = watch.process_groups.lock().clone();
     seeds.push(action_pgid);
-    let mut groups = action_membership_live(&seeds).groups;
-    groups.insert(action_pgid);
-    let mut delivered = false;
-    for pgid in groups {
-        delivered |= signal_process_group(pgid, signal);
-    }
-    delivered
+    crate::blocking::off_runtime("action_signal", move || {
+        let mut groups = action_membership_live(&seeds).groups;
+        groups.insert(action_pgid);
+        let mut delivered = false;
+        for pgid in groups {
+            delivered |= signal_process_group(pgid, signal);
+        }
+        delivered
+    })
+    .await
+    .unwrap_or_else(|_| signal_process_group(action_pgid, signal))
 }
 
 async fn finish_action_resource_usage_sampler(
@@ -623,21 +636,38 @@ async fn sample_action_resource_usage(
     let mut memory_gate = ExactMemoryGate::new(oom_limit_kb);
 
     let watch = ceilings.watch.clone();
+    // One sample: the members' memory, and whether the action is gone (its
+    // group leader reaped and no member left). Every read is a blocking one
+    // per member process, so the whole sample runs on the blocking pool;
+    // the tick map and the gate travel there and back. A pool that is gone
+    // means the runtime is shutting down, which ends the sampler.
     let sample = async |peak_memory_kb: &mut u64,
                         cpu_ticks_by_pid: &mut HashMap<u32, u64>,
                         memory_gate: &mut ExactMemoryGate,
                         exact: bool| {
         let table = process_table.current().await;
-        let observed =
-            sample_process_group(pgid, &table, &watch, cpu_ticks_by_pid, memory_gate, exact);
+        let watch = watch.clone();
+        let mut ticks = core::mem::take(cpu_ticks_by_pid);
+        let mut gate = *memory_gate;
+        let sampled = crate::blocking::off_runtime("action_sample", move || {
+            let observed = sample_process_group(pgid, &table, &watch, &mut ticks, &mut gate, exact);
+            let gone = observed.is_none() && !process_exists(pgid);
+            (observed, gone, ticks, gate)
+        })
+        .await;
+        let Ok((observed, gone, ticks, gate)) = sampled else {
+            return (None, true);
+        };
+        *cpu_ticks_by_pid = ticks;
+        *memory_gate = gate;
         if let Some(memory_kb) = observed {
             *peak_memory_kb = (*peak_memory_kb).max(memory_kb);
         }
-        observed
+        (observed, gone)
     };
 
     loop {
-        let observed = sample(
+        let (observed, gone) = sample(
             &mut peak_memory_kb,
             &mut cpu_ticks_by_pid,
             &mut memory_gate,
@@ -651,9 +681,7 @@ async fn sample_action_resource_usage(
             last_memory_kb = memory_kb;
             ceilings.watch.observe(memory_kb);
         }
-        if observed.is_none() && !process_exists(pgid) {
-            // The group leader has been reaped and no member process remains,
-            // so the action is finished.
+        if gone {
             break;
         }
         // Two consecutive samples over the ceiling, so one spike between
@@ -741,7 +769,7 @@ async fn sample_action_resource_usage(
     // The final figure settles the peak and how the action ended, so every
     // way out takes it exact. A pooled process is still there to read; a
     // finished group has nothing left and changes nothing.
-    if let Some(memory_kb) = sample(
+    if let (Some(memory_kb), _) = sample(
         &mut peak_memory_kb,
         &mut cpu_ticks_by_pid,
         &mut memory_gate,
@@ -3515,7 +3543,14 @@ impl RunningActionImpl {
                 .get(property)
                 .and_then(|value| value.parse::<u64>().ok())
             && reserved_kb > 0
-            && let Some(free_kb) = free_disk_kb(&self.running_actions_manager.root_action_directory)
+            && let Some(free_kb) = {
+                // `statvfs` can wait on a busy volume.
+                let root = self.running_actions_manager.root_action_directory.clone();
+                crate::blocking::off_runtime("disk_guard", move || free_disk_kb(&root))
+                    .await
+                    .ok()
+                    .flatten()
+            }
         {
             // Held across the check and the insert, so two actions
             // preparing at once cannot both pass on the same free space.
@@ -3602,36 +3637,50 @@ impl RunningActionImpl {
         Ok(self)
     }
 
-    pub fn canonicalise_path(
+    /// The program to run. One named with a path is resolved against the
+    /// action's work directory; resolving walks the filesystem, so it runs
+    /// on the blocking pool, and no lock is held while it does.
+    pub async fn canonicalise_path(
         self: &Arc<Self>,
         arg: &OsStr,
         working_directory: &String,
     ) -> Result<PathBuf, Error> {
         #[cfg(target_os = "linux")]
-        if let Some(mounts) = self.state.lock().input_mounts.as_ref()
-            && let Some(path) = mounts.executable_path(working_directory, arg)?
         {
-            return Ok(path);
+            let mounts = self.state.lock().input_mounts.clone();
+            if let Some(mounts) = mounts {
+                let (working_directory, arg) = (working_directory.clone(), arg.to_owned());
+                let in_mount = crate::blocking::off_runtime("resolve_mounted_program", move || {
+                    mounts.executable_path(&working_directory, &arg)
+                })
+                .await??;
+                if let Some(path) = in_mount {
+                    return Ok(path);
+                }
+            }
         }
         // If the program contains a slash, we treat it as a path and resolve it relative to the work directory.
-        Ok(if Path::new(arg).components().count() > 1 {
-            let canonical_path = PathBuf::from(&self.work_directory)
-                .join(working_directory)
-                .join(arg);
+        if Path::new(arg).components().count() <= 1 {
+            return Ok(PathBuf::from(arg));
+        }
+        let path = PathBuf::from(&self.work_directory)
+            .join(working_directory)
+            .join(arg);
+        crate::blocking::off_runtime("resolve_program", move || {
+            crate::blocking::enter();
             if cfg!(target_os = "windows") {
                 // Workaround for https://github.com/rust-lang/rust/issues/42869 using a windows-specific crate
-                dunce::canonicalize(canonical_path)
+                dunce::canonicalize(path)
             } else {
-                canonical_path.canonicalize()
+                path.canonicalize()
             }
-            .err_tip(|| {
-                format!(
-                    "Could not canonicalize path for command root {}.",
-                    arg.to_string_lossy()
-                )
-            })?
-        } else {
-            PathBuf::from(arg)
+        })
+        .await?
+        .err_tip(|| {
+            format!(
+                "Could not canonicalize path for command root {}.",
+                arg.to_string_lossy()
+            )
         })
     }
 
@@ -3776,6 +3825,7 @@ impl RunningActionImpl {
 
         let program = self
             .canonicalise_path(args[0], &command_proto.working_directory)
+            .await
             .err_tip(|| format!("Canonicalisation failure. Command={args:#?}"))?;
         let requested_timeout = if self.action_info.timeout.is_zero() {
             self.running_actions_manager.max_action_timeout
@@ -4086,9 +4136,52 @@ impl RunningActionImpl {
         #[cfg(target_family = "unix")]
         command_builder.process_group(0);
 
-        let mut child_process = command_builder
-            .spawn()
-            .err_tip(|| format!("Could not execute command {args:?}"))?;
+        // The disk reservation, held to only with `disk: soft`. Measuring
+        // walks the whole action directory, inputs included, so the guard
+        // alone pays for it only for an action that reserved disk.
+        let disk_enforcement = self
+            .running_actions_manager
+            .execution_configuration
+            .resource_enforcement
+            .as_ref()
+            .and_then(|enforcement| {
+                let property = enforcement.disk_property_name.as_deref()?;
+                let reserved_kb = self
+                    .action_info
+                    .platform_properties
+                    .get(property)
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let limit_kb = (enforcement.disk_soft && reserved_kb > 0).then(|| {
+                    reserved_kb.saturating_mul(100 + enforcement.disk_headroom_percent) / 100
+                });
+                (reserved_kb > 0 || enforcement.disk_soft).then_some((reserved_kb, limit_kb))
+            });
+        // The stamp the disk walk compares file times against, taken just
+        // before the fork. Both block, so each runs on the blocking pool.
+        let disk_directory = match disk_enforcement {
+            Some(_) => {
+                let directory = PathBuf::from(&self.action_directory);
+                let stamped = directory.clone();
+                let since =
+                    crate::blocking::off_runtime("disk_stamp", move || directory_stamp(&stamped))
+                        .await
+                        .and_then(|stamp| stamp)
+                        .unwrap_or_else(|err| {
+                            warn!(?err, "Timing the disk walk by the wall clock instead");
+                            SystemTime::now()
+                        });
+                Some((directory, since))
+            }
+            None => None,
+        };
+        let spawned = crate::blocking::off_runtime("action_spawn", move || {
+            crate::blocking::enter();
+            command_builder.spawn()
+        })
+        .await?;
+        let mut child_process =
+            spawned.err_tip(|| format!("Could not execute command {args:?}"))?;
         // Ours until the wait below collects it; the reaper leaves it alone.
         let _owned_child = crate::reaper::OwnedChild::new(child_process.id());
         let stdout_reader = child_process
@@ -4135,27 +4228,6 @@ impl RunningActionImpl {
             memory_reservation.map_or(0, |(reserved_kb, _)| reserved_kb),
             Ordering::Relaxed,
         );
-        // The disk reservation, held to only with `disk: soft`. Measuring
-        // walks the whole action directory, inputs included, so the guard
-        // alone pays for it only for an action that reserved disk.
-        let disk_enforcement = self
-            .running_actions_manager
-            .execution_configuration
-            .resource_enforcement
-            .as_ref()
-            .and_then(|enforcement| {
-                let property = enforcement.disk_property_name.as_deref()?;
-                let reserved_kb = self
-                    .action_info
-                    .platform_properties
-                    .get(property)
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let limit_kb = (enforcement.disk_soft && reserved_kb > 0).then(|| {
-                    reserved_kb.saturating_mul(100 + enforcement.disk_headroom_percent) / 100
-                });
-                (reserved_kb > 0 || enforcement.disk_soft).then_some((reserved_kb, limit_kb))
-            });
         let (over_limit_tx, over_limit_rx) = oneshot::channel::<OverLimit>();
         // Holds the sender when no ceiling is enforced, so the receiver
         // below stays pending instead of resolving closed.
@@ -4178,14 +4250,6 @@ impl RunningActionImpl {
                 (memory_limit_kb.is_some() || disk_limit_kb.is_some() || pressure_kill_armed)
                     .then(|| over_limit_keepalive.take())
                     .flatten();
-            let disk_directory = disk_enforcement.map(|_| {
-                let directory = PathBuf::from(&self.action_directory);
-                let since = directory_stamp(&directory).unwrap_or_else(|err| {
-                    warn!(?err, "Timing the disk walk by the wall clock instead");
-                    SystemTime::now()
-                });
-                (directory, since)
-            });
             start_action_resource_usage_sampler(
                 pgid,
                 Ceilings {
@@ -4432,8 +4496,10 @@ impl RunningActionImpl {
                     // the action would sit here until its timeout. The
                     // sandboxes Bazel runs locally end them the same way.
                     #[cfg(target_family = "unix")]
-                    let had_stragglers = action_pgid
-                        .is_some_and(|pgid| signal_action(pgid, &self.memory_watch, libc::SIGKILL));
+                    let had_stragglers = match action_pgid {
+                        Some(pgid) => signal_action(pgid, &self.memory_watch, libc::SIGKILL).await,
+                        None => false,
+                    };
                     #[cfg(not(target_family = "unix"))]
                     let had_stragglers = false;
                     // An action that exited on its own with nothing left in
@@ -5445,6 +5511,7 @@ impl ResourceEnforcement {
 /// process may use it.
 #[cfg(target_family = "unix")]
 pub fn free_disk_kb(path: &str) -> Option<u64> {
+    crate::blocking::enter();
     let c_path = std::ffi::CString::new(path).ok()?;
     let mut stat: libc::statvfs = unsafe { core::mem::zeroed() };
     // SAFETY: `c_path` is a valid C string and `stat` is a zeroed out
@@ -6015,21 +6082,26 @@ impl RunningActionsManagerImpl {
                 let dir_path =
                     PathBuf::from(&self.root_action_directory).join(operation_id.to_string());
 
-                if !dir_path.exists() {
-                    return Ok(());
-                }
+                // Resolving it says whether it is there at all.
+                let canonical_dir = match fs::canonicalize(&dir_path).await {
+                    Ok(canonical_dir) => canonical_dir,
+                    Err(err) if err.code == Code::NotFound => return Ok(()),
+                    Err(err) => {
+                        return Err(err).err_tip(|| {
+                            format!("Failed to canonicalize directory: {}", dir_path.display())
+                        });
+                    }
+                };
 
                 // Safety check: ensure we're only removing directories under root_action_directory
-                let root_path = Path::new(&self.root_action_directory);
-                let canonical_root = root_path.canonicalize().err_tip(|| {
-                    format!(
-                        "Failed to canonicalize root directory: {}",
-                        self.root_action_directory
-                    )
-                })?;
-                let canonical_dir = dir_path.canonicalize().err_tip(|| {
-                    format!("Failed to canonicalize directory: {}", dir_path.display())
-                })?;
+                let canonical_root = fs::canonicalize(&self.root_action_directory)
+                    .await
+                    .err_tip(|| {
+                        format!(
+                            "Failed to canonicalize root directory: {}",
+                            self.root_action_directory
+                        )
+                    })?;
 
                 if !canonical_dir.starts_with(&canonical_root) {
                     return Err(make_err!(
@@ -6472,10 +6544,14 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
         let Some(manager) = manager.upgrade() else {
             return;
         };
-        let Some(full_avg10) = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| crate::capacity::parse_pressure_full_avg10(&text))
-        else {
+        let pressure_file = path.clone();
+        let Some(full_avg10) = crate::blocking::off_runtime("memory_pressure", move || {
+            std::fs::read_to_string(pressure_file)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|text| crate::capacity::parse_pressure_full_avg10(&text)) else {
             continue;
         };
         if !window.observe(full_avg10, Instant::now()) {

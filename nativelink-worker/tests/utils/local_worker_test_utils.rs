@@ -352,6 +352,21 @@ pub(crate) async fn setup_local_worker_with_capacity(
     local_worker_config: LocalWorkerConfig,
     observed: Option<ObservedCapacity>,
 ) -> TestContext {
+    setup_local_worker_customized(local_worker_config, |worker| {
+        worker.with_observed_capacity(observed)
+    })
+    .await
+}
+
+/// The worker under test, before it runs.
+pub(crate) type TestWorker = LocalWorker<MockWorkerApiClient, MockRunningActionsManager>;
+
+/// A worker that `customize` has changed before it starts to run. Without a
+/// customization it reads no cgroup limits, wherever the test runs.
+pub(crate) async fn setup_local_worker_customized(
+    local_worker_config: LocalWorkerConfig,
+    customize: impl FnOnce(TestWorker) -> TestWorker,
+) -> TestContext {
     let mock_worker_api_client = MockWorkerApiClient::new();
     let mock_worker_api_client_clone = mock_worker_api_client.clone();
     let actions_manager = Arc::new(MockRunningActionsManager::new());
@@ -367,7 +382,8 @@ pub(crate) async fn setup_local_worker_with_capacity(
         // runtime a chance to drop aborted tasks, as real sleeps do.
         Box::new(move |_| Box::pin(async move { tokio::task::yield_now().await })),
     )
-    .with_capacity_fn(Box::new(move || observed));
+    .with_observed_capacity(None);
+    let worker = customize(worker);
     let (shutdown_tx, shutdown_rx) = broadcast::channel::<ShutdownGuard>(BROADCAST_CAPACITY);
 
     let registration = worker.registration();
