@@ -1,0 +1,59 @@
+---
+# nativelink-nightly: a daily pipeline schedule on main, trusted lane only.
+# Runs what GitHub runs only on its nightly schedule.
+steps:
+  - label: ":rust: Cargo"
+    key: cargo
+    command: .buildkite/cargo.sh
+    timeout_in_minutes: 60
+    retry: &retry
+      automatic:
+        # The agent was lost, stopped or refused the job, or the job couldn't start.
+        # A timeout or cancel has signal_reason cancel, so it isn't retried.
+        - exit_status: -1
+          signal_reason: none
+          limit: 2
+        - exit_status: "*"
+          signal_reason: agent_stop
+          limit: 2
+        - exit_status: "*"
+          signal_reason: agent_refused
+          limit: 2
+        - exit_status: "*"
+          signal_reason: process_run_error
+          limit: 2
+        - exit_status: "*"
+          signal_reason: stack_error
+          limit: 2
+
+  - label: ":nix: Cargo in the dev shell"
+    key: nix-cargo
+    command: .buildkite/nix-cargo.sh
+    timeout_in_minutes: 180
+    retry: *retry
+
+  - label: ":nix: {{matrix}} with NativeLink"
+    key: nix-integration
+    command: nix run -L ".#{{matrix}}-with-nativelink-test"
+    matrix: [buildstream, buck2, mongo]
+    timeout_in_minutes: 45
+    retry: *retry
+
+  - label: ":bazel: LRE {{matrix}}"
+    key: lre
+    command: .buildkite/lre.sh "{{matrix}}"
+    matrix: [lre-cc, lre-rs]
+    timeout_in_minutes: 45
+    retry: *retry
+
+  - label: ":test_tube: Simulation"
+    key: sim
+    command: .buildkite/sim-nightly.sh
+    timeout_in_minutes: 300
+    retry: *retry
+
+  - label: ":bug: Fuzz"
+    key: fuzz
+    command: .buildkite/fuzz.sh
+    timeout_in_minutes: 45
+    retry: *retry
