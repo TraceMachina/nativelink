@@ -55,12 +55,10 @@ use tracing::{Level, event};
 
 use crate::cas_utils::is_zero_digest;
 use crate::common_s3_utils::{TlsClient, install_default_rustls_crypto_provider};
+use crate::s3_store::{MAX_UPLOAD_SIZE, multipart_part_size};
 
 // S3 parts cannot be smaller than this number
 const MIN_MULTIPART_SIZE: u64 = 5 * 1024 * 1024; // 5MB
-
-// S3 parts cannot be larger than this number
-const MAX_MULTIPART_SIZE: u64 = 5 * 1024 * 1024 * 1024; // 5GB
 
 // S3 parts cannot be more than this number
 const MAX_UPLOAD_PARTS: usize = 10_000;
@@ -359,6 +357,10 @@ where
             .await
     }
 
+    fn max_upload_size(&self) -> u64 {
+        MAX_UPLOAD_SIZE
+    }
+
     async fn update(
         self: Pin<&Self>,
         key: StoreKey<'_>,
@@ -376,6 +378,15 @@ where
         let max_size = match size_info {
             UploadSizeInfo::ExactSize(sz) | UploadSizeInfo::MaxSize(sz) => sz,
         };
+
+        // Refused before any request, as in the S3 store: a larger upload
+        // needs more parts than the part limit.
+        if max_size > MAX_UPLOAD_SIZE {
+            return Err(make_err!(
+                Code::FailedPrecondition,
+                "File size exceeds max of {MAX_UPLOAD_SIZE}"
+            ));
+        }
 
         // For small files, use simple upload. For larger files or unknown size, use multipart
         if max_size < MIN_MULTIPART_SIZE && matches!(size_info, UploadSizeInfo::ExactSize(_)) {
@@ -478,8 +489,7 @@ where
             }))
             .await?;
 
-        let bytes_per_upload_part =
-            (max_size / (MIN_MULTIPART_SIZE - 1)).clamp(MIN_MULTIPART_SIZE, MAX_MULTIPART_SIZE);
+        let bytes_per_upload_part = multipart_part_size(max_size);
 
         let upload_parts = move || async move {
             let (tx, mut rx) = tokio::sync::mpsc::channel(self.multipart_max_concurrent_uploads);
@@ -634,7 +644,7 @@ where
         offset: u64,
         length: Option<u64>,
     ) -> Result<(), Error> {
-        if is_zero_digest(key.borrow()) {
+        if is_zero_digest(key.borrow()) || length == Some(0) {
             writer
                 .send_eof()
                 .err_tip(|| "Failed to send zero EOF in ONTAP S3 store get_part")?;
@@ -642,8 +652,9 @@ where
         }
 
         let s3_path = &self.make_s3_path(&key);
+        // The end of an HTTP range is inclusive.
         let end_read_byte = length
-            .map_or(Some(None), |length| Some(offset.checked_add(length)))
+            .map_or(Some(None), |length| Some(offset.checked_add(length - 1)))
             .err_tip(|| "Integer overflow protection triggered")?;
 
         self.retrier

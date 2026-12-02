@@ -264,3 +264,23 @@ async fn scheduler_defers_to_a_peers_worker_it_cannot_see() -> Result<(), Error>
     );
     Ok(())
 }
+
+/// A scheduler hears of every peer, however many there are.
+#[nativelink_test]
+async fn a_scheduler_sees_all_of_more_than_ten_peers() -> Result<(), Error> {
+    const PEERS: u64 = 12;
+    let fake_redis_backend: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
+    let port = fake_redis_backend.clone().run().await;
+    let db = make_db(&fake_redis_backend, port).await?;
+    let peer_ids: Vec<String> = (0..PEERS).map(|peer| format!("peer-{peer:02}")).collect();
+    for (gpu_count, peer_id) in (0..PEERS).zip(&peer_ids) {
+        db.exchange_fleet_capabilities(peer_id, vec![shape(gpu_count)], TTL)
+            .await?;
+    }
+
+    let peers = db.exchange_fleet_capabilities("self", vec![], TTL).await?;
+    let mut seen: Vec<String> = peers.into_iter().map(|peer| peer.scheduler_id).collect();
+    seen.sort();
+    assert_eq!(seen, peer_ids);
+    Ok(())
+}

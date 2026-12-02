@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use core::cmp;
 use core::pin::Pin;
 use core::time::Duration;
 use std::borrow::Cow;
@@ -60,7 +59,7 @@ use crate::common_s3_utils::{BodyWrapper, TlsClient};
 
 // S3 object cannot be larger than this number. See:
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html
-const MAX_UPLOAD_SIZE: u64 = 48 * 1024 * 1024 * 1024 * 1024; // 48TiB (technically should be 48.8 TiB, but close enough)
+pub(crate) const MAX_UPLOAD_SIZE: u64 = 48 * 1024 * 1024 * 1024 * 1024; // 48TiB (technically should be 48.8 TiB, but close enough)
 
 // S3 parts cannot be smaller than this number. See:
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html
@@ -82,6 +81,25 @@ const DEFAULT_MAX_RETRY_BUFFER_PER_REQUEST: usize = 5 * 1024 * 1024; // 5MB.
 // Default limit for concurrent part uploads per multipart upload.
 // Note: If you change this, adjust the docs in the config.
 const DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS: usize = 10;
+
+/// Size of every part but the last in a multipart upload of at most
+/// `max_size` bytes: a whole number of MiB from `MIN_MULTIPART_SIZE` to
+/// `MAX_MULTIPART_SIZE`, and the minimum while the upload fits in
+/// `MAX_UPLOAD_PARTS` parts of that size.
+///
+/// The upload fits in `MAX_UPLOAD_PARTS` parts for any `max_size` up to
+/// `MAX_UPLOAD_PARTS` parts of `MAX_MULTIPART_SIZE` (10,000 x 5 GiB). Past
+/// that it does not, so a caller must refuse a larger upload first.
+pub fn multipart_part_size(max_size: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    // Rounded up: rounding down leaves a remainder that needs one more part
+    // than S3 accepts. To a whole MiB: by default ONTAP only takes parts
+    // aligned to that.
+    max_size
+        .div_ceil(MAX_UPLOAD_PARTS)
+        .next_multiple_of(MIB)
+        .clamp(MIN_MULTIPART_SIZE, MAX_MULTIPART_SIZE)
+}
 
 #[derive(Debug, MetricsComponent)]
 pub struct S3Store<NowFn> {
@@ -461,23 +479,7 @@ where
 
         // S3 requires us to upload in parts if the size is greater than 5GB. The part size must be at least
         // 5MB (except last part) and can have up to 10,000 parts.
-
-        // Calculate of number of chunks if we upload in 5MB chucks (min chunk size), clamping to
-        // 10,000 parts and correcting for lossy integer division. This provides the
-        let chunk_count = (max_size / MIN_MULTIPART_SIZE).clamp(0, MAX_UPLOAD_PARTS - 1) + 1;
-
-        // Using clamped first approximation of number of chunks, calculate byte count of each
-        // chunk, excluding last chunk, clamping to min/max upload size 5MB, 5GB.
-        let bytes_per_upload_part =
-            (max_size / chunk_count).clamp(MIN_MULTIPART_SIZE, MAX_MULTIPART_SIZE);
-
-        // Sanity check before continuing.
-        if !(MIN_MULTIPART_SIZE..MAX_MULTIPART_SIZE).contains(&bytes_per_upload_part) {
-            return Err(make_err!(
-                Code::FailedPrecondition,
-                "Failed to calculate file chuck size (min, max, calc): {MIN_MULTIPART_SIZE}, {MAX_MULTIPART_SIZE}, {bytes_per_upload_part}",
-            ));
-        }
+        let bytes_per_upload_part = multipart_part_size(max_size);
 
         let upload_parts = move || async move {
             // Bound both queued parts and in-flight requests so a fast source
@@ -550,7 +552,7 @@ where
             let mut total_uploaded = 0;
 
             let mut completed_parts = Vec::with_capacity(
-                usize::try_from(cmp::min(MAX_UPLOAD_PARTS, chunk_count))
+                usize::try_from(max_size.div_ceil(bytes_per_upload_part))
                     .err_tip(|| "Could not convert u64 to usize")?,
             );
             tokio::pin!(read_stream_fut);

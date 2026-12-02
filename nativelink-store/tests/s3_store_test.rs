@@ -29,7 +29,7 @@ use mock_instant::thread_local::MockClock;
 use nativelink_config::stores::{CommonObjectSpec, ExperimentalAwsSpec};
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_macro::nativelink_test;
-use nativelink_store::s3_store::S3Store;
+use nativelink_store::s3_store::{S3Store, multipart_part_size};
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::channel_body_for_tests::ChannelBody;
 use nativelink_util::common::DigestInfo;
@@ -759,8 +759,8 @@ async fn has_with_expired_result() -> Result<(), Error> {
 }
 
 // Regression test for multipart upload chunk size calculation.
-// Verifies that chunk_count calculation: (max_size / MIN_MULTIPART_SIZE).clamp(0, MAX_UPLOAD_PARTS - 1) + 1
-// correctly handles files that result in the minimum chunk size being used.
+// Verifies that an upload small enough for parts of the minimum size is sent
+// in parts of exactly that size.
 #[nativelink_test]
 async fn multipart_chunk_size_clamp_min() -> Result<(), Error> {
     // Same as in s3_store.
@@ -1104,20 +1104,33 @@ async fn incomplete_multipart_upload_aborts_before_s3_commit() -> Result<(), Err
 #[nativelink_test]
 async fn update_accepts_its_advertised_max_upload_size() -> Result<(), Error> {
     const DATA: &[u8] = b"unknown-length";
+    // 10,000 parts of 5 GiB: the most a multipart upload can hold.
+    const LARGEST_MULTIPART_UPLOAD: u64 = 10_000 * 5 * 1024 * 1024 * 1024;
     let digest = DigestInfo::try_new(VALID_HASH1, DATA.len() as u64)?;
 
-    let refusing = store_with(
-        &compatible_endpoint_spec(true),
-        StaticReplayClient::new(vec![]),
-    )
-    .await?;
-    let (mut tx, rx) = make_buf_channel_pair();
-    tx.send(DATA.into()).await?;
-    tx.send_eof()?;
-    let result = refusing
-        .update(digest, rx, UploadSizeInfo::MaxSize(u64::MAX))
-        .await;
-    assert_eq!(result.unwrap_err().code, Code::FailedPrecondition);
+    let refused = StaticReplayClient::new(vec![]);
+    let refusing = store_with(&compatible_endpoint_spec(true), refused.clone()).await?;
+    for size in [
+        refusing.max_upload_size() + 1,
+        LARGEST_MULTIPART_UPLOAD + 1,
+        u64::MAX,
+    ] {
+        for upload_size in [
+            UploadSizeInfo::ExactSize(size),
+            UploadSizeInfo::MaxSize(size),
+        ] {
+            let (mut tx, rx) = make_buf_channel_pair();
+            tx.send(DATA.into()).await?;
+            tx.send_eof()?;
+            let result = refusing.update(digest, rx, upload_size).await;
+            assert_eq!(
+                result.unwrap_err().code,
+                Code::FailedPrecondition,
+                "{upload_size:?}"
+            );
+        }
+    }
+    assert_eq!(refused.actual_requests().count(), 0);
 
     let mock = StaticReplayClient::new(vec![
         ReplayEvent::new(http::Request::builder().body(SdkBody::empty()).unwrap(),
@@ -1144,5 +1157,188 @@ async fn update_accepts_its_advertised_max_upload_size() -> Result<(), Error> {
         .map(|request| request.method().to_string())
         .collect();
     assert_eq!(methods, vec!["POST", "PUT", "POST"]);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The multipart plan past 10,000 parts of the minimum size, and the largest
+// upload. Sizes this large are only declared: each stream is a few parts long.
+// ---------------------------------------------------------------------------
+
+const MIB: u64 = 1024 * 1024;
+// Same as in s3_store.
+const MAX_PARTS: u64 = 10_000;
+// One byte past 10,000 parts of the minimum size: the part size has to grow,
+// or the upload needs more parts than the part limit.
+const PAST_MIN_PART_UPLOADS: u64 = MAX_PARTS * 5 * MIB + 1;
+
+// The part size is rounded up to a whole MiB, so the parts of any upload the
+// store accepts number at most 10,000. Rounded down, almost every size over
+// 10,000 parts of the minimum size was planned as 10,001 parts.
+#[nativelink_test]
+async fn multipart_part_size_keeps_every_upload_within_the_part_limit() -> Result<(), Error> {
+    // Same as in s3_store.
+    const MIN_PART_SIZE: u64 = 5 * MIB;
+    const MAX_PART_SIZE: u64 = 5 * GIB;
+    // The largest upload that fits in parts of the minimum size.
+    const LAST_MIN_PART_UPLOAD: u64 = MAX_PARTS * MIN_PART_SIZE;
+    const GIB: u64 = 1024 * MIB;
+
+    let max_upload_size = store_with(
+        &compatible_endpoint_spec(true),
+        StaticReplayClient::new(vec![]),
+    )
+    .await?
+    .max_upload_size();
+
+    for size in [
+        0,
+        1,
+        MIN_PART_SIZE - 1,
+        MIN_PART_SIZE,
+        MIN_PART_SIZE + 1,
+        LAST_MIN_PART_UPLOAD - 1,
+        LAST_MIN_PART_UPLOAD,
+    ] {
+        assert_eq!(multipart_part_size(size), MIN_PART_SIZE, "size {size}");
+    }
+    assert_eq!(
+        multipart_part_size(LAST_MIN_PART_UPLOAD + 1),
+        MIN_PART_SIZE + MIB
+    );
+
+    for size in [
+        LAST_MIN_PART_UPLOAD + 1,
+        LAST_MIN_PART_UPLOAD + MAX_PARTS,
+        LAST_MIN_PART_UPLOAD + MAX_PARTS + 1,
+        60 * GIB,
+        1024 * GIB,
+        5 * 1024 * GIB,
+        max_upload_size - 1,
+        max_upload_size,
+    ] {
+        let part_size = multipart_part_size(size);
+        assert!(
+            (MIN_PART_SIZE..=MAX_PART_SIZE).contains(&part_size) && part_size.is_multiple_of(MIB),
+            "size {size}: part size {part_size} is not a whole MiB that S3 accepts"
+        );
+        assert!(
+            size.div_ceil(part_size) <= MAX_PARTS,
+            "size {size}: {} parts of {part_size} bytes",
+            size.div_ceil(part_size)
+        );
+        assert!(
+            size.div_ceil(part_size - MIB) > MAX_PARTS,
+            "size {size}: parts one MiB smaller than {part_size} would fit the part limit"
+        );
+    }
+
+    // 10,000 parts of the largest size are the most the plan can hold, and
+    // the store's own maximum is within that. One byte more does not fit:
+    // the part size stops at the largest part.
+    let largest_plan = MAX_PARTS * MAX_PART_SIZE;
+    assert_eq!(multipart_part_size(largest_plan), MAX_PART_SIZE);
+    assert!(max_upload_size <= largest_plan);
+    for size in [largest_plan + 1, u64::MAX] {
+        assert_eq!(multipart_part_size(size), MAX_PART_SIZE, "size {size}");
+        assert!(size.div_ceil(MAX_PART_SIZE) > MAX_PARTS, "size {size}");
+    }
+    Ok(())
+}
+
+// Answers the start of one multipart upload, `parts` parts and its end.
+fn multipart_replay_client(parts: usize) -> StaticReplayClient {
+    let event = |body: &'static str| {
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .body(SdkBody::from(body))
+                .unwrap(),
+        )
+    };
+    let mut events = vec![event(
+        "<InitiateMultipartUploadResult><UploadId>large-plan</UploadId></InitiateMultipartUploadResult>",
+    )];
+    events.extend((0..parts).map(|_| event("")));
+    events.push(event(
+        "<CompleteMultipartUploadResult></CompleteMultipartUploadResult>",
+    ));
+    StaticReplayClient::new(events)
+}
+
+// The sizes of the parts the store sent, largest first: parts go out
+// concurrently, so their order on the wire is not fixed.
+fn uploaded_part_sizes(mock: &StaticReplayClient) -> Vec<u64> {
+    let mut sizes: Vec<u64> = mock
+        .actual_requests()
+        .filter(|request| request.method() == "PUT")
+        .map(|request| {
+            request
+                .headers()
+                .get("content-length")
+                .expect("an uploaded part states its length")
+                .parse()
+                .expect("a numeric content-length")
+        })
+        .collect();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    sizes
+}
+
+// End to end at the smallest size the rounded-down plan could not finish,
+// declared as a ceiling.
+#[nativelink_test]
+async fn multipart_upload_past_the_minimum_part_size_stays_within_the_part_limit()
+-> Result<(), Error> {
+    const SENT: u64 = 6 * MIB + 50;
+
+    let mock = multipart_replay_client(2);
+    let store = store_with(&compatible_endpoint_spec(true), mock.clone()).await?;
+    let (mut tx, rx) = make_buf_channel_pair();
+    tx.send(Bytes::from(vec![7; usize::try_from(SENT).unwrap()]))
+        .await?;
+    tx.send_eof()?;
+    let uploaded = store
+        .update(
+            DigestInfo::try_new(VALID_HASH1, PAST_MIN_PART_UPLOADS)?,
+            rx,
+            UploadSizeInfo::MaxSize(PAST_MIN_PART_UPLOADS),
+        )
+        .await?;
+    assert_eq!(uploaded, SENT);
+    // 10,000 parts of 5 MiB cannot hold the declared size; of 6 MiB they can.
+    assert_eq!(uploaded_part_sizes(&mock), [6 * MIB, 50]);
+    Ok(())
+}
+
+// The same size declared as exact, which takes its own way into `update`.
+// Sending all of it would move 48.8 GiB, so the stream ends after two parts
+// and a tail: the parts already sent show the plan, and the short upload is
+// refused and aborted, not completed.
+#[nativelink_test]
+async fn exact_size_upload_past_the_minimum_part_size_plans_the_same_parts() -> Result<(), Error> {
+    const SENT: u64 = 2 * 6 * MIB + 50;
+
+    let mock = multipart_replay_client(3);
+    let store = store_with(&compatible_endpoint_spec(true), mock.clone()).await?;
+    let (mut tx, rx) = make_buf_channel_pair();
+    tx.send(Bytes::from(vec![7; usize::try_from(SENT).unwrap()]))
+        .await?;
+    tx.send_eof()?;
+    let result = store
+        .update(
+            DigestInfo::try_new(VALID_HASH1, PAST_MIN_PART_UPLOADS)?,
+            rx,
+            UploadSizeInfo::ExactSize(PAST_MIN_PART_UPLOADS),
+        )
+        .await;
+    assert_eq!(result.unwrap_err().code, Code::InvalidArgument);
+    assert_eq!(uploaded_part_sizes(&mock), [6 * MIB, 6 * MIB, 50]);
+    let methods: Vec<_> = mock
+        .actual_requests()
+        .map(|request| request.method().to_string())
+        .collect();
+    assert_eq!(methods, vec!["POST", "PUT", "PUT", "PUT", "DELETE"]);
     Ok(())
 }

@@ -626,3 +626,157 @@ async fn test_gcs_client_error_mapping() -> Result<(), Error> {
 
     Ok(())
 }
+
+// The health probe has an HTTP client of its own, so it never travels on a
+// connection that transfers use. On a shared HTTP/2 connection, downloads
+// whose bodies go unread can use up the flow-control window and hold back the
+// probe's response body. Seen here over HTTP/1.1 through connection reuse: a
+// client sends its next request on its idle connection, and the probe is not
+// sent on one the transfers have used.
+#[nativelink_test]
+async fn probe_does_not_share_a_connection_with_other_requests() -> Result<(), Error> {
+    use nativelink_config::stores::ExperimentalGcsSpec;
+    use nativelink_store::gcs_client::GcsClient;
+    use nativelink_util::background_spawn;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+
+    // Every request is answered "not found" on a connection that stays open,
+    // and reported as (connection number, whether it asked for the probe).
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
+    background_spawn!("gcs_endpoint", async move {
+        let mut connection = 0;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            connection += 1;
+            let requests_tx = requests_tx.clone();
+            background_spawn!("gcs_endpoint_connection", async move {
+                let body = r#"{"error": {"code": 404, "message": "Error", "errors": [{"message": "Error", "domain": "global", "reason": "notFound"}]}}"#;
+                let response = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut request = Vec::new();
+                let mut buf = [0; 1024];
+                loop {
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(read) if read > 0 => request.extend_from_slice(&buf[..read]),
+                            _ => return,
+                        }
+                    }
+                    let for_probe = String::from_utf8_lossy(&request).contains("probe-object");
+                    request.clear();
+                    if requests_tx.send((connection, for_probe)).is_err()
+                        || socket.write_all(response.as_bytes()).await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let client = GcsClient::new_mock(&ExperimentalGcsSpec::default(), endpoint)?;
+    let transfer_object = ObjectPath::new("test-bucket".to_string(), "transfer-object");
+    let probe_object = ObjectPath::new("test-bucket".to_string(), "probe-object");
+    for _ in 0..2 {
+        assert!(
+            client
+                .read_object_metadata(&transfer_object)
+                .await?
+                .is_none()
+        );
+        // Let the connection go back to its client's pool before the next
+        // request picks one.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        client.probe(&probe_object).await?;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    let mut transfer_connections = Vec::new();
+    let mut probe_connections = Vec::new();
+    while let Ok((connection, for_probe)) = requests_rx.try_recv() {
+        if for_probe {
+            probe_connections.push(connection);
+        } else {
+            transfer_connections.push(connection);
+        }
+    }
+    assert_eq!(transfer_connections.len(), 2);
+    assert_eq!(probe_connections.len(), 2);
+    assert!(
+        probe_connections
+            .iter()
+            .all(|connection| !transfer_connections.contains(connection)),
+        "probes went on connections {probe_connections:?}, transfers on {transfer_connections:?}"
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn read_object_content_sends_an_inclusive_range() -> Result<(), Error> {
+    use nativelink_config::stores::ExperimentalGcsSpec;
+    use nativelink_store::gcs_client::GcsClient;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // (start, end) as the store passes them, and the header GCS must see.
+    let cases = [
+        (6, Some(11), Some("bytes=6-10")),
+        (0, Some(5), Some("bytes=0-4")),
+        (6, None, Some("bytes=6-")),
+        (0, None, None),
+    ];
+    for (start, end, expected) in cases {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0, "client closed before sending headers");
+                request.extend_from_slice(&buf[..n]);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .await
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+
+        let client = GcsClient::new_mock(
+            &ExperimentalGcsSpec::default(),
+            format!("http://127.0.0.1:{port}"),
+        )?;
+        let object_path = ObjectPath::new(BUCKET_NAME.to_string(), OBJECT_PATH);
+        let mut stream = client.read_object_content(&object_path, start, end).await?;
+        while stream.next().await.transpose()?.is_some() {}
+
+        let request = server.await.unwrap();
+        let range = request.lines().find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("range: ")
+                .map(str::to_string)
+        });
+        assert_eq!(range.as_deref(), expected, "start {start}, end {end:?}");
+    }
+
+    // An empty range is answered without a request.
+    let client = GcsClient::new_mock(&ExperimentalGcsSpec::default(), "http://127.0.0.1:1".into())?;
+    let object_path = ObjectPath::new(BUCKET_NAME.to_string(), OBJECT_PATH);
+    let mut stream = client.read_object_content(&object_path, 5, Some(5)).await?;
+    assert!(stream.next().await.is_none());
+
+    Ok(())
+}

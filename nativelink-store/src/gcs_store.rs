@@ -525,9 +525,11 @@ where
         "GcsStore"
     }
 
-    /// Lightweight probe: a single `object_exists` against a fixed
-    /// never-existing path. Shares no resources with production traffic
-    /// and stays well under the `HealthServer` per-indicator budget.
+    /// Lightweight probe: one metadata request for a fixed never-existing
+    /// path. It is made outside the client's connection limit, so it does
+    /// not wait behind transfers, and stays well under the `HealthServer`
+    /// per-indicator budget. A missing bucket answers like a missing object
+    /// and reads as healthy.
     async fn check_health(&self, _namespace: Cow<'static, str>) -> HealthStatus {
         const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -536,14 +538,14 @@ where
             "__nativelink_health_probe__/does-not-exist",
         );
 
-        let probe = self.client.object_exists(&probe_path);
+        let probe = self.client.probe(&probe_path);
         match timeout(HEALTH_PROBE_TIMEOUT, probe).await {
-            Ok(Ok(_)) => HealthStatus::new_ok(self, "GcsStore::check_health: ok".into()),
+            Ok(Ok(())) => HealthStatus::new_ok(self, "GcsStore::check_health: ok".into()),
             Ok(Err(e)) => {
-                warn!(?e, "GcsStore::check_health: object_exists errored");
+                warn!(?e, "GcsStore::check_health: probe errored");
                 HealthStatus::new_failed(
                     self,
-                    format!("GcsStore::check_health: object_exists errored: {e}").into(),
+                    format!("GcsStore::check_health: probe errored: {e}").into(),
                 )
             }
             Err(_) => {

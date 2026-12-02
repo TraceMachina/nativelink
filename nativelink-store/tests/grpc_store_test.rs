@@ -19,8 +19,7 @@ use std::sync::Arc;
 
 use async_lock::Mutex;
 use bytes::Bytes;
-use futures::stream::{self, unfold};
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, stream};
 use nativelink_config::stores::{GrpcEndpoint, GrpcSpec, Retry, StoreType};
 use nativelink_error::{Error, ResultExt};
 use nativelink_macro::nativelink_test;
@@ -125,6 +124,8 @@ struct FakeStreamServer {
     fail_mid_upload: Arc<Mutex<usize>>,
     failure_code: tonic::Code,
     require_zero_start: bool,
+    /// Fail the next read after its first byte, as a dropped connection does.
+    fail_read_after_one_byte: Arc<Mutex<bool>>,
 }
 
 impl FakeStreamServer {
@@ -138,6 +139,7 @@ impl FakeStreamServer {
             fail_mid_upload: Arc::new(Mutex::new(0)),
             failure_code: tonic::Code::Unavailable,
             require_zero_start: false,
+            fail_read_after_one_byte: Arc::new(Mutex::new(false)),
         }
     }
 
@@ -150,10 +152,6 @@ impl FakeStreamServer {
 }
 
 type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadResponse, Status>> + Send + 'static>>;
-
-struct ReaderState {
-    responded: bool,
-}
 
 #[tonic::async_trait]
 impl ByteStream for FakeStreamServer {
@@ -179,21 +177,26 @@ impl ByteStream for FakeStreamServer {
             }
         }
         let read_request = grpc_request.into_inner();
+        let start = usize::try_from(read_request.read_offset).unwrap();
+        let end = match usize::try_from(read_request.read_limit).unwrap() {
+            0 => RAW_INPUT.len(),
+            limit => (start + limit).min(RAW_INPUT.len()),
+        };
+        let data = Bytes::from_static(RAW_INPUT.as_bytes()).slice(start..end);
         self.read_requests.lock().await.push(ReadRequestHolder {
             request: read_request,
             metadata: request_metadata,
         });
-
-        let folded = unfold(ReaderState { responded: false }, async move |state| {
-            if state.responded {
-                return None;
+        let mut responses = vec![Ok(ReadResponse { data })];
+        if core::mem::take(&mut *self.fail_read_after_one_byte.lock().await) {
+            if let Some(Ok(response)) = responses.first_mut() {
+                response.data.truncate(1);
             }
-            let response = ReadResponse {
-                data: RAW_INPUT.as_bytes().into(),
-            };
-            Some((Ok(response), ReaderState { responded: true }))
-        });
-        Ok(Response::new(Box::pin(folded)))
+            responses.push(Err(Status::unavailable(
+                "simulated connection loss mid-read",
+            )));
+        }
+        Ok(Response::new(Box::pin(stream::iter(responses))))
     }
 
     async fn write(
@@ -613,6 +616,37 @@ async fn read_works() -> Result<(), Error> {
     read_works_core(false, upload_pattern, core::convert::identity)
         .await
         .unwrap();
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_resumed_ranged_read_asks_only_for_the_rest() -> Result<(), Error> {
+    let (server, port) = make_fake_bytestream_server().await;
+    let mut spec = test_spec(format!("http://127.0.0.1:{port}"), false);
+    spec.retry.max_retries = 1;
+    let store = GrpcStore::new(&spec)?;
+    let digest = DigestInfo::try_new(VALID_HASH, RAW_INPUT.len())?;
+
+    // Fails after "1"; the retry must ask for "2" alone, not two more bytes.
+    *server.fail_read_after_one_byte.lock().await = true;
+    let data = store.get_part_unchunked(digest, 0, Some(2)).await?;
+    assert_eq!(data, RAW_INPUT.as_bytes()[..2]);
+    {
+        let requests = server.read_requests.lock().await;
+        let retry = &requests.last().unwrap().request;
+        assert_eq!((retry.read_offset, retry.read_limit), (1, 1));
+    }
+
+    // Fails after the only byte asked for: nothing is left to ask for.
+    *server.fail_read_after_one_byte.lock().await = true;
+    let data = store.get_part_unchunked(digest, 1, Some(1)).await?;
+    assert_eq!(data, RAW_INPUT.as_bytes()[1..2]);
+    assert_eq!(server.read_requests.lock().await.len(), 3);
+
+    // A read of no bytes is answered without a request.
+    let data = store.get_part_unchunked(digest, 1, Some(0)).await?;
+    assert!(data.is_empty());
+    assert_eq!(server.read_requests.lock().await.len(), 3);
     Ok(())
 }
 

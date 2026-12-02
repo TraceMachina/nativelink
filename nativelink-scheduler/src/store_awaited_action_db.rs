@@ -1118,12 +1118,28 @@ where
                 .await
                 .err_tip(|| "In RedisAwaitedActionDb::try_subscribe")?
             {
-                if &candidate.action_info().unique_qualifier == unique_qualifier {
+                if &candidate.action_info().unique_qualifier != unique_qualifier {
+                    continue;
+                }
+                // A finished run stays listed while its result is retained,
+                // beside a newer run of the same action. The one to join is
+                // the run still going, wherever the listing puts it.
+                let live = !candidate.state().stage.is_finished();
+                if live || maybe_awaited_action.is_none() {
                     maybe_awaited_action = Some(candidate);
+                }
+                if live {
                     break;
                 }
             }
-            if maybe_awaited_action.is_some() {
+            // A finished run alone is no reason to stop looking: a newer run
+            // may have been written and not be listed yet, the same window
+            // as finding nothing. This narrows the window in which two
+            // requests each start a run; it does not close it.
+            if maybe_awaited_action
+                .as_ref()
+                .is_some_and(|found| !found.state().stage.is_finished())
+            {
                 break;
             }
         }

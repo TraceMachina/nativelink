@@ -1913,7 +1913,8 @@ impl StoreDriver for GrpcStore {
             resource_name: String,
             writer: &'a mut DropCloserWriteHalf,
             read_offset: i64,
-            read_limit: i64,
+            /// What is left of the caller's length; `None` reads to the end.
+            read_limit: Option<i64>,
         }
 
         if matches!(
@@ -2031,16 +2032,27 @@ impl StoreDriver for GrpcStore {
             resource_name,
             writer,
             read_offset: i64::try_from(offset).err_tip(|| "Could not convert offset to i64")?,
-            read_limit: i64::try_from(length.unwrap_or(0))
+            read_limit: length
+                .map(i64::try_from)
+                .transpose()
                 .err_tip(|| "Could not convert length to i64")?,
         };
 
         self.retrier
             .retry(unfold(local_state, move |mut local_state| async move {
+                // A `read_limit` of zero on the wire means no limit.
+                if local_state.read_limit == Some(0) {
+                    let eof_result = local_state
+                        .writer
+                        .send_eof()
+                        .err_tip(|| "Could not send eof in GrpcStore::get_part()")
+                        .map_or_else(RetryResult::Err, RetryResult::Ok);
+                    return Some((eof_result, local_state));
+                }
                 let request = ReadRequest {
                     resource_name: local_state.resource_name.clone(),
                     read_offset: local_state.read_offset,
-                    read_limit: local_state.read_limit,
+                    read_limit: local_state.read_limit.unwrap_or(0),
                 };
                 let mut stream = match self
                     .read_internal(request)
@@ -2087,6 +2099,10 @@ impl StoreDriver for GrpcStore {
                         return Some((RetryResult::Err(err), local_state));
                     }
                     local_state.read_offset += length;
+                    // A retry asks only for what is still missing.
+                    if let Some(limit) = &mut local_state.read_limit {
+                        *limit = limit.saturating_sub(length).max(0);
+                    }
                 }
             }))
             .await

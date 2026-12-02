@@ -489,6 +489,14 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                                 let desc = matches!(args.get(i + 3), Some(OwnedFrame::BulkString(d)) if d == b"DESC");
                                 Some((field, desc))
                             });
+                        // RediSearch returns ten rows for a SORTBY with no
+                        // MAX, whatever the cursor's COUNT.
+                        let capped = args
+                            .iter()
+                            .any(|a| matches!(a, OwnedFrame::BulkString(b) if b == b"SORTBY"))
+                            && !args
+                                .iter()
+                                .any(|a| matches!(a, OwnedFrame::BulkString(b) if b == b"MAX"));
                         // Ties come back in key order rather than the
                         // table's hash order, so a run repeats.
                         let sorted = |mut rows: Vec<(String, HashMap<String, Value>)>| {
@@ -503,6 +511,9 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                                 if *desc {
                                     rows.reverse();
                                 }
+                            }
+                            if capped {
+                                rows.truncate(10);
                             }
                             rows
                         };

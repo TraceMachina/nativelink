@@ -35,7 +35,8 @@ use nativelink_scheduler::store_awaited_action_db::{
 };
 use nativelink_scheduler::worker_registry::{ORPHANED_ACTION_TIMEOUT, WorkerRegistry};
 use nativelink_util::action_messages::{
-    ActionInfo, ActionStage, ActionUniqueKey, ActionUniqueQualifier, OperationId, WorkerId,
+    ActionInfo, ActionResult, ActionStage, ActionUniqueKey, ActionUniqueQualifier, OperationId,
+    WorkerId,
 };
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
@@ -241,6 +242,9 @@ struct EventuallyVisibleStore {
     count_calls: Arc<AtomicUsize>,
     empty_for: usize,
     encoded_action: Bytes,
+    /// What the first `empty_for` calls list instead of nothing, and the
+    /// later ones list ahead of the action.
+    listed_throughout: Vec<Bytes>,
 }
 
 impl EventuallyVisibleStore {
@@ -251,6 +255,7 @@ impl EventuallyVisibleStore {
             count_calls: Arc::new(AtomicUsize::new(0)),
             empty_for,
             encoded_action: Bytes::from(encoded),
+            listed_throughout: Vec::new(),
         }
     }
 }
@@ -292,12 +297,14 @@ impl SchedulerStore for EventuallyVisibleStore {
         <K as SchedulerStoreDecodeTo>::DecodeOutput: Send,
     {
         let n = self.search_calls.fetch_add(1, Ordering::SeqCst);
-        let items: Vec<Result<<K as SchedulerStoreDecodeTo>::DecodeOutput, Error>> =
-            if n < self.empty_for {
-                Vec::new()
-            } else {
-                vec![K::decode(1, self.encoded_action.clone())]
-            };
+        let mut items: Vec<Result<<K as SchedulerStoreDecodeTo>::DecodeOutput, Error>> = self
+            .listed_throughout
+            .iter()
+            .map(|encoded| K::decode(1, encoded.clone()))
+            .collect();
+        if n >= self.empty_for {
+            items.push(K::decode(1, self.encoded_action.clone()));
+        }
         std::future::ready(Ok(stream::iter(items)))
     }
 
@@ -408,6 +415,74 @@ async fn try_subscribe_returns_none_after_two_consecutive_misses() -> Result<(),
         2,
         "retry bound must cap search_by_index_prefix calls at 2",
     );
+    Ok(())
+}
+
+/// A finished run kept for its result, as a lookup lists it.
+fn encoded_finished_run() -> Bytes {
+    let mut finished = AwaitedAction::new(
+        OperationId::from("finished-operation"),
+        make_cacheable_action_info(),
+        MockSystemTime::now().into(),
+    );
+    let mut state = finished.state().as_ref().clone();
+    state.stage = ActionStage::Completed(ActionResult::default());
+    finished.worker_set_state(Arc::new(state), MockSystemTime::now().into());
+    Bytes::from(serde_json::to_vec(&finished).expect("serialize the finished run"))
+}
+
+/// A lookup that finds only a finished run looks once more before a new
+/// run is started, and joins a run that is listed by then: a request that
+/// arrives while another's new run is being written does not start its own.
+#[nativelink_test]
+async fn try_subscribe_looks_again_after_only_a_finished_run_and_joins_what_appeared()
+-> Result<(), Error> {
+    let live = make_existing_awaited_action();
+    let qualifier = live.action_info().unique_qualifier.clone();
+    let mut store = EventuallyVisibleStore::new(/* empty_for = */ 1, &live);
+    store.listed_throughout = vec![encoded_finished_run()];
+    let counter = store.search_calls.clone();
+    let db = build_db(Arc::new(store), false).await;
+
+    let joined = db
+        .try_subscribe(
+            &OperationId::from("client-3"),
+            &qualifier,
+            Duration::from_mins(1),
+            0,
+        )
+        .await?
+        .expect("a run to wait on");
+
+    assert_eq!(joined.operation_id(), live.operation_id());
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+/// With still only the finished run on the second look, a new run it is.
+#[nativelink_test]
+async fn try_subscribe_starts_a_run_after_two_lookups_find_only_a_finished_one() -> Result<(), Error>
+{
+    let live = make_existing_awaited_action();
+    let qualifier = live.action_info().unique_qualifier.clone();
+    let mut store = EventuallyVisibleStore::new(/* empty_for = */ usize::MAX, &live);
+    store.listed_throughout = vec![encoded_finished_run()];
+    let counter = store.search_calls.clone();
+    let db = build_db(Arc::new(store), false).await;
+
+    let started = db
+        .try_subscribe(
+            &OperationId::from("client-4"),
+            &qualifier,
+            Duration::from_mins(1),
+            0,
+        )
+        .await?
+        .expect("a run to wait on");
+
+    assert_eq!(started.operation_id(), &OperationId::from("new-operation"));
+    assert!(!started.state().stage.is_finished());
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
     Ok(())
 }
 

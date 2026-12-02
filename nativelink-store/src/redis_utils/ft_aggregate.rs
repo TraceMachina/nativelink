@@ -91,14 +91,19 @@ where
     for key in &options.sort_by {
         ft_aggregate_cmd = ft_aggregate_cmd.arg(key).arg(direction);
     }
-    if !options.sort_by.is_empty() {
-        // A SORTBY without MAX makes RediSearch return ten rows, whatever
-        // the cursor's COUNT says: with 300 actions queued the scheduler
-        // listed 10, the matching pass took 10 per pass, the abandoned
-        // sweep retired 10 a minute, and the provisioner read demand as
-        // 10. MAX is the sort's bound, so it has to cover the whole set.
-        ft_aggregate_cmd = ft_aggregate_cmd.arg("MAX").arg(FT_AGGREGATE_SORT_MAX);
-    }
+    // A SORTBY without MAX makes RediSearch return ten rows, whatever
+    // the cursor's COUNT says: with 300 actions queued the scheduler
+    // listed 10, the matching pass took 10 per pass, the abandoned
+    // sweep retired 10 a minute, and the provisioner read demand as
+    // 10. MAX is the sort's bound, so it has to cover the whole set.
+    // That holds with no sort key too: the ten are then the ten written
+    // longest ago, so a lookup of one action's runs stopped seeing the
+    // newest, and a scheduler saw ten of its peers. The SORTBY stays
+    // rather than going, because it makes the server collect the rows
+    // once and page the cursor over that set; without it each cursor
+    // read walks the live index, where a record rewritten between two
+    // reads can be returned twice or not at all.
+    ft_aggregate_cmd = ft_aggregate_cmd.arg("MAX").arg(FT_AGGREGATE_SORT_MAX);
     let res = ft_aggregate_cmd
         .query_async::<Value>(&mut connection_manager)
         .await;

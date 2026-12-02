@@ -518,6 +518,10 @@ impl GcsOperations for MockGcsOperations {
 
         Ok(objects.contains_key(&object_key))
     }
+
+    async fn probe(&self, object_path: &ObjectPath) -> Result<(), Error> {
+        self.object_exists(object_path).await.map(|_| ())
+    }
 }
 
 impl Default for MockGcsOperations {

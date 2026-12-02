@@ -51,7 +51,8 @@ pub trait GcsOperations: Send + Sync + Debug {
         object: &ObjectPath,
     ) -> impl Future<Output = Result<Option<GcsObject>, Error>> + Send;
 
-    /// Read the content of a GCS object, optionally with a range
+    /// Read the content of a GCS object from `start`, up to but not
+    /// including `end` when one is given
     fn read_object_content(
         &self,
         object_path: &ObjectPath,
@@ -99,11 +100,25 @@ pub trait GcsOperations: Send + Sync + Debug {
         &self,
         object_path: &ObjectPath,
     ) -> impl Future<Output = Result<bool, Error>> + Send;
+
+    /// Ask the storage API for an object's metadata, outside the connection
+    /// limit and apart from the connections transfers use. For health
+    /// checks, which must not wait behind transfers.
+    ///
+    /// `Ok` means the API answered, with the object or with "not found". It
+    /// does not mean the bucket exists: a missing bucket also answers "not
+    /// found". An API that cannot be reached, refuses the credentials or
+    /// answers with a server error is an `Err`.
+    fn probe(&self, object_path: &ObjectPath) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Main client for interacting with Google Cloud Storage
 pub struct GcsClient {
     client: Client,
+    // The health probe's own client, so its own connections: on a connection
+    // shared with downloads, HTTP/2 flow control can hold back the probe's
+    // response body while theirs go unread.
+    probe_client: Client,
     resumable_chunk_size: usize,
     semaphore: Arc<Semaphore>,
 }
@@ -135,8 +150,9 @@ impl GcsClient {
         Ok(client_config)
     }
 
-    /// Create a new GCS client from the provided spec
-    pub async fn new(spec: &ExperimentalGcsSpec) -> Result<Self, Error> {
+    /// A storage client with an HTTP client of its own, authenticated from
+    /// the environment.
+    async fn create_client(spec: &ExperimentalGcsSpec) -> Result<Client, Error> {
         // Attempt to get the authentication from a file with the environment
         // variable GOOGLE_APPLICATION_CREDENTIALS or directly from the
         // environment in variable GOOGLE_APPLICATION_CREDENTIALS_JSON.  If that
@@ -163,7 +179,13 @@ impl GcsClient {
         };
 
         // Creating client with the configured authentication
-        let client = Client::new(client_config);
+        Ok(Client::new(client_config))
+    }
+
+    /// Create a new GCS client from the provided spec
+    pub async fn new(spec: &ExperimentalGcsSpec) -> Result<Self, Error> {
+        let client = Self::create_client(spec).await?;
+        let probe_client = Self::create_client(spec).await?;
         let resumable_chunk_size = spec.resumable_chunk_size.unwrap_or(CHUNK_SIZE);
 
         // Get max connections from config
@@ -174,6 +196,7 @@ impl GcsClient {
 
         Ok(Self {
             client,
+            probe_client,
             resumable_chunk_size,
             semaphore: Arc::new(Semaphore::new(max_connections)),
         })
@@ -181,10 +204,11 @@ impl GcsClient {
 
     /// Create a mock GCS client for testing
     pub fn new_mock(spec: &ExperimentalGcsSpec, endpoint: String) -> Result<Self, Error> {
-        let mut client_config = ClientConfig::anonymous(Self::create_client_config(spec)?);
-        client_config.storage_endpoint = endpoint;
-
-        let client = Client::new(client_config);
+        let create_client = |endpoint| {
+            let mut client_config = ClientConfig::anonymous(Self::create_client_config(spec)?);
+            client_config.storage_endpoint = endpoint;
+            Ok::<_, Error>(Client::new(client_config))
+        };
         let resumable_chunk_size = spec.resumable_chunk_size.unwrap_or(CHUNK_SIZE);
         let max_connections = spec
             .common
@@ -192,7 +216,8 @@ impl GcsClient {
             .unwrap_or(DEFAULT_CONCURRENT_UPLOADS);
 
         Ok(Self {
-            client,
+            client: create_client(endpoint.clone())?,
+            probe_client: create_client(endpoint)?,
             resumable_chunk_size,
             semaphore: Arc::new(Semaphore::new(max_connections)),
         })
@@ -211,6 +236,32 @@ impl GcsClient {
         let result = operation().await;
         drop(permit);
         result
+    }
+
+    /// One metadata request through `client`, not counted against the
+    /// connection limit.
+    async fn get_object_metadata(
+        &self,
+        client: &Client,
+        object_path: &ObjectPath,
+    ) -> Result<Option<GcsObject>, Error> {
+        let request = GetObjectRequest {
+            bucket: object_path.bucket.clone(),
+            object: object_path.path.clone(),
+            ..Default::default()
+        };
+
+        match client.get_object(&request).await {
+            Ok(obj) => Ok(Some(self.convert_to_gcs_object(obj))),
+            Err(err) => {
+                if let GcsError::Response(resp) = &err
+                    && resp.code == 404
+                {
+                    return Ok(None);
+                }
+                Err(Self::handle_gcs_error(&err))
+            }
+        }
     }
 
     /// Convert GCS object to our internal representation
@@ -394,26 +445,8 @@ impl GcsOperations for GcsClient {
         &self,
         object_path: &ObjectPath,
     ) -> Result<Option<GcsObject>, Error> {
-        self.with_connection(|| async {
-            let request = GetObjectRequest {
-                bucket: object_path.bucket.clone(),
-                object: object_path.path.clone(),
-                ..Default::default()
-            };
-
-            match self.client.get_object(&request).await {
-                Ok(obj) => Ok(Some(self.convert_to_gcs_object(obj))),
-                Err(err) => {
-                    if let GcsError::Response(resp) = &err
-                        && resp.code == 404
-                    {
-                        return Ok(None);
-                    }
-                    Err(Self::handle_gcs_error(&err))
-                }
-            }
-        })
-        .await
+        self.with_connection(|| self.get_object_metadata(&self.client, object_path))
+            .await
     }
 
     async fn read_object_content(
@@ -456,6 +489,9 @@ impl GcsOperations for GcsClient {
             }
         }
 
+        if end.is_some_and(|end| end <= start) {
+            return Ok(Box::new(futures::stream::empty()));
+        }
         let permit = self.semaphore.clone().acquire_owned().await.map_err(|e| {
             Error::from_std_err(Code::Internal, &e).append("Failed to acquire connection permit")
         })?;
@@ -465,8 +501,12 @@ impl GcsOperations for GcsClient {
             ..Default::default()
         };
 
-        let start = (start > 0).then_some(start);
-        let range = Range(start, end);
+        // The header's end is inclusive, and an end with no start
+        // (`bytes=-n`) would ask for the last n bytes instead.
+        let range = match end {
+            Some(end) => Range(Some(start), Some(end - 1)),
+            None => Range((start > 0).then_some(start), None),
+        };
 
         // Download the object
         let stream = self
@@ -608,5 +648,11 @@ impl GcsOperations for GcsClient {
     async fn object_exists(&self, object_path: &ObjectPath) -> Result<bool, Error> {
         let metadata = self.read_object_metadata(object_path).await?;
         Ok(metadata.is_some())
+    }
+
+    async fn probe(&self, object_path: &ObjectPath) -> Result<(), Error> {
+        self.get_object_metadata(&self.probe_client, object_path)
+            .await
+            .map(|_| ())
     }
 }

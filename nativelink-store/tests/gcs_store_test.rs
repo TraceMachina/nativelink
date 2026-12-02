@@ -22,10 +22,12 @@ use nativelink_config::stores::{CommonObjectSpec, ErrorCode, ExperimentalGcsSpec
 use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_store::cas_utils::ZERO_BYTE_DIGESTS;
+use nativelink_store::gcs_client::GcsClient;
 use nativelink_store::gcs_client::client::GcsOperations;
 use nativelink_store::gcs_client::mocks::{FailureMode, MockGcsOperations, MockRequest};
 use nativelink_store::gcs_client::types::{DEFAULT_CONTENT_TYPE, ObjectPath};
 use nativelink_store::gcs_store::GcsStore;
+use nativelink_util::background_spawn;
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
@@ -33,6 +35,8 @@ use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::store_trait::{StoreKey, StoreLike, UploadSizeInfo};
 use pretty_assertions::assert_eq;
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 const BUCKET_NAME: &str = "test-bucket";
 const KEY_PREFIX: &str = "test-prefix/";
@@ -843,7 +847,8 @@ async fn check_health_ok_when_bucket_reachable() -> Result<(), Error> {
         HealthStatus::Ok { .. } => {}
         other => panic!("expected HealthStatus::Ok, got {other:?}"),
     }
-    // Sanity: the probe issues exactly one object_exists call.
+    // Sanity: the probe issues exactly one request, which the mock counts
+    // as an object_exists call.
     assert_eq!(
         ops.get_call_counts()
             .object_exists_calls
@@ -854,7 +859,7 @@ async fn check_health_ok_when_bucket_reachable() -> Result<(), Error> {
 }
 
 #[nativelink_test]
-async fn check_health_failed_on_object_exists_error() -> Result<(), Error> {
+async fn check_health_failed_when_probe_errors() -> Result<(), Error> {
     let ops = Arc::new(MockGcsOperations::new());
     ops.set_should_fail(true);
     ops.set_failure_mode(FailureMode::NetworkError).await;
@@ -863,7 +868,94 @@ async fn check_health_failed_on_object_exists_error() -> Result<(), Error> {
     match HealthStatusIndicator::check_health(&*store, std::borrow::Cow::Borrowed("test")).await {
         HealthStatus::Failed { message, .. } => {
             assert!(
-                message.contains("object_exists errored"),
+                message.contains("probe errored"),
+                "unexpected failure message: {message}",
+            );
+            Ok(())
+        }
+        other => panic!("expected HealthStatus::Failed, got {other:?}"),
+    }
+}
+
+// The health check of a store whose every connection is held by a download
+// that does not finish, as slow readers leave a busy pod. The endpoint sends
+// a download its headers and never its body, and answers a metadata request
+// with `metadata_status`.
+async fn health_with_every_connection_held(metadata_status: u16) -> Result<HealthStatus, Error> {
+    const MAX_CONNECTIONS: usize = 2;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    background_spawn!("gcs_endpoint", async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            background_spawn!("gcs_endpoint_connection", async move {
+                let mut request = Vec::new();
+                let mut buf = [0; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(read) if read > 0 => request.extend_from_slice(&buf[..read]),
+                        _ => return,
+                    }
+                }
+                if String::from_utf8_lossy(&request).contains("alt=media") {
+                    drop(
+                        socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n")
+                            .await,
+                    );
+                    // Keep the socket: closing it would end the download.
+                    core::future::pending::<()>().await;
+                }
+                // The shape of a storage API error, which the client parses.
+                let body = format!(
+                    r#"{{"error": {{"code": {metadata_status}, "message": "Error", "errors": [{{"message": "Error", "domain": "global", "reason": "error"}}]}}}}"#
+                );
+                let response = format!(
+                    "HTTP/1.1 {metadata_status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(socket.write_all(response.as_bytes()).await);
+            });
+        }
+    });
+
+    let spec = ExperimentalGcsSpec {
+        bucket: BUCKET_NAME.to_string(),
+        common: CommonObjectSpec {
+            multipart_max_concurrent_uploads: Some(MAX_CONNECTIONS),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let client = Arc::new(GcsClient::new_mock(&spec, endpoint)?);
+    let object_path = ObjectPath::new(BUCKET_NAME.to_string(), "held-open");
+    let mut downloads = Vec::new();
+    for _ in 0..MAX_CONNECTIONS {
+        downloads.push(client.read_object_content(&object_path, 0, None).await?);
+    }
+
+    let store = GcsStore::new_with_ops(&spec, client, MockInstantWrapped::default)?;
+    let status =
+        HealthStatusIndicator::check_health(&*store, std::borrow::Cow::Borrowed("test")).await;
+    drop(downloads);
+    Ok(status)
+}
+
+#[nativelink_test]
+async fn check_health_ok_while_downloads_hold_every_connection() -> Result<(), Error> {
+    match health_with_every_connection_held(404).await? {
+        HealthStatus::Ok { .. } => Ok(()),
+        other => panic!("expected HealthStatus::Ok, got {other:?}"),
+    }
+}
+
+#[nativelink_test]
+async fn check_health_failed_when_backend_errors_while_downloads_hold_every_connection()
+-> Result<(), Error> {
+    match health_with_every_connection_held(503).await? {
+        HealthStatus::Failed { message, .. } => {
+            assert!(
+                message.contains("probe errored"),
                 "unexpected failure message: {message}",
             );
             Ok(())
@@ -961,6 +1053,10 @@ async fn get_part_ignores_empty_stream_chunks() -> Result<(), Error> {
 
         async fn object_exists(&self, object_path: &ObjectPath) -> Result<bool, Error> {
             self.0.object_exists(object_path).await
+        }
+
+        async fn probe(&self, object_path: &ObjectPath) -> Result<(), Error> {
+            self.0.probe(object_path).await
         }
     }
 

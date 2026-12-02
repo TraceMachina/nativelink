@@ -33,7 +33,7 @@ use nativelink_util::channel_body_for_tests::ChannelBody;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::spawn;
-use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo};
+use nativelink_util::store_trait::{Store, StoreDriver, StoreLike, UploadSizeInfo};
 use pretty_assertions::assert_eq;
 use sha2::{Digest, Sha256};
 
@@ -399,7 +399,7 @@ async fn smoke_test_get_part() -> Result<(), Error> {
                             "https://{BUCKET_NAME}.s3.{VSERVER_NAME}.amazonaws.com/{VALID_HASH1}-{AC_ENTRY_SIZE}?x-id=GetObject"
                         )
                     )
-                    .header("range", format!("bytes={}-{}", OFFSET, OFFSET + LENGTH))
+                    .header("range", format!("bytes={}-{}", OFFSET, OFFSET + LENGTH - 1))
                     .body(SdkBody::empty())
                     .unwrap(),
                 http::Response::builder().status(StatusCode::OK).body(SdkBody::empty()).unwrap()
@@ -436,6 +436,35 @@ async fn smoke_test_get_part() -> Result<(), Error> {
         .await?;
 
     mock_client.assert_requests_match(&[]);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_zero_length_read_sends_no_request() -> Result<(), Error> {
+    let mock_client = StaticReplayClient::new(vec![]);
+    let test_config = Builder::new()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::from_static(VSERVER_NAME))
+        .http_client(mock_client.clone())
+        .build();
+    let store = OntapS3Store::new_with_client_and_jitter(
+        &(ExperimentalOntapS3Spec {
+            bucket: BUCKET_NAME.to_string(),
+            vserver_name: VSERVER_NAME.to_string(),
+            endpoint: "https://example.com".to_string(),
+            ..Default::default()
+        }),
+        aws_sdk_s3::Client::from_conf(test_config),
+        Arc::new(move |_delay| Duration::from_secs(0)),
+        MockInstantWrapped::default,
+    )?;
+
+    let data = store
+        .get_part_unchunked(DigestInfo::try_new(VALID_HASH1, 1000)?, 10, Some(0))
+        .await?;
+
+    assert!(data.is_empty());
+    assert!(mock_client.actual_requests().next().is_none());
     Ok(())
 }
 
@@ -491,7 +520,7 @@ async fn ensure_empty_string_in_stream_works_test() -> Result<(), Error> {
                             "https://{BUCKET_NAME}.s3.{VSERVER_NAME}.amazonaws.com/{VALID_HASH1}-{CAS_ENTRY_SIZE}?x-id=GetObject"
                         )
                     )
-                    .header("range", format!("bytes={}-{}", 0, CAS_ENTRY_SIZE))
+                    .header("range", format!("bytes={}-{}", 0, CAS_ENTRY_SIZE - 1))
                     .body(SdkBody::empty())
                     .unwrap(),
                 http::Response
@@ -814,5 +843,178 @@ async fn remove_deletes_object() -> Result<(), Error> {
             .await?
     );
     mock_client.assert_requests_match(&[]);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The multipart plan past 10,000 parts of the minimum size, and the largest
+// upload. Sizes this large are only declared: each stream is a few parts long.
+// ---------------------------------------------------------------------------
+
+const MIB: u64 = 1024 * 1024;
+const MAX_PARTS: u64 = 10_000;
+// One byte past 10,000 parts of the minimum size: the part size has to grow,
+// or the upload needs more parts than the part limit.
+const PAST_MIN_PART_UPLOADS: u64 = MAX_PARTS * 5 * MIB + 1;
+
+// Coerces the function item to a plain fn pointer matching the store type.
+const NOW_FN: fn() -> MockInstantWrapped = MockInstantWrapped::default;
+type TestStore = Arc<OntapS3Store<fn() -> MockInstantWrapped>>;
+
+fn ontap_store(mock: &StaticReplayClient) -> Result<TestStore, Error> {
+    let config = Builder::new()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::from_static(VSERVER_NAME))
+        .http_client(mock.clone())
+        .build();
+    OntapS3Store::new_with_client_and_jitter(
+        &ExperimentalOntapS3Spec {
+            bucket: BUCKET_NAME.to_string(),
+            vserver_name: VSERVER_NAME.to_string(),
+            endpoint: "https://example.com".to_string(),
+            ..Default::default()
+        },
+        aws_sdk_s3::Client::from_conf(config),
+        Arc::new(|_| Duration::from_secs(0)),
+        NOW_FN,
+    )
+}
+
+// Answers the start of one multipart upload, `parts` parts and its end.
+fn multipart_replay_client(parts: usize) -> StaticReplayClient {
+    let event = |body: &'static str| {
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .body(SdkBody::from(body))
+                .unwrap(),
+        )
+    };
+    let mut events = vec![event(
+        "<InitiateMultipartUploadResult><UploadId>large-plan</UploadId></InitiateMultipartUploadResult>",
+    )];
+    events.extend((0..parts).map(|_| event("")));
+    events.push(event(
+        "<CompleteMultipartUploadResult></CompleteMultipartUploadResult>",
+    ));
+    StaticReplayClient::new(events)
+}
+
+// The sizes of the parts the store sent, largest first: parts go out
+// concurrently, so their order on the wire is not fixed.
+fn uploaded_part_sizes(mock: &StaticReplayClient) -> Vec<u64> {
+    let mut sizes: Vec<u64> = mock
+        .actual_requests()
+        .filter(|request| request.method() == "PUT")
+        .map(|request| {
+            request
+                .headers()
+                .get("content-length")
+                .expect("an uploaded part states its length")
+                .parse()
+                .expect("a numeric content-length")
+        })
+        .collect();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    sizes
+}
+
+#[nativelink_test]
+async fn multipart_upload_past_the_minimum_part_size_stays_within_the_part_limit()
+-> Result<(), Error> {
+    const SENT: u64 = 6 * MIB + 50;
+
+    let mock = multipart_replay_client(2);
+    let store = ontap_store(&mock)?;
+    let (mut tx, rx) = make_buf_channel_pair();
+    tx.send(Bytes::from(vec![7; usize::try_from(SENT).unwrap()]))
+        .await?;
+    tx.send_eof()?;
+    let uploaded = store
+        .update(
+            DigestInfo::try_new(VALID_HASH1, PAST_MIN_PART_UPLOADS)?,
+            rx,
+            UploadSizeInfo::MaxSize(PAST_MIN_PART_UPLOADS),
+        )
+        .await?;
+    assert_eq!(uploaded, SENT);
+    // 10,000 parts of 5 MiB cannot hold the declared size; of 6 MiB they can.
+    assert_eq!(uploaded_part_sizes(&mock), [6 * MIB, 50]);
+    Ok(())
+}
+
+// The store advertises the largest upload it accepts, which the part plan can
+// hold, and refuses anything larger before it sends a request.
+#[nativelink_test]
+async fn update_refuses_more_than_its_advertised_max_upload_size() -> Result<(), Error> {
+    // 10,000 parts of 5 GiB: the most a multipart upload can hold.
+    const LARGEST_MULTIPART_UPLOAD: u64 = MAX_PARTS * 5 * 1024 * MIB;
+    const DATA: &[u8] = b"unknown-length";
+    let digest = DigestInfo::try_new(VALID_HASH1, DATA.len() as u64)?;
+
+    let mock = StaticReplayClient::new(vec![]);
+    let store = ontap_store(&mock)?;
+    let max_upload_size = store.max_upload_size();
+    assert!(max_upload_size <= LARGEST_MULTIPART_UPLOAD);
+    for size in [max_upload_size + 1, LARGEST_MULTIPART_UPLOAD + 1, u64::MAX] {
+        for size_info in [
+            UploadSizeInfo::ExactSize(size),
+            UploadSizeInfo::MaxSize(size),
+        ] {
+            let (mut tx, rx) = make_buf_channel_pair();
+            tx.send(DATA.into()).await?;
+            tx.send_eof()?;
+            let result = store.update(digest, rx, size_info).await;
+            assert_eq!(
+                result.unwrap_err().code,
+                Code::FailedPrecondition,
+                "{size_info:?}"
+            );
+        }
+    }
+    assert_eq!(mock.actual_requests().count(), 0);
+
+    let mock = multipart_replay_client(1);
+    let store = ontap_store(&mock)?;
+    let (mut tx, rx) = make_buf_channel_pair();
+    tx.send(DATA.into()).await?;
+    tx.send_eof()?;
+    let uploaded = store
+        .update(digest, rx, UploadSizeInfo::MaxSize(max_upload_size))
+        .await?;
+    assert_eq!(uploaded, DATA.len() as u64);
+    assert_eq!(uploaded_part_sizes(&mock), [DATA.len() as u64]);
+    Ok(())
+}
+
+// The same size declared as exact, which takes its own way into `update`.
+// Sending all of it would move 48.8 GiB, so the stream ends after two parts
+// and a tail: the parts already sent show the plan, and the short upload is
+// refused and aborted, not completed.
+#[nativelink_test]
+async fn exact_size_upload_past_the_minimum_part_size_plans_the_same_parts() -> Result<(), Error> {
+    const SENT: u64 = 2 * 6 * MIB + 50;
+
+    let mock = multipart_replay_client(3);
+    let store = ontap_store(&mock)?;
+    let (mut tx, rx) = make_buf_channel_pair();
+    tx.send(Bytes::from(vec![7; usize::try_from(SENT).unwrap()]))
+        .await?;
+    tx.send_eof()?;
+    let result = store
+        .update(
+            DigestInfo::try_new(VALID_HASH1, PAST_MIN_PART_UPLOADS)?,
+            rx,
+            UploadSizeInfo::ExactSize(PAST_MIN_PART_UPLOADS),
+        )
+        .await;
+    assert_eq!(result.unwrap_err().code, Code::InvalidArgument);
+    assert_eq!(uploaded_part_sizes(&mock), [6 * MIB, 6 * MIB, 50]);
+    let methods: Vec<_> = mock
+        .actual_requests()
+        .map(|request| request.method().to_string())
+        .collect();
+    assert_eq!(methods, vec!["POST", "PUT", "PUT", "PUT", "DELETE"]);
     Ok(())
 }

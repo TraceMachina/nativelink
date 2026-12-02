@@ -96,3 +96,19 @@ fn a_passive_wait_execution_from_the_start_keeps_the_action() -> Result<(), Erro
     assert_finished_once(&reports);
     Ok(())
 }
+
+/// The client's stream breaks while its action is still waiting for a
+/// worker, and it comes back by name before one connects. The action then
+/// runs once and the client gets its result.
+#[test]
+fn a_client_back_by_wait_execution_while_its_action_is_queued_gets_its_result() -> Result<(), Error>
+{
+    let reports = Scenario::new("away-while-queued", 46)
+        .at(0, Step::execute("c1", Action::new(1).run_ms(3_000)))
+        .at(1_000, Step::client_away("c1", 1_000, Rejoin::WaitExecution))
+        .at(5_000, Step::add_workers(1, WorkerSpec::default()))
+        .settle(Duration::from_mins(5))
+        .run()?;
+    assert_finished_once(&reports);
+    Ok(())
+}
