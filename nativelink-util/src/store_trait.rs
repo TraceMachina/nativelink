@@ -20,7 +20,6 @@ use core::hash::{Hash, Hasher};
 use core::ops::{Bound, RangeBounds};
 use core::pin::Pin;
 use core::ptr::addr_eq;
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher as StdHasher;
@@ -954,29 +953,6 @@ pub trait SchedulerSubscriptionManager: Send + Sync {
     fn is_reliable() -> bool;
 }
 
-/// Per-listing completeness handle shared with one listing stream.
-///
-/// Starts complete and flips to incomplete if that specific listing drops a
-/// row (for example a `RediSearch` deferred-`LOAD` row rewritten mid-cursor),
-/// stops short of a capped window, encounters a cursor or stream error, or
-/// skips a row due to a transient keepalive or retirement error.
-#[derive(Clone, Debug, Default)]
-pub struct ListingCompleteness(Arc<AtomicBool>);
-
-impl ListingCompleteness {
-    pub fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
-    }
-
-    pub fn mark_incomplete(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    pub fn is_complete(&self) -> bool {
-        !self.0.load(Ordering::Acquire)
-    }
-}
-
 /// The API surface for a scheduler store.
 pub trait SchedulerStore: Send + Sync + 'static {
     type SubscriptionManager: SchedulerSubscriptionManager;
@@ -1018,31 +994,6 @@ pub trait SchedulerStore: Send + Sync + 'static {
         K: SchedulerIndexProvider + SchedulerStoreDecodeTo + Send,
         <K as SchedulerStoreDecodeTo>::DecodeOutput: Send;
 
-    /// Searches for all keys in the store that match the given index prefix,
-    /// returning a per-listing [`ListingCompleteness`] handle that flips to
-    /// incomplete if this listing drops rows or stops early.
-    fn search_by_index_prefix_tracked<K>(
-        &self,
-        index: K,
-    ) -> impl Future<
-        Output = Result<
-            (
-                impl Stream<Item = Result<<K as SchedulerStoreDecodeTo>::DecodeOutput, Error>> + Send,
-                ListingCompleteness,
-            ),
-            Error,
-        >,
-    > + Send
-    where
-        K: SchedulerIndexProvider + SchedulerStoreDecodeTo + Send,
-        <K as SchedulerStoreDecodeTo>::DecodeOutput: Send,
-    {
-        async move {
-            let stream = self.search_by_index_prefix(index).await?;
-            Ok((stream, ListingCompleteness::new()))
-        }
-    }
-
     /// Counts the keys in the store matching the given index prefix.
     ///
     /// Unlike `search_by_index_prefix` this never fetches the entries, so the
@@ -1060,26 +1011,6 @@ pub trait SchedulerStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<<K as SchedulerStoreDecodeTo>::DecodeOutput>, Error>> + Send
     where
         K: SchedulerStoreKeyProvider + SchedulerStoreDecodeTo + Send;
-
-    /// Reads a bounded batch in key order. Missing entries and decode errors
-    /// belong to their own key. Backends may pipeline the reads on one
-    /// connection; the default deliberately reads serially.
-    fn get_many_and_decode<K>(
-        &self,
-        keys: Vec<K>,
-    ) -> impl Future<Output = Vec<Result<Option<K::DecodeOutput>, Error>>> + Send
-    where
-        K: SchedulerStoreKeyProvider + SchedulerStoreDecodeTo + Send,
-        K::DecodeOutput: Send,
-    {
-        async move {
-            let mut results = Vec::with_capacity(keys.len());
-            for key in keys {
-                results.push(self.get_and_decode(key).await);
-            }
-            results
-        }
-    }
 }
 
 /// A type that is used to let the scheduler store know what

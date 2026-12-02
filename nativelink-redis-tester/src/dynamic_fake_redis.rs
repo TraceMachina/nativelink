@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -142,14 +141,6 @@ pub trait SubscriptionManagerNotify {
     fn notify_for_test(&self, value: String);
 }
 
-#[derive(Default)]
-struct Deadlines {
-    entries: HashMap<String, Duration>,
-    /// Lower bound on `min(entries.values())`, or `None` when `entries` is empty.
-    /// Lets `remove_expired` return in O(1) when no key has expired yet.
-    earliest: Option<Duration>,
-}
-
 pub struct FakeRedisBackend<S: SubscriptionManagerNotify> {
     /// Contains a list of all of the Redis keys -> fields.
     pub table: Arc<Mutex<HashMap<String, HashMap<String, Value>>>>,
@@ -158,16 +149,12 @@ pub struct FakeRedisBackend<S: SubscriptionManagerNotify> {
     pub expiries: Arc<Mutex<HashMap<String, i64>>>,
     /// When each key with a TTL goes, on `clock`. Every command first
     /// removes the keys past theirs, as Redis would have.
-    deadlines: Arc<Mutex<Deadlines>>,
+    deadlines: Arc<Mutex<HashMap<String, Duration>>>,
     /// The time keys expire by. Tokio's clock unless a test sets its own,
     /// so a paused runtime (the simulator's) expires keys as it advances.
     clock: Arc<Mutex<FakeClock>>,
     subscription_manager: Arc<Mutex<Option<Arc<S>>>>,
     faults: Arc<Mutex<FaultPolicy>>,
-    /// Count of socket read/write chunks completed on connections, so callers
-    /// driving a paused clock can tell the store is mid-reply even when no new
-    /// command has started yet.
-    io_ticks: Arc<AtomicU64>,
 }
 
 // By hand: every field is shared, so a clone needs no `S: Clone`.
@@ -180,7 +167,6 @@ impl<S: SubscriptionManagerNotify> Clone for FakeRedisBackend<S> {
             clock: self.clock.clone(),
             subscription_manager: self.subscription_manager.clone(),
             faults: self.faults.clone(),
-            io_ticks: self.io_ticks.clone(),
         }
     }
 }
@@ -197,18 +183,17 @@ impl<S: SubscriptionManagerNotify> fmt::Debug for FakeRedisBackend<S> {
     }
 }
 
-const FAKE_SCRIPT_SHA: &str = "065838e2b5a021af46720d30fa4c51ec05070fe8";
+const FAKE_SCRIPT_SHA: &str = "d89e3573a1f9689c22115e8a41bd332d0c7c2643";
 
 impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
     pub fn new() -> Self {
         Self {
             table: Arc::new(Mutex::new(HashMap::new())),
             expiries: Arc::new(Mutex::new(HashMap::new())),
-            deadlines: Arc::new(Mutex::new(Deadlines::default())),
+            deadlines: Arc::new(Mutex::new(HashMap::new())),
             clock: Arc::new(Mutex::new(tokio_clock())),
             subscription_manager: Arc::new(Mutex::new(None)),
             faults: Arc::new(Mutex::new(FaultPolicy::default())),
-            io_ticks: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -246,7 +231,7 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
 
     /// How long `key` has left, or `None` when it has no TTL (or is gone).
     pub fn time_to_live(&self, key: &str) -> Option<Duration> {
-        let deadline = *self.deadlines.lock().unwrap().entries.get(key)?;
+        let deadline = *self.deadlines.lock().unwrap().get(key)?;
         Some(deadline.saturating_sub(self.now()))
     }
 
@@ -262,22 +247,15 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
             .unwrap()
             .insert(key.to_string(), seconds);
         let deadline = self.now() + Duration::from_secs(seconds.unsigned_abs());
-        let mut deadlines = self.deadlines.lock().unwrap();
-        deadlines.entries.insert(key.to_string(), deadline);
-        deadlines.earliest = Some(
-            deadlines
-                .earliest
-                .map_or(deadline, |earliest| earliest.min(deadline)),
-        );
+        self.deadlines
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), deadline);
     }
 
     fn clear_ttl(&self, key: &str) {
         self.expiries.lock().unwrap().remove(key);
-        let mut deadlines = self.deadlines.lock().unwrap();
-        deadlines.entries.remove(key);
-        if deadlines.entries.is_empty() {
-            deadlines.earliest = None;
-        }
+        self.deadlines.lock().unwrap().remove(key);
     }
 
     fn remove_key(&self, key: &str) {
@@ -288,29 +266,18 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
     /// Removes every key whose TTL has run out.
     pub fn remove_expired(&self) {
         let now = self.now();
-        let expired: Vec<String> = {
-            let mut deadlines = self.deadlines.lock().unwrap();
-            if deadlines.earliest.is_none_or(|earliest| earliest > now) {
-                return;
-            }
-            let expired: Vec<String> = deadlines
-                .entries
-                .iter()
-                .filter(|(_, deadline)| **deadline <= now)
-                .map(|(key, _)| key.clone())
-                .collect();
-            if expired.is_empty() {
-                deadlines.earliest = deadlines.entries.values().copied().min();
-                return;
-            }
-            expired
-        };
+        let expired: Vec<String> = self
+            .deadlines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
         for key in expired {
             debug!(%key, "Key expired");
             self.remove_key(&key);
         }
-        let mut deadlines = self.deadlines.lock().unwrap();
-        deadlines.earliest = deadlines.entries.values().copied().min();
     }
 
     /// A failover as the client sees it: every connection closes once,
@@ -375,15 +342,6 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
         self.faults.lock().unwrap().total
     }
 
-    /// Monotonic counter of store activity: every command executed plus every
-    /// socket read or write chunk completed on fake Redis connections. Unlike
-    /// `commands_total`, this keeps moving while a large reply (such as a deep
-    /// `FT.AGGREGATE`) is streaming back over loopback TCP.
-    pub fn activity_ticks(&self) -> u64 {
-        self.commands_total()
-            .saturating_add(self.io_ticks.load(Ordering::Relaxed))
-    }
-
     pub fn reset_command_counts(&self) {
         self.faults.lock().unwrap().counts.clear();
     }
@@ -397,7 +355,6 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
 
     async fn dynamic_fake_redis(self, listener: TcpListener, listener_ready_tx: Sender<()>) {
         let faults = self.faults.clone();
-        let io_ticks = self.io_ticks.clone();
         let port = listener.local_addr().map_or(0, |addr| addr.port());
         let inner = move |buf: &[u8]| -> String {
             let mut output = String::new();
@@ -510,19 +467,12 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                         };
                         // Lazy implementation making assumptions.
                         assert_eq!(
-                            args[load_offset..load_offset + 3],
+                            args[load_offset..load_offset + 4],
                             vec![
                                 OwnedFrame::BulkString(b"LOAD".to_vec()),
-                                OwnedFrame::BulkString(b"1".to_vec()),
-                                OwnedFrame::BulkString(b"version".to_vec())
-                            ]
-                        );
-                        assert_eq!(
-                            &args[args.len() - 3..],
-                            &[
-                                OwnedFrame::BulkString(b"LOAD".to_vec()),
-                                OwnedFrame::BulkString(b"1".to_vec()),
+                                OwnedFrame::BulkString(b"2".to_vec()),
                                 OwnedFrame::BulkString(b"data".to_vec()),
+                                OwnedFrame::BulkString(b"version".to_vec())
                             ]
                         );
                         let mut results = vec![Value::Int(0)];
@@ -541,25 +491,15 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                             });
                         // Ties come back in key order rather than the
                         // table's hash order, so a run repeats.
-                        let sort_field = sort_spec.as_ref().map(|(field, _)| field.as_str());
-                        let extract_row = |(k, f): (&String, &HashMap<String, Value>)| {
-                            let sort_key = sort_field
-                                .and_then(|field| match f.get(field) {
-                                    Some(Value::BulkString(b)) => Some(b.clone()),
-                                    _ => None,
-                                })
-                                .unwrap_or_default();
-                            (
-                                k.clone(),
-                                f.get("data").expect("No data field").clone(),
-                                f.get("version").cloned(),
-                                sort_key,
-                            )
-                        };
-                        let sorted = |mut rows: Vec<(String, Value, Option<Value>, Vec<u8>)>| {
+                        let sorted = |mut rows: Vec<(String, HashMap<String, Value>)>| {
                             rows.sort_by(|a, b| a.0.cmp(&b.0));
-                            if let Some((_, desc)) = &sort_spec {
-                                rows.sort_by(|a, b| a.3.cmp(&b.3));
+                            let mut rows: Vec<_> = rows.into_iter().map(|(_, f)| f).collect();
+                            if let Some((field, desc)) = &sort_spec {
+                                let key = |r: &HashMap<String, Value>| match r.get(field) {
+                                    Some(Value::BulkString(b)) => b.clone(),
+                                    _ => Vec::new(),
+                                };
+                                rows.sort_by_key(key);
                                 if *desc {
                                     rows.reverse();
                                 }
@@ -570,7 +510,7 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                         if query == "*" {
                             // Wildcard query - return all records that have both data and version fields.
                             // Some entries (e.g., from HSET) may not have version field.
-                            let rows = self
+                            let rows: Vec<_> = self
                                 .table
                                 .lock()
                                 .unwrap()
@@ -578,14 +518,14 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                                 .filter(|(_, f)| {
                                     f.contains_key("data") && f.contains_key("version")
                                 })
-                                .map(extract_row)
+                                .map(|(k, f)| (k.clone(), f.clone()))
                                 .collect();
-                            for (_, data, version, _) in sorted(rows) {
+                            for fields in sorted(rows) {
                                 results.push(Value::Array(vec![
                                     Value::BulkString(b"data".to_vec()),
-                                    data,
+                                    fields["data"].clone(),
                                     Value::BulkString(b"version".to_vec()),
-                                    version.expect("version present"),
+                                    fields["version"].clone(),
                                 ]));
                             }
                         } else {
@@ -598,25 +538,32 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                                 .strip_prefix("{ ")
                                 .and_then(|s| s.strip_suffix(" }"))
                                 .unwrap_or(value);
-                            let expected = Value::BulkString(value.as_bytes().to_vec());
-                            let rows = self
+                            let rows: Vec<_> = self
                                 .table
                                 .lock()
                                 .unwrap()
                                 .iter()
-                                .filter(|(_, f)| f.get(field) == Some(&expected))
-                                .map(extract_row)
+                                .filter(|(_, f)| {
+                                    f.get(field)
+                                        == Some(&Value::BulkString(value.as_bytes().to_vec()))
+                                })
+                                .map(|(k, f)| (k.clone(), f.clone()))
                                 .collect();
-                            for (_, data, version, _) in sorted(rows) {
-                                let mut record = vec![Value::BulkString(b"data".to_vec()), data];
-                                // LOAD leaves out fields the hash does not
-                                // have, so a non-versioned record comes
-                                // back without a version.
-                                if let Some(version) = version {
-                                    record.push(Value::BulkString(b"version".to_vec()));
-                                    record.push(version);
+                            for fields in sorted(rows) {
+                                {
+                                    let mut record = vec![
+                                        Value::BulkString(b"data".to_vec()),
+                                        fields.get("data").expect("No data field").clone(),
+                                    ];
+                                    // LOAD leaves out fields the hash does not
+                                    // have, so a non-versioned record comes
+                                    // back without a version.
+                                    if let Some(version) = fields.get("version") {
+                                        record.push(Value::BulkString(b"version".to_vec()));
+                                        record.push(version.clone());
+                                    }
+                                    results.push(Value::Array(record));
                                 }
-                                results.push(Value::Array(record));
                             }
                         }
 
@@ -639,7 +586,7 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                             "data".into(),
                             Value::BulkString(args[5].as_bytes().unwrap().to_vec()),
                         );
-                        for pair in args[7..].chunks(2) {
+                        for pair in args[6..].chunks(2) {
                             value.insert(
                                 str::from_utf8(pair[0].as_bytes().expect("Field name not bytes"))
                                     .expect("Unable to parse field name as string")
@@ -726,12 +673,6 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                                 self.clear_ttl(&key);
                             } else {
                                 self.set_ttl(&key, expiry);
-                            }
-                            if !args[6].as_bytes().unwrap().is_empty()
-                                && let Some(subscription_manager) =
-                                    self.subscription_manager.lock().unwrap().as_ref()
-                            {
-                                subscription_manager.notify_for_test(key);
                             }
                             Value::Array(vec![Value::Int(1), Value::Int(version)])
                         }
@@ -849,9 +790,8 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
             };
             let handler = inner.clone();
             let faults = faults.clone();
-            let io_ticks = io_ticks.clone();
             background_spawn!("dynamic_fake_redis_connection", async move {
-                let mut buf = vec![0; 64 * 1024];
+                let mut buf = vec![0; 8192];
                 // Bytes read but not yet a whole command: a command can span
                 // two reads.
                 let mut pending: Vec<u8> = Vec::new();
@@ -868,7 +808,6 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                             return;
                         }
                     }
-                    io_ticks.fetch_add(1, Ordering::Relaxed);
                     pending.extend_from_slice(&buf[..read]);
                     let complete = complete_frames_len(&pending);
                     if complete == 0 {
@@ -883,16 +822,8 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                     if faults.lock().unwrap().generation != generation {
                         return;
                     }
-                    let mut written = 0;
-                    let bytes = output.as_bytes();
-                    while written < bytes.len() {
-                        match stream.write(&bytes[written..]).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => {
-                                written += n;
-                                io_ticks.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
+                    if !output.is_empty() && stream.write_all(output.as_bytes()).await.is_err() {
+                        return;
                     }
                 }
             });

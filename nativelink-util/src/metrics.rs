@@ -1213,19 +1213,6 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("{pass}")
             .build(),
 
-        matching_dispatched: meter
-            .u64_counter("scheduler.matching.dispatched")
-            .with_description("Actions sent to workers, counted at the end of each matching pass")
-            .with_unit("{action}")
-            .build(),
-
-        matching_first_attempt: meter
-            .f64_histogram("scheduler.matching.first_attempt")
-            .with_description("Time from the start of a matching pass to its first worker match attempt; empty passes are excluded")
-            .with_unit("s")
-            .with_boundaries(vec![0.0001, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0])
-            .build(),
-
         unsatisfiable_queued: meter
             .u64_gauge("scheduler.unsatisfiable.queued")
             .with_description(
@@ -1383,11 +1370,6 @@ pub struct SchedulerOtlpMetrics {
     pub matching_duration: metrics::Histogram<f64>,
     /// Matching passes, by result.
     pub matching_passes: metrics::Counter<u64>,
-    /// Successful sends counted once at the end of each pass. Dividing by
-    /// `matching_passes` gives actions dispatched per pass.
-    pub matching_dispatched: metrics::Counter<u64>,
-    /// Time until a nonempty pass first attempts to place an action.
-    pub matching_first_attempt: metrics::Histogram<f64>,
     /// Queued actions seen in the last matching pass that no worker
     /// connected to this scheduler could run even when idle. Per scheduler
     /// instance, judged against that instance's own workers.
@@ -1484,18 +1466,6 @@ pub fn record_matching_pass(duration_secs: f64, succeeded: bool) {
             if succeeded { "ok" } else { "error" },
         )],
     );
-}
-
-/// Records successful dispatches in one pass, including parked actions.
-pub fn record_matching_dispatches(count: u64) {
-    SCHEDULER_METRICS.matching_dispatched.add(count, &[]);
-}
-
-/// Records the first placement attempt of a nonempty matching pass.
-pub fn record_matching_first_attempt(duration_secs: f64) {
-    SCHEDULER_METRICS
-        .matching_first_attempt
-        .record(duration_secs, &[]);
 }
 
 /// Records how many unsatisfiable queued actions a matching pass saw.

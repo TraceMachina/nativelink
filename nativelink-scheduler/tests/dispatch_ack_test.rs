@@ -511,11 +511,6 @@ async fn a_full_channel_requeues_and_pauses_instead_of_evicting() -> Result<(), 
         .set_drain_worker(&worker_id(), false)
         .await
         .err_tip(|| "the worker is still in the pool")?;
-    assert_eq!(
-        scheduler.actions_dispatched_for_test(),
-        0,
-        "a dispatch refused by a full worker channel must not be counted as dispatched"
-    );
 
     // The worker catches up: reads its connection result, sends a
     // keepalive, and the action arrives.
@@ -526,11 +521,6 @@ async fn a_full_channel_requeues_and_pauses_instead_of_evicting() -> Result<(), 
     ));
     keepalive(worker_scheduler.as_ref(), NOW_TIME + 1, None).await?;
     let dispatched = next_dispatch(&mut rx).await;
-    assert_eq!(
-        scheduler.actions_dispatched_for_test(),
-        1,
-        "successful send after the channel opens must be counted once"
-    );
     complete(worker_scheduler.as_ref(), &dispatched.operation_id).await?;
     let result = wait_for_completion(&mut listener).await;
     assert!(result.error.is_none(), "{:?}", result.error);

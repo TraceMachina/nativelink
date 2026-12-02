@@ -94,30 +94,6 @@ work queues instead of piling onto Redis and blowing through
 `command_timeout_ms`. Lower it if you see timeouts under load; that is almost
 always the right first move.
 
-Starting with the next release, scheduler listings read client keepalives
-in bounded pipelines, with one client permit per batch. They reuse the
-listed action and its version when assigning a worker. The versioned update
-script publishes the change after the write, so an assignment without a
-version conflict needs one round trip once the script is loaded. A conflict sends
-nothing to the worker and requires a fresh match. This reduces scheduling
-latency without increasing `max_client_permits`.
-
-Listings retain versions while sorting, then load action bodies as each
-cursor page is read. This reduces temporary Redis memory for deep queues
-without changing the stored records, index definitions, or retention. Size
-Redis for queued and retained completed records, indexes, and query buffers.
-
-Sorted scheduler listings page past Redis Search's aggregate-result limit with
-filtered follow-up windows anchored on the last sort key, scanning beyond
-10,000 rows as long as each window carries sort keys and cursor reads succeed.
-On Redis Stack 7.x, raising `MAXAGGREGATERESULTS` (inspect with
-`FT.CONFIG GET MAXAGGREGATERESULTS`) reduces the number of follow-up windows
-needed when queues routinely exceed the default cap; see the
-[Redis Search configuration reference](https://redis.io/docs/latest/develop/interact/search-and-query/administration/configuration/).
-
-<SourceLink file="nativelink-store/src/redis_store.rs" symbol="RedisStore" />
-The release pinned by this link predates these scheduler changes.
-
 Peak memory in the client process is roughly
 `read_chunk_size × max_chunk_uploads_per_update × concurrent uploads`. Working
 backwards from available memory, divide by about ten to leave room for

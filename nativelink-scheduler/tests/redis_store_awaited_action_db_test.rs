@@ -35,7 +35,6 @@ use nativelink_scheduler::awaited_action_db::{
 };
 use nativelink_scheduler::default_scheduler_factory::retain_completed_for_s;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
-use nativelink_scheduler::simple_scheduler_state_manager::SimpleSchedulerStateManager;
 use nativelink_scheduler::store_awaited_action_db::StoreAwaitedActionDb;
 use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
@@ -46,10 +45,7 @@ use nativelink_util::action_messages::{
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
-use nativelink_util::operation_state_manager::{
-    ClientStateManager, MatchingEngineStateManager, OperationFilter, OperationStageFlags,
-    OrderDirection,
-};
+use nativelink_util::operation_state_manager::{ClientStateManager, OperationFilter};
 use nativelink_util::platform_properties::PlatformProperties;
 use nativelink_util::store_trait::SchedulerStore;
 use parking_lot::Mutex;
@@ -64,82 +60,6 @@ mod utils {
 }
 
 const INSTANCE_NAME: &str = "instance_name";
-
-/// Dispatch from a listed version needs only the atomic update. A second
-/// scheduler holding that version loses without a read or a notification.
-#[nativelink_test]
-async fn listed_assignment_uses_one_redis_command_and_rejects_a_stale_version() -> Result<(), Error>
-{
-    let backend: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
-    let port = backend.clone().run().await;
-    let store = RedisStore::new_standard(RedisSpec {
-        addresses: vec![format!("redis://127.0.0.1:{port}")],
-        experimental_pub_sub_channel: Some("listed-assignment".to_string()),
-        ..Default::default()
-    })
-    .await?;
-    backend.set_subscription_manager(store.subscription_manager().await?);
-    let db = StoreAwaitedActionDb::new(
-        store,
-        Arc::new(Notify::new()),
-        MockInstantWrapped::default,
-        OperationId::default,
-        60,
-        60,
-        false,
-    )
-    .await?;
-    let state_mgr = SimpleSchedulerStateManager::new(
-        3,
-        Duration::from_mins(1),
-        Duration::from_mins(1),
-        Duration::ZERO,
-        db,
-        MockInstantWrapped::default,
-        None,
-    );
-    let action = make_awaited_action("listed-action");
-    let _client = state_mgr
-        .add_action(OperationId::default(), action.action_info().clone())
-        .await?;
-    let mut snapshots = Vec::new();
-    for _ in 0..2 {
-        let mut listing = MatchingEngineStateManager::filter_operations(
-            state_mgr.as_ref(),
-            OperationFilter {
-                stages: OperationStageFlags::Queued,
-                order_by_priority_direction: Some(OrderDirection::Desc),
-                ..Default::default()
-            },
-        )
-        .await?;
-        snapshots.push(listing.next().await.expect("one queued action"));
-    }
-    backend.reset_command_counts();
-    assert!(
-        snapshots[0]
-            .try_assign_to(&WorkerId::from("winner".to_string()))
-            .await?
-    );
-    assert_eq!(
-        backend.command_counts(),
-        HashMap::from([("EVALSHA".to_string(), 1)])
-    );
-    backend.reset_command_counts();
-    assert_eq!(
-        snapshots[1]
-            .try_assign_to(&WorkerId::from("loser".to_string()))
-            .await
-            .unwrap_err()
-            .code,
-        Code::Aborted,
-    );
-    assert_eq!(
-        backend.command_counts(),
-        HashMap::from([("EVALSHA".to_string(), 1)])
-    );
-    Ok(())
-}
 
 async fn verify_initial_connection_message(
     worker_id: WorkerId,

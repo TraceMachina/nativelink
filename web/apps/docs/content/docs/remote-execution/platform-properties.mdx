@@ -134,25 +134,16 @@ side this is indistinguishable from a busy queue.
 
 Schedulers sharing an awaited-action database can list the same queued
 operation. Only one assignment can succeed. Starting with the next
-release, a scheduler that loses this race skips only that operation.
-Other actions remain eligible in the same pass, including actions with
-identical platform properties. Losing the race does not consume a job retry.
+release, a scheduler that loses this race skips actions with the same
+typed platform properties for the rest of its current matching pass,
+including actions waiting for capacity earlier in that pass. Other
+property combinations remain eligible. The next pass considers every
+combination again; this does not change the action's requirements or
+consume a job retry.
 
-The matcher reserves worker slots and `minimum` resources in queue order
-before committing assignments. A bounded set of store writes can then run
-concurrently. A failed or cancelled assignment releases its reservation;
-a successful send transfers it to the running action. The version used for
-the write is the one whose properties were matched. A changed version must
-be matched again, so a memory escalation cannot dispatch with an older,
-smaller reservation.
-
-Once a property shape finds the fleet full, the matcher can reuse that
-decision until capacity changes. Retry avoidance and worker holds still
-receive individual placement decisions. A completed action releases its
-worker capacity before its result is written to the store; a refused write
-leaves the result available to the executing sweep.
-
-See the matching loop in
+The fallback matching interval provides another opportunity when no event
+wakes the matcher. If that interval is disabled, a skipped action waits for
+the next task or worker notification. See the matching loop in
 <SourceLink file="nativelink-scheduler/src/simple_scheduler.rs" symbol="SimpleScheduler" />;
 the release pinned by this link predates this change.
 
