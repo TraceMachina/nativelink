@@ -44,6 +44,7 @@ use nativelink_service::worker_api_server::{ConnectWorkerStream, NowFn, WorkerAp
 use nativelink_util::action_messages::{ActionInfo, ActionResult, ActionStage, ActionUniqueKey, ActionUniqueQualifier, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
+use nativelink_util::leadership::{Leadership, Role};
 use nativelink_util::operation_state_manager::{UpdateOperationType, WorkerStateManager};
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::PlatformProperties;
@@ -257,10 +258,7 @@ async fn setup_api_server_full(
         dispatch_ack_timeout_s,
         worker_registry,
         None,
-        None,                    // resource_sketch
-        false,                   // has_peers
-        Duration::from_secs(15), // record_ttl (unused while has_peers = false)
-        "scheduler".to_string(),
+        None, // resource_sketch
     );
 
     let mut schedulers: HashMap<String, Arc<dyn WorkerScheduler>> = HashMap::new();
@@ -1544,9 +1542,6 @@ fn plain_scheduler(
         Arc::new(WorkerRegistry::new()),
         None,
         None,
-        false,
-        Duration::from_secs(15),
-        "scheduler".to_string(),
     );
     let mut schedulers: HashMap<String, Arc<dyn WorkerScheduler>> = HashMap::new();
     schedulers.insert(SCHEDULER_NAME.to_string(), scheduler.clone());
@@ -1658,6 +1653,39 @@ async fn spawned_timers_evict_on_the_injected_clock() -> Result<(), Box<dyn core
     WorkerApiServer::spawn_timers(&config, &schedulers, &Arc::new(late));
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     assert!(!scheduler.contains_worker_for_test(&worker_id).await);
+    Ok(())
+}
+
+/// Once the scheduler's gate has closed, the worker's stream yields
+/// nothing more and ends: a scheduler that may have been replaced must not
+/// tell a worker anything.
+#[nativelink_test(start_paused = true)]
+async fn a_stream_yields_nothing_once_the_gate_has_closed()
+-> Result<(), Box<dyn core::error::Error>> {
+    let (scheduler, schedulers, config) = plain_scheduler(BASE_WORKER_TIMEOUT_S);
+    let leadership = Leadership::shared();
+    assert!(leadership.extend(
+        &Arc::from("pod-a/1 1 10.0.0.5:9090"),
+        leadership.gate(),
+        tokio::time::Instant::now() + Duration::from_secs(5)
+    ));
+    leadership.set_role(Role::Leader);
+    scheduler.set_leadership(leadership);
+    let server =
+        WorkerApiServer::new_with_now_fn(&config, &schedulers, Box::new(static_now_fn), [1u8; 6])?;
+    let named = ConnectWorkerRequest {
+        worker_id_prefix: "pool-".to_string(),
+        worker_id: "pool-0193a1f2".to_string(),
+        ..Default::default()
+    };
+    let (_worker_id, mut stream, _tx) = connect_as(&server, named).await?;
+
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    scheduler
+        .send_keepalives(BASE_NOW_S + BASE_WORKER_TIMEOUT_S)
+        .await;
+    let next = stream.next().await;
+    assert!(next.is_none(), "yielded past the gate: {next:?}");
     Ok(())
 }
 
@@ -1782,9 +1810,6 @@ fn answered_server() -> Result<
         Arc::new(WorkerRegistry::new()),
         None,
         None,
-        false,
-        Duration::from_secs(15),
-        "scheduler".to_string(),
     );
     let mut schedulers: HashMap<String, Arc<dyn WorkerScheduler>> = HashMap::new();
     schedulers.insert("PLAIN_SCHEDULER".to_string(), scheduler.clone());

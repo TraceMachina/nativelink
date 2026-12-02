@@ -33,7 +33,7 @@ use nativelink_scheduler::awaited_action_db::{
 use nativelink_scheduler::store_awaited_action_db::{
     StoreAwaitedActionDb, inner_update_awaited_action,
 };
-use nativelink_scheduler::worker_registry::{ORPHANED_ACTION_TIMEOUT, WorkerRegistry};
+use nativelink_scheduler::worker_registry::WorkerRegistry;
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, ActionUniqueKey, ActionUniqueQualifier, OperationId,
     WorkerId,
@@ -640,75 +640,38 @@ async fn recreates_an_executing_action_whose_worker_went_quiet() -> Result<(), E
     Ok(())
 }
 
+/// A worker not known here, while the hold after taking the lease runs:
+/// the last leader may have given it this action, and it may run it still.
 #[nativelink_test]
-async fn joins_an_executing_action_on_a_peers_worker() -> Result<(), Error> {
+async fn joins_an_executing_action_on_the_last_leaders_worker_during_the_hold() -> Result<(), Error>
+{
     MockClock::set_time(Duration::from_secs(NOW_TIME));
-    let worker_id = WorkerId::from("worker-elsewhere".to_string());
-    // Empty registry: the worker belongs to another scheduler instance.
+    let worker_id = WorkerId::from("worker-of-the-last-leader".to_string());
     let registry = Arc::new(WorkerRegistry::new());
+    registry.hold_after_takeover(Duration::from_hours(1));
 
     let recreated = recreated_after(Some(registry), &worker_id, WORKER_TIMEOUT * 5).await?;
 
     assert!(
         !recreated,
-        "worker_timeout_s must not apply to a worker this instance never sees heartbeats for",
+        "worker_timeout_s must not apply inside the hold to a worker this process never saw",
     );
     Ok(())
 }
 
-/// Once every peer replica renews worker leases, a worker none has held a
-/// lease on for a lease period is dead, and its action is recreated then
-/// rather than after the orphan backstop.
+/// Outside the hold, a worker not known here runs nothing: its action is
+/// recreated once silent for a worker timeout, not after an hour.
 #[nativelink_test]
-async fn recreates_an_executing_action_on_a_worker_no_replica_holds_a_lease_on() -> Result<(), Error>
-{
-    MockClock::set_time(Duration::from_secs(NOW_TIME));
-    let worker_id = WorkerId::from("worker-on-a-replica-that-died".to_string());
-    let action = make_executing_awaited_action(&worker_id);
-    let qualifier = action.action_info().unique_qualifier.clone();
-    let store = Arc::new(EventuallyVisibleStore::new(
-        /* empty_for = */ 0, &action,
-    ));
-    let mut db = build_db(store, false).await;
-    let registry = Arc::new(WorkerRegistry::new());
-    db.set_worker_registry(registry.clone());
-    registry.set_peers_renew_leases(true);
-
-    // An earlier sweep found the lease missing.
-    registry
-        .fleet_liveness(&worker_id, WORKER_TIMEOUT, mock_now())
-        .await;
-    MockClock::advance(WORKER_TIMEOUT * 2);
-
-    let result = db
-        .try_subscribe(
-            &OperationId::from("client-abandon"),
-            &qualifier,
-            WORKER_TIMEOUT,
-            0,
-        )
-        .await?
-        .expect("action is visible");
-    assert_eq!(
-        *result.operation_id(),
-        OperationId::from("new-operation"),
-        "no replica vouches for the worker, so its action is abandoned",
-    );
-    Ok(())
-}
-
-#[nativelink_test]
-async fn recreates_an_orphan_once_past_the_backstop() -> Result<(), Error> {
+async fn recreates_an_executing_action_on_a_worker_not_known_here() -> Result<(), Error> {
     MockClock::set_time(Duration::from_secs(NOW_TIME));
     let worker_id = WorkerId::from("worker-orphaned".to_string());
     let registry = Arc::new(WorkerRegistry::new());
 
-    let recreated =
-        recreated_after(Some(registry), &worker_id, ORPHANED_ACTION_TIMEOUT * 2).await?;
+    let recreated = recreated_after(Some(registry), &worker_id, WORKER_TIMEOUT * 2).await?;
 
     assert!(
         recreated,
-        "an action nobody claims still has to be reaped eventually or it leaks forever",
+        "an action no worker can be running must be recreated, not left for an hour",
     );
     Ok(())
 }

@@ -17,7 +17,6 @@
 //! that waited to be processed does not make the worker look older than it
 //! is.
 
-use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -127,9 +126,6 @@ async fn three_workers() -> Result<Fixture, Error> {
         Arc::new(WorkerRegistry::new()),
         None,
         None,
-        false,
-        Duration::from_secs(15),
-        "scheduler".to_string(),
     );
     let [busy, idle, silent] =
         ["busy", "idle", "silent"].map(|name| WorkerId::from(name.to_string()));

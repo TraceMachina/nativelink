@@ -33,6 +33,7 @@ use nativelink_util::action_messages::{
     ActionInfo, ActionState, ActionUniqueQualifier, DEFAULT_EXECUTION_PRIORITY, OperationId,
 };
 use nativelink_util::connection_manager::ConnectionManager;
+use nativelink_util::leadership::is_not_leader;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, OperationFilter,
 };
@@ -48,6 +49,7 @@ use tonic::{Request, Streaming};
 use tracing::{error, info, warn};
 
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
+use crate::worker::ADOPTION_WINDOW;
 
 struct GrpcActionStateResult {
     client_operation_id: OperationId,
@@ -70,12 +72,18 @@ impl ActionStateResult for GrpcActionStateResult {
         // The channel closes when the upstream's stream ends, which before
         // the operation finishes means the upstream scheduler went away. That
         // is `Unavailable`, so the client retries; `Internal` it would not.
+        // An upstream that no longer knows the operation, as a leader after a
+        // failover that lost it, says `NotFound`, on which the client
+        // executes again.
         if self.rx.changed().await.is_err() {
+            let upstream = self.ended_by.lock().take();
+            if let Some(lost) = upstream.as_ref().filter(|err| err.code == Code::NotFound) {
+                return Err(lost.clone());
+            }
             let err = make_err!(
                 Code::Unavailable,
                 "The upstream scheduler's stream ended before the operation finished"
             );
-            let upstream = self.ended_by.lock().take();
             return Err(match upstream {
                 Some(upstream) => err.append(format!(
                     "upstream: {:?}: {}",
@@ -102,14 +110,84 @@ impl ActionStateResult for GrpcActionStateResult {
     }
 }
 
+/// Retries at once on another connection after a scheduler standby's
+/// answer, before the configured retry takes over: with two replicas each
+/// try reaches the leader with even odds.
+const NOT_LEADER_RETRIES: u32 = 8;
+
 #[derive(Debug, MetricsComponent)]
 pub struct GrpcScheduler {
     #[metric(group = "property_managers")]
     supported_props: Mutex<HashMap<String, Vec<String>>>,
     retrier: Retrier,
-    connection_manager: ConnectionManager,
+    connection_manager: Arc<ConnectionManager>,
     forward_headers: Vec<String>,
+    /// How long a stream that ended before its operation did is subscribed
+    /// to again by the operation's name; see `Resubscribe`.
+    resubscribe_for: Duration,
 }
+
+/// What subscribes again to an operation whose upstream stream ended before
+/// the operation did, as a scheduler that steps down or fails over ends it:
+/// `WaitExecution` by its name, for up to the adoption window, on a new
+/// connection each try, so the client's stream stays open through a
+/// failover rather than ending as `Unavailable` after Bazel's few seconds
+/// of retries.
+struct Resubscribe {
+    connection_manager: Arc<ConnectionManager>,
+    /// The original request's headers, trace and baggage.
+    metadata: tonic::metadata::MetadataMap,
+    within: Duration,
+}
+
+impl Resubscribe {
+    /// A new stream of `name`; the upstream's `NotFound` when it no longer
+    /// knows the operation; `None` once the window has passed or the client
+    /// has gone.
+    async fn stream(
+        &self,
+        name: &str,
+        client: &watch::Sender<Arc<ActionState>>,
+    ) -> Option<Result<Streaming<Operation>, Error>> {
+        let deadline = tokio::time::Instant::now() + self.within;
+        let mut not_leader = 0;
+        while tokio::time::Instant::now() < deadline && !client.is_closed() {
+            let attempt = async {
+                let channel = self
+                    .connection_manager
+                    .connection(format!("resubscribe: {name}"))
+                    .await?;
+                let mut request = Request::new(WaitExecutionRequest {
+                    name: name.to_string(),
+                });
+                *request.metadata_mut() = self.metadata.clone();
+                ExecutionClient::new(channel)
+                    .wait_execution(request)
+                    .await
+                    .map(tonic::Response::into_inner)
+                    .map_err(Error::from)
+            }
+            .await;
+            match attempt {
+                Ok(stream) => return Some(Ok(stream)),
+                Err(err) if err.code == Code::NotFound => return Some(Err(err)),
+                // A standby: the next connection may reach the leader.
+                Err(err) if is_not_leader(&err) && not_leader < NOT_LEADER_RETRIES => {
+                    not_leader += 1;
+                }
+                Err(err) => {
+                    not_leader = 0;
+                    info!(?err, name, "Subscribing again to an upstream operation");
+                    sleep(RESUBSCRIBE_DELAY).await;
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Between tries to subscribe again while no upstream scheduler leads.
+const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
 
 impl GrpcScheduler {
     pub fn new(spec: &GrpcSpec) -> Result<Self, Error> {
@@ -129,19 +207,28 @@ impl GrpcScheduler {
                 spec.retry.clone(),
             )
             .with_client("grpc_scheduler"),
-            connection_manager: ConnectionManager::new(
+            connection_manager: Arc::new(ConnectionManager::new(
                 core::iter::once(endpoint),
                 spec.connections_per_endpoint,
                 spec.max_concurrent_requests,
                 spec.retry.clone(),
                 jitter_fn,
-            ),
+            )),
             forward_headers: spec
                 .forward_headers
                 .iter()
                 .map(|name| name.to_lowercase())
                 .collect(),
+            resubscribe_for: ADOPTION_WINDOW,
         })
+    }
+
+    /// Subscribes again for `within` rather than the adoption window; zero
+    /// ends a client's stream when the upstream's does, as before.
+    #[must_use]
+    pub const fn with_resubscribe_window(mut self, within: Duration) -> Self {
+        self.resubscribe_for = within;
+        self
     }
 
     /// Wraps a message for the upstream with what this server was handed: the
@@ -165,11 +252,17 @@ impl GrpcScheduler {
     {
         self.retrier
             .retry(unfold(input, move |input| async move {
-                let input_clone = input.clone();
+                let mut result = request(input.clone()).await;
+                // A standby's answer dropped its connection: the next may
+                // reach the leader, so it is tried at once, a few times.
+                for _ in 0..NOT_LEADER_RETRIES {
+                    if !result.as_ref().is_err_and(is_not_leader) {
+                        break;
+                    }
+                    result = request(input.clone()).await;
+                }
                 Some((
-                    request(input_clone)
-                        .await
-                        .map_or_else(RetryResult::Retry, RetryResult::Ok),
+                    result.map_or_else(RetryResult::Retry, RetryResult::Ok),
                     input,
                 ))
             }))
@@ -177,20 +270,28 @@ impl GrpcScheduler {
     }
 
     async fn stream_state(
+        &self,
         mut result_stream: Streaming<Operation>,
     ) -> Result<Box<dyn ActionStateResult>, Error> {
+        let resubscribe = Resubscribe {
+            connection_manager: self.connection_manager.clone(),
+            metadata: self.enrich_request(()).into_parts().0,
+            within: self.resubscribe_for,
+        };
         if let Some(initial_response) = result_stream
             .message()
             .await
             .err_tip(|| "Receiving response from upstream scheduler")?
         {
             let client_operation_id = OperationId::from(initial_response.name.as_str());
+            let name = initial_response.name.clone();
             // Our operation_id is not needed here is just a place holder to recycle existing object.
             // The only thing that actually matters is the operation_id.
             let operation_id = OperationId::default();
             let action_state =
                 ActionState::try_from_operation(initial_response, operation_id.clone())
                     .err_tip(|| "In GrpcScheduler::stream_state")?;
+            let mut finished = action_state.stage.is_finished();
             let (tx, mut rx) = watch::channel(Arc::new(action_state));
             rx.mark_changed();
             let ended_by = Arc::new(Mutex::new(None));
@@ -205,19 +306,37 @@ impl GrpcScheduler {
                             return;
                         }
                         response = result_stream.message() => {
-                            // When the upstream closes the channel, close the
-                            // downstream too, saying why if it said.
-                            let response = match response {
-                                Ok(Some(response)) => response,
-                                Ok(None) => return,
-                                Err(status) => {
-                                    *stream_ended_by.lock() = Some(status.into());
+                            let ended = match response {
+                                Ok(Some(response)) => Ok(response),
+                                Ok(None) => Err(None),
+                                Err(status) => Err(Some(Error::from(status))),
+                            };
+                            let response = match ended {
+                                Ok(response) => response,
+                                // Ended before the operation did: subscribed
+                                // again by name, or the downstream is closed
+                                // too, saying why if the upstream said.
+                                Err(ended) => {
+                                    let again = if finished {
+                                        None
+                                    } else {
+                                        resubscribe.stream(&name, &tx).await
+                                    };
+                                    match again {
+                                        Some(Ok(stream)) => {
+                                            result_stream = stream;
+                                            continue;
+                                        }
+                                        Some(Err(lost)) => *stream_ended_by.lock() = Some(lost),
+                                        None => *stream_ended_by.lock() = ended,
+                                    }
                                     return;
                                 }
                             };
                             let maybe_action_state = ActionState::try_from_operation(response, operation_id.clone());
                             match maybe_action_state {
                                 Ok(response) => {
+                                    finished = response.stage.is_finished();
                                     if let Err(err) = tx.send(Arc::new(response)) {
                                         info!(
                                             ?err,
@@ -333,7 +452,7 @@ impl GrpcScheduler {
             })
             .await?
             .into_inner();
-        Self::stream_state(result_stream).await
+        self.stream_state(result_stream).await
     }
 
     async fn inner_filter_operations(
@@ -366,7 +485,7 @@ impl GrpcScheduler {
                     .await
                     .err_tip(|| "While getting wait_execution stream")
             })
-            .and_then(|result_stream| Self::stream_state(result_stream.into_inner()))
+            .and_then(|result_stream| self.stream_state(result_stream.into_inner()))
             .await;
         match result_stream {
             Ok(result_stream) => Ok(unfold(

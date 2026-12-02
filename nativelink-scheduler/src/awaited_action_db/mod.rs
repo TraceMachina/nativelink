@@ -22,9 +22,10 @@ use futures::{Future, Stream};
 use nativelink_error::{Error, ResultExt, make_input_err};
 use nativelink_metric::MetricsComponent;
 use nativelink_util::action_messages::{ActionInfo, ActionStage, OperationId};
-use nativelink_util::platform_properties::PlatformProperties;
+use nativelink_util::leadership::Leadership;
 use serde::{Deserialize, Serialize};
 
+use crate::leader_lease::LeaderLease;
 use crate::worker_registry::SharedWorkerRegistry;
 
 mod awaited_action;
@@ -197,36 +198,10 @@ pub trait AwaitedActionDb: Send + Sync + MetricsComponent + Unpin + 'static {
     /// need it, so the default ignores the registry.
     fn set_worker_registry(&mut self, _worker_registry: SharedWorkerRegistry) {}
 
-    /// Tells other schedulers on the same state what the workers connected
-    /// here can run, and returns, per peer scheduler, what the workers
-    /// connected to it can run. `local` holds the properties each distinct
-    /// kind of worker registered with, and stays visible to peers for
-    /// `ttl`. Only shared-state implementations need it; the default shares
-    /// nothing and sees nothing.
-    fn exchange_fleet_capabilities(
-        &self,
-        _scheduler_id: &str,
-        _local: Vec<PlatformProperties>,
-        _ttl: Duration,
-    ) -> impl Future<Output = Result<Vec<PeerScheduler>, Error>> + Send {
-        async { Ok(Vec::new()) }
+    /// For state on which one scheduler leads: the leadership every write
+    /// is fenced with, and the lease to lead under. `None` where the
+    /// scheduler always leads.
+    fn leader_lease(&self) -> Option<(Arc<Leadership>, Arc<dyn LeaderLease>)> {
+        None
     }
-
-    /// Whether other schedulers may share this state, and so have workers
-    /// of their own that `exchange_fleet_capabilities` reports.
-    fn shares_state(&self) -> bool {
-        false
-    }
-}
-
-/// What one peer scheduler's workers can run, as it published them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PeerScheduler {
-    /// The id the peer publishes under, unique to its process.
-    pub scheduler_id: String,
-    /// The properties each distinct kind of worker connected to the peer
-    /// registered with.
-    pub workers: Vec<PlatformProperties>,
-    /// The peer renews its workers' leases; an older one does not.
-    pub renews_worker_leases: bool,
 }

@@ -166,6 +166,7 @@ rust_test_suite(
         "tests/ontap_s3_store_test.rs",
         "tests/oss_store_test.rs",
         "tests/r2_store_test.rs",
+        "tests/redis_scheduler_lease_test.rs",
         "tests/redis_store_test.rs",
         "tests/ref_store_test.rs",
         "tests/s3_store_test.rs",
@@ -256,6 +257,32 @@ rust_test_suite(
         "@platforms//os:linux": ["@crates//:caps"],
         "//conditions:default": [],
     }),
+)
+
+# Runs the scheduler's Lua scripts on the Redis named by
+# NATIVELINK_TEST_REDIS_URL, and skips without one. `no-remote`: a remote
+# executor's localhost is not the Redis of the job that runs it.
+rust_test(
+    name = "redis_lease_scripts_real_test",
+    timeout = "short",
+    srcs = ["tests/redis_lease_scripts_real_test.rs"],
+    proc_macro_deps = [
+        "//nativelink-macro",
+    ],
+    tags = ["no-remote"],
+    deps = [
+        ":nativelink-store",
+        "//nativelink-config",
+        "//nativelink-error",
+        "//nativelink-util",
+        "@crates//:bytes",
+        "@crates//:pretty_assertions",
+        "@crates//:redis",
+        "@crates//:tokio",
+        "@crates//:tracing",
+        "@crates//:tracing-test",
+        "@crates//:uuid",
+    ],
 )
 
 rust_test(

@@ -45,6 +45,7 @@ use crate::common::DigestInfo;
 use crate::digest_hasher::{DigestHasher, DigestHasherFunc, default_digest_hasher_func};
 use crate::fs;
 use crate::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
+use crate::leadership::Leadership;
 
 static DEFAULT_DIGEST_SIZE_HEALTH_CHECK: OnceLock<usize> = OnceLock::new();
 /// Default digest size for health check data. Any change in this value
@@ -1207,6 +1208,47 @@ pub trait SchedulerSubscriptionManager: Send + Sync {
     fn is_reliable() -> bool;
 }
 
+/// What an attempt to take the scheduler lease found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseAnswer {
+    /// The lease value now in the store: `<token> <generation> <admin
+    /// address>`.
+    pub value: String,
+    /// Whether the value is the one this attempt's token made.
+    pub ours: bool,
+    /// How many replicas of the store acknowledged the write within the
+    /// wait, when it is ours. A measurement: the write is the primary's.
+    pub replicas: i64,
+}
+
+/// What every error that shows the store's primary is no longer the master
+/// begins with.
+const NOT_THE_MASTER: &str = "The scheduler store's primary is no longer the master";
+
+/// Positive evidence that the primary the scheduler lease is on is no
+/// longer the master, or takes no writes: what a leader steps down for.
+#[must_use]
+pub fn not_the_master(evidence: &str) -> Error {
+    make_err!(Code::FailedPrecondition, "{NOT_THE_MASTER}: {evidence}")
+}
+
+/// Whether `err` is `not_the_master`'s.
+#[must_use]
+pub fn is_not_the_master(err: &Error) -> bool {
+    err.code == Code::FailedPrecondition
+        && err
+            .messages
+            .iter()
+            .any(|message| message.starts_with(NOT_THE_MASTER))
+}
+
+fn no_lease() -> Error {
+    make_err!(
+        Code::Unimplemented,
+        "This scheduler store keeps no lease, so scheduler replicas cannot share it"
+    )
+}
+
 /// The API surface for a scheduler store.
 pub trait SchedulerStore: Send + Sync + 'static {
     type SubscriptionManager: SchedulerSubscriptionManager;
@@ -1265,6 +1307,55 @@ pub trait SchedulerStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<<K as SchedulerStoreDecodeTo>::DecodeOutput>, Error>> + Send
     where
         K: SchedulerStoreKeyProvider + SchedulerStoreDecodeTo + Send;
+
+    /// From now on every `update_data` carries `leadership`'s lease value,
+    /// and the store applies it only while that value is the lease's. A
+    /// store that cannot check it refuses.
+    fn fence_with(&self, _leadership: Arc<Leadership>) -> Result<(), Error> {
+        Err(no_lease())
+    }
+
+    /// Takes the scheduler lease for `token` for `ttl` if nobody holds it,
+    /// or refreshes it if this token already does, and waits up to
+    /// `confirm_within` to count the replicas that have the write.
+    /// Otherwise answers the holder's value.
+    fn acquire_lease(
+        &self,
+        _token: &str,
+        _ttl: Duration,
+        _admin_address: &str,
+        _confirm_within: Duration,
+    ) -> impl Future<Output = Result<LeaseAnswer, Error>> + Send {
+        future::ready(Err(no_lease()))
+    }
+
+    /// Extends the lease to `ttl` from now if it is still `value`, then
+    /// waits up to `confirm_within` to count the replicas that have it.
+    /// `None` when it is not `value` any more; otherwise that count.
+    fn renew_lease(
+        &self,
+        _value: &str,
+        _ttl: Duration,
+        _confirm_within: Duration,
+    ) -> impl Future<Output = Result<Option<i64>, Error>> + Send {
+        future::ready(Err(no_lease()))
+    }
+
+    /// Gives the lease up if it is still `value`.
+    fn release_lease(&self, _value: &str) -> impl Future<Output = Result<(), Error>> + Send {
+        future::ready(Err(no_lease()))
+    }
+
+    /// Looks, within `within`, for positive evidence that the primary the
+    /// lease is on is no longer the master, and answers `not_the_master`
+    /// with it. Anything that cannot be asked or does not answer is no
+    /// evidence: `Ok`.
+    fn check_lease_master(
+        &self,
+        _within: Duration,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        future::ready(Ok(()))
+    }
 }
 
 /// A type that is used to let the scheduler store know what

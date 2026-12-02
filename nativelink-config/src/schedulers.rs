@@ -216,6 +216,14 @@ pub struct SimpleSpec {
     )]
     pub executing_sweep_interval_s: i64,
 
+    /// Where this scheduler's admin API is reached by others, for example
+    /// `http://${POD_IP}:9091`. On shared state it goes into the leader
+    /// lease, and a standby answers admin requests with a 307 to the
+    /// leader's address. Empty, a standby answers them itself.
+    /// Default: empty.
+    #[serde(default, deserialize_with = "convert_string_with_shellexpand")]
+    pub admin_address: String,
+
     /// Evict a worker that has not reported back on an operation it was
     /// told to kill within this many seconds. A healthy worker
     /// acknowledges a kill in moments; one that cannot is wedged, and its
@@ -271,27 +279,10 @@ pub struct SimpleSpec {
     /// above the typical queue wait. Only properties listed in
     /// `supported_platform_properties` are enforced strictly; a property
     /// that is not listed does not restrict workers that do not declare it.
-    /// The memory backend knows only workers connected to this scheduler.
     /// A learned size class is not a promise that its pool is online: a pod
     /// being created or Pending does not stop this clock. For pools that
     /// scale from zero, leave this at 0 or allow the entire cold start through
     /// worker registration, including node creation and image downloads.
-    /// Redis peer exchange below also describes connected workers, not
-    /// provisioner pool templates. It does not solve this cold-start gap.
-    ///
-    /// When several schedulers share one Redis backend, each publishes what
-    /// its workers can run whenever a worker joins or leaves and at least
-    /// every 5 seconds, and reads what the others publish every 5 seconds.
-    /// An action is only failed when no scheduler has a worker that could
-    /// run it, and never while the other schedulers cannot be read. A
-    /// worker that joins or leaves a peer is seen here within about 5
-    /// seconds, and the workers of a peer that stops altogether stop
-    /// counting within about 20, so keep this well above that. Schedulers
-    /// publish whatever this is set to, so roll out a version that has this
-    /// setting to every scheduler before setting it on any of them.
-    /// (The 5 and 20 seconds follow from `FLEET_EXCHANGE_INTERVAL` and
-    /// `FLEET_RECORD_TTL_INTERVALS` in the scheduler; if those change,
-    /// remember to change this documentation.)
     ///
     /// Such actions are logged and counted in the
     /// `scheduler.unsatisfiable.queued` metric whatever this is set to.
@@ -300,9 +291,8 @@ pub struct SimpleSpec {
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
     pub unsatisfiable_action_timeout_s: u64,
 
-    /// Seconds a queued action waits while no worker at all is connected to
-    /// this scheduler, nor, on a shared backend, to any peer, before it
-    /// fails with `FailedPrecondition`. `unsatisfiable_action_timeout_s`
+    /// Seconds a queued action waits while no worker at all is connected
+    /// before it fails with `FailedPrecondition`. `unsatisfiable_action_timeout_s`
     /// only runs against workers that are there, so a pool that scales from
     /// zero is never failed on sight; but a provisioner that will not create
     /// a pod for a shape it cannot serve leaves such an action waiting for
@@ -380,11 +370,7 @@ pub struct SimpleSpec {
     /// finishing would and it runs nothing queued behind this action, which
     /// is then only waiting its turn; one that runs newer work has the room
     /// taken as it opens. An action no connected worker would fit even idle
-    /// gets no hold. Each scheduler replica holds only workers connected to
-    /// it; replicas sharing a queue take turns per action, by a hash of the
-    /// action over the replicas whose workers would fit it as the fleet
-    /// census last read them, so one worker is held for it fleet-wide.
-    /// While a replica cannot read the census it holds on its own.
+    /// gets no hold.
     /// Default: unset (off)
     #[serde(default)]
     pub reservation_hold: Option<ReservationHoldSpec>,

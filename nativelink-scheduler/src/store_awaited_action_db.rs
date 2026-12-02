@@ -21,34 +21,32 @@ use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{Stream, TryStreamExt};
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::MetricsComponent;
 use nativelink_util::action_messages::{
-    ActionInfo, ActionStage, ActionUniqueQualifier, OperationId, WorkerId,
+    ActionInfo, ActionStage, ActionUniqueQualifier, OperationId,
 };
 use nativelink_util::instant_wrapper::InstantWrapper;
+use nativelink_util::leadership::Leadership;
 use nativelink_util::metrics::{EXECUTION_METRICS, EXECUTION_STAGE, ExecutionStage};
-use nativelink_util::platform_properties::PlatformProperties;
 use nativelink_util::spawn;
 use nativelink_util::store_trait::{
-    FalseValue, SchedulerCurrentVersionProvider, SchedulerIndexProvider, SchedulerStore,
-    SchedulerStoreDataProvider, SchedulerStoreDecodeTo, SchedulerStoreKeyProvider,
+    FalseValue, LeaseAnswer, SchedulerCurrentVersionProvider, SchedulerIndexProvider,
+    SchedulerStore, SchedulerStoreDataProvider, SchedulerStoreDecodeTo, SchedulerStoreKeyProvider,
     SchedulerSubscription, SchedulerSubscriptionManager, StoreKey, TrueValue,
 };
 use nativelink_util::task::JoinHandleDropGuard;
 use opentelemetry::KeyValue;
-use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, OnceCell};
 use tracing::{error, warn};
 
 use crate::awaited_action_db::{
     AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, CLIENT_KEEPALIVE_DURATION,
-    PeerScheduler, SortedAwaitedAction, SortedAwaitedActionState,
+    SortedAwaitedAction, SortedAwaitedActionState,
 };
-use crate::worker_registry::{
-    ORPHANED_ACTION_TIMEOUT, SharedWorkerRegistry, WorkerLeases, WorkerLiveness,
-};
+use crate::leader_lease::LeaderLease;
+use crate::worker_registry::{SharedWorkerRegistry, WorkerLiveness};
 
 type ClientOperationId = OperationId;
 
@@ -489,13 +487,6 @@ const CLIENT_ID_TO_OPERATION_ID_KEY_PREFIX: &str = "cid_";
 const CLIENT_ID_MAPPING_TTL: Duration = Duration::from_hours(24);
 /// Phase 2: Separate key prefix for client keepalives (non-versioned).
 const CLIENT_KEEPALIVE_KEY_PREFIX: &str = "ck_";
-/// One record per scheduler holding what its connected workers can run
-/// (non-versioned, expires on its own).
-const FLEET_CAPABILITIES_KEY_PREFIX: &str = "fc_";
-const WORKER_LEASE_KEY_PREFIX: &str = "wl_";
-/// Index over every fleet capabilities record. The value is the same for
-/// all of them; the index exists so peers can be listed.
-const FLEET_CAPABILITIES_INDEX_NAME: &str = "fleet";
 
 #[derive(Debug)]
 struct OperationIdToAwaitedAction<'a>(Cow<'a, OperationId>);
@@ -581,179 +572,40 @@ impl SchedulerStoreDataProvider for UpdateClientKeepalive<'_> {
     }
 }
 
-/// What one scheduler's workers can run, as published to its peers.
-#[derive(Serialize, Deserialize)]
-struct FleetCapabilities {
-    scheduler_id: String,
-    workers: Vec<PlatformProperties>,
-    /// The scheduler renews its workers' leases. Absent from an older one.
-    #[serde(default)]
-    renews_worker_leases: bool,
-}
-
-/// The lease on a worker: the replica it is connected to, and when that
-/// replica last renewed it. Gone a worker timeout after it stops.
-#[derive(Serialize, Deserialize)]
-struct WorkerLease {
-    scheduler_id: String,
-    renewed_at_s: u64,
-    /// The replica adopts what a worker that reconnects to it still runs;
-    /// false in a lease written by an older one.
-    #[serde(default)]
-    adopts: bool,
-}
-
-struct WorkerLeaseKey<'a>(&'a WorkerId);
-impl SchedulerStoreKeyProvider for WorkerLeaseKey<'_> {
-    type Versioned = FalseValue;
-    fn get_key(&self) -> StoreKey<'static> {
-        StoreKey::Str(Cow::Owned(format!("{WORKER_LEASE_KEY_PREFIX}{}", self.0)))
-    }
-}
-impl SchedulerStoreDecodeTo for WorkerLeaseKey<'_> {
-    type DecodeOutput = WorkerLease;
-    fn decode(_version: i64, data: Bytes) -> Result<Self::DecodeOutput, Error> {
-        serde_json::from_slice(&data).map_err(|e| {
-            Error::from_std_err(Code::InvalidArgument, &e).append("In WorkerLeaseKey::decode")
-        })
-    }
-}
-
-struct UpdateWorkerLease<'a> {
-    worker_id: &'a WorkerId,
-    scheduler_id: &'a str,
-    renewed_at_s: u64,
-}
-impl SchedulerStoreKeyProvider for UpdateWorkerLease<'_> {
-    type Versioned = FalseValue;
-    fn get_key(&self) -> StoreKey<'static> {
-        WorkerLeaseKey(self.worker_id).get_key()
-    }
-}
-impl SchedulerStoreDataProvider for UpdateWorkerLease<'_> {
-    fn try_into_bytes(self) -> Result<Bytes, Error> {
-        serde_json::to_string(&WorkerLease {
-            scheduler_id: self.scheduler_id.to_string(),
-            renewed_at_s: self.renewed_at_s,
-            adopts: true,
-        })
-        .map(Bytes::from)
-        .map_err(|e| {
-            Error::from_std_err(Code::InvalidArgument, &e)
-                .append("Could not convert WorkerLease to json")
-        })
-    }
-}
-
-/// Worker leases kept in the scheduler store.
-struct StoreWorkerLeases<S> {
+/// The scheduler leader lease kept in the scheduler store.
+struct StoreLeaderLease<S> {
     store: Arc<S>,
 }
 
-impl<S> core::fmt::Debug for StoreWorkerLeases<S> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("StoreWorkerLeases").finish_non_exhaustive()
-    }
-}
-
-/// How many lease writes a renewal has in flight at once.
-const MAX_CONCURRENT_LEASE_WRITES: usize = 64;
-
 #[async_trait::async_trait]
-impl<S: SchedulerStore + 'static> WorkerLeases for StoreWorkerLeases<S> {
+impl<S: SchedulerStore> LeaderLease for StoreLeaderLease<S> {
+    async fn acquire(
+        &self,
+        token: &str,
+        ttl: Duration,
+        admin_address: &str,
+        confirm_within: Duration,
+    ) -> Result<LeaseAnswer, Error> {
+        self.store
+            .acquire_lease(token, ttl, admin_address, confirm_within)
+            .await
+    }
+
     async fn renew(
         &self,
-        scheduler_id: &str,
-        worker_ids: &[WorkerId],
-        now: SystemTime,
+        value: &str,
         ttl: Duration,
-    ) -> Result<(), Error> {
-        let renewed_at_s = now
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
-        let writes: Vec<_> = worker_ids
-            .iter()
-            .map(|worker_id| {
-                self.store.update_data(
-                    UpdateWorkerLease {
-                        worker_id,
-                        scheduler_id,
-                        renewed_at_s,
-                    },
-                    Some(ttl),
-                )
-            })
-            .collect();
-        futures::stream::iter(writes)
-            .buffer_unordered(MAX_CONCURRENT_LEASE_WRITES)
-            .try_for_each(|_| futures::future::ready(Ok(())))
-            .await
-            .err_tip(|| "In StoreWorkerLeases::renew")
+        confirm_within: Duration,
+    ) -> Result<Option<i64>, Error> {
+        self.store.renew_lease(value, ttl, confirm_within).await
     }
 
-    async fn renewed_at(&self, worker_id: &WorkerId) -> Result<Option<SystemTime>, Error> {
-        self.store
-            .get_and_decode(WorkerLeaseKey(worker_id))
-            .await
-            .map(|lease| lease.map(|lease| UNIX_EPOCH + Duration::from_secs(lease.renewed_at_s)))
-            .err_tip(|| "In StoreWorkerLeases::renewed_at")
+    async fn release(&self, value: &str) -> Result<(), Error> {
+        self.store.release_lease(value).await
     }
 
-    async fn adopted_by(&self, worker_id: &WorkerId) -> Result<Option<String>, Error> {
-        self.store
-            .get_and_decode(WorkerLeaseKey(worker_id))
-            .await
-            .map(|lease| {
-                lease
-                    .filter(|lease| lease.adopts)
-                    .map(|lease| lease.scheduler_id)
-            })
-            .err_tip(|| "In StoreWorkerLeases::adopted_by")
-    }
-}
-
-struct UpdateFleetCapabilities(FleetCapabilities);
-impl SchedulerStoreKeyProvider for UpdateFleetCapabilities {
-    type Versioned = FalseValue;
-    fn get_key(&self) -> StoreKey<'static> {
-        StoreKey::Str(Cow::Owned(format!(
-            "{FLEET_CAPABILITIES_KEY_PREFIX}{}",
-            self.0.scheduler_id
-        )))
-    }
-}
-impl SchedulerStoreDataProvider for UpdateFleetCapabilities {
-    fn try_into_bytes(self) -> Result<Bytes, Error> {
-        serde_json::to_string(&self.0)
-            .map(Bytes::from)
-            .map_err(|e| {
-                Error::from_std_err(Code::InvalidArgument, &e)
-                    .append("Could not convert FleetCapabilities to json")
-            })
-    }
-    fn get_indexes(&self) -> Result<Vec<(&'static str, Bytes)>, Error> {
-        Ok(vec![(
-            FLEET_CAPABILITIES_INDEX_NAME,
-            Bytes::from_static(b"1"),
-        )])
-    }
-}
-
-struct SearchFleetCapabilities;
-impl SchedulerIndexProvider for SearchFleetCapabilities {
-    const KEY_PREFIX: &'static str = FLEET_CAPABILITIES_KEY_PREFIX;
-    const INDEX_NAME: &'static str = FLEET_CAPABILITIES_INDEX_NAME;
-    type Versioned = FalseValue;
-    fn index_value(&self) -> Cow<'_, str> {
-        Cow::Borrowed("1")
-    }
-}
-impl SchedulerStoreDecodeTo for SearchFleetCapabilities {
-    type DecodeOutput = FleetCapabilities;
-    fn decode(_version: i64, data: Bytes) -> Result<Self::DecodeOutput, Error> {
-        serde_json::from_slice(&data).map_err(|e| {
-            Error::from_std_err(Code::Internal, &e).append("In SearchFleetCapabilities::decode")
-        })
+    async fn check_master(&self, within: Duration) -> Result<(), Error> {
+        self.store.check_lease_master(within).await
     }
 }
 
@@ -975,6 +827,9 @@ where
     retain_completed_for: Duration,
     client_keepalive_ttl: Duration,
     worker_registry: Option<SharedWorkerRegistry>,
+    /// The leadership the store's writes are fenced with; see
+    /// `with_leader_lease`.
+    leadership: Option<Arc<Leadership>>,
 }
 
 impl<S, F, I, NowFn> StoreAwaitedActionDb<S, F, I, NowFn>
@@ -1048,7 +903,22 @@ where
             retain_completed_for: Duration::from_secs(retain_completed_for_s.into()),
             client_keepalive_ttl: Duration::from_secs(client_action_timeout_s),
             worker_registry: None,
+            leadership: None,
         })
+    }
+
+    /// A scheduler on this state acts only while it holds the leader lease
+    /// in the store, and every write it makes is fenced by that lease. The
+    /// scheduler factory sets it for every store it builds. Fails for a
+    /// store that cannot fence, a Redis cluster or one another scheduler
+    /// already fences, rather than leave a scheduler that never leads.
+    pub fn with_leader_lease(mut self) -> Result<Self, Error> {
+        let leadership = Leadership::shared();
+        self.store.fence_with(leadership.clone()).err_tip(
+            || "A scheduler on shared state needs a store of its own that can fence its writes",
+        )?;
+        self.leadership = Some(leadership);
+        Ok(self)
     }
 
     /// Whether an executing action looks abandoned and should be recreated
@@ -1084,10 +954,8 @@ where
             // Ours and heartbeating. Never recreate: that forks a second
             // execution of work already running.
             WorkerLiveness::Alive => return false,
-            // Ours and gone quiet.
+            // Gone quiet, or not one the last leader can have had.
             WorkerLiveness::Stale => no_event_action_timeout,
-            // A peer's worker, or an orphan nobody owns.
-            WorkerLiveness::Unknown => ORPHANED_ACTION_TIMEOUT,
         };
 
         awaited_action
@@ -1408,53 +1276,15 @@ where
     }
 
     fn set_worker_registry(&mut self, worker_registry: SharedWorkerRegistry) {
-        worker_registry.set_leases(Arc::new(StoreWorkerLeases {
-            store: self.store.clone(),
-        }));
         self.worker_registry = Some(worker_registry);
     }
 
-    async fn exchange_fleet_capabilities(
-        &self,
-        scheduler_id: &str,
-        local: Vec<PlatformProperties>,
-        ttl: Duration,
-    ) -> Result<Vec<PeerScheduler>, Error> {
-        self.store
-            .update_data(
-                UpdateFleetCapabilities(FleetCapabilities {
-                    scheduler_id: scheduler_id.to_string(),
-                    workers: local,
-                    renews_worker_leases: true,
-                }),
-                Some(ttl),
-            )
-            .await
-            .err_tip(|| "In StoreAwaitedActionDb::exchange_fleet_capabilities publish")?;
-
-        let stream = self
-            .store
-            .search_by_index_prefix(SearchFleetCapabilities)
-            .await
-            .err_tip(|| "In StoreAwaitedActionDb::exchange_fleet_capabilities search")?;
-        // Records that have expired on peers that stopped publishing are
-        // gone from the search already, so everything found here is live.
-        stream
-            .try_filter(|record| futures::future::ready(record.scheduler_id != scheduler_id))
-            .try_fold(Vec::new(), |mut peers, record| async move {
-                peers.push(PeerScheduler {
-                    scheduler_id: record.scheduler_id,
-                    workers: record.workers,
-                    renews_worker_leases: record.renews_worker_leases,
-                });
-                Ok(peers)
-            })
-            .await
-            .err_tip(|| "In StoreAwaitedActionDb::exchange_fleet_capabilities collect")
-    }
-
-    fn shares_state(&self) -> bool {
-        true
+    fn leader_lease(&self) -> Option<(Arc<Leadership>, Arc<dyn LeaderLease>)> {
+        let leadership = self.leadership.clone()?;
+        let lease: Arc<dyn LeaderLease> = Arc::new(StoreLeaderLease {
+            store: self.store.clone(),
+        });
+        Some((leadership, lease))
     }
 
     async fn get_range_of_actions(

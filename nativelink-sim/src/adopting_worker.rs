@@ -260,10 +260,13 @@ async fn stop_everything(manager: &SimActionsManager, state: &State) {
 
 /// Sends the unacknowledged results this connection has not carried yet;
 /// `carried` says which it has.
+/// A scheduler that does not adopt acknowledges nothing, so a result sent
+/// to it is sent once, as the production worker sends it.
 async fn send_new_results(
     client: &mut InProcessWorkerClient,
     state: &State,
     carried: &mut BTreeSet<String>,
+    acknowledged: bool,
 ) -> Result<(), Error> {
     let results: Vec<ExecuteResult> = state
         .held
@@ -275,6 +278,9 @@ async fn send_new_results(
         .collect();
     for result in results {
         carried.insert(result.operation_id.clone());
+        if !acknowledged {
+            state.held.lock().outbox.remove(&result.operation_id);
+        }
         client.execution_response(result).await?;
     }
     Ok(())
@@ -332,8 +338,11 @@ async fn run(
     loop {
         let older = keeps.meets_older_scheduler && connected_before;
         let connected = async {
-            let mut client =
-                InProcessWorkerClient::connect(&name, home.load(Ordering::Acquire), &net)?;
+            let mut client = InProcessWorkerClient::connect(
+                &name,
+                net.route(home.load(Ordering::Acquire)),
+                &net,
+            )?;
             let holds = state.held.lock().report();
             let stream = client
                 .connect_worker(ConnectWorkerRequest {
@@ -385,7 +394,7 @@ async fn run(
         // Results this connection has carried, by operation.
         let mut carried = BTreeSet::new();
         let mut overdue = BTreeSet::new();
-        let mut sent = send_new_results(&mut client, &state, &mut carried).await;
+        let mut sent = send_new_results(&mut client, &state, &mut carried, told.adopts).await;
         let mut keepalive = tokio::time::interval(KEEPALIVE);
         while sent.is_ok() {
             sent = tokio::select! {
@@ -423,7 +432,7 @@ async fn run(
                     }
                 }
                 () = state.finished.notified() => {
-                    send_new_results(&mut client, &state, &mut carried).await
+                    send_new_results(&mut client, &state, &mut carried, told.adopts).await
                 }
                 _ = keepalive.tick() => {
                     let holds = state.held.lock().report();

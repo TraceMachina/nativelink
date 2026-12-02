@@ -2582,7 +2582,8 @@ async fn test_update_data_versioned_with_expiry() {
             .arg("test_value")
             .arg("content_prefix")
             .arg("Test sched"),
-        vec![Value::Array(vec![Value::Boolean(true), Value::Int(1)])],
+        // The script answers integers.
+        vec![Value::Array(vec![Value::Int(1), Value::Int(1)])],
     );
     let redis_port = make_fake_redis_with_responses(responses)
         .instrument(redis_span)

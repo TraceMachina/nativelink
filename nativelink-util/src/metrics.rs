@@ -1301,6 +1301,14 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("{operation}")
             .build(),
 
+        lease_unreplicated_renewals: meter
+            .u64_counter("scheduler.lease.unreplicated_renewals")
+            .with_description(
+                "Takes and renewals of the scheduler lease that the store's primary applied and no replica had within half a renewal; the leader goes on leading, and a store failover now could lose the lease",
+            )
+            .with_unit("{renewal}")
+            .build(),
+
         sweep_failures: meter
             .u64_counter("scheduler.sweep.failures")
             .with_description("Abandoned-queue sweeps that ended in an error before finishing")
@@ -1400,6 +1408,8 @@ pub struct SchedulerOtlpMetrics {
     pub held_workers: metrics::Gauge<u64>,
     /// Listed operations whose record was gone on read, by site.
     pub awaited_action_orphans: metrics::Counter<u64>,
+    /// Lease writes the primary applied and no replica acknowledged in time.
+    pub lease_unreplicated_renewals: metrics::Counter<u64>,
     /// Abandoned-queue sweeps that failed before finishing.
     pub sweep_failures: metrics::Counter<u64>,
     /// Actions sized by the historical resource scheduler, by source.
@@ -1615,6 +1625,12 @@ pub fn record_awaited_action_orphan(site: &'static str) {
     SCHEDULER_METRICS
         .awaited_action_orphans
         .add(1, &[KeyValue::new("site", site)]);
+}
+
+/// Records a take or renewal of the scheduler lease that no replica of the
+/// store acknowledged in time.
+pub fn record_unreplicated_lease_renewal() {
+    SCHEDULER_METRICS.lease_unreplicated_renewals.add(1, &[]);
 }
 
 /// Records an abandoned-queue sweep that failed before finishing.

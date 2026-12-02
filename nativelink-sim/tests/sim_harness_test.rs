@@ -23,8 +23,8 @@ use std::sync::Arc;
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
 use nativelink_sim::{
-    Action, Backend, Event, Expect, Invariant, Record, Report, Scenario, SimClock, Stage, Step,
-    WorkerSpec, check, verdict,
+    Action, Backend, Event, Expect, Invariant, LEADER, Record, Report, Scenario, SimClock, Stage,
+    Step, WorkerSpec, check, verdict,
 };
 use nativelink_util::background_spawn;
 
@@ -101,7 +101,15 @@ fn busy() -> Scenario {
         .at(200, Step::execute("c5", Action::new(5).run_ms(800)))
         .at(210, Step::execute("c6", Action::new(6).run_ms(800)))
         .at(250, Step::execute("c7", Action::new(7).run_ms(800)))
-        .at(500, Step::KillWorker { worker: 0 })
+        // Restarted in place, under the id it kept: a worker killed for good
+        // would leave its actions to the scheduler's hold, past the settle.
+        .at(
+            500,
+            Step::RestartWorker {
+                worker: 0,
+                half_open: false,
+            },
+        )
         .at(900, Step::CutWorker { worker: 1 })
 }
 
@@ -135,42 +143,28 @@ fn fake_redis_verdict_and_outcomes_repeat_in_ten_runs() -> Result<(), Error> {
     Ok(())
 }
 
-/// Three replicas with a worker each and work on all of them when the first
-/// dies; its worker and its clients go to the second.
+/// Three replicas, one leading, with work on all three workers when the
+/// leader dies; the workers and the clients find the next leader.
 fn busy_replicas() -> Scenario {
     let mut scenario = Scenario::new("busy-replicas", 7)
-        .at(500, Step::SchedulerDown.on(0))
-        .at(
-            700,
-            Step::MoveWorker {
-                worker: 0,
-                replica: 1,
-            },
-        )
+        .workers(3, WorkerSpec::default().max_inflight(2))
+        .at(500, Step::SchedulerDown.on(LEADER))
         .settle(Duration::from_mins(2));
-    for replica in 0..3 {
-        scenario = scenario.at(
-            0,
-            Step::add_workers(1, WorkerSpec::default().max_inflight(2)).on(replica),
-        );
-    }
     for i in 0..7u32 {
-        let op = format!("c{i}");
-        let replica = i as usize % 3;
         scenario = scenario.at(
             100 + u64::from(i) * 20,
-            Step::execute(&op, Action::new(i).run_ms(800 + u64::from(i) * 300)).on(replica),
+            Step::execute(
+                &format!("c{i}"),
+                Action::new(i).run_ms(800 + u64::from(i) * 300),
+            ),
         );
-        if replica == 0 {
-            scenario = scenario.at(500, Step::move_client(&op, 1));
-        }
     }
     scenario
 }
 
-/// Several replicas match one queue over a socket each, so which of them
-/// places an action can differ from run to run; the verdict and how every
-/// operation ends must not.
+/// The replicas reach the fake Redis over a socket each, so when the next
+/// leader takes over can differ by a tick from run to run; the verdict and
+/// how every operation ends must not.
 #[test]
 fn replicas_verdict_and_outcomes_repeat_in_ten_runs() -> Result<(), Error> {
     let scenario = busy_replicas();
@@ -193,42 +187,35 @@ fn replicas_verdict_and_outcomes_repeat_in_ten_runs() -> Result<(), Error> {
     Ok(())
 }
 
-/// A replica dies and its client is moved to a peer at the same moment. The
-/// client sees its stream end one way in every run: it comes back after
-/// its retry delay, not at once in some runs and a second later in others.
-/// The round the runner takes after each step is what orders the two: the
-/// client has seen the death before it is moved.
+/// A link that carries nothing carries no new connection either: a worker
+/// silent from the start reaches no scheduler until its link is up, so an
+/// action queued meanwhile starts executing only then.
 #[test]
-fn a_client_moved_as_its_replica_dies_comes_back_the_same_way_every_run() -> Result<(), Error> {
-    let scenario = Scenario::new("client-moves-as-its-replica-dies", 7)
-        .backends(&[Backend::Replicas(2)])
-        .at(0, Step::add_workers(1, WorkerSpec::default()).on(1))
-        .at(100, Step::execute("c1", Action::new(1).run_ms(5_000)))
-        .at(1_000, Step::SchedulerDown.on(0))
-        .at(1_000, Step::move_client("c1", 1));
-    // Whole seconds from the stream ending to the next stage the client
-    // sees, by the end's code.
-    let comes_back = |report: &Report| -> Vec<(i32, u64)> {
-        let mut out = Vec::new();
-        let mut ended = None;
-        for r in &report.records {
-            match r.event {
-                Event::ClientReconnect { code, .. } => ended = Some((code, r.at_ms)),
-                Event::ClientStage { .. } => {
-                    if let Some((code, at)) = ended.take() {
-                        out.push((code, (r.at_ms - at) / 1_000));
-                    }
+fn a_worker_on_a_silent_link_connects_once_it_is_up() -> Result<(), Error> {
+    let report = Scenario::new("silent-from-the-start", 7)
+        .backends(&[Backend::Memory])
+        .silence(0, 0, 5_000)
+        .at(500, Step::add_workers(1, WorkerSpec::default()))
+        .at(1_000, Step::execute("c1", Action::new(1)))
+        .run_on(Backend::Memory)?;
+    let executing = report
+        .records
+        .iter()
+        .find(|record| {
+            matches!(
+                record.event,
+                Event::ClientStage {
+                    stage: Stage::Executing,
+                    ..
                 }
-                _ => {}
-            }
-        }
-        out
-    };
-    let first = comes_back(&scenario.run()?[0]);
-    assert_eq!(first.len(), 1, "{first:?}");
-    for run in 1..10 {
-        assert_eq!(comes_back(&scenario.run()?[0]), first, "run {run}");
-    }
+            )
+        })
+        .map(|record| record.at_ms);
+    assert!(
+        executing.is_some_and(|at| at >= 5_000),
+        "{executing:?}\n{}",
+        report.tail(20)
+    );
     Ok(())
 }
 
@@ -498,6 +485,98 @@ fn a_result_sent_again_until_acknowledged_is_not_a_second_result() -> Result<(),
     assert!(
         fires(&stranger, &facts, Invariant::I3),
         "a stranger's result"
+    );
+    Ok(())
+}
+
+/// A dispatch lost with its connection before the worker accepted it ends
+/// when the worker reconnects without it, so a second dispatch afterwards
+/// is no I2. One the worker accepted stays its own across the reconnect: a
+/// second dispatch then is.
+#[test]
+fn a_dispatch_lost_unaccepted_ends_at_the_reconnect_and_an_accepted_one_does_not()
+-> Result<(), Error> {
+    let facts = passing_report()?.facts;
+    let record = |at_ms, event| Record { at_ms, event };
+    let trace = |accepted: bool| {
+        let mut records = vec![
+            record(
+                0,
+                Event::WorkerConnected {
+                    worker: "w1".into(),
+                    dispatch_ack: true,
+                },
+            ),
+            record(
+                1,
+                Event::Dispatch {
+                    worker: "w1".into(),
+                    action: "a9".into(),
+                    key: "a9#1".into(),
+                },
+            ),
+        ];
+        if accepted {
+            records.push(record(
+                2,
+                Event::Accept {
+                    worker: "w1".into(),
+                    action: "a9".into(),
+                },
+            ));
+        }
+        records.extend([
+            record(
+                3,
+                Event::WorkerDisconnected {
+                    worker: "w1".into(),
+                },
+            ),
+            record(
+                4,
+                Event::WorkerConnected {
+                    worker: "w1".into(),
+                    dispatch_ack: true,
+                },
+            ),
+            record(
+                5,
+                Event::Dispatch {
+                    worker: "w2".into(),
+                    action: "a9".into(),
+                    key: "a9#1".into(),
+                },
+            ),
+            record(
+                6,
+                Event::Accept {
+                    worker: "w2".into(),
+                    action: "a9".into(),
+                },
+            ),
+            record(
+                7,
+                Event::Result {
+                    worker: "w2".into(),
+                    action: "a9".into(),
+                    ok: true,
+                },
+            ),
+            record(8, Event::Settled { quiet: true }),
+        ]);
+        records
+    };
+    assert!(
+        !fires(&trace(false), &facts, Invariant::I2),
+        "unaccepted: I2"
+    );
+    assert!(
+        !fires(&trace(false), &facts, Invariant::I3),
+        "unaccepted: I3"
+    );
+    assert!(
+        fires(&trace(true), &facts, Invariant::I2),
+        "accepted: no I2"
     );
     Ok(())
 }

@@ -504,9 +504,29 @@ fn is_transport_status(status: &tonic::Status) -> bool {
     msg == "transport error" || msg.starts_with("transport error : ")
 }
 
+/// What a scheduler that does not lead answers, and what the store answers a
+/// write whose lease value is not the current one.
+pub const NOT_LEADER: &str = "not the scheduler leader";
+
+/// The metadata a standby's answer carries, so a caller retries on another
+/// connection at once.
+pub const NOT_LEADER_KEY: &str = "nativelink-not-leader";
+
 impl From<Error> for tonic::Status {
     fn from(val: Error) -> Self {
-        Self::new(val.code, val.messages.join(" : "))
+        let not_leader = val.code == Code::Unavailable
+            && val
+                .messages
+                .iter()
+                .any(|message| message.contains(NOT_LEADER));
+        let mut status = Self::new(val.code, val.messages.join(" : "));
+        if not_leader {
+            status.metadata_mut().insert(
+                NOT_LEADER_KEY,
+                tonic::metadata::MetadataValue::from_static("1"),
+            );
+        }
+        status
     }
 }
 

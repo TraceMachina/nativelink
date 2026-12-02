@@ -13,13 +13,11 @@
 // limitations under the License.
 
 use core::cmp::Reverse;
-use core::hash::{Hash, Hasher};
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_lock::Mutex;
@@ -44,6 +42,7 @@ use nativelink_util::action_messages::{
     ActionStage, ActionUniqueQualifier, MISSING_INPUT_ERROR_TIP, OperationId,
     STORE_UNREACHABLE_ERROR_TIP, WorkerId,
 };
+use nativelink_util::leadership::{Leadership, not_leader};
 use nativelink_util::metrics::{
     WorkerDisconnectReason, record_dispatch_requeue, record_execution_cpu_time,
     record_execution_peak_memory, record_held_workers, record_worker_connected,
@@ -310,9 +309,6 @@ struct Detached {
     /// The fleet's ceiling with this worker still in it, which a requeue
     /// of its operations escalates against.
     fleet: Option<(u64, Option<u64>)>,
-    /// Its lease has been handed over for the hold; until then each sweep
-    /// tries again.
-    lease_written: bool,
 }
 
 /// How many store reads check a reconnecting worker's operations at once.
@@ -489,7 +485,7 @@ pub struct SchedulerMetrics {
     pub dispatches_unacknowledged: AtomicU64,
 }
 
-use crate::awaited_action_db::PeerScheduler;
+use crate::leader_lease::LeaseTiming;
 use crate::match_outcome::{
     MatchOutcome, PropertyShape, UnsatisfiableReason, explain_unsatisfiable,
 };
@@ -613,7 +609,7 @@ pub struct QueuedAction<'a> {
     /// it within `AVOID_FALLBACK_AFTER` of its last requeue.
     pub avoid: &'a [WorkerId],
     /// The nodes of those workers, as the record remembers them: the
-    /// worker itself may be connected to another replica.
+    /// worker itself may be gone.
     pub avoid_nodes: &'a [String],
     /// When the action was last queued, from its state.
     pub queued_since: SystemTime,
@@ -642,32 +638,16 @@ impl Avoidance<'_> {
     }
 }
 
-/// The fewest workers the outcome tripwire may have drained at once on one
-/// scheduler replica, whatever `max_drained_percent` of the replica's
-/// workers comes to. Each replica brakes on the workers connected to it
-/// (the census carries worker shapes, not counts), and a replica with a
+/// The fewest workers the outcome tripwire may have drained at once,
+/// whatever `max_drained_percent` of the workers comes to. A fleet of a
 /// handful of workers would otherwise round a node's pair down to one.
 pub const TRIPWIRE_DRAIN_FLOOR: usize = 2;
 
 /// How long a requeued action waits for a worker it did not fail on before
-/// the ones it did fail on may take it. Each scheduler replica matches its
-/// own workers only: a replica whose free workers are all avoided leaves
-/// the action for a peer with others, and only after this long with no
+/// the ones it did fail on may take it: only after this long with no other
 /// taker (a lone worker, a fleet whose only room is the bad node) does any
 /// worker do.
 pub const AVOID_FALLBACK_AFTER: Duration = Duration::from_secs(30);
-
-/// Which of `owners`, sorted, distinct and not empty, holds a worker for
-/// `action`: the same one on every scheduler that sees the same owners,
-/// by a hash of the action. Replicas run one binary, so the hash agrees.
-#[must_use]
-pub fn hold_owner<'a>(action: &ActionUniqueQualifier, owners: &[&'a str]) -> &'a str {
-    let mut hasher = DefaultHasher::new();
-    action.hash(&mut hasher);
-    let count = u64::try_from(owners.len()).unwrap_or(u64::MAX);
-    let index = usize::try_from(hasher.finish() % count).unwrap_or(0);
-    owners[index]
-}
 
 /// How many of `worker`'s running actions have to finish, the largest
 /// reservations first, before `platform_properties` fits it: the most any
@@ -811,93 +791,11 @@ struct ApiWorkerSchedulerImpl {
     /// The distinct shapes behind `fleet_generation`, local and peer.
     fleet_shape_set: BTreeSet<PropertyShape>,
 
-    /// What the workers connected to other schedulers on the same state
-    /// registered with, one entry per distinct shape, sorted by shape so
-    /// that an unchanged fleet compares equal. `None` until the peers have
-    /// been read, and whenever reading them fails: an action is then never
-    /// judged unsatisfiable, since a peer might have a worker for it.
-    peer_fleet: Option<Vec<PlatformProperties>>,
-
-    /// The peers as the census last read them, sorted by id, for deciding
-    /// which scheduler holds a worker for an action; empty while the census
-    /// is unknown.
-    peer_schedulers: Vec<PeerScheduler>,
-
-    /// The id this scheduler publishes to its peers under.
-    scheduler_id: String,
-
-    /// Whether this scheduler shares its state with peers. A non-shared db is
-    /// the whole fleet, so peer-absence is authoritative at once; a shared one
-    /// applies the census warm-up / staleness checks below before it trusts
-    /// peer-absence to fail an action.
-    shared: bool,
-
-    /// One peer-record TTL, used for both the census warm-up and staleness
-    /// bounds below.
-    record_ttl: Duration,
-
-    /// When the peer census last became known (a `None` -> `Some` exchange).
-    /// Peer-absence is only trusted to fail an action once it has been known
-    /// for `record_ttl`, so a peer publishing on its own cadence has had time
-    /// to appear. Cleared whenever the census goes unknown.
-    peer_fleet_known_since: Option<SystemTime>,
-
-    /// When the peer census was last refreshed by a successful exchange. If the
-    /// exchange task dies or stalls this stops advancing, and after `record_ttl`
-    /// the census is treated as stale and peer-absence is no longer trusted
-    /// (fail open). Cleared whenever the census goes unknown.
-    peer_fleet_last_refresh: Option<SystemTime>,
-
-    /// Woken when a worker joins or leaves this scheduler, so peers hear
-    /// about it without waiting for the next periodic exchange.
-    local_fleet_change_notify: Arc<Notify>,
-
     /// Whether an action with a given property shape could run on some
     /// connected worker when that worker is idle. `None` means it could. This
     /// depends only on what workers registered with, so it holds until the
     /// fleet changes, at which point the map is emptied.
     static_verdicts: HashMap<PropertyShape, Option<Arc<UnsatisfiableReason>>>,
-}
-
-/// Whether peer-absence can be trusted to fail an action, given the census
-/// state and the current time. A free function so its edge cases (warm-up,
-/// staleness, clock skew, db kind) can be unit-tested without a scheduler.
-fn peer_census_trusted(
-    shared: bool,
-    peer_fleet_known: bool,
-    peer_fleet_known_since: Option<SystemTime>,
-    peer_fleet_last_refresh: Option<SystemTime>,
-    record_ttl: Duration,
-    now: SystemTime,
-) -> bool {
-    // Unknown (a shared db before its first exchange or after a failed one): a
-    // peer we cannot see might run the action. Checked before the non-shared
-    // short-circuit so a deliberately-unknown census is never trusted.
-    if !peer_fleet_known {
-        return false;
-    }
-    // A non-shared db is the whole fleet; peer-absence is authoritative at
-    // once, with no warm-up or staleness delay.
-    if !shared {
-        return true;
-    }
-    let (Some(known_since), Some(last_refresh)) = (peer_fleet_known_since, peer_fleet_last_refresh)
-    else {
-        return false;
-    };
-    // Warm: the census must have been known for a full record TTL, so a peer
-    // publishing on its own ~interval cadence has had time to appear. A clock
-    // going backwards (Err) is treated as not-yet-warm: don't fail.
-    let warm = now
-        .duration_since(known_since)
-        .is_ok_and(|elapsed| elapsed >= record_ttl);
-    // Fresh: a successful exchange within the last record TTL. If the exchange
-    // task died or stalled this goes stale and we stop trusting peer-absence
-    // (fail open). A future-dated refresh (clock skew) counts as fresh.
-    let fresh = now
-        .duration_since(last_refresh)
-        .map_or(true, |elapsed| elapsed <= record_ttl);
-    warm && fresh
 }
 
 impl core::fmt::Debug for ApiWorkerSchedulerImpl {
@@ -1035,7 +933,6 @@ impl ApiWorkerSchedulerImpl {
         self.capability_index
             .add_worker(&worker_id, &platform_properties);
         self.fleet_changed();
-        self.local_fleet_change_notify.notify_one();
 
         // Worker is not cloneable, and we do not want to send the initial connection results until
         // we have added it to the map, or we might get some strange race conditions due to the way
@@ -1079,21 +976,17 @@ impl ApiWorkerSchedulerImpl {
         // counts and a cached verdict that only it satisfied survives it.
         let result = self.workers.pop(worker_id);
         self.fleet_changed();
-        self.local_fleet_change_notify.notify_one();
 
         self.capacity_changed();
         result
     }
 
     fn fleet_changed(&mut self) {
-        let mut shapes: BTreeSet<PropertyShape> = self
+        let shapes: BTreeSet<PropertyShape> = self
             .workers
             .iter()
             .map(|(_, w)| PropertyShape::from(&w.total_platform_properties))
             .collect();
-        if let Some(peer_fleet) = &self.peer_fleet {
-            shapes.extend(peer_fleet.iter().map(PropertyShape::from));
-        }
         if shapes == self.fleet_shape_set {
             return;
         }
@@ -1107,67 +1000,6 @@ impl ApiWorkerSchedulerImpl {
     fn capacity_changed(&self) {
         self.capacity_generation.fetch_add(1, Ordering::Relaxed);
         self.worker_change_notify.notify_one();
-    }
-
-    /// The distinct properties this scheduler's workers registered with.
-    fn fleet_shapes(&self) -> Vec<PlatformProperties> {
-        let mut seen = HashSet::new();
-        self.workers
-            .iter()
-            .map(|(_, w)| &w.total_platform_properties)
-            .filter(|totals| seen.insert(PropertyShape::from(*totals)))
-            .cloned()
-            .collect()
-    }
-
-    fn set_peer_fleet(&mut self, peers: Option<Vec<PeerScheduler>>, now: SystemTime) {
-        // Peers list their workers in no particular order and may share
-        // shapes, so sort and dedup before comparing, or an unchanged fleet
-        // would look changed on every exchange and empty `static_verdicts`.
-        let peer_fleet = peers.as_ref().map(|peers| {
-            let mut keyed: Vec<_> = peers
-                .iter()
-                .flat_map(|peer| peer.workers.iter())
-                .map(|totals| (PropertyShape::from(totals), totals.clone()))
-                .collect();
-            keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            keyed.dedup_by(|a, b| a.0 == b.0);
-            keyed.into_iter().map(|(_, totals)| totals).collect()
-        });
-        // Which scheduler holds a worker for which action goes by the
-        // peers' ids as well as their shapes, so the peers are kept as read
-        // even when the union of shapes did not move.
-        let mut peer_schedulers = peers.unwrap_or_default();
-        peer_schedulers.sort_unstable_by(|a, b| a.scheduler_id.cmp(&b.scheduler_id));
-        self.peer_schedulers = peer_schedulers;
-        // Freshness bookkeeping: update the warm-up /
-        // staleness clocks BEFORE the unchanged-shapes early return, so a
-        // successful exchange that happens to return the same shapes still
-        // refreshes the staleness clock (otherwise a steady fleet would look
-        // like a stalled exchange task).
-        if peer_fleet.is_some() {
-            self.peer_fleet_last_refresh = Some(now);
-            // Start the warm-up only on the unknown -> known transition.
-            if self.peer_fleet.is_none() {
-                self.peer_fleet_known_since = Some(now);
-            }
-        } else {
-            self.peer_fleet_known_since = None;
-            self.peer_fleet_last_refresh = None;
-        }
-        if self.peer_fleet == peer_fleet {
-            return;
-        }
-        // Unknown peers make every verdict "maybe satisfiable elsewhere",
-        // and that verdict is cached. Peers becoming known (or unknown
-        // again) changes what a verdict means even when the union of shapes
-        // does not move, so the cache goes, though the generation stays:
-        // clocks already running were right and keep their start.
-        if self.peer_fleet.is_some() != peer_fleet.is_some() {
-            self.static_verdicts.clear();
-        }
-        self.peer_fleet = peer_fleet;
-        self.fleet_changed();
     }
 
     /// Sets if the worker is draining or not.
@@ -1350,9 +1182,9 @@ impl ApiWorkerSchedulerImpl {
             }
             return;
         }
-        if !self.owns_hold(action, platform_properties) {
+        if !self.owns_hold(platform_properties) {
             if full_worker_logging {
-                info!("No hold here: a peer scheduler holds a worker for this action");
+                info!("No hold: no worker here would fit this action idle");
             }
             return;
         }
@@ -1395,44 +1227,12 @@ impl ApiWorkerSchedulerImpl {
         any_busy
     }
 
-    /// Whether `action`, which found no room, is this scheduler's to hold a
-    /// worker for. Every replica reads the same queue in the same order, so
-    /// left to themselves they would each drain a worker of their own for
-    /// the same action. The schedulers with a worker that would fit it idle
-    /// (this one, and the peers as the census last read them) take turns
-    /// by a hash of the action; while the census cannot be read, this one
-    /// holds.
-    fn owns_hold(
-        &self,
-        action: &ActionUniqueQualifier,
-        platform_properties: &PlatformProperties,
-    ) -> bool {
-        let fits_here = self.workers.iter().any(|(_, worker)| {
+    /// Whether a worker that would fit `action` idle is connected here, so
+    /// holding one for it can help.
+    fn owns_hold(&self, platform_properties: &PlatformProperties) -> bool {
+        self.workers.iter().any(|(_, worker)| {
             platform_properties.is_satisfied_by(&worker.total_platform_properties, false)
-        });
-        if !fits_here {
-            return false;
-        }
-        if self.peer_fleet.is_none() {
-            return true;
-        }
-        let mut owners: Vec<&str> = self
-            .peer_schedulers
-            .iter()
-            .filter(|peer| {
-                peer.workers
-                    .iter()
-                    .any(|totals| platform_properties.is_satisfied_by(totals, false))
-            })
-            .map(|peer| peer.scheduler_id.as_str())
-            .collect();
-        if owners.is_empty() {
-            return true;
-        }
-        owners.push(self.scheduler_id.as_str());
-        owners.sort_unstable();
-        owners.dedup();
-        hold_owner(action, &owners) == self.scheduler_id
+        })
     }
 
     /// Holds a worker for `action`: of the workers neither draining nor
@@ -1588,20 +1388,6 @@ impl ApiWorkerSchedulerImpl {
         }
     }
 
-    /// Whether peer-absence can be trusted to fail an action right now — a
-    /// shared census must be known, warm and fresh; a non-shared db is trusted
-    /// as soon as it is known. See the free `peer_census_trusted`.
-    fn peer_census_trusted(&self, now: SystemTime) -> bool {
-        peer_census_trusted(
-            self.shared,
-            self.peer_fleet.is_some(),
-            self.peer_fleet_known_since,
-            self.peer_fleet_last_refresh,
-            self.record_ttl,
-            now,
-        )
-    }
-
     /// Works out whether any of the `candidates` the capability index picked
     /// could run an action with these properties when idle, and if not, why.
     fn static_verdict(
@@ -1621,21 +1407,10 @@ impl ApiWorkerSchedulerImpl {
         if satisfiable {
             return None;
         }
-        // A peer's worker counts too: the action would run there once that
-        // worker has room, and this scheduler cannot see how busy it is.
-        // While the peers are unknown, any of them might have one.
-        let peer_fleet = self.peer_fleet.as_deref()?;
-        if peer_fleet
-            .iter()
-            .any(|totals| platform_properties.is_satisfied_by(totals, false))
-        {
-            return None;
-        }
         let fleet: Vec<_> = self
             .workers
             .iter()
             .map(|(_, w)| &w.total_platform_properties)
-            .chain(peer_fleet.iter())
             .collect();
         Some(Arc::new(explain_unsatisfiable(platform_properties, &fleet)))
     }
@@ -1730,7 +1505,7 @@ impl ApiWorkerSchedulerImpl {
                 if full_worker_logging {
                     info!(
                         ?avoid,
-                        "Only workers this action failed on, or their nodes, are free here; leaving it for a peer"
+                        "Only workers this action failed on, or their nodes, are free; waiting for another"
                     );
                 }
                 return None;
@@ -1877,7 +1652,6 @@ impl ApiWorkerSchedulerImpl {
         let outcome = self.match_worker_for_action(
             platform_properties,
             full_worker_logging,
-            now,
             asking.map(|action| action.unique_qualifier),
             asking.map_or(Avoidance::NONE, |action| Avoidance {
                 workers: action.avoid,
@@ -1898,7 +1672,6 @@ impl ApiWorkerSchedulerImpl {
         &mut self,
         platform_properties: &PlatformProperties,
         full_worker_logging: bool,
-        now: SystemTime,
         asking: Option<&ActionUniqueQualifier>,
         avoidance: Avoidance<'_>,
     ) -> MatchOutcome {
@@ -1944,19 +1717,6 @@ impl ApiWorkerSchedulerImpl {
             candidates.as_ref(),
             full_worker_logging,
         ) {
-            // The intrinsic verdict (nobody could run it) is cached by shape;
-            // the census freshness check is applied live here, OUTSIDE the
-            // cache, so a verdict computed while the census was trusted can
-            // never outlive a staleness transition (nor a warm-up one). On a
-            // shared db, trust peer-absence to fail only once the census is
-            // warm and fresh; otherwise a peer we cannot fully account for
-            // might run it, so wait rather than fail.
-            if !self.peer_census_trusted(now) {
-                if full_worker_logging {
-                    info!("No idle worker matched; peer census not yet trusted, waiting");
-                }
-                return MatchOutcome::WaitingForCapacity;
-            }
             if full_worker_logging {
                 info!(%reason, "No connected worker can ever run this action");
             }
@@ -2854,7 +2614,6 @@ impl ApiWorkerSchedulerImpl {
                 worker,
                 until,
                 fleet,
-                lease_written: false,
             },
         );
         true
@@ -3028,8 +2787,6 @@ pub struct ApiWorkerScheduler {
     /// See `ApiWorkerSchedulerImpl::capacity_generation`; read here without
     /// the lock.
     capacity_generation: Arc<AtomicU64>,
-    /// See `ApiWorkerSchedulerImpl::scheduler_id`; read here without the lock.
-    scheduler_id: String,
     #[metric(group = "platform_property_manager")]
     platform_property_manager: Arc<PlatformPropertyManager>,
 
@@ -3063,15 +2820,15 @@ pub struct ApiWorkerScheduler {
     /// reservation the worker did not echo can still be filed at it.
     memory_property: Option<String>,
 
-    /// Woken when a worker joins or leaves this scheduler.
-    local_fleet_change_notify: Arc<Notify>,
-
     /// The last listing of what the store has executing on each worker,
     /// and when it was taken; see `requeue_unreported`.
     executing_listing: Mutex<Option<(WorkerTimestamp, Arc<ExecutingByWorker>)>>,
 
     /// See `send_keepalives`.
     keepalives: parking_lot::Mutex<Keepalives>,
+
+    /// See `WorkerScheduler::leadership`.
+    leadership: OnceLock<Arc<Leadership>>,
 }
 
 /// The connections of the workers that named themselves, which keepalives
@@ -3161,7 +2918,7 @@ impl ApiWorkerScheduler {
     /// Reports an attempt the executing sweep ended on `worker_id`: timed out
     /// while the worker still held it, or requeued after the state manager
     /// refused its result. Nothing is published when the attempt's start is
-    /// no longer known, as for a peer's worker.
+    /// no longer known, as for the last leader's worker.
     pub async fn report_swept_attempt(
         &self,
         worker_id: &WorkerId,
@@ -3209,19 +2966,11 @@ impl ApiWorkerScheduler {
         worker_registry: SharedWorkerRegistry,
         maybe_origin_event_tx: Option<mpsc::Sender<OriginEvent>>,
         resource_sketch: Option<Arc<ResourceSketch>>,
-        has_peers: bool,
-        record_ttl: Duration,
-        scheduler_id: String,
     ) -> Arc<Self> {
-        debug_assert!(
-            !record_ttl.is_zero(),
-            "record_ttl must be non-zero; a zero TTL degenerates the census warm-up/staleness checks"
-        );
         debug_assert!(
             reservation_hold.is_none_or(|hold| hold.hold_after_s > 0 && hold.max_hold_s > 0),
             "reservation_hold.hold_after_s and max_hold_s must be above zero; the factory refuses them"
         );
-        let local_fleet_change_notify = Arc::new(Notify::new());
         let capacity_generation = Arc::new(AtomicU64::new(0));
         let memory_property = memory_escalation
             .as_ref()
@@ -3253,15 +3002,6 @@ impl ApiWorkerScheduler {
                 capability_index: WorkerCapabilityIndex::new(),
                 fleet_generation: 0,
                 fleet_shape_set: BTreeSet::new(),
-                // Without peers there is nothing to wait for.
-                peer_fleet: (!has_peers).then(Vec::new),
-                peer_schedulers: Vec::new(),
-                scheduler_id: scheduler_id.clone(),
-                shared: has_peers,
-                record_ttl,
-                peer_fleet_known_since: None,
-                peer_fleet_last_refresh: None,
-                local_fleet_change_notify: local_fleet_change_notify.clone(),
                 static_verdicts: HashMap::new(),
             }),
             platform_property_manager,
@@ -3273,28 +3013,60 @@ impl ApiWorkerScheduler {
             maybe_origin_event_tx,
             resource_sketch,
             memory_property,
-            local_fleet_change_notify,
             capacity_generation,
-            scheduler_id,
             executing_listing: Mutex::new(None),
             keepalives: parking_lot::Mutex::default(),
+            leadership: OnceLock::new(),
         })
     }
 
-    /// The id this scheduler publishes to its peers under.
-    #[must_use]
-    pub fn scheduler_id(&self) -> &str {
-        &self.scheduler_id
+    /// The leadership of the scheduler this serves; set once.
+    pub fn set_leadership(&self, leadership: Arc<Leadership>) {
+        drop(self.leadership.set(leadership));
     }
 
-    /// Whether no worker is connected here and, as far as a trusted census
-    /// says, to any peer either. False while the census cannot be trusted,
-    /// so a peer we cannot see is assumed to have workers.
-    pub async fn no_worker_anywhere(&self, now: SystemTime) -> bool {
-        let inner = self.inner.lock().await;
-        inner.workers.is_empty()
-            && inner.peer_census_trusted(now)
-            && inner.peer_fleet.as_ref().is_some_and(Vec::is_empty)
+    /// This process leads now: workers the last leader had are held for
+    /// `hold` (see `WorkerRegistry::hold_after_takeover`), and what is
+    /// queued is matched at once.
+    pub async fn take_over(&self, hold: Duration) {
+        self.worker_registry.hold_after_takeover(hold);
+        self.inner.lock().await.worker_change_notify.notify_one();
+    }
+
+    /// This process no longer leads: every worker's stream ends, with no
+    /// `Disconnect` and nothing written. A worker that keeps its actions
+    /// goes on with them and reconnects to the leader, whose hold covers
+    /// what the others ran. What was held here goes too.
+    pub async fn step_down(&self) {
+        let mut inner = self.inner.lock().await;
+        let connected: Vec<WorkerId> = inner
+            .workers
+            .iter()
+            .map(|(worker_id, _)| worker_id.clone())
+            .collect();
+        let held: Vec<WorkerId> = inner
+            .detached
+            .drain()
+            .map(|(worker_id, _)| worker_id)
+            .collect();
+        for worker_id in &connected {
+            drop(inner.remove_worker(worker_id));
+        }
+        drop(inner);
+        self.keepalives.lock().to.clear();
+        for worker_id in connected.iter().chain(&held) {
+            self.worker_registry.remove_worker(worker_id).await;
+        }
+        info!(
+            connected = connected.len(),
+            held = held.len(),
+            "No longer leading; every worker stream ended"
+        );
+    }
+
+    /// Whether no worker is connected: the leader has the whole fleet.
+    pub async fn no_worker_anywhere(&self) -> bool {
+        self.inner.lock().await.workers.is_empty()
     }
 
     /// The capacity generation as of now; see `find_worker_for_action_observed`.
@@ -3389,18 +3161,19 @@ impl ApiWorkerScheduler {
 
     /// Requeues what the store has executing on `worker_id`, reconnecting
     /// with `reported`, that it neither reports nor is held here for. Such
-    /// an operation was dispatched over a connection the worker had to
-    /// another replica: its process restarted in place and lost it, or the
-    /// dispatch never reached it. Read only for a worker whose lease shows
-    /// another connection had it, and before it joins the pool, so nothing
-    /// requeued here can have been sent to it since.
+    /// an operation was dispatched over a connection the worker had to the
+    /// leader before this one: its process restarted in place and lost it,
+    /// or the dispatch never reached it. Read only while the hold after
+    /// taking the lease runs, since only then can such a connection have
+    /// been, and before the worker joins the pool, so nothing requeued here
+    /// can have been sent to it since.
     async fn requeue_unreported(
         &self,
         worker_id: &WorkerId,
         reported: &[OperationId],
         now: WorkerTimestamp,
     ) -> Result<(), Error> {
-        if self.worker_registry.adopted_by(worker_id).await?.is_none() {
+        if !self.worker_registry.within_takeover_hold() {
             return Ok(());
         }
         // What this replica holds goes through its own hold, which keeps
@@ -3487,68 +3260,8 @@ impl ApiWorkerScheduler {
         .await
     }
 
-    /// Writes the lease of each held worker whose lease has not landed yet,
-    /// or of `only`, for what is left of its hold at `now_timestamp`, or for
-    /// the whole hold without one. Without it a peer takes the worker for
-    /// dead a worker timeout after its last renewal and requeues what it
-    /// runs; a write that fails is tried again each sweep.
-    async fn hand_over_held_leases(
-        &self,
-        now_timestamp: Option<WorkerTimestamp>,
-        only: Option<&WorkerId>,
-    ) {
-        // One write for the workers whose hold ends the same second.
-        let (by_until, detach_for_s) = {
-            let inner = self.inner.lock().await;
-            let mut by_until: BTreeMap<WorkerTimestamp, Vec<WorkerId>> = BTreeMap::new();
-            for (worker_id, detached) in &inner.detached {
-                if !detached.lease_written && only.is_none_or(|only| only == worker_id) {
-                    by_until
-                        .entry(detached.until)
-                        .or_default()
-                        .push(worker_id.clone());
-                }
-            }
-            (by_until, inner.detach_for_s)
-        };
-        for (until, worker_ids) in by_until {
-            let left = now_timestamp.map_or(detach_for_s, |now| until.saturating_sub(now));
-            if left == 0 {
-                continue;
-            }
-            let written = self
-                .worker_registry
-                .hand_over_leases(
-                    &self.scheduler_id,
-                    &worker_ids,
-                    UNIX_EPOCH + Duration::from_secs(until),
-                    Duration::from_secs(left),
-                )
-                .await;
-            if let Err(err) = written {
-                warn!(
-                    workers = worker_ids.len(),
-                    ?err,
-                    "Could not hand over held workers' leases; trying again at the next sweep"
-                );
-                continue;
-            }
-            let mut inner = self.inner.lock().await;
-            for worker_id in &worker_ids {
-                if let Some(detached) = inner.detached.get_mut(worker_id)
-                    && detached.until == until
-                {
-                    detached.lease_written = true;
-                }
-            }
-        }
-    }
-
     /// Requeues what detached workers were running once their time to
-    /// reconnect has passed, unless another replica that adopts holds the
-    /// worker's lease by then: it reconnected there, and its operations
-    /// went with it. An older replica adopts nothing, so a worker that went
-    /// to one is requeued here.
+    /// reconnect has passed.
     async fn requeue_unadopted_workers(&self, now_timestamp: WorkerTimestamp) {
         let mut expired: Vec<WorkerId> = {
             let inner = self.inner.lock().await;
@@ -3561,17 +3274,6 @@ impl ApiWorkerScheduler {
         };
         expired.sort_by(|a, b| a.0.cmp(&b.0));
         for worker_id in expired {
-            let moved = match self.worker_registry.adopted_by(&worker_id).await {
-                Ok(holder) => holder.is_some_and(|holder| holder != self.scheduler_id),
-                Err(err) => {
-                    warn!(
-                        ?worker_id,
-                        ?err,
-                        "Could not read a detached worker's lease; trying again"
-                    );
-                    continue;
-                }
-            };
             {
                 let mut inner = self.inner.lock().await;
                 // It may have reconnected, and been detached again, since.
@@ -3585,24 +3287,16 @@ impl ApiWorkerScheduler {
                 let Some(detached) = inner.detached.remove(&worker_id) else {
                     continue;
                 };
-                let lost = if moved {
-                    info!(
-                        ?worker_id,
-                        "Detached worker reconnected to another scheduler; its operations went with it"
-                    );
-                    Vec::new()
-                } else {
-                    warn!(
-                        ?worker_id,
-                        running_actions = detached.worker.running_action_infos.len(),
-                        "Detached worker did not reconnect in time; requeuing its operations"
-                    );
-                    inner.lost_operations(
-                        &worker_id,
-                        detached.worker.running_action_infos,
-                        detached.fleet.filter(|_| !detached.worker.is_draining),
-                    )
-                };
+                warn!(
+                    ?worker_id,
+                    running_actions = detached.worker.running_action_infos.len(),
+                    "Detached worker did not reconnect in time; requeuing its operations"
+                );
+                let lost = inner.lost_operations(
+                    &worker_id,
+                    detached.worker.running_action_infos,
+                    detached.fleet.filter(|_| !detached.worker.is_draining),
+                );
                 self.worker_registry.remove_worker(&worker_id).await;
                 if lost.is_empty() {
                     continue;
@@ -3710,26 +3404,9 @@ impl ApiWorkerScheduler {
         self.inner.lock().await.fleet_generation
     }
 
-    /// The distinct properties this scheduler's workers registered with.
-    pub async fn fleet_shapes(&self) -> Vec<PlatformProperties> {
-        self.inner.lock().await.fleet_shapes()
-    }
-
-    /// Records what the workers connected to peer schedulers can run, or
-    /// `None` when that is not known.
-    pub async fn set_peer_fleet(&self, peers: Option<Vec<PeerScheduler>>, now: SystemTime) {
-        self.inner.lock().await.set_peer_fleet(peers, now);
-    }
-
     /// The workers held for a queued action right now.
     pub async fn held_workers_for_test(&self) -> Vec<WorkerId> {
         self.inner.lock().await.holds.keys().cloned().collect()
-    }
-
-    /// Woken when a worker joins or leaves this scheduler.
-    #[must_use]
-    pub const fn local_fleet_change_notify(&self) -> &Arc<Notify> {
-        &self.local_fleet_change_notify
     }
 
     /// Attempts to find a worker that is capable of running this action.
@@ -4000,6 +3677,14 @@ impl WorkerScheduler for ApiWorkerScheduler {
     }
 
     async fn add_worker(&self, mut worker: Worker) -> Result<(), Error> {
+        // The worker API calls this object, not the scheduler around it.
+        if self
+            .leadership
+            .get()
+            .is_some_and(|leadership| !leadership.is_leading())
+        {
+            return Err(not_leader());
+        }
         let worker_id = worker.id.clone();
         let worker_timestamp = worker.last_update_timestamp;
         let now = UNIX_EPOCH + Duration::from_secs(worker_timestamp);
@@ -4021,7 +3706,7 @@ impl WorkerScheduler for ApiWorkerScheduler {
             warn!(
                 ?worker_id,
                 ?err,
-                "Could not requeue what another connection gave a reconnected worker"
+                "Could not requeue what the last leader gave a reconnected worker"
             );
         }
         let keepalive_to =
@@ -4115,26 +3800,6 @@ impl WorkerScheduler for ApiWorkerScheduler {
         drop(inner);
 
         self.metrics.workers_added.fetch_add(1, Ordering::Relaxed);
-        if reported.is_some() {
-            // Written now rather than at the next renewal: the replica the
-            // worker was connected to reads it to learn the worker moved.
-            if let Err(err) = self
-                .worker_registry
-                .take_lease(
-                    &self.scheduler_id,
-                    &worker_id,
-                    now,
-                    Duration::from_secs(self.worker_timeout_s),
-                )
-                .await
-            {
-                debug!(
-                    ?worker_id,
-                    ?err,
-                    "Could not write a reconnected worker's lease"
-                );
-            }
-        }
         // The connection stands whatever becomes of these; a requeue the
         // store refuses is logged and not retried, as on any reconnect.
         if let Err(err) = requeue_lost_operations(
@@ -4331,33 +3996,64 @@ impl WorkerScheduler for ApiWorkerScheduler {
             .detach_worker(worker_id, UNIX_EPOCH + Duration::from_secs(until))
             .await;
         drop(inner);
-        self.hand_over_held_leases(None, Some(worker_id)).await;
         result
     }
 
     async fn shutdown(&self, shutdown_guard: ShutdownGuard) {
+        if let Some(leadership) = self
+            .leadership
+            .get()
+            .filter(|leadership| !leadership.is_alone())
+        {
+            // A worker that stops what it runs when its stream ends has its
+            // operations requeued now, while this leader may still write,
+            // rather than held by the next leader for a hold.
+            {
+                let mut inner = self.inner.lock().await;
+                inner.shutting_down = true;
+                let stopping: Vec<WorkerId> = inner
+                    .workers
+                    .iter()
+                    .filter(|(_, worker)| !worker.keeps_actions())
+                    .map(|(worker_id, _)| worker_id.clone())
+                    .collect();
+                for worker_id in stopping {
+                    if let Err(err) = inner
+                        .immediate_evict_worker(
+                            &worker_id,
+                            make_err!(Code::Internal, "Scheduler shutdown"),
+                            true,
+                            WorkerDisconnectReason::Shutdown,
+                        )
+                        .await
+                    {
+                        error!(?err, "Error evicting worker on shutdown.");
+                    }
+                }
+            }
+            // Then it steps down: the streams of the workers that keep what
+            // they run end with nothing written, the next leader holds that,
+            // and the lease is released so it takes over within a renewal.
+            leadership.stop();
+            let renew =
+                LeaseTiming::for_worker_timeout(Duration::from_secs(self.worker_timeout_s)).renew;
+            if tokio::time::timeout(renew * 2, leadership.wait_lease_ended())
+                .await
+                .is_err()
+            {
+                warn!("Shutting down before the scheduler lease was given up");
+            }
+            self.inner.lock().await.shutting_down = true;
+            drop(shutdown_guard);
+            return;
+        }
         let mut inner = self.inner.lock().await;
         inner.shutting_down = true; // should reject further worker registration
-        let mut kept = 0;
         while let Some(worker_id) = inner
             .workers
             .peek_lru()
             .map(|(worker_id, _worker)| worker_id.clone())
         {
-            // With shared state, a worker that keeps its actions running
-            // reconnects to another replica, or to this one restarted, and
-            // goes on with them there: it is held as for a lost connection,
-            // nothing of its is requeued, and it is not told to disconnect,
-            // which would have it stop them.
-            if inner.shared && inner.detach_worker(&worker_id, WorkerDisconnectReason::Shutdown) {
-                if let Some(detached) = inner.detached.get(&worker_id) {
-                    self.worker_registry
-                        .detach_worker(&worker_id, UNIX_EPOCH + Duration::from_secs(detached.until))
-                        .await;
-                }
-                kept += 1;
-                continue;
-            }
             if let Err(err) = inner
                 .immediate_evict_worker(
                     &worker_id,
@@ -4371,15 +4067,6 @@ impl WorkerScheduler for ApiWorkerScheduler {
             }
         }
         drop(inner);
-        if kept > 0 {
-            info!(
-                workers = kept,
-                "Shutting down without requeuing what these workers run; they reconnect with it"
-            );
-            // Without the lease, the replica the worker reconnects to finds
-            // its operations already requeued by a peer.
-            self.hand_over_held_leases(None, None).await;
-        }
         drop(shutdown_guard);
     }
 
@@ -4408,19 +4095,16 @@ impl WorkerScheduler for ApiWorkerScheduler {
         });
     }
 
+    fn leadership(&self) -> Option<Arc<Leadership>> {
+        self.leadership.get().cloned()
+    }
+
     async fn remove_timedout_workers(&self, now_timestamp: WorkerTimestamp) -> Result<(), Error> {
         // Check worker liveness using both the local timestamp (from LRU)
         // and the worker registry. A worker is alive if either source says it's alive.
         let timeout = Duration::from_secs(self.worker_timeout_s);
         let now = UNIX_EPOCH + Duration::from_secs(now_timestamp);
         let timeout_threshold = now_timestamp.saturating_sub(self.worker_timeout_s);
-        // Runs every second; the leases are renewed every third of the
-        // worker timeout.
-        self.worker_registry
-            .renew_leases(&self.scheduler_id, timeout, now)
-            .await;
-
-        self.hand_over_held_leases(Some(now_timestamp), None).await;
         self.requeue_unadopted_workers(now_timestamp).await;
 
         let workers_to_check: Vec<(WorkerId, bool, bool)> = {
@@ -4516,7 +4200,6 @@ impl WorkerScheduler for ApiWorkerScheduler {
             }
         }
         drop(inner);
-        self.hand_over_held_leases(Some(now_timestamp), None).await;
 
         result
     }
@@ -4662,109 +4345,3 @@ impl WorkerScheduler for ApiWorkerScheduler {
 }
 
 impl RootMetricsComponent for ApiWorkerScheduler {}
-
-#[cfg(test)]
-mod peer_census_trusted_tests {
-    use super::{Duration, SystemTime, UNIX_EPOCH, peer_census_trusted};
-
-    const TTL: Duration = Duration::from_secs(15);
-    fn at(secs: u64) -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(1000 + secs)
-    }
-
-    #[test]
-    fn unknown_census_is_never_trusted() {
-        // Even a non-shared db, if explicitly unknown, is not trusted.
-        assert!(!peer_census_trusted(false, false, None, None, TTL, at(0)));
-        assert!(!peer_census_trusted(
-            true,
-            false,
-            Some(at(0)),
-            Some(at(0)),
-            TTL,
-            at(100)
-        ));
-    }
-
-    #[test]
-    fn non_shared_known_is_trusted_immediately() {
-        // The whole fleet is local; no warm-up or staleness applies.
-        assert!(peer_census_trusted(false, true, None, None, TTL, at(0)));
-    }
-
-    #[test]
-    fn shared_known_needs_both_timestamps() {
-        assert!(!peer_census_trusted(true, true, None, None, TTL, at(100)));
-        assert!(!peer_census_trusted(
-            true,
-            true,
-            Some(at(0)),
-            None,
-            TTL,
-            at(100)
-        ));
-    }
-
-    #[test]
-    fn shared_trusts_only_when_warm_and_fresh() {
-        // Known at 0, refreshed at 100, evaluated at 100: warm and fresh.
-        assert!(peer_census_trusted(
-            true,
-            true,
-            Some(at(0)),
-            Some(at(100)),
-            TTL,
-            at(100)
-        ));
-        // Exactly one TTL since known counts as warm.
-        assert!(peer_census_trusted(
-            true,
-            true,
-            Some(at(0)),
-            Some(at(15)),
-            TTL,
-            at(15)
-        ));
-    }
-
-    #[test]
-    fn shared_not_warm_is_not_trusted() {
-        // Known only half a TTL ago: a peer may not have published yet.
-        assert!(!peer_census_trusted(
-            true,
-            true,
-            Some(at(0)),
-            Some(at(7)),
-            TTL,
-            at(7)
-        ));
-    }
-
-    #[test]
-    fn shared_stale_refresh_is_not_trusted() {
-        // Warm, but the last successful exchange was more than a TTL ago (the
-        // exchange task died/stalled): fail open.
-        assert!(!peer_census_trusted(
-            true,
-            true,
-            Some(at(0)),
-            Some(at(50)),
-            TTL,
-            at(100)
-        ));
-    }
-
-    #[test]
-    fn future_dated_refresh_counts_as_fresh() {
-        // Clock skew: a refresh timestamped ahead of `now` is treated as fresh
-        // (the safe direction). Still requires warm.
-        assert!(peer_census_trusted(
-            true,
-            true,
-            Some(at(0)),
-            Some(at(120)),
-            TTL,
-            at(100)
-        ));
-    }
-}

@@ -16,6 +16,7 @@ use core::fmt;
 use core::time::Duration;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nativelink_util::background_spawn;
@@ -44,6 +45,9 @@ pub enum Fault {
     /// The command runs, then the connection closes before the reply, as
     /// when the server or the network goes with the write landed.
     AppliedThenDropped,
+    /// `-NOREPLICAS`, what a primary with `min-replicas-to-write` answers a
+    /// write with once it has heard from too few replicas.
+    NoReplicas,
 }
 
 impl Fault {
@@ -55,6 +59,7 @@ impl Fault {
             Self::ReadOnly => "-READONLY You can't write against a read only replica.\r\n".into(),
             Self::Oom => "-OOM command not allowed when used memory > 'maxmemory'.\r\n".into(),
             Self::AppliedThenDropped => String::new(),
+            Self::NoReplicas => "-NOREPLICAS Not enough good replicas to write.\r\n".into(),
         }
     }
 }
@@ -83,6 +88,8 @@ struct FaultPolicy {
     per_listener: HashMap<u16, u64>,
     /// Versioned writes refused because the record had changed.
     version_conflicts: u64,
+    /// Fenced writes refused because the lease was another's.
+    fence_refusals: u64,
     /// Connections are closed and new ones refused while set.
     partitioned: bool,
     /// Bumped to close every open connection once.
@@ -94,6 +101,8 @@ struct FaultPolicy {
     retired: HashSet<u16>,
     /// Ports whose connections take commands and answer none.
     silent: HashSet<u16>,
+    /// Ports whose connections read nothing; see `hold_listener`.
+    held: HashSet<u16>,
 }
 
 impl FaultPolicy {
@@ -167,6 +176,19 @@ type Subscribers<S> = Vec<(u16, Arc<S>)>;
 pub struct FakeRedisBackend<S: SubscriptionManagerNotify> {
     /// Contains a list of all of the Redis keys -> fields.
     pub table: Arc<Mutex<HashMap<String, HashMap<String, Value>>>>,
+    /// Keys that hold a plain string, as the scheduler lease and its
+    /// generation counter do.
+    strings: Arc<Mutex<HashMap<String, String>>>,
+    /// The scripts loaded, by hash.
+    scripts: Arc<Mutex<HashMap<String, ScriptKind>>>,
+    /// How many replicas `WAIT` says have the writes.
+    replicas: Arc<AtomicI64>,
+    /// What `INFO replication` reports: the replicas connected, and
+    /// `min-replicas-to-write` (0 is unset).
+    connected_replicas: Arc<AtomicI64>,
+    min_replicas_to_write: Arc<AtomicI64>,
+    /// What `ROLE` reports: a replica when set, the master until then.
+    replica_role: Arc<AtomicBool>,
     /// TTL (seconds) attached to each key via `EXPIRE` or the versioned
     /// write, so tests can assert a key was given a bounded lifetime.
     pub expiries: Arc<Mutex<HashMap<String, i64>>>,
@@ -190,6 +212,12 @@ impl<S: SubscriptionManagerNotify> Clone for FakeRedisBackend<S> {
     fn clone(&self) -> Self {
         Self {
             table: self.table.clone(),
+            strings: self.strings.clone(),
+            scripts: self.scripts.clone(),
+            replicas: self.replicas.clone(),
+            connected_replicas: self.connected_replicas.clone(),
+            min_replicas_to_write: self.min_replicas_to_write.clone(),
+            replica_role: self.replica_role.clone(),
             expiries: self.expiries.clone(),
             deadlines: self.deadlines.clone(),
             clock: self.clock.clone(),
@@ -214,10 +242,70 @@ impl<S: SubscriptionManagerNotify> fmt::Debug for FakeRedisBackend<S> {
 
 const FAKE_SCRIPT_SHA: &str = "d89e3573a1f9689c22115e8a41bd332d0c7c2643";
 
+/// The scripts the fake runs. Each but the versioned write names itself on
+/// its first line, `-- nativelink: <name>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScriptKind {
+    VersionSet,
+    FencedVersionSet,
+    FencedSet,
+    LeaseAcquire,
+    LeaseRenew,
+    LeaseRelease,
+}
+
+/// The scripts the fake has a stand-in for, by the SHA1 Redis knows each
+/// by. A script edited since has another hash and finds no stand-in, so
+/// the tests fail until its stand-in, and then its hash here, are updated.
+const STAND_INS: &[(&str, ScriptKind)] = &[
+    (FAKE_SCRIPT_SHA, ScriptKind::VersionSet),
+    (
+        "b5b968e31dea9f471df30f6c8deea3f1da6e9171",
+        ScriptKind::FencedVersionSet,
+    ),
+    (
+        "173f7a99ae093d152c88a09735901ba4c66f4d4c",
+        ScriptKind::FencedSet,
+    ),
+    (
+        "819e0812648c996fc8a14fa16418d09514c4b9a0",
+        ScriptKind::LeaseAcquire,
+    ),
+    (
+        "3c8e302f81b35bbe2573c79f27016ac2b3dfd663",
+        ScriptKind::LeaseRenew,
+    ),
+    (
+        "06e5f00abca8e7157a89e90a4a656fd00ed55c78",
+        ScriptKind::LeaseRelease,
+    ),
+];
+
+impl ScriptKind {
+    fn of_sha(sha: &str) -> Option<Self> {
+        STAND_INS
+            .iter()
+            .find(|(known, _)| *known == sha)
+            .map(|(_, kind)| *kind)
+    }
+}
+
+/// Whether the fake runs a stand-in for the script with this SHA1.
+#[must_use]
+pub fn has_stand_in(sha: &str) -> bool {
+    ScriptKind::of_sha(sha).is_some()
+}
+
 impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
     pub fn new() -> Self {
         Self {
             table: Arc::new(Mutex::new(HashMap::new())),
+            strings: Arc::new(Mutex::new(HashMap::new())),
+            scripts: Arc::new(Mutex::new(HashMap::new())),
+            replicas: Arc::new(AtomicI64::new(1)),
+            connected_replicas: Arc::new(AtomicI64::new(1)),
+            min_replicas_to_write: Arc::new(AtomicI64::new(0)),
+            replica_role: Arc::new(AtomicBool::new(false)),
             expiries: Arc::new(Mutex::new(HashMap::new())),
             deadlines: Arc::new(Mutex::new(HashMap::new())),
             clock: Arc::new(Mutex::new(tokio_clock())),
@@ -290,7 +378,294 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
 
     fn remove_key(&self, key: &str) {
         self.table.lock().unwrap().remove(key);
+        self.strings.lock().unwrap().remove(key);
         self.clear_ttl(key);
+    }
+
+    /// Gives `key` a TTL of `ms` milliseconds, as `PEXPIRE` and `SET .. PX`
+    /// do.
+    fn set_ttl_ms(&self, key: &str, ms: u64) {
+        self.expiries.lock().unwrap().insert(
+            key.to_string(),
+            i64::try_from(ms.div_ceil(1000)).unwrap_or(i64::MAX),
+        );
+        let deadline = self.now() + Duration::from_millis(ms);
+        self.deadlines
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), deadline);
+    }
+
+    /// The string `key` holds, as `GET` reads it.
+    pub fn string(&self, key: &str) -> Option<String> {
+        self.remove_expired();
+        self.strings.lock().unwrap().get(key).cloned()
+    }
+
+    /// Sets the string `key` holds, with no expiry.
+    pub fn set_string(&self, key: &str, value: &str) {
+        self.strings
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), value.to_string());
+        self.clear_ttl(key);
+    }
+
+    /// How many replicas `WAIT` reports from now on; 1 until set.
+    pub fn set_replicas(&self, replicas: i64) {
+        self.replicas.store(replicas, Ordering::Release);
+    }
+
+    /// What `INFO replication` reports from now on: `connected` replicas
+    /// (1 until set) and `min-replicas-to-write` (0, unset, until set).
+    pub fn set_replication(&self, connected: i64, min_replicas_to_write: i64) {
+        self.connected_replicas.store(connected, Ordering::Release);
+        self.min_replicas_to_write
+            .store(min_replicas_to_write, Ordering::Release);
+    }
+
+    /// A server of its own holding a copy of this one's keys, expiries and
+    /// scripts, as a replica promoted out of it does, on the same clock.
+    /// Its listeners and subscribers are its own; its faults and command
+    /// counts are shared with this one's, so one count covers both.
+    #[must_use]
+    pub fn fork(&self) -> Self {
+        let fork = Self::new();
+        fork.table
+            .lock()
+            .unwrap()
+            .clone_from(&self.table.lock().unwrap());
+        fork.strings
+            .lock()
+            .unwrap()
+            .clone_from(&self.strings.lock().unwrap());
+        fork.scripts
+            .lock()
+            .unwrap()
+            .clone_from(&self.scripts.lock().unwrap());
+        fork.expiries
+            .lock()
+            .unwrap()
+            .clone_from(&self.expiries.lock().unwrap());
+        fork.deadlines
+            .lock()
+            .unwrap()
+            .clone_from(&self.deadlines.lock().unwrap());
+        fork.clock
+            .lock()
+            .unwrap()
+            .clone_from(&self.clock.lock().unwrap());
+        for (from, to) in [
+            (&self.replicas, &fork.replicas),
+            (&self.connected_replicas, &fork.connected_replicas),
+            (&self.min_replicas_to_write, &fork.min_replicas_to_write),
+        ] {
+            to.store(from.load(Ordering::Acquire), Ordering::Release);
+        }
+        Self {
+            faults: self.faults.clone(),
+            ..fork
+        }
+    }
+
+    /// Whether `ROLE` reports this server a replica from now on.
+    pub fn set_replica_role(&self, replica: bool) {
+        self.replica_role.store(replica, Ordering::Release);
+    }
+
+    /// The script `sha` names, as loaded or known.
+    fn script_kind(&self, sha: &str) -> Option<ScriptKind> {
+        if sha == FAKE_SCRIPT_SHA {
+            return Some(ScriptKind::VersionSet);
+        }
+        self.scripts.lock().unwrap().get(sha).copied()
+    }
+
+    /// The versioned write: `value` holds the data and the index fields.
+    fn version_set(
+        &self,
+        key: &str,
+        expected_existing_version: i64,
+        expiry: i64,
+        mut value: HashMap<String, Value>,
+    ) -> Value {
+        let mut ret: Option<Value> = None;
+        trace!(
+            key,
+            expected_existing_version,
+            expiry,
+            ?value,
+            "Want to insert with EVALSHA"
+        );
+        let version = match self.table.lock().unwrap().entry(key.to_string()) {
+            Entry::Occupied(mut occupied_entry) => {
+                let version = occupied_entry
+                    .get()
+                    .get("version")
+                    .expect("No version field");
+                let Value::BulkString(version_bytes) = version else {
+                    panic!("Non-bulkstring version: {version:?}");
+                };
+                let version_int: i64 = str::from_utf8(version_bytes)
+                    .expect("Version field not valid string")
+                    .parse()
+                    .expect("Unable to parse version field");
+                if version_int == expected_existing_version {
+                    let new_version = version_int + 1;
+                    debug!(%key, %new_version, "Version update");
+                    value.insert(
+                        "version".into(),
+                        Value::BulkString(format!("{new_version}").as_bytes().to_vec()),
+                    );
+                    occupied_entry.insert(value);
+                    new_version
+                } else {
+                    debug!(%key, %version_int, %expected_existing_version, "Version mismatch");
+                    ret = Some(Value::Array(vec![Value::Int(0), Value::Int(version_int)]));
+                    -1
+                }
+            }
+            Entry::Vacant(vacant_entry) => {
+                if expected_existing_version != 0 {
+                    debug!(%key, %expected_existing_version, "Version mismatch, expected zero");
+                    ret = Some(Value::Array(vec![Value::Int(0), Value::Int(0)]));
+                    -1
+                } else {
+                    debug!(%key, "Version insert");
+                    value.insert("version".into(), Value::BulkString(b"1".to_vec()));
+                    vacant_entry.insert_entry(value);
+                    1
+                }
+            }
+        };
+        if let Some(r) = ret {
+            self.faults.lock().unwrap().version_conflicts += 1;
+            return r;
+        }
+        // The script deletes the key before it writes, which drops any TTL,
+        // then sets the one it was given.
+        if expiry == 0 {
+            self.clear_ttl(key);
+        } else {
+            self.set_ttl(key, expiry);
+        }
+        Value::Array(vec![Value::Int(1), Value::Int(version)])
+    }
+
+    /// Runs the script `kind` on its keys and arguments, as Redis would run
+    /// its Lua.
+    fn run_script(&self, kind: ScriptKind, keys: &[String], argv: &[OwnedFrame]) -> Value {
+        let arg = |index: usize| -> String {
+            str::from_utf8(argv[index].as_bytes().expect("Script argument not bytes"))
+                .expect("Script argument not UTF-8")
+                .to_string()
+        };
+        let number =
+            |index: usize| -> i64 { arg(index).parse().expect("Script argument not a number") };
+        let fields = |from: usize| -> HashMap<String, Value> {
+            argv[from..]
+                .chunks(2)
+                .map(|pair| {
+                    (
+                        str::from_utf8(pair[0].as_bytes().expect("Field name not bytes"))
+                            .expect("Unable to parse field name as string")
+                            .to_string(),
+                        Value::BulkString(
+                            pair[1].as_bytes().expect("Field value not bytes").to_vec(),
+                        ),
+                    )
+                })
+                .collect()
+        };
+        let holds = |lease: &str, value: &str| {
+            self.strings
+                .lock()
+                .unwrap()
+                .get(lease)
+                .is_some_and(|held| held == value)
+        };
+        match kind {
+            ScriptKind::VersionSet => {
+                let mut value = HashMap::from([(
+                    "data".to_string(),
+                    Value::BulkString(argv[2].as_bytes().unwrap().to_vec()),
+                )]);
+                value.extend(fields(3));
+                self.version_set(&keys[0], number(0), number(1), value)
+            }
+            ScriptKind::FencedVersionSet => {
+                if !holds(&keys[1], &arg(3)) {
+                    self.faults.lock().unwrap().fence_refusals += 1;
+                    return Value::Array(vec![Value::Int(-1), Value::Int(0)]);
+                }
+                let mut value = HashMap::from([(
+                    "data".to_string(),
+                    Value::BulkString(argv[2].as_bytes().unwrap().to_vec()),
+                )]);
+                value.extend(fields(4));
+                self.version_set(&keys[0], number(0), number(1), value)
+            }
+            ScriptKind::FencedSet => {
+                if !holds(&keys[1], &arg(0)) {
+                    self.faults.lock().unwrap().fence_refusals += 1;
+                    return Value::Array(vec![Value::Int(-1), Value::Int(0)]);
+                }
+                self.table
+                    .lock()
+                    .unwrap()
+                    .entry(keys[0].clone())
+                    .or_default()
+                    .extend(fields(2));
+                let ttl = number(1);
+                if ttl != 0 {
+                    self.set_ttl(&keys[0], ttl);
+                }
+                Value::Array(vec![Value::Int(1), Value::Int(0)])
+            }
+            ScriptKind::LeaseAcquire => {
+                let (token, ttl_ms) = (arg(0), number(1).unsigned_abs());
+                let held = self.strings.lock().unwrap().get(&keys[0]).cloned();
+                if let Some(held) = held {
+                    if held.starts_with(&format!("{token} ")) {
+                        self.set_ttl_ms(&keys[0], ttl_ms);
+                        return Value::Array(vec![
+                            Value::Int(1),
+                            Value::BulkString(held.into_bytes()),
+                        ]);
+                    }
+                    return Value::Array(vec![Value::Int(0), Value::BulkString(held.into_bytes())]);
+                }
+                let generation = {
+                    let mut strings = self.strings.lock().unwrap();
+                    let next = strings.get(&keys[1]).map_or(0, |count| {
+                        count.parse::<i64>().expect("Counter not a number")
+                    }) + 1;
+                    strings.insert(keys[1].clone(), next.to_string());
+                    next
+                };
+                let value = format!("{token} {generation} {}", arg(2));
+                self.strings
+                    .lock()
+                    .unwrap()
+                    .insert(keys[0].clone(), value.clone());
+                self.set_ttl_ms(&keys[0], ttl_ms);
+                Value::Array(vec![Value::Int(1), Value::BulkString(value.into_bytes())])
+            }
+            ScriptKind::LeaseRenew => {
+                if !holds(&keys[0], &arg(0)) {
+                    return Value::Int(0);
+                }
+                self.set_ttl_ms(&keys[0], number(1).unsigned_abs());
+                Value::Int(1)
+            }
+            ScriptKind::LeaseRelease => {
+                if !holds(&keys[0], &arg(0)) {
+                    return Value::Int(0);
+                }
+                self.remove_key(&keys[0]);
+                Value::Int(1)
+            }
+        }
     }
 
     /// Removes every key whose TTL has run out.
@@ -367,6 +742,20 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
         faults.silent.remove(&port);
     }
 
+    /// Reads nothing more from `port`'s connections, new ones included, so
+    /// what their client sends waits in the socket, as across a partition
+    /// that drops packets and TCP retransmits them. On `release_held`, what
+    /// waited is run, late, and the connections close unanswered: a reply
+    /// that late would match a later request.
+    pub fn hold_listener(&self, port: u16) {
+        self.faults.lock().unwrap().held.insert(port);
+    }
+
+    /// Ends every `hold_listener`.
+    pub fn release_held(&self) {
+        self.faults.lock().unwrap().held.clear();
+    }
+
     /// Closes every open connection once; new ones are accepted.
     pub fn drop_connections(&self) {
         self.faults.lock().unwrap().generation += 1;
@@ -414,6 +803,12 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
         self.faults.lock().unwrap().version_conflicts
     }
 
+    /// How many fenced writes were refused because the scheduler lease
+    /// named another writer.
+    pub fn fence_refusals(&self) -> u64 {
+        self.faults.lock().unwrap().fence_refusals
+    }
+
     pub fn reset_command_counts(&self) {
         self.faults.lock().unwrap().counts.clear();
     }
@@ -439,10 +834,12 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
     async fn dynamic_fake_redis(self, listener: TcpListener, listener_ready_tx: Sender<()>) {
         let faults = self.faults.clone();
         let port = listener.local_addr().map_or(0, |addr| addr.port());
-        // The replies, and whether the connection closes instead.
-        let inner = move |buf: &[u8]| -> (String, bool) {
+        // The replies, whether the connection closes instead, and how long
+        // to hold them, as a blocked `WAIT` does.
+        let inner = move |buf: &[u8]| -> (String, bool, Option<Duration>) {
             let mut output = String::new();
             let mut dropped = false;
+            let mut hold = None;
             let mut buf_index = 0;
             loop {
                 let frame = match decode(&buf[buf_index..]).unwrap() {
@@ -506,10 +903,76 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                     "SCRIPT" => {
                         assert_eq!(args[0], OwnedFrame::BulkString(b"LOAD".to_vec()));
 
-                        let OwnedFrame::BulkString(ref _script) = args[1] else {
+                        let OwnedFrame::BulkString(ref script) = args[1] else {
                             panic!("Script should be a bulkstring: {args:?}");
                         };
-                        Value::SimpleString(FAKE_SCRIPT_SHA.to_string())
+                        let body = str::from_utf8(script).expect("Script not UTF-8");
+                        let sha = redis::Script::new(body).get_hash().to_string();
+                        let Some(kind) = ScriptKind::of_sha(&sha) else {
+                            let first_line = body.lines().next().unwrap_or_default();
+                            output.push_str("-ERR fake Redis has no stand-in for script ");
+                            output.push_str(&sha);
+                            output.push_str(" (");
+                            output.push_str(first_line);
+                            output.push_str(")\r\n");
+                            if buf_index == buf.len() {
+                                break;
+                            }
+                            continue;
+                        };
+                        self.scripts.lock().unwrap().insert(sha.clone(), kind);
+                        Value::SimpleString(sha)
+                    }
+
+                    // As Redis: with too few replicas it blocks for its
+                    // timeout before it answers.
+                    "WAIT" => {
+                        let arg = |index: usize| -> u64 {
+                            args.get(index)
+                                .and_then(OwnedFrame::as_bytes)
+                                .and_then(|bytes| str::from_utf8(bytes).ok())
+                                .and_then(|text| text.parse().ok())
+                                .unwrap_or(0)
+                        };
+                        let replicas = self.replicas.load(Ordering::Acquire);
+                        let timeout_ms = arg(1);
+                        if replicas < i64::try_from(arg(0)).unwrap_or(i64::MAX) && timeout_ms > 0 {
+                            hold = Some(Duration::from_millis(timeout_ms));
+                        }
+                        Value::Int(replicas)
+                    }
+
+                    // Asked by a sentinel client of the primary it was given,
+                    // and by a leader looking for evidence it was demoted.
+                    "ROLE" if self.replica_role.load(Ordering::Acquire) => Value::Array(vec![
+                        Value::BulkString(b"slave".to_vec()),
+                        Value::BulkString(b"127.0.0.1".to_vec()),
+                        Value::Int(6379),
+                        Value::BulkString(b"connected".to_vec()),
+                        Value::Int(0),
+                    ]),
+                    "ROLE" => Value::Array(vec![
+                        Value::BulkString(b"master".to_vec()),
+                        Value::Int(0),
+                        Value::Array(Vec::new()),
+                    ]),
+
+                    "INFO" => {
+                        let connected = self.connected_replicas.load(Ordering::Acquire);
+                        let min = self.min_replicas_to_write.load(Ordering::Acquire);
+                        // Redis prints the good-replica count only with
+                        // `min-replicas-to-write` set.
+                        let good = if min > 0 {
+                            format!("min_slaves_good_slaves:{connected}\r\n")
+                        } else {
+                            String::new()
+                        };
+                        Value::BulkString(
+                            format!(
+                                "# Replication\r\nrole:master\r\nconnected_slaves:{connected}\r\n{good}"
+                            )
+                            .into_bytes(),
+                        )
                     }
 
                     "PSUBSCRIBE" => {
@@ -689,107 +1152,29 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                     }
 
                     "EVALSHA" => {
-                        assert_eq!(
-                            args[0],
-                            OwnedFrame::BulkString(FAKE_SCRIPT_SHA.as_bytes().to_vec())
-                        );
-                        assert_eq!(args[1], OwnedFrame::BulkString(b"1".to_vec()));
-                        let mut value: HashMap<_, Value> = HashMap::new();
-                        value.insert(
-                            "data".into(),
-                            Value::BulkString(args[5].as_bytes().unwrap().to_vec()),
-                        );
-                        for pair in args[6..].chunks(2) {
-                            value.insert(
-                                str::from_utf8(pair[0].as_bytes().expect("Field name not bytes"))
-                                    .expect("Unable to parse field name as string")
-                                    .into(),
-                                Value::BulkString(pair[1].as_bytes().unwrap().to_vec()),
-                            );
-                        }
-                        let mut ret: Option<Value> = None;
-                        let key: String =
-                            str::from_utf8(args[2].as_bytes().expect("Key not bytes"))
-                                .expect("Key cannot be parsed as string")
-                                .into();
-                        let expected_existing_version: i64 =
-                            str::from_utf8(args[3].as_bytes().unwrap())
-                                .unwrap()
-                                .parse()
-                                .expect("Unable to parse existing version field");
-                        let expiry: i64 = str::from_utf8(args[4].as_bytes().unwrap())
-                            .unwrap()
-                            .parse()
-                            .expect("Unable to parse expiry field");
-                        trace!(
-                            key,
-                            expected_existing_version,
-                            expiry,
-                            ?value,
-                            "Want to insert with EVALSHA"
-                        );
-                        let version = match self.table.lock().unwrap().entry(key.clone()) {
-                            Entry::Occupied(mut occupied_entry) => {
-                                let version = occupied_entry
-                                    .get()
-                                    .get("version")
-                                    .expect("No version field");
-                                let Value::BulkString(version_bytes) = version else {
-                                    panic!("Non-bulkstring version: {version:?}");
-                                };
-                                let version_int: i64 = str::from_utf8(version_bytes)
-                                    .expect("Version field not valid string")
-                                    .parse()
-                                    .expect("Unable to parse version field");
-                                if version_int == expected_existing_version {
-                                    let new_version = version_int + 1;
-                                    debug!(%key, %new_version, "Version update");
-                                    value.insert(
-                                        "version".into(),
-                                        Value::BulkString(
-                                            format!("{new_version}").as_bytes().to_vec(),
-                                        ),
-                                    );
-                                    occupied_entry.insert(value);
-                                    new_version
-                                } else {
-                                    // Version mismatch.
-                                    debug!(%key, %version_int, %expected_existing_version, "Version mismatch");
-                                    ret = Some(Value::Array(vec![
-                                        Value::Int(0),
-                                        Value::Int(version_int),
-                                    ]));
-                                    -1
-                                }
+                        let sha = str::from_utf8(args[0].as_bytes().expect("Sha not bytes"))
+                            .expect("Sha not UTF-8");
+                        let Some(kind) = self.script_kind(sha) else {
+                            output.push_str("-NOSCRIPT No matching script. Please use EVAL.\r\n");
+                            if buf_index == buf.len() {
+                                break;
                             }
-                            Entry::Vacant(vacant_entry) => {
-                                if expected_existing_version != 0 {
-                                    // Version mismatch.
-                                    debug!(%key, %expected_existing_version, "Version mismatch, expected zero");
-                                    ret = Some(Value::Array(vec![Value::Int(0), Value::Int(0)]));
-                                    -1
-                                } else {
-                                    debug!(%key, "Version insert");
-                                    value
-                                        .insert("version".into(), Value::BulkString(b"1".to_vec()));
-                                    vacant_entry.insert_entry(value);
-                                    1
-                                }
-                            }
+                            continue;
                         };
-                        if let Some(r) = ret {
-                            self.faults.lock().unwrap().version_conflicts += 1;
-                            r
-                        } else {
-                            // The script deletes the key before it writes, which
-                            // drops any TTL, then sets the one it was given.
-                            if expiry == 0 {
-                                self.clear_ttl(&key);
-                            } else {
-                                self.set_ttl(&key, expiry);
-                            }
-                            Value::Array(vec![Value::Int(1), Value::Int(version)])
-                        }
+                        let key_count: usize =
+                            str::from_utf8(args[1].as_bytes().expect("Key count not bytes"))
+                                .expect("Key count not UTF-8")
+                                .parse()
+                                .expect("Key count not a number");
+                        let keys: Vec<String> = args[2..2 + key_count]
+                            .iter()
+                            .map(|key| {
+                                str::from_utf8(key.as_bytes().expect("Key not bytes"))
+                                    .expect("Key cannot be parsed as string")
+                                    .to_string()
+                            })
+                            .collect();
+                        self.run_script(kind, &keys, &args[2 + key_count..])
                     }
 
                     "HMSET" => {
@@ -883,7 +1268,7 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                     break;
                 }
             }
-            (output, dropped)
+            (output, dropped, hold)
         };
         listener_ready_tx
             .send(())
@@ -911,7 +1296,28 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                 // two reads.
                 let mut pending: Vec<u8> = Vec::new();
                 let mut went_silent = false;
+                let mut was_held = false;
                 loop {
+                    if faults.lock().unwrap().held.contains(&port) {
+                        was_held = true;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                    if was_held {
+                        // What waited in the socket runs now, unanswered.
+                        loop {
+                            match stream.try_read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(read) => pending.extend_from_slice(&buf[..read]),
+                            }
+                        }
+                        let complete = complete_frames_len(&pending);
+                        if complete > 0 {
+                            let commands: Vec<u8> = pending.drain(..complete).collect();
+                            drop(handler(&commands));
+                        }
+                        return;
+                    }
                     let Ok(read) = stream.read(&mut buf).await else {
                         return;
                     };
@@ -938,9 +1344,12 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                         continue;
                     }
                     let commands: Vec<u8> = pending.drain(..complete).collect();
-                    let (output, dropped) = handler(&commands);
+                    let (output, dropped, hold) = handler(&commands);
                     if dropped {
                         return;
+                    }
+                    if let Some(hold) = hold {
+                        tokio::time::sleep(hold).await;
                     }
                     let latency = faults.lock().unwrap().latency;
                     if let Some(latency) = latency {

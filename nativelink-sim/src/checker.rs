@@ -229,12 +229,47 @@ fn check_i1(records: &[Record], out: &mut Vec<Violation>) {
 /// The trace as the dispatch invariants read a worker that keeps its
 /// actions across a lost connection: the connection's end ends nothing it
 /// runs, and what it stops itself (all it kept, when no scheduler adopts it
-/// in time) is a kill.
+/// in time) is a kill. A dispatch it had neither accepted nor started when
+/// the connection was lost ends when it reconnects without it.
 fn as_kept(records: &[Record]) -> Vec<Record> {
     let mut out = Vec::with_capacity(records.len());
+    // Per worker, the actions it was sent and has neither accepted nor
+    // started: a connection lost with them in flight takes them along, so
+    // the worker reconnects without them and the scheduler requeues them.
+    let mut unaccepted: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut lost_unaccepted: HashMap<&str, Vec<&str>> = HashMap::new();
     for record in records {
         match &record.event {
-            Event::WorkerDisconnected { .. } => {}
+            Event::Dispatch { worker, action, .. } => {
+                unaccepted.entry(worker).or_default().push(action);
+                out.push(record.clone());
+            }
+            Event::Accept { worker, action }
+            | Event::ExecStart { worker, action, .. }
+            | Event::Decline { worker, action }
+            | Event::Result { worker, action, .. } => {
+                if let Some(sent) = unaccepted.get_mut(worker.as_str()) {
+                    sent.retain(|sent| sent != action);
+                }
+                out.push(record.clone());
+            }
+            Event::WorkerDisconnected { worker } => {
+                if let Some(sent) = unaccepted.remove(worker.as_str()) {
+                    lost_unaccepted.entry(worker).or_default().extend(sent);
+                }
+            }
+            Event::WorkerConnected { worker, .. } => {
+                out.push(record.clone());
+                for action in lost_unaccepted.remove(worker.as_str()).unwrap_or_default() {
+                    out.push(Record {
+                        at_ms: record.at_ms,
+                        event: Event::Decline {
+                            worker: worker.clone(),
+                            action: action.to_string(),
+                        },
+                    });
+                }
+            }
             Event::ExecEnd {
                 worker,
                 action,

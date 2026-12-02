@@ -319,19 +319,32 @@ impl WorkerApiServer {
             update_stream,
         );
 
+        let leadership = self.scheduler.leadership();
         Ok(Response::new(Box::pin(unfold(
             (rx, worker_id),
-            move |state| async move {
-                let (mut rx, worker_id) = state;
-                if let Some(update_for_worker) = rx.recv().await {
-                    return Some((Ok(update_for_worker), (rx, worker_id)));
-                }
-                warn!(
-                    ?worker_id,
-                    "UpdateForWorker channel was closed, thus closing connection to worker node",
-                );
+            move |state| {
+                let leadership = leadership.clone();
+                async move {
+                    let (mut rx, worker_id) = state;
+                    if let Some(update_for_worker) = rx.recv().await {
+                        // Nothing goes to a worker once this scheduler may have
+                        // been replaced.
+                        if leadership.is_some_and(|leadership| !leadership.is_open()) {
+                            warn!(
+                                ?worker_id,
+                                "No longer sure to lead; closing the worker's stream"
+                            );
+                            return None;
+                        }
+                        return Some((Ok(update_for_worker), (rx, worker_id)));
+                    }
+                    warn!(
+                        ?worker_id,
+                        "UpdateForWorker channel was closed, thus closing connection to worker node",
+                    );
 
-                None
+                    None
+                }
             },
         ))))
     }

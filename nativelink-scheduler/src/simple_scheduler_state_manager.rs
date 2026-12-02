@@ -42,15 +42,14 @@ use nativelink_util::operation_state_manager::{
     UpdateOperationType, WorkerStateManager,
 };
 use nativelink_util::origin_event::OriginMetadata;
-use nativelink_util::platform_properties::PlatformProperties;
 use opentelemetry::KeyValue;
 use tracing::{debug, info, trace, warn};
 
 use super::awaited_action_db::{
     AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, CLIENT_KEEPALIVE_DURATION,
-    PeerScheduler, SortedAwaitedActionState,
+    SortedAwaitedActionState,
 };
-use crate::worker_registry::{ORPHANED_ACTION_TIMEOUT, SharedWorkerRegistry, WorkerLiveness};
+use crate::worker_registry::{SharedWorkerRegistry, WorkerLiveness};
 
 /// An attempt the executing sweep ended, for the scheduler to report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -803,8 +802,8 @@ where
     ///   action completes as it would have and is not run again.
     ///
     /// `running_on_worker` answers `None` for a worker this scheduler is not
-    /// connected to and holds no result of: a peer's worker, or one already
-    /// gone, which the timeout path handles. A record the listing names but
+    /// connected to and holds no result of: the last leader's worker, or one
+    /// already gone, which the timeout path handles. A record the listing names but
     /// cannot read is skipped, so one bad entry does not stop the sweep.
     pub async fn sweep_executing_actions(
         &self,
@@ -1106,18 +1105,6 @@ where
         Ok(retired)
     }
 
-    /// See `AwaitedActionDb::exchange_fleet_capabilities`.
-    pub async fn exchange_fleet_capabilities(
-        &self,
-        scheduler_id: &str,
-        local: Vec<PlatformProperties>,
-        ttl: Duration,
-    ) -> Result<Vec<PeerScheduler>, Error> {
-        self.action_db
-            .exchange_fleet_capabilities(scheduler_id, local, ttl)
-            .await
-    }
-
     async fn inner_fail_queued_operation(
         &self,
         operation_id: &OperationId,
@@ -1272,19 +1259,7 @@ where
                 }
             }
 
-            // Usually a peer's healthy worker, so worker_timeout_s must not
-            // apply. It can also be an orphan no instance will ever reap, and
-            // max_action_executing_timeout_s defaults to disabled, so fall
-            // back to a ceiling rather than never timing out.
-            WorkerLiveness::Unknown => {
-                if self.max_executing_timeout > Duration::ZERO {
-                    silent_for(self.max_executing_timeout)
-                } else {
-                    silent_for(ORPHANED_ACTION_TIMEOUT)
-                }
-            }
-
-            // Registered here and gone quiet: ours, and it looks dead.
+            // Gone quiet, or a worker nothing can be running it on by now.
             WorkerLiveness::Stale => silent_for(self.no_event_action_timeout),
         }
     }

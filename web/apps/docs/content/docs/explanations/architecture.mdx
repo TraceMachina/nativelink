@@ -230,8 +230,10 @@ on it) lives **in memory in that process**. Two scheduler replicas behind a
 load balancer with the default configuration are two independent schedulers
 that cannot merge each other's actions or answer each other's clients.
 
-Making the scheduler horizontally scalable means moving that state out, which
-is what the Redis-backed state manager is for.
+Moving that state out is what the Redis-backed state manager is for. It makes
+the scheduler survive the loss of its process, not scale out: one scheduler
+acts on the store at a time, under a lease it holds there, and any other
+stands by until it can take the lease.
 [Scheduler internals](/explanations/scheduler-internals) covers what that
 changes and what it costs.
 

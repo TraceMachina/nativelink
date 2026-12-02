@@ -14,7 +14,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -31,14 +31,16 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 };
 use nativelink_util::action_messages::{ActionInfo, ActionState, OperationId, WorkerId};
 use nativelink_util::instant_wrapper::InstantWrapper;
+use nativelink_util::leadership::{Leadership, Role, not_leader};
 use nativelink_util::metrics::{
     AgeBuckets, record_awaited_action_orphan, record_executing_ages, record_matching_pass,
     record_parked_dispatched, record_queue_ages, record_queue_depth, record_sweep_failure,
     record_unsatisfiable_failed, record_unsatisfiable_queued,
 };
 use nativelink_util::operation_state_manager::{
-    ActionStateResult, ActionStateResultStream, ClientStateManager, MatchingEngineStateManager,
-    OperationFilter, OperationStageFlags, OrderDirection, UpdateOperationType,
+    ActionStateResult, ActionStateResultStream, ClientStateManager, DispatchFacts,
+    MatchingEngineStateManager, OperationFilter, OperationStageFlags, OrderDirection,
+    UpdateOperationType,
 };
 use nativelink_util::origin_event::{
     KIND_SCHEDULER_START_EXECUTE, OriginMetadata, get_node_id, reserve_origin_event,
@@ -58,8 +60,9 @@ use tracing::{debug, error, info, info_span, warn};
 use uuid::Uuid;
 
 use crate::api_worker_scheduler::{AVOID_FALLBACK_AFTER, ApiWorkerScheduler, QueuedAction};
-use crate::awaited_action_db::{AwaitedActionDb, CLIENT_KEEPALIVE_DURATION, PeerScheduler};
+use crate::awaited_action_db::{AwaitedActionDb, CLIENT_KEEPALIVE_DURATION};
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
+use crate::leader_lease::{LeaderDuties, LeaseTiming, run_lease};
 use crate::match_outcome::{MatchOutcome, PropertyShape, UnsatisfiableReason};
 use crate::platform_property_manager::PlatformPropertyManager;
 use crate::resource_sketch::ResourceSketch;
@@ -76,14 +79,6 @@ use crate::worker_scheduler::{WorkerScheduler, WorkerSummary};
 /// evicted the worker and requeued everything it held.
 /// If this changes, remember to change the documentation in the config.
 const DEFAULT_WORKER_TIMEOUT_S: u64 = 10;
-
-/// How often this scheduler tells its peers what its workers can run and
-/// reads what theirs can.
-const FLEET_EXCHANGE_INTERVAL: Duration = Duration::from_secs(5);
-
-/// How many exchange intervals a published fleet record outlives its last
-/// refresh, so one missed refresh does not make a peer's workers vanish.
-const FLEET_RECORD_TTL_INTERVALS: u32 = 3;
 
 /// Floor on how many queued actions one matching pass fails as unsatisfiable.
 /// The cap bleeds a large burst over several (back-to-back) passes instead of
@@ -222,14 +217,18 @@ pub struct SimpleScheduler {
     /// One pass of that sweep, for a test to run when its clock says so.
     executing_sweep: ExecutingSweep,
 
-    /// Background task that swaps worker capabilities with peer schedulers
-    /// on the same state. Dropped with the struct, like the matching task.
-    task_fleet_exchange_spawn: JoinHandleDropGuard<()>,
-
     /// Every duration, do logging of worker matching
     /// e.g. "worker busy", "can't find any worker"
     /// Set to None to disable. This is quite noisy, so we limit it
     worker_match_logging_interval: Option<Duration>,
+
+    /// Whether this scheduler leads; on shared state, under the lease that
+    /// `lease_task` keeps.
+    leadership: Arc<Leadership>,
+    lease_task: OnceLock<JoinHandleDropGuard<()>>,
+    /// How long, after taking the lease, a worker the last leader had is
+    /// held before what it ran is requeued.
+    takeover_hold: Duration,
 
     /// How long each action property shape has gone without any worker able
     /// to run it.
@@ -279,7 +278,6 @@ impl core::fmt::Debug for SimpleScheduler {
                 "task_executing_sweep_spawn",
                 &self.task_executing_sweep_spawn,
             )
-            .field("task_fleet_exchange_spawn", &self.task_fleet_exchange_spawn)
             .finish_non_exhaustive()
     }
 }
@@ -409,31 +407,8 @@ impl SimpleScheduler {
         self.do_try_match(false).await
     }
 
-    /// Stands in for the fleet exchange with peer schedulers: one peer with
-    /// these workers.
-    pub async fn set_peer_fleet_for_test(&self, peer_fleet: Vec<PlatformProperties>) {
-        self.set_peer_schedulers_for_test(vec![PeerScheduler {
-            scheduler_id: "peer".to_string(),
-            workers: peer_fleet,
-            renews_worker_leases: true,
-        }])
-        .await;
-    }
-
-    /// Stands in for the fleet exchange with peer schedulers.
-    pub async fn set_peer_schedulers_for_test(&self, peers: Vec<PeerScheduler>) {
-        self.worker_scheduler
-            .set_peer_fleet(Some(peers), (self.now_fn)())
-            .await;
-    }
-
-    /// The id this scheduler publishes to its peers under.
     pub fn worker_registry_for_test(&self) -> &SharedWorkerRegistry {
         self.worker_scheduler.worker_registry()
-    }
-
-    pub fn scheduler_id_for_test(&self) -> &str {
-        self.worker_scheduler.scheduler_id()
     }
 
     /// The workers held for a queued action right now.
@@ -441,21 +416,9 @@ impl SimpleScheduler {
         self.worker_scheduler.held_workers_for_test().await
     }
 
-    /// Stands in for a failed fleet exchange with peer schedulers.
-    pub async fn set_peers_unknown_for_test(&self) {
-        self.worker_scheduler
-            .set_peer_fleet(None, (self.now_fn)())
-            .await;
-    }
-
     /// A counter that changes every time the fleet does.
     pub async fn fleet_generation_for_test(&self) -> u64 {
         self.worker_scheduler.fleet_generation().await
-    }
-
-    /// What this scheduler would publish to peer schedulers.
-    pub async fn fleet_shapes_for_test(&self) -> Vec<PlatformProperties> {
-        self.worker_scheduler.fleet_shapes().await
     }
 
     /// How long until the matching loop would next wake on behalf of an
@@ -487,6 +450,9 @@ impl SimpleScheduler {
     // can create a map of capabilities of each worker and then try and match
     // the actions to the worker using the map lookup (ie. map reduce).
     async fn do_try_match(&self, full_worker_logging: bool) -> Result<(), Error> {
+        if !self.leadership.is_leading() {
+            return Ok(());
+        }
         let match_started = Instant::now();
         let result = self.do_try_match_inner(full_worker_logging).await;
         record_matching_pass(match_started.elapsed().as_secs_f64(), result.is_ok());
@@ -913,16 +879,10 @@ impl SimpleScheduler {
             cap: unsatisfiable_fail_cap(self.last_unsatisfiable_backlog.load(Ordering::Relaxed)),
             fails_this_pass: AtomicUsize::new(0),
         };
-        // With no worker connected anywhere and the no-worker timeout set,
-        // every queued action is judged by that clock instead. A fleet the
-        // census cannot vouch for counts as having workers.
+        // With no worker connected and the no-worker timeout set, every
+        // queued action is judged by that clock instead.
         let no_worker_pass = match &self.no_worker_tracker {
-            Some(tracker)
-                if self
-                    .worker_scheduler
-                    .no_worker_anywhere(unsatisfiable_pass.now)
-                    .await =>
-            {
+            Some(tracker) if self.worker_scheduler.no_worker_anywhere().await => {
                 Some(UnsatisfiablePass {
                     tracker,
                     now: unsatisfiable_pass.now,
@@ -1208,7 +1168,7 @@ impl SimpleScheduler {
         maybe_origin_event_tx: Option<mpsc::Sender<OriginEvent>>,
         resource_sketch: Option<Arc<ResourceSketch>>,
     ) -> (Arc<Self>, Arc<dyn WorkerScheduler>) {
-        Self::new_with_fleet_exchange_interval(
+        Self::new_with_now_fn(
             spec,
             awaited_action_db,
             || {
@@ -1226,7 +1186,6 @@ impl SimpleScheduler {
             SystemTime::now,
             maybe_origin_event_tx,
             resource_sketch,
-            FLEET_EXCHANGE_INTERVAL,
         )
     }
 
@@ -1244,7 +1203,7 @@ impl SimpleScheduler {
         now_fn: NowFn,
         maybe_origin_event_tx: Option<mpsc::Sender<OriginEvent>>,
     ) -> (Arc<Self>, Arc<dyn WorkerScheduler>) {
-        Self::new_with_fleet_exchange_interval(
+        Self::new_with_now_fn(
             spec,
             awaited_action_db,
             on_matching_engine_run,
@@ -1252,15 +1211,11 @@ impl SimpleScheduler {
             now_fn,
             maybe_origin_event_tx,
             None,
-            FLEET_EXCHANGE_INTERVAL,
         )
     }
 
-    /// Same as `new_with_callback`, with the interval at which worker
-    /// capabilities are swapped with peer schedulers, so a test need not wait
-    /// out the real one.
-    #[expect(clippy::too_many_arguments, reason = "the full constructor")]
-    pub fn new_with_fleet_exchange_interval<
+    /// Same as `new_with_callback`, with the clock and the resource sketch.
+    pub fn new_with_now_fn<
         Fut: Future<Output = ()> + Send,
         F: Fn() -> Fut + Send + Sync + 'static,
         A: AwaitedActionDb,
@@ -1274,7 +1229,6 @@ impl SimpleScheduler {
         now_fn: NowFn,
         maybe_origin_event_tx: Option<mpsc::Sender<OriginEvent>>,
         resource_sketch: Option<Arc<ResourceSketch>>,
-        fleet_exchange_interval: Duration,
     ) -> (Arc<Self>, Arc<dyn WorkerScheduler>) {
         let platform_property_manager = Arc::new(PlatformPropertyManager::new(
             spec.supported_platform_properties
@@ -1333,17 +1287,10 @@ impl SimpleScheduler {
             let now_fn = now_fn.clone();
             Box::new(move || now_fn().now())
         };
-        // A second SystemTime clock for the fleet-exchange task, cloned before
-        // `now_fn` is moved into the state manager below.
-        let exchange_now_fn: Box<dyn Fn() -> SystemTime + Send + Sync> = {
-            let now_fn = now_fn.clone();
-            Box::new(move || now_fn().now())
+        let (leadership, leader_lease) = match awaited_action_db.leader_lease() {
+            Some((leadership, lease)) => (leadership, Some(lease)),
+            None => (Leadership::alone(), None),
         };
-        // One peer-record TTL: the fleet-exchange record's lifetime and the
-        // census warm-up / staleness bound the worker scheduler applies.
-        let record_ttl = fleet_exchange_interval * FLEET_RECORD_TTL_INTERVALS;
-
-        let has_peers = awaited_action_db.shares_state();
         let retry_limits = RetryLimits {
             max_job_retries,
             max_timeout_retries: spec
@@ -1371,9 +1318,9 @@ impl SimpleScheduler {
             Some(worker_registry.clone()),
         );
 
-        // The id this scheduler publishes its fleet to its peers under, and
-        // takes its turn holding workers by.
+        // The id this scheduler's lease tokens begin with.
         let scheduler_id = Uuid::new_v4().hyphenated().to_string();
+        let admin_address = spec.admin_address.clone();
         let worker_scheduler = ApiWorkerScheduler::new(
             state_manager.clone(),
             platform_property_manager.clone(),
@@ -1389,9 +1336,6 @@ impl SimpleScheduler {
             worker_registry,
             maybe_origin_event_tx.clone(),
             resource_sketch,
-            has_peers,
-            record_ttl,
-            scheduler_id.clone(),
         );
         state_manager.set_worker_view({
             let running = Arc::downgrade(&worker_scheduler);
@@ -1445,6 +1389,7 @@ impl SimpleScheduler {
             }
         });
 
+        worker_scheduler.set_leadership(leadership.clone());
         let worker_scheduler_clone = worker_scheduler.clone();
 
         let fallback_match_interval = match spec.fallback_match_interval_s {
@@ -1474,10 +1419,14 @@ impl SimpleScheduler {
             })
         };
         let sweep_state_manager = Arc::downgrade(&state_manager);
+        let sweep_leadership = leadership.clone();
         let task_abandoned_sweep_spawn =
             spawn!("simple_scheduler_task_abandoned_sweep", async move {
                 loop {
                     tokio::time::sleep(sweep_interval).await;
+                    if !sweep_leadership.is_leading() {
+                        continue;
+                    }
                     // Weak, so the sweep stops when the scheduler goes away.
                     let Some(state_manager) = sweep_state_manager.upgrade() else {
                         return;
@@ -1597,9 +1546,13 @@ impl SimpleScheduler {
         // Disabled means no task at all, not a task that returns at once.
         let task_executing_sweep_spawn = executing_sweep_interval.map(|interval| {
             let executing_sweep = executing_sweep.clone();
+            let leadership = leadership.clone();
             spawn!("simple_scheduler_task_executing_sweep", async move {
                 loop {
                     tokio::time::sleep(interval).await;
+                    if !leadership.is_leading() {
+                        continue;
+                    }
                     if !executing_sweep().await {
                         // Only on process shutdown, when the scheduler that
                         // owned this task is gone; worth a line if it ever
@@ -1610,73 +1563,6 @@ impl SimpleScheduler {
                 }
             })
         });
-
-        // Only runs when the state is shared. It runs whatever the timeout,
-        // so that a peer which does fail actions sees these workers even
-        // while this scheduler is still rolling out or has the timeout off.
-        let task_fleet_exchange_spawn = {
-            let state_manager = Arc::downgrade(&state_manager);
-            let local_fleet_change_notify = worker_scheduler.local_fleet_change_notify().clone();
-            let worker_scheduler = Arc::downgrade(&worker_scheduler);
-            spawn!("simple_scheduler_task_fleet_exchange", async move {
-                if !has_peers {
-                    return;
-                }
-                let mut last_exchange_ok = true;
-                loop {
-                    let (Some(state_manager), Some(worker_scheduler)) =
-                        (state_manager.upgrade(), worker_scheduler.upgrade())
-                    else {
-                        return;
-                    };
-                    let local = worker_scheduler.fleet_shapes().await;
-                    match state_manager
-                        .exchange_fleet_capabilities(&scheduler_id, local, record_ttl)
-                        .await
-                    {
-                        Ok(peer_fleet) => {
-                            if !last_exchange_ok {
-                                info!("Exchanging fleet capabilities with peer schedulers again");
-                            }
-                            last_exchange_ok = true;
-                            // A missing lease means a dead worker only once
-                            // no older peer, which renews none, is running.
-                            worker_scheduler.worker_registry().set_peers_renew_leases(
-                                peer_fleet.iter().all(|peer| peer.renews_worker_leases),
-                            );
-                            worker_scheduler
-                                .set_peer_fleet(Some(peer_fleet), exchange_now_fn())
-                                .await;
-                        }
-                        Err(err) => {
-                            // A peer that cannot be seen might have a worker
-                            // for any action, so no action is judged
-                            // unsatisfiable until the peers can be read again.
-                            if last_exchange_ok {
-                                warn!(
-                                    ?err,
-                                    "Could not exchange fleet capabilities with peer schedulers, no queued action is failed as unsatisfiable until this recovers"
-                                );
-                            }
-                            last_exchange_ok = false;
-                            worker_scheduler
-                                .worker_registry()
-                                .set_peers_renew_leases(false);
-                            worker_scheduler
-                                .set_peer_fleet(None, exchange_now_fn())
-                                .await;
-                        }
-                    }
-                    drop((state_manager, worker_scheduler));
-                    // A worker joining or leaving here is published straight
-                    // away, so peers see it within one of their intervals.
-                    tokio::select! {
-                        () = tokio::time::sleep(fleet_exchange_interval) => {}
-                        () = local_fleet_change_notify.notified() => {}
-                    }
-                }
-            })
-        };
 
         // The matching task starts before `new_cyclic` returns, while its weak
         // handle cannot upgrade yet; woken then (a change notice is often
@@ -1793,8 +1679,13 @@ impl SimpleScheduler {
                 abandoned_sweep,
                 task_executing_sweep_spawn,
                 executing_sweep,
-                task_fleet_exchange_spawn,
                 worker_match_logging_interval,
+                leadership: leadership.clone(),
+                lease_task: OnceLock::new(),
+                takeover_hold: LeaseTiming::for_worker_timeout(Duration::from_secs(
+                    worker_timeout_s,
+                ))
+                .hold,
                 typed_properties: Mutex::new(HashMap::new()),
                 unsatisfiable_tracker: Mutex::new(UnsatisfiableTracker::new(
                     unsatisfiable_action_timeout,
@@ -1807,7 +1698,59 @@ impl SimpleScheduler {
             }
         });
         let _ = built_tx.send(());
+        if let Some(lease) = leader_lease {
+            let weak_scheduler = Arc::downgrade(&action_scheduler);
+            let duties: Weak<dyn LeaderDuties> = weak_scheduler;
+            let task = spawn!(
+                "simple_scheduler_lease",
+                run_lease(
+                    lease,
+                    action_scheduler.leadership.clone(),
+                    LeaseTiming::for_worker_timeout(Duration::from_secs(worker_timeout_s)),
+                    duties,
+                    scheduler_id,
+                    admin_address,
+                )
+            );
+            drop(action_scheduler.lease_task.set(task));
+        }
         (action_scheduler, worker_scheduler_clone)
+    }
+
+    /// Whether this scheduler leads: on shared state, while it holds the
+    /// lease; otherwise always.
+    #[must_use]
+    pub const fn leadership(&self) -> &Arc<Leadership> {
+        &self.leadership
+    }
+
+    fn while_leading(&self, result: Box<dyn ActionStateResult>) -> Box<dyn ActionStateResult> {
+        if self.leadership.is_alone() {
+            return result;
+        }
+        Box::new(WhileLeading {
+            inner: result,
+            roles: self.leadership.watch_role(),
+        })
+    }
+
+    fn refuse_unless_leading(&self) -> Result<(), Error> {
+        if self.leadership.is_leading() {
+            Ok(())
+        } else {
+            Err(not_leader())
+        }
+    }
+}
+
+#[async_trait]
+impl LeaderDuties for SimpleScheduler {
+    async fn take_over(&self) {
+        self.worker_scheduler.take_over(self.takeover_hold).await;
+    }
+
+    async fn step_down(&self, _reason: &str) {
+        self.worker_scheduler.step_down().await;
     }
 }
 
@@ -1818,15 +1761,57 @@ impl ClientStateManager for SimpleScheduler {
         client_operation_id: OperationId,
         action_info: Arc<ActionInfo>,
     ) -> Result<Box<dyn ActionStateResult>, Error> {
-        self.inner_add_action(client_operation_id, action_info)
-            .await
+        self.refuse_unless_leading()?;
+        let result = self
+            .inner_add_action(client_operation_id, action_info)
+            .await?;
+        Ok(self.while_leading(result))
     }
 
     async fn filter_operations<'a>(
         &'a self,
         filter: OperationFilter,
     ) -> Result<ActionStateResultStream<'a>, Error> {
-        self.inner_filter_operations(filter).await
+        self.refuse_unless_leading()?;
+        let results = self.inner_filter_operations(filter).await?;
+        Ok(Box::pin(
+            results.map(move |result| self.while_leading(result)),
+        ))
+    }
+}
+
+/// A client's view of an operation on a scheduler that leads under the
+/// lease. It ends, as not the leader, once this process stops leading, so
+/// the client subscribes again on the leader; left open, its keepalives
+/// would be refused and the leader would retire the action as abandoned.
+struct WhileLeading {
+    inner: Box<dyn ActionStateResult>,
+    roles: tokio::sync::watch::Receiver<Role>,
+}
+
+#[async_trait]
+impl ActionStateResult for WhileLeading {
+    async fn as_state(&self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error> {
+        self.inner.as_state().await
+    }
+
+    async fn changed(&mut self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error> {
+        tokio::select! {
+            changed = self.inner.changed() => changed,
+            _ = self.roles.wait_for(|role| *role != Role::Leader) => Err(not_leader()),
+        }
+    }
+
+    async fn as_action_info(&self) -> Result<(Arc<ActionInfo>, Option<OriginMetadata>), Error> {
+        self.inner.as_action_info().await
+    }
+
+    async fn client_last_seen(&self) -> Result<Option<SystemTime>, Error> {
+        self.inner.client_last_seen().await
+    }
+
+    async fn dispatch_facts(&self) -> Result<DispatchFacts, Error> {
+        self.inner.dispatch_facts().await
     }
 }
 
@@ -1850,6 +1835,7 @@ impl WorkerScheduler for SimpleScheduler {
     }
 
     async fn add_worker(&self, worker: Worker) -> Result<(), Error> {
+        self.refuse_unless_leading()?;
         self.worker_scheduler.add_worker(worker).await
     }
 
@@ -1969,6 +1955,10 @@ impl WorkerScheduler for SimpleScheduler {
 
     async fn send_keepalives(&self, now_timestamp: WorkerTimestamp) {
         self.worker_scheduler.send_keepalives(now_timestamp).await;
+    }
+
+    fn leadership(&self) -> Option<Arc<Leadership>> {
+        self.worker_scheduler.leadership()
     }
 
     async fn set_drain_worker(&self, worker_id: &WorkerId, is_draining: bool) -> Result<(), Error> {

@@ -32,6 +32,9 @@ use crate::net::Link;
 use crate::trace::{Event, Outcome, Record, Rejoin, Trace, render};
 use crate::world::{Backend, WorkerSpec, World};
 
+/// A replica a step names by role: whichever leads when the step runs.
+pub const LEADER: usize = usize::MAX;
+
 /// One thing that happens at a point of the timeline.
 #[derive(Clone, Debug)]
 pub enum Step {
@@ -63,6 +66,14 @@ pub enum Step {
     /// The worker process dies.
     KillWorker {
         worker: usize,
+    },
+    /// The worker process dies and a new one starts in its place under the
+    /// same id, as a container restarted in its pod does. `half_open`
+    /// leaves the dead process's connection open at the scheduler's end
+    /// until something is sent on it.
+    RestartWorker {
+        worker: usize,
+        half_open: bool,
     },
     /// The worker process gets a termination signal and drains as the
     /// chart configures it: it tells its scheduler, takes no new work,
@@ -99,6 +110,13 @@ pub enum Step {
     },
     /// Redis connections close and are refused (`true`) or accepted again.
     /// Named for one replica, only that one's, until it restarts.
+    /// The replica's store connections stop being read, and what it sends
+    /// waits (`held: true`), or what waited reaches the store late
+    /// (`held: false`, every held replica), as across a partition that TCP
+    /// retransmits through.
+    RedisHeld {
+        held: bool,
+    },
     RedisPartition {
         partitioned: bool,
     },
@@ -120,6 +138,21 @@ pub enum Step {
     RedisEvict {
         prefix: String,
     },
+    /// The store's primary has `count` replicas from now on, as `WAIT` and
+    /// `INFO` report them: 0 is every replica lost.
+    RedisReplicas {
+        count: i64,
+    },
+    /// A zone partition isolates the store's primary with the replica the
+    /// step names and the `workers` listed; the far side promotes a copy of
+    /// the store, every other replica restarts on it, and the other workers
+    /// reach only that side. See `World::isolate_primary_with`.
+    IsolatePrimary {
+        workers: Vec<usize>,
+    },
+    /// The partition `IsolatePrimary` made heals: the isolated primary
+    /// resyncs from the promoted one and its replica restarts there.
+    HealIsolation,
     /// Every Redis reply waits this long (`None` clears it).
     RedisLatency {
         ms: Option<u64>,
@@ -238,8 +271,10 @@ impl Step {
                 | Self::SchedulerDown
                 | Self::SchedulerStop
                 | Self::SchedulerUp
+                | Self::RedisHeld { .. }
                 | Self::RedisPartition { .. }
                 | Self::RedisSilent { .. }
+                | Self::IsolatePrimary { .. }
         )
     }
 
@@ -254,10 +289,14 @@ impl Step {
         matches!(
             self.at_replica().1,
             Self::RedisFailover { .. }
+                | Self::RedisHeld { .. }
                 | Self::RedisPartition { .. }
                 | Self::RedisSilent { .. }
                 | Self::RedisFail { .. }
                 | Self::RedisEvict { .. }
+                | Self::RedisReplicas { .. }
+                | Self::IsolatePrimary { .. }
+                | Self::HealIsolation
                 | Self::RedisLatency { .. }
         )
     }
@@ -291,6 +330,9 @@ impl Step {
                 spec.max_inflight
             ),
             Self::KillWorker { worker } => format!("Step::KillWorker {{ worker: {worker} }}"),
+            Self::RestartWorker { worker, half_open } => {
+                format!("Step::RestartWorker {{ worker: {worker}, half_open: {half_open} }}")
+            }
             Self::StopWorker { worker } => format!("Step::StopWorker {{ worker: {worker} }}"),
             Self::CutWorker { worker } => format!("Step::CutWorker {{ worker: {worker} }}"),
             Self::SetLink { worker, link } => {
@@ -303,6 +345,7 @@ impl Step {
             Self::RedisFailover { readonly_writes } => {
                 format!("Step::RedisFailover {{ readonly_writes: {readonly_writes} }}")
             }
+            Self::RedisHeld { held } => format!("Step::RedisHeld {{ held: {held} }}"),
             Self::RedisPartition { partitioned } => {
                 format!("Step::RedisPartition {{ partitioned: {partitioned} }}")
             }
@@ -313,6 +356,11 @@ impl Step {
                 times,
             } => format!("Step::redis_fail({command:?}, Fault::{fault:?}, {times})"),
             Self::RedisEvict { prefix } => format!("Step::redis_evict({prefix:?})"),
+            Self::RedisReplicas { count } => format!("Step::RedisReplicas {{ count: {count} }}"),
+            Self::IsolatePrimary { workers } => {
+                format!("Step::IsolatePrimary {{ workers: vec!{workers:?} }}")
+            }
+            Self::HealIsolation => "Step::HealIsolation".to_string(),
             Self::RedisLatency { ms } => format!("Step::RedisLatency {{ ms: {ms:?} }}"),
             Self::ClockJump { ms } => format!("Step::ClockJump {{ ms: {ms} }}"),
             Self::On { replica, step } => format!("{}.on({replica})", step.to_code()),
@@ -812,6 +860,7 @@ impl Scenario {
         };
         let passes = world.passes();
         let store_conflicts = world.store_conflicts();
+        let fence_refusals = world.fence_refusals();
         world.shutdown();
         let records = trace.records();
         let violations = check(&records, &facts);
@@ -822,6 +871,7 @@ impl Scenario {
             violations,
             passes,
             store_conflicts,
+            fence_refusals,
         })
     }
 }
@@ -877,6 +927,10 @@ const fn evict_bound_ms(spec: &SimpleSpec) -> u64 {
 async fn apply(world: &mut World, step: &Step) -> Result<(), Error> {
     let fault = |what: String| Event::Fault { what };
     let (on, step) = step.at_replica();
+    let on = match on {
+        Some(LEADER) => Some(world.leader()?),
+        on => on,
+    };
     let replica = on.unwrap_or(0);
     match step {
         Step::Execute { op, action } => world.execute(replica, op, action).await?,
@@ -892,6 +946,7 @@ async fn apply(world: &mut World, step: &Step) -> Result<(), Error> {
         }
         Step::AddWorkers { count, spec } => world.add_workers(replica, *count, spec)?,
         Step::KillWorker { worker } => world.kill_worker(*worker),
+        Step::RestartWorker { worker, half_open } => world.restart_worker(*worker, *half_open),
         Step::StopWorker { worker } => {
             world.trace().record(fault(format!("stop w{worker}")));
             world.stop_worker(*worker);
@@ -921,6 +976,17 @@ async fn apply(world: &mut World, step: &Step) -> Result<(), Error> {
                 .trace()
                 .record(fault(format!("redis failover readonly={readonly_writes}")));
             redis(world)?.failover(*readonly_writes);
+        }
+        Step::RedisHeld { held } => {
+            world
+                .trace()
+                .record(fault(format!("redis held={held} for r{replica}")));
+            redis(world)?;
+            if *held {
+                world.hold_replica(replica)?;
+            } else {
+                world.release_held();
+            }
         }
         Step::RedisPartition { partitioned } => {
             // Named for one replica, only that one loses the store.
@@ -953,6 +1019,25 @@ async fn apply(world: &mut World, step: &Step) -> Result<(), Error> {
                 .trace()
                 .record(fault(format!("redis {command} {kind:?} x{times}")));
             redis(world)?.fail_commands(command, None, kind.clone(), Some(*times));
+        }
+        Step::IsolatePrimary { workers } => {
+            world.trace().record(fault(format!(
+                "primary isolated with r{replica} and workers {workers:?}"
+            )));
+            redis(world)?;
+            world.isolate_primary_with(replica, workers).await?;
+        }
+        Step::HealIsolation => {
+            world.trace().record(fault("isolation healed".to_string()));
+            world.heal_isolation().await?;
+        }
+        Step::RedisReplicas { count } => {
+            world
+                .trace()
+                .record(fault(format!("redis replicas={count}")));
+            let redis = redis(world)?;
+            redis.set_replicas(*count);
+            redis.set_replication(*count, 0);
         }
         Step::RedisEvict { prefix } => {
             let evicted = redis(world)?.evict_prefix(prefix);
@@ -1021,6 +1106,9 @@ pub struct Report {
     /// replica writes first within a tick differs from run to run on the
     /// fake Redis, and so does this count: read it as a bound.
     pub store_conflicts: u64,
+    /// Fenced writes the store refused because the lease named another
+    /// writer: a deposed leader's that reached it late.
+    pub fence_refusals: u64,
 }
 
 impl Report {

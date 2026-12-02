@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use nativelink_error::{Code, Error};
+use nativelink_error::{Code, Error, NOT_LEADER, NOT_LEADER_KEY, make_err};
 use walkdir::WalkDir;
 
 // A transport-layer failure (mid-stream connection reset) is reported by tonic
@@ -235,4 +235,23 @@ mod redis_error_codes {
             Code::PermissionDenied
         );
     }
+}
+
+/// A not-leader answer reaches the caller marked, so it retries at once on
+/// another connection; any other `Unavailable` carries no mark.
+#[test]
+fn a_not_leader_answer_is_marked_in_its_status() {
+    let status: tonic::Status = make_err!(Code::Unavailable, "{NOT_LEADER}")
+        .append("In ConnectWorker")
+        .into();
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(
+        status
+            .metadata()
+            .get(NOT_LEADER_KEY)
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    let other: tonic::Status = make_err!(Code::Unavailable, "Connection refused").into();
+    assert!(other.metadata().get(NOT_LEADER_KEY).is_none());
 }

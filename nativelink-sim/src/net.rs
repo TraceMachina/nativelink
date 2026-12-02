@@ -23,7 +23,7 @@
 //! scheduler replicas each connection is to one of them, and only that
 //! replica going down closes it.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -59,12 +59,32 @@ pub enum Link {
     #[default]
     Up,
     /// Open, but nothing gets through in either direction until the link
-    /// is up again; then everything held is delivered in order.
+    /// is up again; then everything held is delivered in order. A new
+    /// connection cannot be made meanwhile.
     Silent,
     /// The worker's `ExecuteAccepted` messages are lost.
     DropAccepts,
     /// The worker's results reach the scheduler twice.
     DuplicateResults,
+    /// No connection: the open one closes and new ones are refused.
+    Down,
+    /// A partition with no reset: nothing gets through, not even the end
+    /// of a stream, and new connections are refused. The worker's
+    /// transport gives the connection up after `TRANSPORT_GIVES_UP`, as
+    /// the production worker's HTTP/2 keepalive does; when the link is
+    /// back a connection the scheduler ended meanwhile closes.
+    Partitioned,
+    /// The scheduler on the far side is older: it names the worker itself
+    /// and reads no report of what the worker kept.
+    OlderScheduler,
+}
+
+/// The production worker's HTTP/2 keepalive defaults: a ping every 30 s,
+/// given up 20 s later.
+pub const TRANSPORT_GIVES_UP: core::time::Duration = core::time::Duration::from_secs(50);
+
+const fn holds(link: Link) -> bool {
+    matches!(link, Link::Silent | Link::Partitioned)
 }
 
 #[derive(Debug)]
@@ -96,6 +116,8 @@ struct Replica {
 pub struct Net {
     replicas: Vec<Replica>,
     links: Mutex<HashMap<String, LinkState>>,
+    /// The replicas a worker can reach, when a partition confines it.
+    reach: Mutex<HashMap<String, Vec<usize>>>,
     /// Scheduler operation id to the scenario's action label.
     actions: Mutex<HashMap<String, String>>,
     /// Scheduler operation id to a stable key, `<action>#<n>` for the
@@ -105,6 +127,9 @@ pub struct Net {
     per_action: Mutex<HashMap<String, u64>>,
     registry: Arc<Registry>,
     trace: Trace,
+    /// Set when connections reach a replica as through a Service; see
+    /// `route`. Counts the connections picked.
+    routed: Option<AtomicU64>,
 }
 
 impl core::fmt::Debug for Net {
@@ -114,7 +139,12 @@ impl core::fmt::Debug for Net {
 }
 
 impl Net {
-    pub(crate) fn new(registry: Arc<Registry>, trace: Trace, replicas: usize) -> Arc<Self> {
+    pub(crate) fn new(
+        registry: Arc<Registry>,
+        trace: Trace,
+        replicas: usize,
+        routed_from: Option<u64>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             replicas: (0..replicas)
                 .map(|_| Replica {
@@ -124,12 +154,36 @@ impl Net {
                 })
                 .collect(),
             links: Mutex::new(HashMap::new()),
+            reach: Mutex::new(HashMap::new()),
             actions: Mutex::new(HashMap::new()),
             keys: Mutex::new(HashMap::new()),
             per_action: Mutex::new(HashMap::new()),
             registry,
             trace,
+            routed: routed_from.map(AtomicU64::new),
         })
+    }
+
+    /// The replica a new connection reaches: `home`, or, routed, one of
+    /// the replicas serving, picked from a fixed sequence so a run repeats.
+    pub(crate) fn route(&self, home: usize) -> usize {
+        let Some(picked) = &self.routed else {
+            return home;
+        };
+        let serving: Vec<usize> = (0..self.replicas.len())
+            .filter(|&replica| self.worker_api(replica).is_some())
+            .collect();
+        if serving.is_empty() {
+            return home;
+        }
+        // splitmix64 of the connection's number.
+        let mut z = picked
+            .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::AcqRel)
+            .wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        serving[usize::try_from(z % serving.len() as u64).unwrap_or(0)]
     }
 
     pub const fn trace(&self) -> &Trace {
@@ -192,6 +246,22 @@ impl Net {
             .or_default()
             .link
             .subscribe()
+    }
+
+    /// Confines `worker` to `replicas`, or lets it reach every one again.
+    pub(crate) fn confine(&self, worker: &str, replicas: Option<Vec<usize>>) {
+        let mut reach = self.reach.lock();
+        match replicas {
+            Some(replicas) => reach.insert(worker.to_string(), replicas),
+            None => reach.remove(worker),
+        };
+    }
+
+    fn reaches(&self, worker: &str, replica: usize) -> bool {
+        self.reach
+            .lock()
+            .get(worker)
+            .is_none_or(|replicas| replicas.contains(&replica))
     }
 
     pub(crate) fn cut(&self, worker: &str) {
@@ -406,7 +476,7 @@ impl InProcessWorkerClient {
         let tx = {
             let mut outbox = self.outbox.lock();
             let tx = outbox.tx.clone().ok_or_else(disconnected)?;
-            if self.net.link(&self.worker) == Link::Silent {
+            if holds(self.net.link(&self.worker)) {
                 outbox.held.push(update);
                 return Ok(());
             }
@@ -422,8 +492,27 @@ impl InProcessWorkerClient {
 impl WorkerApiClientTrait for InProcessWorkerClient {
     async fn connect_worker(
         &mut self,
-        request: ConnectWorkerRequest,
+        mut request: ConnectWorkerRequest,
     ) -> Result<Response<Streaming<UpdateForWorker>>, Status> {
+        // A link that carries nothing carries no new connection either.
+        if self.net.link(&self.worker) == Link::Silent {
+            return Err(Status::unavailable("The worker's link carries nothing"));
+        }
+        if !self.net.reaches(&self.worker, self.replica) {
+            return Err(Status::unavailable(
+                "A partition keeps the worker from that replica",
+            ));
+        }
+        match self.net.link(&self.worker) {
+            Link::Down | Link::Partitioned => {
+                return Err(Status::unavailable("The worker's link is down"));
+            }
+            Link::OlderScheduler => {
+                request.worker_id = String::new();
+                request.running_operations = None;
+            }
+            _ => {}
+        }
         let server = self
             .net
             .worker_api(self.replica)
@@ -466,11 +555,21 @@ impl WorkerApiClientTrait for InProcessWorkerClient {
                 frames.send(Frame::data(bytes)).await.is_ok()
             };
             let mut held_down: Vec<UpdateForWorker> = Vec::new();
+            // The scheduler ended the stream while the link was partitioned.
+            let mut server_ended = false;
+            let mut gives_up_at = (net.link(&worker) == Link::Partitioned)
+                .then(|| tokio::time::Instant::now() + TRANSPORT_GIVES_UP);
             loop {
                 tokio::select! {
-                    update = from_server.next() => {
-                        let Some(Ok(update)) = update else { break };
-                        if net.link(&worker) == Link::Silent {
+                    update = from_server.next(), if !server_ended => {
+                        let Some(Ok(update)) = update else {
+                            if net.link(&worker) == Link::Partitioned {
+                                server_ended = true;
+                                continue;
+                            }
+                            break;
+                        };
+                        if holds(net.link(&worker)) {
                             held_down.push(update);
                             continue;
                         }
@@ -478,11 +577,28 @@ impl WorkerApiClientTrait for InProcessWorkerClient {
                             break;
                         }
                     }
+                    () = async {
+                        match gives_up_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => core::future::pending().await,
+                        }
+                    } => break,
                     changed = links.changed() => {
                         if changed.is_err() {
                             break;
                         }
-                        if *links.borrow_and_update() == Link::Silent {
+                        let link = *links.borrow_and_update();
+                        if link == Link::Partitioned {
+                            gives_up_at.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + TRANSPORT_GIVES_UP
+                            });
+                            continue;
+                        }
+                        gives_up_at = None;
+                        if link == Link::Down || server_ended {
+                            break;
+                        }
+                        if link == Link::Silent {
                             continue;
                         }
                         // Back up: what was held goes through, in order.

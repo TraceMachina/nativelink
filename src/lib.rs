@@ -38,8 +38,8 @@ use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use nativelink_config::cas_server::{
     BepSegmentsConfig, CasConfig, CasStoreConfig, ConfigProblem, HttpCompressionAlgorithm,
-    ListenerConfig, SchedulerConfig, ServerConfig, Severity, StoreConfig, WithInstanceName,
-    WorkerConfig,
+    ListenerConfig, SchedulerConfig, ServerConfig, ServicesConfig, Severity, StoreConfig,
+    WithInstanceName, WorkerConfig,
 };
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_scheduler::default_scheduler_factory::scheduler_factory;
@@ -59,6 +59,9 @@ use nativelink_service::worker_api_server::WorkerApiServer;
 use nativelink_store::default_store_factory::store_factory;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::health_utils::HealthRegistryBuilder;
+use nativelink_util::leadership::{
+    Leadership, NOT_LEADER, NOT_LEADER_KEY, Role, admin_redirect, probe_answer,
+};
 use nativelink_util::origin_event_publisher::OriginEventPublisher;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::task::TaskExecutor;
@@ -70,7 +73,7 @@ use rustls_pki_types::{CertificateRevocationListDer, PrivateKeyDer};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::select;
 use tokio::sync::oneshot::Sender;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
@@ -108,6 +111,150 @@ async fn serve_until_told_to_go_away<C: Future>(
         }
     }
 }
+
+/// A connection's service: `svc`, with each answer that turns the caller
+/// away as not the leader noted in `refused`.
+fn noting_refusals<S, R, B>(
+    svc: S,
+    refused: Arc<Notify>,
+) -> impl hyper::service::Service<
+    hyper::Request<R>,
+    Response = hyper::Response<B>,
+    Error = S::Error,
+    Future: Send + 'static,
+>
+where
+    S: hyper::service::Service<hyper::Request<R>, Response = hyper::Response<B>>,
+    S::Future: Send + 'static,
+    S::Error: Into<Box<dyn core::error::Error + Send + Sync>> + Send,
+    R: hyper::body::Body,
+    B: hyper::body::Body + Send,
+{
+    hyper::service::service_fn(move |request| {
+        let answer = svc.call(request);
+        let refused = refused.clone();
+        async move {
+            let answer = answer.await;
+            note_if_turned_away(&answer, &refused);
+            answer
+        }
+    })
+}
+
+/// Tells `refused` when `answer` turns its caller away as not the leader,
+/// for `going_away` to end the connection: the answer carries the marker
+/// in its headers, as a gRPC error with no message before it does.
+fn note_if_turned_away<B, E>(answer: &Result<hyper::Response<B>, E>, refused: &Notify) {
+    if answer
+        .as_ref()
+        .is_ok_and(|response| response.headers().contains_key(NOT_LEADER_KEY))
+    {
+        refused.notify_one();
+    }
+}
+
+/// Resolves when a connection to a listener that carries the scheduler is
+/// to be told to go away: once a scheduler that led when it came stops
+/// leading, or once it was turned away as not the leader. A tonic channel
+/// that stayed connected would otherwise keep calling a standby.
+async fn going_away(leaderships: Arc<[Arc<Leadership>]>, refused: Arc<Notify>) {
+    let stopped: Vec<BoxFuture<'static, ()>> = leaderships
+        .iter()
+        .filter(|leadership| leadership.is_leading())
+        .map(|leadership| {
+            let mut roles = leadership.watch_role();
+            async move {
+                drop(roles.wait_for(|role| *role != Role::Leader).await);
+            }
+            .boxed()
+        })
+        .collect();
+    let stopped_leading = async move {
+        if stopped.is_empty() {
+            core::future::pending::<()>().await;
+        }
+        futures::future::select_all(stopped).await;
+    };
+    select! {
+        () = stopped_leading => {}
+        () = refused.notified() => {}
+    }
+}
+
+/// A standby's answer to an admin request: a 307 to the same path on the
+/// leader's admin API, so the provisioner reaching it through the Service
+/// lands on the leader, or 503 while the leader's address is not known: an
+/// answer from here would be a wrong one, with no workers and no queue.
+/// Either carries the not-leader marker, so the connection is told to go
+/// away and a pooled client's next request reaches the Service afresh.
+/// `None` where this process answers.
+fn answer_on_standby(
+    leaderships: &[Arc<Leadership>],
+    path: &str,
+) -> Option<axum::response::Response> {
+    let marker = (NOT_LEADER_KEY, "1");
+    if let Some(leader) = admin_redirect(leaderships) {
+        return Some(axum::response::IntoResponse::into_response((
+            StatusCode::TEMPORARY_REDIRECT,
+            [
+                (
+                    hyper::header::LOCATION.as_str(),
+                    format!("{}{path}", leader.trim_end_matches('/')),
+                ),
+                (marker.0, marker.1.to_string()),
+            ],
+        )));
+    }
+    leaderships
+        .iter()
+        .any(|leadership| !leadership.is_alone() && !leadership.is_leading())
+        .then(|| {
+            axum::response::IntoResponse::into_response((
+                StatusCode::SERVICE_UNAVAILABLE,
+                [marker],
+                NOT_LEADER,
+            ))
+        })
+}
+
+/// Whether a listener with `services` talks to the scheduler, so that its
+/// connections go away when a scheduler stops leading or turns them away.
+const fn carries_the_scheduler(services: &ServicesConfig) -> bool {
+    services.execution.is_some() || services.worker_api.is_some() || services.admin.is_some()
+}
+
+/// `admin`, nested at `prefix`, answered by the leader's admin API while
+/// this process stands by; see `answer_on_standby`.
+fn admin_on_standby(
+    admin: axum::Router,
+    leaderships: Arc<[Arc<Leadership>]>,
+    prefix: Arc<str>,
+) -> axum::Router {
+    admin.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let leaderships = leaderships.clone();
+            let prefix = prefix.clone();
+            async move {
+                // Nested, the path has lost the admin prefix.
+                let path = format!(
+                    "{prefix}{}",
+                    request
+                        .uri()
+                        .path_and_query()
+                        .map_or("/", axum::http::uri::PathAndQuery::as_str)
+                );
+                match answer_on_standby(&leaderships, &path) {
+                    Some(answer) => answer,
+                    None => next.run(request).await,
+                }
+            }
+        },
+    ))
+}
+
+/// Readiness for a scheduler pod, served beside the health service: whether
+/// this process leads, stands by or is starting; see `probe_answer`.
+const SCHEDULER_PROBE_PATH: &str = "/scheduler";
 
 /// Bind a [`TcpListener`] with `IP_FREEBIND` set.
 fn bind_freebind(socket_addr: SocketAddr) -> Result<TcpListener, std::io::Error> {
@@ -456,6 +603,19 @@ async fn construct_server(
         let shutdown_rx = (services.experimental_bep.is_some() && services.worker_api.is_none())
             .then(|| shutdown_tx.subscribe());
 
+        // The leasing schedulers a connection here talks to, when this
+        // listener carries the scheduler's services or its admin API.
+        let scheduler_leaderships: Option<Arc<[Arc<Leadership>]>> =
+            carries_the_scheduler(&services)
+                .then(|| {
+                    worker_schedulers
+                        .values()
+                        .filter_map(|scheduler| scheduler.leadership())
+                        .filter(|leadership| !leadership.is_alone())
+                        .collect::<Arc<[_]>>()
+                })
+                .filter(|leaderships| !leaderships.is_empty());
+
         let execution_server = services
             .execution
             .as_ref()
@@ -593,6 +753,20 @@ async fn construct_server(
                 ));
 
         if let Some(health_cfg) = services.health {
+            let leaderships: Arc<[Arc<Leadership>]> = worker_schedulers
+                .values()
+                .filter_map(|scheduler| scheduler.leadership())
+                .collect();
+            svc = svc.route(
+                SCHEDULER_PROBE_PATH,
+                axum::routing::get(move || async move {
+                    let (code, role) = probe_answer(&leaderships);
+                    (
+                        StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+                        role,
+                    )
+                }),
+            );
             let (path, readiness_path) = health_paths(&health_cfg)?;
             svc = svc.route_service(
                 &path,
@@ -688,47 +862,53 @@ async fn construct_server(
                         },
                     ),
                 );
+            let admin_prefix: Arc<str> = Arc::from(path.trim_end_matches('/'));
+            let admin_leaderships: Arc<[Arc<Leadership>]> = worker_schedulers
+                .values()
+                .filter_map(|scheduler| scheduler.leadership())
+                .collect();
+            let admin_router = admin_router.route(
+                "/scheduler/{instance_name}/set_drain_worker/{worker_id}/{is_draining}",
+                axum::routing::post(
+                    move |params: axum::extract::Path<(String, String, String)>| async move {
+                        let (instance_name, worker_id, is_draining) = params.0;
+                        (async move {
+                            let is_draining = match is_draining.as_str() {
+                                "0" => false,
+                                "1" => true,
+                                _ => {
+                                    return Err(make_err!(
+                                        Code::Internal,
+                                        "{} is neither 0 nor 1",
+                                        is_draining
+                                    ));
+                                }
+                            };
+                            worker_schedulers
+                                .get(&instance_name)
+                                .err_tip(|| {
+                                    format!(
+                                        "Can not get an instance with the name of '{instance_name}'",
+                                    )
+                                })?
+                                .clone()
+                                .set_drain_worker(&worker_id.clone().into(), is_draining)
+                                .await?;
+                            Ok::<_, Error>(format!("Draining worker {worker_id}"))
+                        })
+                        .await
+                        .map_err(|e| {
+                            Err::<String, _>((
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("Error: {e:?}"),
+                            ))
+                        })
+                    },
+                ),
+            );
             svc = svc.nest_service(
                 path,
-                admin_router.route(
-                    "/scheduler/{instance_name}/set_drain_worker/{worker_id}/{is_draining}",
-                    axum::routing::post(
-                        move |params: axum::extract::Path<(String, String, String)>| async move {
-                            let (instance_name, worker_id, is_draining) = params.0;
-                            (async move {
-                                let is_draining = match is_draining.as_str() {
-                                    "0" => false,
-                                    "1" => true,
-                                    _ => {
-                                        return Err(make_err!(
-                                            Code::Internal,
-                                            "{} is neither 0 nor 1",
-                                            is_draining
-                                        ));
-                                    }
-                                };
-                                worker_schedulers
-                                    .get(&instance_name)
-                                    .err_tip(|| {
-                                        format!(
-                                            "Can not get an instance with the name of '{instance_name}'",
-                                        )
-                                    })?
-                                    .clone()
-                                    .set_drain_worker(&worker_id.clone().into(), is_draining)
-                                    .await?;
-                                Ok::<_, Error>(format!("Draining worker {worker_id}"))
-                            })
-                            .await
-                            .map_err(|e| {
-                                Err::<String, _>((
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    format!("Error: {e:?}"),
-                                ))
-                            })
-                        },
-                    ),
-                ),
+                admin_on_standby(admin_router, admin_leaderships, admin_prefix),
             );
         }
 
@@ -917,10 +1097,13 @@ async fn construct_server(
                                     "Client connected"
                                 );
 
-                                let (http, svc, maybe_tls_acceptor) =
-                                    (http.clone(), svc.clone(), maybe_tls_acceptor.clone());
+                                let (http, svc, maybe_tls_acceptor, leaderships) = (
+                                    http.clone(),
+                                    svc.clone(),
+                                    maybe_tls_acceptor.clone(),
+                                    scheduler_leaderships.clone(),
+                                );
                                 let mut go_away_rx = go_away_rx.clone();
-                                let go_away = async move { drop(go_away_rx.changed().await) };
 
                                 background_spawn!(
                                     name: "http_connection",
@@ -931,10 +1114,28 @@ async fn construct_server(
                                     ).in_scope(|| async move {
                                         let connected_at = std::time::Instant::now();
                                         let svc = TowerToHyperService::new(svc);
+                                        let refused = Arc::new(Notify::new());
+                                        // Served until it ends or, once the listener shuts down or a scheduler
+                                        // that stops leading or turned it away, until GOAWAY has drained it.
+                                        let go_away = {
+                                            let refused = refused.clone();
+                                            async move {
+                                                let not_leading = async move {
+                                                    match leaderships {
+                                                        Some(leaderships) => going_away(leaderships, refused).await,
+                                                        None => core::future::pending().await,
+                                                    }
+                                                };
+                                                select! {
+                                                    _ = go_away_rx.changed() => {}
+                                                    () = not_leading => {}
+                                                }
+                                            }
+                                        };
                                         let (served, went_away) = if let Some(tls_acceptor) = maybe_tls_acceptor {
                                             match tls_acceptor.accept(tcp_stream).await {
                                                 Ok(tls_stream) => serve_until_told_to_go_away(
-                                                    http.serve_connection(TokioIo::new(tls_stream), svc),
+                                                    http.serve_connection(TokioIo::new(tls_stream), noting_refusals(svc, refused)),
                                                     |connection| connection.graceful_shutdown(),
                                                     go_away,
                                                 ).await,
@@ -945,7 +1146,7 @@ async fn construct_server(
                                             }
                                         } else {
                                             serve_until_told_to_go_away(
-                                                http.serve_connection(TokioIo::new(tcp_stream), svc),
+                                                http.serve_connection(TokioIo::new(tcp_stream), noting_refusals(svc, refused)),
                                                 |connection| connection.graceful_shutdown(),
                                                 go_away,
                                             ).await
@@ -1186,6 +1387,147 @@ mod tests {
             .port())
     }
 
+    /// A standby answers an admin request with a 307 to the same path and
+    /// query on the leader's admin API; a leader answers it itself.
+    #[nativelink_test]
+    async fn a_standby_redirects_admin_requests_to_the_leader() -> Result<(), Error> {
+        let standby = Leadership::shared();
+        standby.set_role(Role::Standby);
+        standby.observe(Some(Arc::from("pod-b/1 3 http://10.0.0.7:9091/")));
+        let path = "/admin/scheduler/main/hints?limit=5";
+        let redirect =
+            answer_on_standby(core::slice::from_ref(&standby), path).expect("a standby redirects");
+        assert_eq!(redirect.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            redirect.headers()[hyper::header::LOCATION],
+            "http://10.0.0.7:9091/admin/scheduler/main/hints?limit=5"
+        );
+        standby.set_role(Role::Leader);
+        assert!(answer_on_standby(&[standby], path).is_none());
+
+        // Not knowing where the leader is, it answers not the leader.
+        let lost = Leadership::shared();
+        lost.set_role(Role::Standby);
+        let refused = answer_on_standby(&[lost], path).expect("a standby answers");
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        Ok(())
+    }
+
+    /// Through a connection's service: a standby's not-leader answer, as
+    /// the server sends it, turns the connection away; any other error, or
+    /// a success, does not.
+    #[nativelink_test]
+    async fn a_not_leader_answer_turns_the_connection_away() -> Result<(), Error> {
+        let answering = |status: Option<tonic::Status>| {
+            hyper::service::service_fn(move |_request: hyper::Request<String>| {
+                let status = status.clone();
+                async move {
+                    Ok::<_, core::convert::Infallible>(match status {
+                        Some(status) => status.into_http::<String>(),
+                        None => hyper::Response::new(String::new()),
+                    })
+                }
+            })
+        };
+        let refused = Arc::new(Notify::new());
+        for status in [None, Some(tonic::Status::unavailable("Connection refused"))] {
+            let svc = noting_refusals(answering(status), refused.clone());
+            drop(hyper::service::Service::call(&svc, hyper::Request::new(String::new())).await);
+        }
+        assert!(
+            futures::poll!(Box::pin(refused.notified())).is_pending(),
+            "an answer that was not a refusal turned the connection away"
+        );
+        let svc = noting_refusals(
+            answering(Some(nativelink_util::leadership::not_leader().into())),
+            refused.clone(),
+        );
+        drop(hyper::service::Service::call(&svc, hyper::Request::new(String::new())).await);
+        assert!(futures::poll!(Box::pin(refused.notified())).is_ready());
+        Ok(())
+    }
+
+    /// Through the admin router as the server nests it: a standby's 307,
+    /// and its 503 while the leader is not known, turn the connection away,
+    /// so a pooled client's next request opens a new connection through
+    /// the Service. The leader's own answer does not, and the admin API's
+    /// listener is one whose connections are told to go away.
+    #[nativelink_test]
+    async fn a_standby_admin_answer_turns_the_connection_away() -> Result<(), Error> {
+        let ask = |leadership: Arc<Leadership>| async move {
+            let router = axum::Router::new().nest_service(
+                "/admin",
+                admin_on_standby(
+                    axum::Router::new().route(
+                        "/scheduler/main/workers",
+                        axum::routing::get(|| async { "workers" }),
+                    ),
+                    Arc::from([leadership]),
+                    Arc::from("/admin"),
+                ),
+            );
+            let refused = Arc::new(Notify::new());
+            let svc = noting_refusals(TowerToHyperService::new(router), refused.clone());
+            let request = hyper::Request::get("/admin/scheduler/main/workers")
+                .body(axum::body::Body::empty())
+                .expect("a request");
+            let status = hyper::service::Service::call(&svc, request)
+                .await
+                .expect("the router answers")
+                .status();
+            let turned_away = futures::poll!(Box::pin(refused.notified())).is_ready();
+            (status, turned_away)
+        };
+        let leader = Leadership::shared();
+        leader.set_role(Role::Leader);
+        assert_eq!(ask(leader).await, (StatusCode::OK, false));
+        let standby = Leadership::shared();
+        standby.set_role(Role::Standby);
+        standby.observe(Some(Arc::from("pod-b/1 3 http://10.0.0.7:9091/")));
+        assert_eq!(ask(standby).await, (StatusCode::TEMPORARY_REDIRECT, true));
+        let lost = Leadership::shared();
+        lost.set_role(Role::Standby);
+        assert_eq!(ask(lost).await, (StatusCode::SERVICE_UNAVAILABLE, true));
+
+        let config = CasConfig::try_from_json5_str(
+            r#"{ stores: [], servers: [{ listener: { http: { socket_address: "0.0.0.0:0" } },
+                services: { admin: {} } }] }"#,
+        )?;
+        let admin_only = config.servers[0].services.as_ref().expect("services");
+        assert!(carries_the_scheduler(admin_only));
+        Ok(())
+    }
+
+    /// A connection from while this process led is told to go away once
+    /// it stops leading, and not before.
+    #[nativelink_test]
+    async fn a_connection_goes_away_when_its_scheduler_stops_leading() -> Result<(), Error> {
+        let leadership = Leadership::shared();
+        leadership.set_role(Role::Leader);
+        let leaderships: Arc<[Arc<Leadership>]> = Arc::from([leadership.clone()]);
+        let mut away = Box::pin(going_away(leaderships, Arc::new(Notify::new())));
+        assert!(futures::poll!(away.as_mut()).is_pending());
+        leadership.set_role(Role::Starting);
+        assert!(futures::poll!(away.as_mut()).is_ready());
+        Ok(())
+    }
+
+    /// A standby's connection is told to go away once it has been turned
+    /// away as not the leader; a role that never was leading changes
+    /// nothing.
+    #[nativelink_test]
+    async fn a_connection_goes_away_once_it_was_turned_away() -> Result<(), Error> {
+        let standby = Leadership::shared();
+        standby.set_role(Role::Standby);
+        let refused = Arc::new(Notify::new());
+        let mut away = Box::pin(going_away(Arc::from([standby.clone()]), refused.clone()));
+        standby.set_role(Role::Starting);
+        assert!(futures::poll!(away.as_mut()).is_pending());
+        refused.notify_one();
+        assert!(futures::poll!(away.as_mut()).is_ready());
+        Ok(())
+    }
+
     #[nativelink_test]
     async fn worker_api_only_server_keeps_action_scheduler_alive() -> Result<(), Error> {
         let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
@@ -1238,17 +1580,27 @@ mod tests {
             .timeout(Duration::from_secs(2))
             .build()?;
 
-        drop(select! {
+        // Both requests run inside the branch: once a branch is chosen the
+        // server's futures are dropped, and its connections told to go away.
+        let requests = async {
+            let ok_res = client
+                .get(format!("http://localhost:{port}/status"))
+                .send()
+                .await?;
+            assert_eq!(ok_res.status(), 200);
+            assert_eq!(ok_res.text().await?, "[]");
+            let probe = client
+                .get(format!("http://localhost:{port}/scheduler"))
+                .send()
+                .await?;
+            assert_eq!(probe.status(), 200);
+            assert_eq!(probe.text().await?, "leader");
+            Ok::<(), Error>(())
+        };
+        select! {
             result = try_join_all(server.root_futures) => result.map(|_| ()),
-            result = client.get(format!("http://localhost:{port}/status")).send() => {
-                let ok_res = result?;
-                assert_eq!(ok_res.status(), 200);
-                assert_eq!(ok_res.text().await?, "[]");
-                Ok(())
-            },
-        });
-
-        Ok(())
+            result = requests => result,
+        }
     }
 
     /// A one-server config listening on `port` with the given `services`.

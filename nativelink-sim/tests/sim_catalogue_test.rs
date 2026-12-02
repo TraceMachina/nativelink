@@ -168,12 +168,12 @@ fn reconnect_during_eviction() -> Result<(), Error> {
 }
 
 /// The review expected the old result to reach the new scheduler and be
-/// dropped as unknown (I1). The production worker kills what it runs when
-/// its stream closes, so no old result arrives. On the memory backend the
-/// state goes with the process and the client executes again. On Redis the
-/// record survives as Executing on a worker id the new scheduler has never
-/// seen. Its lease lapses once the old process stops renewing it, and a
-/// lease period later the action is requeued and runs again.
+/// dropped as unknown (I1). The worker keeps what it runs across the
+/// restart and reconnects under its own id. On Redis the record survives as
+/// Executing on that id, the new scheduler adopts it, and the action runs
+/// once. On the memory backend the state goes with the process: the new
+/// scheduler tells the worker to stop what it does not know, and the
+/// client, asking again, has it run again.
 #[test]
 fn result_after_scheduler_restart() -> Result<(), Error> {
     let reports = Scenario::new("result-after-restart", 7)
@@ -183,7 +183,12 @@ fn result_after_scheduler_restart() -> Result<(), Error> {
         .settle(Duration::from_mins(3))
         .run()?;
     for r in &reports {
-        assert_eq!(executions(r, "a1"), 2, "{:?}", r.backend);
+        let runs = if r.backend == Backend::FakeRedis {
+            1
+        } else {
+            2
+        };
+        assert_eq!(executions(r, "a1"), runs, "{:?}", r.backend);
     }
     Ok(())
 }

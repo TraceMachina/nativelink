@@ -312,6 +312,8 @@ async fn simple_scheduler_factory(
                 spec.enable_active_action_count_metric,
             )
             .await
+            .err_tip(|| "In state_manager_factory::redis_state_manager")?
+            .with_leader_lease()
             .err_tip(|| "In state_manager_factory::redis_state_manager")?;
             let (action_scheduler, worker_scheduler) = SimpleScheduler::new_with_resource_sketch(
                 spec,

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use nativelink_error::Error;
@@ -21,6 +22,7 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     ActionResourceUsage, WorkerLoad,
 };
 use nativelink_util::action_messages::{OperationId, WorkerId};
+use nativelink_util::leadership::Leadership;
 use nativelink_util::operation_state_manager::UpdateOperationType;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 
@@ -169,9 +171,8 @@ pub trait WorkerScheduler: Sync + Send + Unpin + RootMetricsComponent + 'static 
     -> Result<(), Error>;
 
     /// Evict all workers from the scheduler, setting their actions back to
-    /// queued. Where the state is shared with other replicas, a worker that
-    /// keeps its actions running leaves with them still executing, for the
-    /// replica it reconnects to.
+    /// queued. Under the lease, a worker that keeps its actions running
+    /// leaves with them still executing, for the next leader.
     async fn shutdown(&self, shutdown_guard: ShutdownGuard);
 
     /// Removes timed out workers from the pool. This is called periodically by an
@@ -182,6 +183,13 @@ pub trait WorkerScheduler: Sync + Send + Unpin + RootMetricsComponent + 'static 
     /// keepalives when due. Called every second by an external source, on
     /// its own timer: the sweep above can wait on the store.
     async fn send_keepalives(&self, _now_timestamp: WorkerTimestamp) {}
+
+    /// Whether this scheduler leads, for what serves its workers: a stream
+    /// yields nothing once the gate has closed. `None` where it always
+    /// leads.
+    fn leadership(&self) -> Option<Arc<Leadership>> {
+        None
+    }
 
     /// Sets if the worker is draining or not.
     async fn set_drain_worker(&self, worker_id: &WorkerId, is_draining: bool) -> Result<(), Error>;

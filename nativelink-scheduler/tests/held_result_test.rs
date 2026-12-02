@@ -18,7 +18,6 @@
 //! worker scheduler does not offer it.
 
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -139,9 +138,6 @@ async fn first_workers_result_refused() -> Result<Fixture, Error> {
         Arc::new(WorkerRegistry::new()),
         None,
         None,
-        false,
-        Duration::from_secs(15),
-        "scheduler".to_string(),
     );
     let first = WorkerId::from(String::from("first"));
     let second = WorkerId::from(String::from("second"));

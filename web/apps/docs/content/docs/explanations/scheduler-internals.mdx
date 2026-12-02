@@ -212,11 +212,8 @@ drains, or after `max_hold_s`, whichever is first; an expired hold is not
 repeated for that action until as long again has passed, twice as long for
 each expiry in a row on a worker that was idle, so an action that never fits
 does not keep workers idle in turns. At most `max_held_workers` are held at
-once per replica (a tenth of the workers connected to it by default). A hold is
-local to the scheduler replica the worker is connected to; replicas sharing a
-queue take turns per action, by a hash of the action over the replicas whose
-workers would fit it as the fleet census last read them, so one worker is held
-for it fleet-wide. `scheduler.worker.holds` counts holds by outcome and
+once (a tenth of the connected workers by default). `scheduler.worker.holds`
+counts holds by outcome and
 `scheduler.worker.held` is how many workers are held right now. An action no
 connected worker would fit even idle gets no hold; that is the unsatisfiable
 path, or a sizing class larger than the workers less their overhead.
@@ -361,9 +358,9 @@ an inventory of pools that can be provisioned. Capping learned hints to currentl
 workers would prevent scale-from-zero and could repeat memory kills on a small
 worker.
 
-The memory scheduler sees only its own connected workers. Redis peer exchange
-adds other schedulers' **connected** workers, not pool templates awaiting startup. A pod
-created by the provisioner does not satisfy an action until the worker registers.
+The scheduler sees only **connected** workers, not pool templates awaiting
+startup. A pod created by the provisioner does not satisfy an action until the
+worker registers.
 A 60-second `unsatisfiable_action_timeout_s` can therefore fail a valid large-class
 action while its node or image is still starting.
 
@@ -524,7 +521,11 @@ For the operational levers, see [tuning](/operate/tuning).
     because there is a small window where a just-written action is not yet
     visible to the index; a short retry narrows it but does not close it. Two
     identical actions submitted within milliseconds of each other may both
-    run.
+    run. Only one scheduler acts on the store at a time: it holds a lease in
+    Redis and every write it makes is fenced by that lease. Another
+    scheduler on the same store stands by and turns clients and workers away
+    as not the leader until the lease is free, so more schedulers add
+    failover, not throughput.
   </Accordion>
   <Accordion title="Is fallback_match_interval_s just a safety net?" id="fallback-match-interval">
     Not with the Redis backend. Matching there is driven by pub-sub with this

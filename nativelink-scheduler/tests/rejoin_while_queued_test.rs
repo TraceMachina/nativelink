@@ -192,11 +192,8 @@ async fn a_queued_action_asked_for_by_name_is_still_failed_as_unsatisfiable() ->
                     1,
                 ))
                 .await?;
-            // No other scheduler has workers, and that has been known for
-            // long enough to be relied on.
-            scheduler.set_peer_schedulers_for_test(Vec::new()).await;
+            // The worker joined long before the action arrives.
             MockClock::advance(Duration::from_secs(TIMEOUT_S));
-            scheduler.set_peer_schedulers_for_test(Vec::new()).await;
 
             let client_name = OperationId::default();
             let base = make_base_action_info(
@@ -236,7 +233,6 @@ async fn a_queued_action_asked_for_by_name_is_still_failed_as_unsatisfiable() ->
                 "{case}"
             );
             MockClock::advance(Duration::from_secs(TIMEOUT_S));
-            scheduler.set_peer_schedulers_for_test(Vec::new()).await;
             scheduler.do_try_match_for_test().await?;
             let ActionStage::Completed(result) = listener.as_state().await?.0.stage.clone() else {
                 panic!("{case}: the action was left queued past its time");

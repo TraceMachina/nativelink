@@ -21,7 +21,7 @@ use std::sync::Arc;
 use futures::Future;
 use futures::stream::{FuturesUnordered, StreamExt, unfold};
 use nativelink_config::stores::Retry;
-use nativelink_error::{Code, Error, make_err};
+use nativelink_error::{Code, Error, NOT_LEADER_KEY, make_err};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tonic::transport::{Channel, Endpoint, channel};
 use tracing::{debug, error, info, warn};
@@ -216,6 +216,14 @@ impl ConnectionManagerWorker {
         // non-async functions to do all of the work.
         loop {
             tokio::select! {
+                // What became of a connection first: a caller that retries
+                // at once after a channel failed must not be handed it again.
+                biased;
+                maybe_request = connection_rx.recv() => {
+                    if let Some(request) = maybe_request {
+                        self.handle_connection(request);
+                    }
+                }
                 request = worker_rx.recv() => {
                     let Some((reason, request)) = request else {
                         // The ConnectionManager was dropped, shut down the
@@ -223,11 +231,6 @@ impl ConnectionManagerWorker {
                         break;
                     };
                     self.handle_worker(reason, request);
-                }
-                maybe_request = connection_rx.recv() => {
-                    if let Some(request) = maybe_request {
-                        self.handle_connection(request);
-                    }
                 }
                 maybe_connection_result = self.connect_next() => {
                     if let Some(connection_result) = maybe_connection_result {
@@ -526,7 +529,15 @@ impl Future for ResponseFuture {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let result = Pin::new(&mut self.inner).poll(cx);
-        if let Poll::Ready(Err(_)) = &result {
+        // A scheduler standby answers on a working connection; only a new
+        // connection may reach the leader, so this one goes as a failed
+        // one does.
+        let reconnect = match &result {
+            Poll::Ready(Err(_)) => true,
+            Poll::Ready(Ok(response)) => response.headers().contains_key(NOT_LEADER_KEY),
+            Poll::Pending => false,
+        };
+        if reconnect {
             drop(
                 self.connection_tx
                     .send(ConnectionRequest::Error((self.identifier, false))),

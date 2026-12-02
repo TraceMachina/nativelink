@@ -19,17 +19,14 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use futures::StreamExt;
 use mock_instant::thread_local::MockClock;
 use nativelink_config::schedulers::{PropertyType, SimpleSpec, WorkerAllocationStrategy};
-use nativelink_config::stores::RedisSpec;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
@@ -40,27 +37,22 @@ use nativelink_redis_tester::{FakeRedisBackend, Fault};
 use nativelink_scheduler::api_worker_scheduler::ApiWorkerScheduler;
 use nativelink_scheduler::platform_property_manager::PlatformPropertyManager;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
-use nativelink_scheduler::store_awaited_action_db::StoreAwaitedActionDb;
 use nativelink_scheduler::worker::{
     ADOPTION_WINDOW, ActionInfoWithProps, Worker, WorkerIdChosenBy,
 };
-use nativelink_scheduler::worker_registry::{WorkerLeases, WorkerLiveness, WorkerRegistry};
+use nativelink_scheduler::worker_registry::{WorkerLiveness, WorkerRegistry};
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
-use nativelink_store::redis_store::{RedisStore, RedisSubscriptionManager};
+use nativelink_store::redis_store::RedisSubscriptionManager;
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, OperationId, WorkerId,
 };
 use nativelink_util::common::DigestInfo;
-use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ClientStateManager, OperationFilter, UpdateOperationType, WorkerStateManager,
 };
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use nativelink_util::shutdown_guard::ShutdownGuard;
-use nativelink_util::store_trait::{
-    FalseValue, SchedulerStore, SchedulerStoreDataProvider, SchedulerStoreKeyProvider, StoreKey,
-};
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
 use tokio::sync::{Notify, Semaphore, mpsc};
@@ -80,9 +72,6 @@ const WORKER_TIMEOUT: Duration = Duration::from_secs(WORKER_TIMEOUT_S);
 /// the worker to notice the silence and one for the keepalive it may have
 /// sent last.
 const HELD_FOR_S: u64 = ADOPTION_WINDOW.as_secs() + 2 * WORKER_TIMEOUT_S;
-/// How long the lease of a worker that keeps its actions lasts: the window
-/// beyond a worker timeout.
-const KEEPER_LEASE: Duration = Duration::from_secs(WORKER_TIMEOUT_S + ADOPTION_WINDOW.as_secs());
 const WORKER: &str = "pool-0-0193a1f2";
 
 fn spec() -> SimpleSpec {
@@ -495,7 +484,7 @@ async fn past_the_window_the_operations_are_requeued_and_a_late_reconnect_is_tol
             registry
                 .check_liveness(&worker_id(), WORKER_TIMEOUT, at(over))
                 .await,
-            WorkerLiveness::Alive,
+            Some(WorkerLiveness::Alive),
             "{backend:?}"
         );
 
@@ -564,7 +553,7 @@ async fn a_worker_that_keeps_its_actions_and_times_out_is_held() -> Result<(), E
                 .worker_registry_for_test()
                 .check_liveness(&worker_id(), WORKER_TIMEOUT, at(timed_out))
                 .await,
-            WorkerLiveness::Alive,
+            Some(WorkerLiveness::Alive),
             "{backend:?}: the executing sweep would time out what it holds"
         );
 
@@ -1112,333 +1101,16 @@ async fn a_scheduler_that_shares_no_state_requeues_on_shutdown_as_before() -> Re
     Ok(())
 }
 
-/// Another scheduler replica on the same Redis.
-async fn replica_on(
-    fake_redis: &FakeRedisBackend<RedisSubscriptionManager>,
-) -> Result<Arc<SimpleScheduler>, Error> {
-    let port = fake_redis.clone().run().await;
-    let store = RedisStore::new_standard(RedisSpec {
-        addresses: vec![format!("redis://127.0.0.1:{port}")],
-        experimental_pub_sub_channel: Some("scheduler_utils_channel".to_string()),
-        ..Default::default()
-    })
-    .await?;
-    let db = StoreAwaitedActionDb::new(
-        store,
-        Arc::new(Notify::new()),
-        MockInstantWrapped::default,
-        OperationId::default,
-        60,
-        1_000_000,
-        false,
-    )
-    .await?;
-    Ok(SimpleScheduler::new_with_callback(
-        &spec(),
-        db,
-        || async move {},
-        Arc::new(Notify::new()),
-        MockInstantWrapped::default,
-        None,
-    )
-    .0)
-}
-
-fn lease_key() -> String {
-    format!("wl_{WORKER}")
-}
-
-/// A replica that shuts down leaves what its workers run executing, and
-/// their leases good for as long as it would have held them itself. The
-/// replica the worker reconnects to, which never dispatched its operations,
-/// finds them still the worker's, goes on with them and takes their
-/// results; nothing runs twice.
-#[nativelink_test]
-async fn a_shutdown_leaves_the_operations_to_the_replica_the_worker_reconnects_to()
--> Result<(), Error> {
-    let Running {
-        scheduler: going,
-        fake_redis,
-        mut rx,
-        operations,
-        clients: _clients,
-    } = running_two(Backend::FakeRedis).await?;
-    let fake_redis = fake_redis.expect("the Redis backend has a fake");
-    let staying = replica_on(&fake_redis).await?;
-
-    going.shutdown(ShutdownGuard::default()).await;
-    assert_eq!(
-        count(&staying, &operations, is_executing).await?,
-        2,
-        "a shutdown requeued what the worker runs"
-    );
-    assert!(
-        !sent(&mut rx).contains(&update_for_worker::Update::Disconnect(())),
-        "a disconnect would have the worker stop its actions"
-    );
-    assert_eq!(
-        fake_redis.time_to_live(&lease_key()),
-        Some(Duration::from_secs(HELD_FOR_S))
-    );
-
-    // The peer's worker timeout is far shorter than the window.
-    let late = NOW_TIME + ADOPTION_WINDOW.as_secs();
-    MockClock::set_time(Duration::from_secs(late));
-    assert_eq!(
-        staying
-            .worker_registry_for_test()
-            .fleet_liveness(&worker_id(), WORKER_TIMEOUT, at(late))
-            .await,
-        WorkerLiveness::Alive,
-        "the peer would time out what the worker runs before it reconnects"
-    );
-
-    let (worker, mut rx) = keeper(1, &operations, late);
-    assert!(connect(&staying, worker, &mut rx).await?.adopts);
-    assert_eq!(
-        sent_after_a_pass(&staying, &mut rx).await?,
-        None,
-        "an operation the worker kept was stopped or dispatched a second time"
-    );
-    send_result(&staying, &operations[0]).await?;
-    send_result(&staying, &operations[1]).await?;
-    assert_eq!(count(&staying, &operations, is_completed).await?, 2);
-    Ok(())
-}
-
-/// A replica that shuts down holds the workers it leaves as for a lost
-/// connection, so the sweep that goes on while the process drains renews
-/// none of their leases: a renewal would cut the hand-over to a worker
-/// timeout.
-#[nativelink_test]
-async fn a_sweep_after_a_shutdown_leaves_the_hand_over_be() -> Result<(), Error> {
-    let Running {
-        scheduler: going,
-        fake_redis,
-        clients: _clients,
-        ..
-    } = running_two(Backend::FakeRedis).await?;
-    let fake_redis = fake_redis.expect("the Redis backend has a fake");
-    going.shutdown(ShutdownGuard::default()).await;
-
-    let later = NOW_TIME + 4;
-    MockClock::set_time(Duration::from_secs(later));
-    going.remove_timedout_workers(later).await?;
-    let cut = on_the_mock_clock(
-        async {
-            while fake_redis
-                .time_to_live(&lease_key())
-                .is_some_and(|ttl| ttl > WORKER_TIMEOUT)
-            {
-                tokio::task::yield_now().await;
-            }
-        },
-        Duration::from_secs(1),
-    )
-    .await;
-    assert!(
-        cut.is_none(),
-        "a renewal cut the hand-over to {:?}",
-        fake_redis.time_to_live(&lease_key())
-    );
-    Ok(())
-}
-
-/// The scheduler process dies with no shutdown and a new one starts on the
-/// same store. The worker reconnects to it within its lease: the new
-/// process goes on with what the worker kept.
-#[nativelink_test]
-async fn a_restarted_scheduler_goes_on_with_what_its_workers_kept() -> Result<(), Error> {
-    let Running {
-        scheduler: died,
-        fake_redis,
-        rx,
-        operations,
-        clients,
-    } = running_two(Backend::FakeRedis).await?;
-    let fake_redis = fake_redis.expect("the Redis backend has a fake");
-    // The lease the dead process last renewed.
-    died.remove_timedout_workers(NOW_TIME).await?;
-    on_the_mock_clock(
-        async {
-            while fake_redis.time_to_live(&lease_key()).is_none() {
-                tokio::task::yield_now().await;
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await
-    .err_tip(|| "the lease was never written")?;
-    drop((died, rx, clients));
-
-    let restarted = replica_on(&fake_redis).await?;
-    MockClock::advance(Duration::from_secs(1));
-    assert_eq!(
-        restarted
-            .worker_registry_for_test()
-            .fleet_liveness(&worker_id(), WORKER_TIMEOUT, at(NOW_TIME + 1))
-            .await,
-        WorkerLiveness::Alive
-    );
-    let (worker, mut rx) = keeper(1, &operations, NOW_TIME + 1);
-    connect(&restarted, worker, &mut rx).await?;
-    assert_eq!(
-        sent_after_a_pass(&restarted, &mut rx).await?,
-        None,
-        "an operation the worker kept was stopped or dispatched a second time"
-    );
-    send_result(&restarted, &operations[0]).await?;
-    assert_eq!(count(&restarted, &operations, is_completed).await?, 1);
-    assert_eq!(count(&restarted, &operations, is_executing).await?, 1);
-    Ok(())
-}
-
-/// The worker loses its connection to one replica and reconnects to
-/// another. When the first one's window passes, the lease says the worker
-/// is the other's now, and the first drops it without requeuing what the
-/// worker still runs there.
-#[nativelink_test]
-async fn a_worker_that_moved_to_another_replica_is_not_requeued_by_the_one_it_left()
--> Result<(), Error> {
-    let Running {
-        scheduler: left,
-        fake_redis,
-        operations,
-        clients: _clients,
-        ..
-    } = running_two(Backend::FakeRedis).await?;
-    let fake_redis = fake_redis.expect("the Redis backend has a fake");
-    let joined = replica_on(&fake_redis).await?;
-
-    left.worker_disconnected(&worker_id(), 1).await?;
-    assert_eq!(
-        fake_redis.time_to_live(&lease_key()),
-        Some(Duration::from_secs(HELD_FOR_S)),
-        "a detached worker's lease must outlast a worker timeout"
-    );
-    let (worker, mut rx) = keeper(1, &operations, NOW_TIME);
-    connect(&joined, worker, &mut rx).await?;
-    assert_eq!(
-        fake_redis.time_to_live(&lease_key()),
-        Some(KEEPER_LEASE),
-        "the replica the worker joined takes its lease as it connects"
-    );
-
-    // The worker stays on its new replica, which keeps the lease renewed.
-    let over = NOW_TIME + HELD_FOR_S;
-    MockClock::set_time(Duration::from_secs(over));
-    joined
-        .worker_keep_alive_received(&worker_id(), over, None)
-        .await?;
-    joined.remove_timedout_workers(over).await?;
-    // The lease taken on connecting has lapsed by now; only a renewal
-    // brings it back.
-    on_the_mock_clock(
-        async {
-            while fake_redis
-                .time_to_live(&lease_key())
-                .is_none_or(|ttl| ttl.is_zero())
-            {
-                tokio::task::yield_now().await;
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await
-    .err_tip(|| "the lease was never renewed")?;
-
-    left.remove_timedout_workers(over).await?;
-    assert_eq!(
-        count(&left, &operations, is_executing).await?,
-        2,
-        "the replica the worker left requeued what it runs on another"
-    );
-    send_result(&joined, &operations[0]).await?;
-    assert_eq!(count(&left, &operations, is_completed).await?, 1);
-    Ok(())
-}
-
-/// The worker's process restarts in place and reaches another replica
-/// under the same id, running nothing. That replica holds nothing for it,
-/// so no hold of its own requeues what the worker lost; it requeues what
-/// the store has executing on the worker at once and runs it there, with
-/// the replica the worker left dead or alive. One left alive holds the
-/// worker, finds the lease the other's when the hold ends, and requeues
-/// nothing a second time.
-#[nativelink_test]
-async fn a_worker_restarted_onto_another_replica_has_what_it_lost_requeued_at_once()
--> Result<(), Error> {
-    for left_alive in [false, true] {
-        let Running {
-            scheduler: left,
-            fake_redis,
-            rx,
-            operations,
-            clients,
-        } = running_two(Backend::FakeRedis).await?;
-        let fake_redis = fake_redis.expect("the Redis backend has a fake");
-        let joined = replica_on(&fake_redis).await?;
-        let left = if left_alive {
-            left.worker_disconnected(&worker_id(), 1).await?;
-            Some((left, clients))
-        } else {
-            drop((left, rx, clients));
-            None
-        };
-
-        let restarted = NOW_TIME + 1;
-        MockClock::set_time(Duration::from_secs(restarted));
-        let (worker, mut rx) = keeper(2, &[], restarted);
-        connect(&joined, worker, &mut rx).await?;
-        assert_eq!(
-            dispatched(&joined, &mut rx, 2).await?,
-            operations,
-            "left alive {left_alive}"
-        );
-
-        let Some((left, _clients)) = left else {
-            continue;
-        };
-        let over = NOW_TIME + HELD_FOR_S;
-        MockClock::set_time(Duration::from_secs(over));
-        joined
-            .worker_keep_alive_received(&worker_id(), over, None)
-            .await?;
-        joined.remove_timedout_workers(over).await?;
-        on_the_mock_clock(
-            async {
-                while fake_redis
-                    .time_to_live(&lease_key())
-                    .is_none_or(|ttl| ttl.is_zero())
-                {
-                    tokio::task::yield_now().await;
-                }
-            },
-            Duration::from_secs(5),
-        )
-        .await
-        .err_tip(|| "the lease was never renewed")?;
-        left.remove_timedout_workers(over).await?;
-        assert_eq!(
-            count(&left, &operations, is_executing).await?,
-            2,
-            "the replica the worker left requeued what it runs on another"
-        );
-    }
-    Ok(())
-}
-
-/// What the replica the worker reconnects to holds goes through its own
-/// hold; what the worker reports is adopted; the rest of what the store
-/// has executing on the worker is requeued as the worker reconnects. One
-/// listing serves the reconnects of the next few seconds.
+/// After this process took the lease, a reconnecting worker: what this
+/// scheduler holds for it goes through its own hold; what the worker
+/// reports is adopted; the rest of what the store has executing on the
+/// worker, given it by the leader before, is requeued as it reconnects.
+/// One listing serves the reconnects of the next few seconds.
 #[nativelink_test]
 async fn a_reconnect_requeues_what_another_connection_was_given() -> Result<(), Error> {
     let store = Arc::new(ListedStore::default());
-    let leases = Arc::new(RecordedLeases::default());
     let registry = Arc::new(WorkerRegistry::new());
-    registry.set_leases(leases.clone());
-    let scheduler = api_scheduler_with(store.clone(), registry);
+    let scheduler = api_scheduler_with(store.clone(), registry.clone());
     let (held, kept, given) = (operation("held"), operation("kept"), operation("given"));
     let elsewhere = operation("elsewhere");
     *store.executing.lock() = HashMap::from([
@@ -1446,7 +1118,8 @@ async fn a_reconnect_requeues_what_another_connection_was_given() -> Result<(), 
         (WorkerId("other".to_string()), vec![elsewhere]),
     ]);
 
-    // A fresh worker, with no lease anywhere, costs no listing.
+    // Outside the hold after taking the lease no leader before this one can
+    // have given the worker anything, so it costs no listing.
     let (worker, _first) = keeper(1, &[], NOW_TIME);
     scheduler.add_worker(worker).await?;
     assert_eq!(*store.listings.lock(), 0);
@@ -1454,9 +1127,7 @@ async fn a_reconnect_requeues_what_another_connection_was_given() -> Result<(), 
         .worker_notify_run_action(worker_id(), held.clone(), plain_action(), NOW_TIME)
         .await?;
     scheduler.worker_disconnected(&worker_id(), 1).await?;
-    leases
-        .renew("peer", &[worker_id()], at(NOW_TIME), WORKER_TIMEOUT)
-        .await?;
+    registry.hold_after_takeover(Duration::from_hours(1));
 
     let (worker, _second) = keeper(2, core::slice::from_ref(&kept), NOW_TIME + 1);
     scheduler.add_worker(worker).await?;
@@ -1580,144 +1251,6 @@ impl WorkerStateManager for ListedStore {
     }
 }
 
-/// A worker lease as a replica from before adoption writes it.
-struct OlderReplicasLease;
-
-impl SchedulerStoreKeyProvider for OlderReplicasLease {
-    type Versioned = FalseValue;
-    fn get_key(&self) -> StoreKey<'static> {
-        StoreKey::Str(Cow::Owned(lease_key()))
-    }
-}
-
-impl SchedulerStoreDataProvider for OlderReplicasLease {
-    fn try_into_bytes(self) -> Result<Bytes, Error> {
-        Ok(Bytes::from(format!(
-            r#"{{"scheduler_id":"older","renewed_at_s":{NOW_TIME}}}"#
-        )))
-    }
-}
-
-/// The worker loses its connection and reconnects to an older replica,
-/// which adopts nothing: the worker is told so and stops what it kept. The
-/// lease that replica writes carries no word of adopting, and when the
-/// window passes the replica the worker left requeues what it ran there.
-#[nativelink_test]
-async fn a_worker_that_went_to_an_older_replica_is_requeued_by_the_one_it_left() -> Result<(), Error>
-{
-    let Running {
-        scheduler: left,
-        fake_redis,
-        operations,
-        clients: _clients,
-        ..
-    } = running_two(Backend::FakeRedis).await?;
-    let fake_redis = fake_redis.expect("the Redis backend has a fake");
-    left.worker_disconnected(&worker_id(), 1).await?;
-
-    let port = fake_redis.clone().run().await;
-    let older = RedisStore::new_standard(RedisSpec {
-        addresses: vec![format!("redis://127.0.0.1:{port}")],
-        ..Default::default()
-    })
-    .await?;
-    older
-        .update_data(
-            OlderReplicasLease,
-            Some(Duration::from_secs(2 * HELD_FOR_S)),
-        )
-        .await?;
-
-    let over = NOW_TIME + HELD_FOR_S;
-    MockClock::set_time(Duration::from_secs(over));
-    left.remove_timedout_workers(over).await?;
-    assert_eq!(
-        count(&left, &operations, is_queued).await?,
-        2,
-        "what the worker stopped was left executing for an older replica"
-    );
-    Ok(())
-}
-
-/// The replica of a worker that keeps its actions dies, and the worker
-/// reaches no other. The worker runs on until the window it was told has
-/// passed since it took its connection for lost, and that is a worker
-/// timeout after it last heard from the replica at the latest. Its lease
-/// lasts that long, renewal included, so a peer takes the worker for alive
-/// until it has given up, and requeues nothing it still runs.
-#[nativelink_test]
-async fn a_keeping_workers_lease_lasts_until_it_has_given_up() -> Result<(), Error> {
-    let Running {
-        fake_redis,
-        scheduler,
-        clients: _clients,
-        ..
-    } = running_two(Backend::FakeRedis).await?;
-    let fake_redis = fake_redis.expect("the Redis backend has a fake");
-    assert_eq!(fake_redis.time_to_live(&lease_key()), Some(KEEPER_LEASE));
-
-    let renewed = NOW_TIME + 5;
-    MockClock::set_time(Duration::from_secs(renewed));
-    scheduler
-        .worker_keep_alive_received(&worker_id(), renewed, None)
-        .await?;
-    scheduler.remove_timedout_workers(renewed).await?;
-    let taken_lease_left = KEEPER_LEASE.saturating_sub(Duration::from_secs(5));
-    on_the_mock_clock(
-        async {
-            while fake_redis
-                .time_to_live(&lease_key())
-                .is_none_or(|ttl| ttl <= taken_lease_left)
-            {
-                tokio::task::yield_now().await;
-            }
-        },
-        Duration::from_secs(1),
-    )
-    .await
-    .err_tip(|| "the lease was never renewed for the window")?;
-
-    // The replica dies now, with nothing renewed after.
-    let peer = replica_on(&fake_redis).await?;
-    let given_up = renewed + WORKER_TIMEOUT_S + ADOPTION_WINDOW.as_secs();
-    MockClock::set_time(Duration::from_secs(given_up - 1));
-    assert_eq!(
-        peer.worker_registry_for_test()
-            .fleet_liveness(&worker_id(), WORKER_TIMEOUT, at(given_up - 1))
-            .await,
-        WorkerLiveness::Alive,
-        "a peer would requeue what the worker still runs"
-    );
-    Ok(())
-}
-
-/// The store refuses the hand-over written when the connection is lost.
-/// The next sweep writes it again, for what is left of the hold: without
-/// it the lease would lapse a worker timeout after it was taken, and a peer
-/// would requeue what the worker runs.
-#[nativelink_test]
-async fn a_hand_over_the_store_refused_is_written_at_the_next_sweep() -> Result<(), Error> {
-    let Running {
-        scheduler,
-        fake_redis,
-        clients: _clients,
-        ..
-    } = running_two(Backend::FakeRedis).await?;
-    let fake_redis = fake_redis.expect("the Redis backend has a fake");
-    fake_redis.fail_commands("*", Some("wl_"), Fault::Error("refused".into()), Some(1));
-    scheduler.worker_disconnected(&worker_id(), 1).await?;
-    assert_eq!(fake_redis.time_to_live(&lease_key()), Some(KEEPER_LEASE));
-
-    let next = NOW_TIME + 1;
-    MockClock::set_time(Duration::from_secs(next));
-    scheduler.remove_timedout_workers(next).await?;
-    assert_eq!(
-        fake_redis.time_to_live(&lease_key()),
-        Some(Duration::from_secs(HELD_FOR_S - 1))
-    );
-    Ok(())
-}
-
 /// A worker scheduler alone, on `store`, with no peers.
 fn api_scheduler(store: Arc<dyn WorkerStateManager>) -> Arc<ApiWorkerScheduler> {
     api_scheduler_with(store, Arc::new(WorkerRegistry::new()))
@@ -1742,9 +1275,6 @@ fn api_scheduler_with(
         registry,
         None,
         None,
-        false,
-        Duration::from_secs(15),
-        "scheduler".to_string(),
     )
 }
 
@@ -2112,217 +1642,5 @@ async fn a_store_that_cannot_be_read_refuses_the_reconnect_and_stops_nothing() -
     assert_eq!(sent(&mut rx), vec![]);
     send_result(&scheduler, &operations[0]).await?;
     assert_eq!(count(&scheduler, &operations, is_completed).await?, 1);
-    Ok(())
-}
-
-/// One write of leases: who, for which workers, dated when, for how long.
-type LeaseWrite = (String, Vec<WorkerId>, SystemTime, Duration);
-
-/// Leases as the shared store keeps them, with a renewal that can be made
-/// to wait.
-#[derive(Debug, Default)]
-struct RecordedLeases {
-    /// Each write in the order it landed.
-    writes: Mutex<Vec<LeaseWrite>>,
-    /// Woken after each write lands.
-    written: Notify,
-    /// When set, the next write waits for `release`.
-    hold_next: Mutex<bool>,
-    waiting: Notify,
-    release: Notify,
-}
-
-#[async_trait]
-impl WorkerLeases for RecordedLeases {
-    async fn renew(
-        &self,
-        scheduler_id: &str,
-        worker_ids: &[WorkerId],
-        now: SystemTime,
-        ttl: Duration,
-    ) -> Result<(), Error> {
-        if core::mem::take(&mut *self.hold_next.lock()) {
-            self.waiting.notify_one();
-            self.release.notified().await;
-        }
-        self.writes
-            .lock()
-            .push((scheduler_id.to_string(), worker_ids.to_vec(), now, ttl));
-        self.written.notify_one();
-        Ok(())
-    }
-
-    async fn renewed_at(&self, worker_id: &WorkerId) -> Result<Option<SystemTime>, Error> {
-        Ok(self.last_write(worker_id).map(|(_, _, at, _)| at))
-    }
-
-    async fn adopted_by(&self, worker_id: &WorkerId) -> Result<Option<String>, Error> {
-        Ok(self.last_write(worker_id).map(|(holder, _, _, _)| holder))
-    }
-}
-
-impl RecordedLeases {
-    fn last_write(&self, worker_id: &WorkerId) -> Option<LeaseWrite> {
-        self.writes
-            .lock()
-            .iter()
-            .rev()
-            .find(|(_, worker_ids, _, _)| worker_ids.contains(worker_id))
-            .cloned()
-    }
-}
-
-/// A renewal already on its way to the store when a worker is detached
-/// must not land after the hand-over: it would leave the lease to lapse a
-/// worker timeout later, and a peer would requeue what the worker runs
-/// with most of its window left.
-#[nativelink_test]
-async fn a_renewal_in_flight_does_not_land_after_the_hand_over() -> Result<(), Error> {
-    let leases = Arc::new(RecordedLeases::default());
-    let registry = Arc::new(WorkerRegistry::new());
-    registry.set_leases(leases.clone());
-    registry.register_worker(&worker_id(), at(NOW_TIME)).await;
-
-    *leases.hold_next.lock() = true;
-    registry
-        .renew_leases("here", WORKER_TIMEOUT, at(NOW_TIME))
-        .await;
-    leases.waiting.notified().await;
-
-    let until = at(NOW_TIME + HELD_FOR_S);
-    registry.detach_worker(&worker_id(), until).await;
-    let detached = [worker_id()];
-    let mut hand_over = core::pin::pin!(registry.hand_over_leases(
-        "here",
-        &detached,
-        until,
-        Duration::from_secs(HELD_FOR_S)
-    ));
-    assert!(
-        futures::poll!(&mut hand_over).is_pending(),
-        "the hand-over did not wait for the renewal in flight"
-    );
-    leases.release.notify_one();
-    hand_over.await?;
-
-    let writes = leases.writes.lock().clone();
-    assert_eq!(
-        writes.last(),
-        Some(&(
-            "here".to_string(),
-            detached.to_vec(),
-            until,
-            Duration::from_secs(HELD_FOR_S)
-        )),
-        "the last write is the hand-over: {writes:?}"
-    );
-
-    // A renewal after the hand-over leaves the detached worker's lease be.
-    let other = WorkerId("other".to_string());
-    let later = at(NOW_TIME + WORKER_TIMEOUT_S);
-    registry.register_worker(&other, later).await;
-    registry.renew_leases("here", WORKER_TIMEOUT, later).await;
-    while leases.writes.lock().len() < 3 {
-        leases.written.notified().await;
-    }
-    assert_eq!(leases.writes.lock()[2].1, vec![other]);
-
-    // A peer with the same worker timeout reads the lease as held for the
-    // whole of the window, though it was written once.
-    let peer = WorkerRegistry::new();
-    peer.set_leases(leases);
-    peer.set_peers_renew_leases(true);
-    assert_eq!(
-        peer.fleet_liveness(&worker_id(), WORKER_TIMEOUT, at(NOW_TIME + HELD_FOR_S - 1))
-            .await,
-        WorkerLiveness::Alive
-    );
-    Ok(())
-}
-
-/// A lease taken as a worker connects that is still on its way to the store
-/// when the connection drops must not land after the hand-over that
-/// follows: the lease would last a worker timeout, not the hold.
-#[nativelink_test]
-async fn a_lease_taken_on_connecting_does_not_land_after_the_hand_over() -> Result<(), Error> {
-    let leases = Arc::new(RecordedLeases::default());
-    let registry = Arc::new(WorkerRegistry::new());
-    registry.set_leases(leases.clone());
-    *leases.hold_next.lock() = true;
-    let taking = tokio::spawn({
-        let registry = registry.clone();
-        async move {
-            registry
-                .take_lease("here", &worker_id(), at(NOW_TIME), WORKER_TIMEOUT)
-                .await
-        }
-    });
-    leases.waiting.notified().await;
-
-    let until = at(NOW_TIME + HELD_FOR_S);
-    registry.detach_worker(&worker_id(), until).await;
-    let detached = [worker_id()];
-    let mut hand_over = core::pin::pin!(registry.hand_over_leases(
-        "here",
-        &detached,
-        until,
-        Duration::from_secs(HELD_FOR_S)
-    ));
-    assert!(
-        futures::poll!(&mut hand_over).is_pending(),
-        "the hand-over did not wait for the lease being taken"
-    );
-    leases.release.notify_one();
-    taking
-        .await
-        .map_err(|err| make_err!(Code::Internal, "{err}"))??;
-    hand_over.await?;
-    assert_eq!(
-        leases.last_write(&worker_id()).map(|(_, _, _, ttl)| ttl),
-        Some(Duration::from_secs(HELD_FOR_S))
-    );
-    Ok(())
-}
-
-/// A renewal that falls while a connecting worker's lease is being written
-/// waits for that write instead of giving up: in a burst of reconnects on a
-/// slow store, giving up each time would let every other worker's lease
-/// lapse.
-#[nativelink_test]
-async fn a_renewal_waits_for_a_lease_being_taken() -> Result<(), Error> {
-    let leases = Arc::new(RecordedLeases::default());
-    let registry = Arc::new(WorkerRegistry::new());
-    registry.set_leases(leases.clone());
-    *leases.hold_next.lock() = true;
-    let connecting = WorkerId("connecting".to_string());
-    let taking = tokio::spawn({
-        let registry = registry.clone();
-        let connecting = connecting.clone();
-        async move {
-            registry
-                .take_lease("here", &connecting, at(NOW_TIME), WORKER_TIMEOUT)
-                .await
-        }
-    });
-    leases.waiting.notified().await;
-
-    registry.register_worker(&worker_id(), at(NOW_TIME)).await;
-    registry
-        .renew_leases("here", WORKER_TIMEOUT, at(NOW_TIME))
-        .await;
-    leases.release.notify_one();
-    taking
-        .await
-        .map_err(|err| make_err!(Code::Internal, "{err}"))??;
-    on_the_mock_clock(
-        async {
-            while leases.last_write(&worker_id()).is_none() {
-                leases.written.notified().await;
-            }
-        },
-        Duration::from_secs(1),
-    )
-    .await
-    .err_tip(|| "the renewal gave up while the lease was being taken")?;
     Ok(())
 }

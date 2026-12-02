@@ -43,6 +43,6 @@ pub use checker::{Facts, Invariant, Violation, check, verdict};
 pub use clock::SimClock;
 pub use nativelink_redis_tester::Fault;
 pub use net::Link;
-pub use scenario::{Expect, Report, Scenario, Step};
+pub use scenario::{Expect, LEADER, Report, Scenario, Step};
 pub use trace::{Event, Outcome, Record, Rejoin, Stage};
 pub use world::{Backend, WorkerSpec};

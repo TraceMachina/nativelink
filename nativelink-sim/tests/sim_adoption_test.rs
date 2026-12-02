@@ -24,7 +24,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use nativelink_error::Error;
 use nativelink_sim::{
-    Action, Backend, Event, Keeps, Outcome, Record, Report, Run, Scenario, Step, WorkerSpec, check,
+    Action, Backend, Event, Keeps, LEADER, Outcome, Record, Report, Run, Scenario, Step,
+    WorkerSpec, check,
 };
 
 /// The scheduler's `worker_timeout_s` default, and the window it tells a
@@ -452,16 +453,18 @@ fn a_worker_that_meets_a_scheduler_that_does_not_adopt_stops_what_it_kept() -> R
 #[test]
 fn a_kill_the_worker_answers_costs_its_other_action_nothing() -> Result<(), Error> {
     let scenario = Scenario::new("adoption-answered-kill", 79)
-        .spec(|spec| spec.max_action_executing_timeout_s = 100)
+        .spec(|spec| spec.max_action_executing_timeout_s = 200)
         .workers(1, keeper(Keeps::ALL))
         // Hangs until it is killed, then runs for a second.
         .at(
             0,
             Step::execute("c1", Action::new(1).attempts(&[Run::Hang, Run::Succeed])),
         )
-        // Still running when an unanswered kill would have the worker
-        // evicted, a minute after the kill, and done before its own ceiling.
-        .at(110_000, Step::execute("c2", Action::new(2).run_ms(80_000)))
+        // Fills the worker's second slot before the first action's ceiling,
+        // so its requeue cannot come straight back here; still running when
+        // an unanswered kill would have the worker evicted, a minute after
+        // the kill, and done before its own ceiling.
+        .at(150_000, Step::execute("c2", Action::new(2).run_ms(140_000)))
         .settle(Duration::from_mins(3));
     for report in run(&scenario, &["w0"])? {
         let backend = report.backend;
@@ -513,4 +516,88 @@ fn a_scheduler_restart_mid_build_redispatches_nothing_the_store_kept() -> Result
         assert!(all_exited_zero(&report), "{backend:?}");
     }
     Ok(())
+}
+
+/// The worker process restarts in place five seconds into a ten-second
+/// action, under the same id and holding nothing, with its old connection
+/// closed or left half open. It reconnects to its scheduler, which requeues
+/// the action at once.
+#[test]
+fn a_worker_restarted_in_place_has_its_action_requeued_at_once() -> Result<(), Error> {
+    for half_open in [false, true] {
+        let scenario = Scenario::new(&format!("adoption-restart-half-open-{half_open}"), 81)
+            .workers(1, keeper(Keeps::ALL))
+            .at(0, Step::execute("c1", Action::new(1).run_ms(10_000)))
+            .at(
+                CUT_AT_MS,
+                Step::RestartWorker {
+                    worker: 0,
+                    half_open,
+                },
+            )
+            .settle(Duration::from_mins(3));
+        for report in run(&scenario, &["w0"])? {
+            requeued_at_once(
+                &report,
+                &format!("half open {half_open}"),
+                CUT_AT_MS + WORKER_TIMEOUT_MS,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// As above as the leader dies: the restarted process reaches the next
+/// leader once it has taken the lease, and that one holds nothing for the
+/// worker. It requeues the action as the worker connects, long before its
+/// hold of the last leader's workers would end.
+#[test]
+fn a_worker_restarted_as_its_leader_dies_has_its_action_requeued_at_once() -> Result<(), Error> {
+    let scenario = Scenario::new("adoption-restart-as-the-leader-dies", 82)
+        .backends(&[Backend::Replicas(2)])
+        .workers(1, keeper(Keeps::ALL))
+        .at(0, Step::execute("c1", Action::new(1).run_ms(10_000)))
+        .at(CUT_AT_MS, Step::SchedulerDown.on(LEADER))
+        .at(
+            CUT_AT_MS,
+            Step::RestartWorker {
+                worker: 0,
+                half_open: false,
+            },
+        )
+        .settle(Duration::from_mins(3));
+    let report = scenario.run_on(Backend::Replicas(2))?;
+    let violations = check(&as_kept(&report.records, &["w0"]), &report.facts);
+    assert!(
+        violations.is_empty(),
+        "{}: {violations:?}\n{}",
+        scenario.name(),
+        report.tail(60)
+    );
+    // The lease lapses within two worker timeouts of the death.
+    requeued_at_once(
+        &report,
+        "as the leader dies",
+        CUT_AT_MS + 3 * WORKER_TIMEOUT_MS,
+    );
+    Ok(())
+}
+
+/// `a1` ran twice, the second time dispatched before `by_ms` and never
+/// beside the first.
+fn requeued_at_once(report: &Report, case: &str, by_ms: u64) {
+    let backend = report.backend;
+    assert_eq!(executions(report, "a1"), 2, "{backend:?} {case}");
+    let again = dispatched_at(report, "a1")[1];
+    assert!(
+        again < by_ms,
+        "{backend:?} {case}: dispatched again at {again} ms\n{}",
+        report.tail(40)
+    );
+    assert_eq!(
+        ran_twice_at_once(report),
+        Vec::<String>::new(),
+        "{backend:?} {case}"
+    );
+    assert!(all_exited_zero(report), "{backend:?} {case}");
 }

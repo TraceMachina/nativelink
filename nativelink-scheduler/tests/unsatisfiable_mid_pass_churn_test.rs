@@ -100,11 +100,8 @@ async fn a_worker_of_a_kind_already_there_joining_mid_pass_does_not_put_the_fail
         )
         .await?;
         let _first_worker = add_cpu_worker(&scheduler, "first").await?;
-        // No other scheduler has workers, and that has been known for long
-        // enough to be relied on.
-        scheduler.set_peer_schedulers_for_test(Vec::new()).await;
+        // The first worker joined long before the action arrives.
         MockClock::advance(Duration::from_secs(TIMEOUT_S));
-        scheduler.set_peer_schedulers_for_test(Vec::new()).await;
 
         let base = make_base_action_info(
             UNIX_EPOCH + MockClock::time(),
@@ -135,7 +132,6 @@ async fn a_worker_of_a_kind_already_there_joining_mid_pass_does_not_put_the_fail
         .unwrap_or_else(|_| panic!("{backend:?}: no pass found the action unsatisfiable"));
 
         MockClock::advance(Duration::from_secs(TIMEOUT_S));
-        scheduler.set_peer_schedulers_for_test(Vec::new()).await;
         // Two passes begin, noting the fleet as it is, and wait to read the
         // queue: the scheduler's own, then one started here.
         task_change_notify.notify_one();

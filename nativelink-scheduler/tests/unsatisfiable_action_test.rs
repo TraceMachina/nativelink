@@ -521,31 +521,6 @@ async fn losing_the_last_capable_worker_while_it_is_busy_starts_the_clock() -> R
 }
 
 #[nativelink_test]
-async fn peers_becoming_known_drops_the_verdict_cached_while_they_were_unknown() -> Result<(), Error>
-{
-    let scheduler = make_scheduler(&make_spec(TIMEOUT_S));
-    let _worker_rx = add_worker(&scheduler, "cpu", cpu_worker_properties(), 0).await?;
-    scheduler.set_peers_unknown_for_test().await;
-
-    // With the peers unknown the pass caches "one of them might have a GPU".
-    let action = add_action(&scheduler, 1, gpu_action_properties()).await?;
-    scheduler.do_try_match_quietly_for_test().await?;
-    MockClock::advance(Duration::from_secs(TIMEOUT_S));
-    scheduler.do_try_match_quietly_for_test().await?;
-    assert_eq!(stage_of(action.as_ref()).await?, ActionStage::Queued);
-
-    // The first census says they have none. The union of shapes is what it
-    // was, but the cached verdict is no longer true.
-    scheduler.set_peer_fleet_for_test(Vec::new()).await;
-    scheduler.do_try_match_quietly_for_test().await?;
-    assert_eq!(stage_of(action.as_ref()).await?, ActionStage::Queued);
-    MockClock::advance(Duration::from_secs(TIMEOUT_S));
-    scheduler.do_try_match_quietly_for_test().await?;
-    assert_failed_as_unsatisfiable(&stage_of(action.as_ref()).await?);
-    Ok(())
-}
-
-#[nativelink_test]
 async fn waiting_client_is_woken_by_the_failure() -> Result<(), Error> {
     let scheduler = make_scheduler(&make_spec(TIMEOUT_S));
     let _worker_rx = add_worker(&scheduler, "cpu", cpu_worker_properties(), 0).await?;
@@ -625,82 +600,6 @@ async fn empty_fleet_is_never_failed() -> Result<(), Error> {
     MockClock::advance(Duration::from_secs(TIMEOUT_S * 10));
     scheduler.do_try_match_for_test().await?;
     assert_eq!(stage_of(action.as_ref()).await?, ActionStage::Queued);
-    Ok(())
-}
-
-#[nativelink_test]
-async fn a_peer_schedulers_capable_worker_prevents_the_failure() -> Result<(), Error> {
-    let scheduler = make_scheduler(&make_spec(TIMEOUT_S));
-    let _worker_rx = add_worker(&scheduler, "cpu", cpu_worker_properties(), 0).await?;
-
-    // Another scheduler on the same state has a GPU worker connected.
-    scheduler
-        .set_peer_fleet_for_test(vec![gpu_worker_properties()])
-        .await;
-
-    let action = add_action(&scheduler, 1, gpu_action_properties()).await?;
-    scheduler.do_try_match_for_test().await?;
-    MockClock::advance(Duration::from_secs(TIMEOUT_S * 10));
-    scheduler.do_try_match_for_test().await?;
-    assert_eq!(stage_of(action.as_ref()).await?, ActionStage::Queued);
-
-    // Once that worker is gone, the clock starts from there.
-    scheduler.set_peer_fleet_for_test(Vec::new()).await;
-    scheduler.do_try_match_for_test().await?;
-    MockClock::advance(Duration::from_secs(TIMEOUT_S - 1));
-    scheduler.do_try_match_for_test().await?;
-    assert_eq!(stage_of(action.as_ref()).await?, ActionStage::Queued);
-    MockClock::advance(Duration::from_secs(1));
-    scheduler.do_try_match_for_test().await?;
-    assert_failed_as_unsatisfiable(&stage_of(action.as_ref()).await?);
-    Ok(())
-}
-
-#[nativelink_test]
-async fn unknown_peers_never_fail_an_action() -> Result<(), Error> {
-    let scheduler = make_scheduler(&make_spec(TIMEOUT_S));
-    let _worker_rx = add_worker(&scheduler, "cpu", cpu_worker_properties(), 0).await?;
-
-    // The exchange with peer schedulers failed, so one of them might have a
-    // GPU worker.
-    scheduler.set_peers_unknown_for_test().await;
-
-    let action = add_action(&scheduler, 1, gpu_action_properties()).await?;
-    scheduler.do_try_match_for_test().await?;
-    MockClock::advance(Duration::from_secs(TIMEOUT_S * 10));
-    scheduler.do_try_match_for_test().await?;
-    assert_eq!(stage_of(action.as_ref()).await?, ActionStage::Queued);
-
-    // Once the peers are known to have none, the clock starts from there.
-    scheduler.set_peer_fleet_for_test(Vec::new()).await;
-    scheduler.do_try_match_for_test().await?;
-    assert_eq!(stage_of(action.as_ref()).await?, ActionStage::Queued);
-    MockClock::advance(Duration::from_secs(TIMEOUT_S));
-    scheduler.do_try_match_for_test().await?;
-    assert_failed_as_unsatisfiable(&stage_of(action.as_ref()).await?);
-    Ok(())
-}
-
-#[nativelink_test]
-async fn peer_fleet_in_another_order_is_not_a_fleet_change() -> Result<(), Error> {
-    let scheduler = make_scheduler(&make_spec(TIMEOUT_S));
-    let cpu = cpu_worker_properties();
-    let gpu = gpu_worker_properties();
-
-    scheduler
-        .set_peer_fleet_for_test(vec![cpu.clone(), gpu.clone()])
-        .await;
-    let generation = scheduler.fleet_generation_for_test().await;
-
-    // Peers list their workers in no particular order, and two peers may
-    // have the same kind of worker.
-    scheduler
-        .set_peer_fleet_for_test(vec![gpu.clone(), cpu.clone(), gpu])
-        .await;
-    assert_eq!(scheduler.fleet_generation_for_test().await, generation);
-
-    scheduler.set_peer_fleet_for_test(vec![cpu]).await;
-    assert_ne!(scheduler.fleet_generation_for_test().await, generation);
     Ok(())
 }
 
@@ -788,27 +687,6 @@ async fn deadline_wakes_the_loop_before_the_fallback_match_interval() -> Result<
     MockClock::advance(Duration::from_secs(SHORT_TIMEOUT_S));
     tokio::time::sleep(Duration::from_secs(SHORT_TIMEOUT_S + 1)).await;
     assert_failed_as_unsatisfiable(&stage_of(action.as_ref()).await?);
-    Ok(())
-}
-
-#[nativelink_test]
-async fn fleet_shapes_are_the_distinct_worker_totals() -> Result<(), Error> {
-    let scheduler = make_scheduler(&make_spec(TIMEOUT_S));
-    let _a = add_worker(&scheduler, "cpu-a", cpu_worker_properties(), 0).await?;
-    let _b = add_worker(&scheduler, "cpu-b", cpu_worker_properties(), 0).await?;
-    let _c = add_worker(&scheduler, "gpu", gpu_worker_properties(), 0).await?;
-
-    // Running an action reduces what is free, not what was registered.
-    let action = add_action(&scheduler, 1, cpu_action_properties()).await?;
-    scheduler.do_try_match_for_test().await?;
-    assert_eq!(stage_of(action.as_ref()).await?, ActionStage::Executing);
-
-    let mut shapes = scheduler.fleet_shapes_for_test().await;
-    shapes.sort_by_key(|shape| shape.properties["gpu_count"].as_str().into_owned());
-    assert_eq!(
-        shapes,
-        vec![cpu_worker_properties(), gpu_worker_properties()]
-    );
     Ok(())
 }
 

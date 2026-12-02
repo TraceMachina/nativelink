@@ -44,6 +44,7 @@ use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropert
 use nativelink_scheduler::memory_awaited_action_db::{MemoryAwaitedActionDb, OperationIdFn};
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::store_awaited_action_db::StoreAwaitedActionDb;
+use nativelink_scheduler::worker::ADOPTION_WINDOW;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_service::execution_server::ExecutionServer;
 use nativelink_service::worker_api_server::{NowFn, WorkerApiServer};
@@ -55,6 +56,7 @@ use nativelink_util::action_messages::OperationId;
 use nativelink_util::background_spawn;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
+use nativelink_util::leadership::NOT_LEADER_KEY;
 use nativelink_util::operation_state_manager::{
     ClientStateManager, OperationFilter, OperationStageFlags, OrderDirection,
 };
@@ -84,7 +86,10 @@ pub enum Backend {
     FakeRedis,
     /// This many scheduler replicas on one fake Redis, each as `FakeRedis`
     /// is: its own store connection, worker registry, matcher and sweeps.
-    /// Two or more; a run refuses fewer. They share one clock.
+    /// One leads under the lease, as the scheduler factory builds them, and
+    /// clients and workers reach a replica as through a Service: one picked
+    /// per connection, each retrying at once on another when told it is not
+    /// the leader. Two or more; a run refuses fewer. They share one clock.
     Replicas(u8),
 }
 
@@ -162,12 +167,16 @@ struct Worker {
     home: Arc<AtomicUsize>,
     /// Its termination signal.
     shutdown: broadcast::Sender<ShutdownGuard>,
+    /// The id the production worker names itself by.
+    id: Option<String>,
 }
 
 struct Scheduler {
     client: Arc<SimpleScheduler>,
     /// The fake Redis listener this incarnation reached the store through.
     redis_port: Option<u16>,
+    /// The fake Redis that listener is on.
+    redis: Option<FakeRedisBackend<RedisSubscriptionManager>>,
     /// Cut off from the store; see `World::partition_replica`.
     partitioned: bool,
     worker: Arc<dyn WorkerScheduler>,
@@ -183,6 +192,10 @@ pub struct World {
     store_manager: Arc<StoreManager>,
     cas: Store,
     redis: Option<FakeRedisBackend<RedisSubscriptionManager>>,
+    /// The replica promoted on the far side of a partition that isolates
+    /// the primary, and which scheduler replicas reach it.
+    promoted: Option<FakeRedisBackend<RedisSubscriptionManager>>,
+    on_promoted: Vec<bool>,
     /// One slot per replica; `None` while that replica is down.
     schedulers: Vec<Option<Scheduler>>,
     workers: Vec<Worker>,
@@ -214,7 +227,12 @@ impl World {
         trace: Trace,
     ) -> Result<Self, Error> {
         let registry = Arc::new(Registry::default());
-        let net = Net::new(registry.clone(), trace.clone(), backend.replicas());
+        let net = Net::new(
+            registry.clone(),
+            trace.clone(),
+            backend.replicas(),
+            matches!(backend, Backend::Replicas(_)).then_some(seed),
+        );
         let store_manager = Arc::new(StoreManager::new());
         store_manager.add_store(
             CAS_NAME,
@@ -241,6 +259,8 @@ impl World {
             store_manager,
             cas,
             redis,
+            promoted: None,
+            on_promoted: vec![false; backend.replicas()],
             schedulers: (0..backend.replicas()).map(|_| None).collect(),
             workers: Vec::new(),
             clients: HashMap::new(),
@@ -255,6 +275,18 @@ impl World {
             world.scheduler_up(replica).await?;
         }
         Ok(world)
+    }
+
+    /// The replica that leads now.
+    pub(crate) fn leader(&self) -> Result<usize, Error> {
+        self.schedulers
+            .iter()
+            .position(|scheduler| {
+                scheduler
+                    .as_ref()
+                    .is_some_and(|scheduler| scheduler.client.leadership().is_leading())
+            })
+            .ok_or_else(|| make_err!(Code::FailedPrecondition, "No replica leads"))
     }
 
     pub const fn backend(&self) -> Backend {
@@ -287,6 +319,13 @@ impl World {
         self.redis
             .as_ref()
             .map_or(0, FakeRedisBackend::version_conflicts)
+    }
+
+    /// Fenced writes the store refused: a deposed leader's, late.
+    pub fn fence_refusals(&self) -> u64 {
+        self.redis
+            .as_ref()
+            .map_or(0, FakeRedisBackend::fence_refusals)
     }
 
     /// Measures store commands per pass only from `ms` on.
@@ -323,7 +362,12 @@ impl World {
         // A listener per incarnation, so stopping this scheduler can take
         // its connections with it, and its commands can be told from a
         // peer's.
-        let redis = match &self.redis {
+        let store = if self.on_promoted[replica] {
+            self.promoted.as_ref()
+        } else {
+            self.redis.as_ref()
+        };
+        let redis = match store {
             Some(fake) => Some((fake.clone(), fake.clone().run().await)),
             None => None,
         };
@@ -346,7 +390,7 @@ impl World {
             }
         };
         let (client, worker) = match &redis {
-            None => SimpleScheduler::new_with_fleet_exchange_interval(
+            None => SimpleScheduler::new_with_now_fn(
                 &self.spec,
                 MemoryAwaitedActionDb::new_with_operation_id_fn(
                     &EvictionPolicy::default(),
@@ -359,7 +403,6 @@ impl World {
                 SimInstant::now,
                 None,
                 None,
-                Duration::from_secs(5),
             ),
             Some((fake, port)) => {
                 let store = RedisStore::new_standard(RedisSpec {
@@ -381,7 +424,12 @@ impl World {
                     false,
                 )
                 .await?;
-                SimpleScheduler::new_with_fleet_exchange_interval(
+                let db = if matches!(self.backend, Backend::Replicas(_)) {
+                    db.with_leader_lease()?
+                } else {
+                    db
+                };
+                SimpleScheduler::new_with_now_fn(
                     &self.spec,
                     db,
                     on_pass,
@@ -389,7 +437,6 @@ impl World {
                     SimInstant::now,
                     None,
                     None,
-                    Duration::from_secs(5),
                 )
             }
         };
@@ -430,7 +477,8 @@ impl World {
         self.net.serve(replica, Arc::new(worker_api), execution);
         self.schedulers[replica] = Some(Scheduler {
             client,
-            redis_port: redis.map(|(_, port)| port),
+            redis_port: redis.as_ref().map(|(_, port)| *port),
+            redis: redis.map(|(fake, _)| fake),
             partitioned: false,
             worker,
         });
@@ -451,7 +499,7 @@ impl World {
         self.check_replica(replica)?;
         if let Some(scheduler) = self.schedulers[replica].take() {
             self.net.unserve(replica);
-            if let (Some(redis), Some(port)) = (&self.redis, scheduler.redis_port) {
+            if let (Some(redis), Some(port)) = (&scheduler.redis, scheduler.redis_port) {
                 redis.retire_listener(port);
             }
             self.trace.record(if self.schedulers.len() == 1 {
@@ -490,6 +538,80 @@ impl World {
         self.cut_off_replica(replica, silent, FakeRedisBackend::silence_listener)
     }
 
+    /// The replica's store connections stop being read, as across a
+    /// partition whose packets TCP retransmits: what it sends meanwhile
+    /// reaches the store, late, once `release_held` heals it.
+    pub(crate) fn hold_replica(&mut self, replica: usize) -> Result<(), Error> {
+        self.cut_off_replica(replica, true, FakeRedisBackend::hold_listener)
+    }
+
+    /// A zone partition isolates the store's primary with `leader` and the
+    /// workers numbered in `with_leader`. The far side promotes a copy of
+    /// the store, which every other scheduler replica reaches from now on,
+    /// as after re-resolving the master: each restarts on it. The other
+    /// workers lose their connections and reach only the far side.
+    pub(crate) async fn isolate_primary_with(
+        &mut self,
+        leader: usize,
+        with_leader: &[usize],
+    ) -> Result<(), Error> {
+        self.check_replica(leader)?;
+        let Some(redis) = &self.redis else {
+            return Ok(());
+        };
+        self.promoted = Some(redis.fork());
+        // The isolated primary has lost its replicas; the promoted one has one.
+        redis.set_replicas(0);
+        redis.set_replication(0, 0);
+        let others: Vec<usize> = (0..self.schedulers.len())
+            .filter(|replica| *replica != leader)
+            .collect();
+        for replica in &others {
+            self.scheduler_down(*replica)?;
+            self.on_promoted[*replica] = true;
+            self.scheduler_up(*replica).await?;
+        }
+        for index in 0..self.workers.len() {
+            let name = worker_name(index);
+            if with_leader.contains(&index) {
+                self.net.confine(&name, Some(vec![leader]));
+            } else {
+                self.net.confine(&name, Some(others.clone()));
+                self.net.cut(&name);
+            }
+        }
+        Ok(())
+    }
+
+    /// The partition heals: the isolated primary becomes a replica of the
+    /// promoted one, so what it took meanwhile is lost, and every scheduler
+    /// replica still on it restarts on the promoted one. Every worker
+    /// reaches every replica again.
+    pub(crate) async fn heal_isolation(&mut self) -> Result<(), Error> {
+        if self.promoted.is_none() {
+            return Ok(());
+        }
+        let deposed: Vec<usize> = (0..self.schedulers.len())
+            .filter(|replica| !self.on_promoted[*replica])
+            .collect();
+        for replica in deposed {
+            self.scheduler_down(replica)?;
+            self.on_promoted[replica] = true;
+            self.scheduler_up(replica).await?;
+        }
+        for index in 0..self.workers.len() {
+            self.net.confine(&worker_name(index), None);
+        }
+        Ok(())
+    }
+
+    /// Every held replica's store traffic arrives.
+    pub(crate) fn release_held(&self) {
+        if let Some(redis) = &self.redis {
+            redis.release_held();
+        }
+    }
+
     fn cut_off_replica(
         &mut self,
         replica: usize,
@@ -521,7 +643,45 @@ impl World {
     ) -> Result<(), Error> {
         self.check_replica(replica)?;
         for _ in 0..count {
-            let index = self.workers.len();
+            let worker = self.new_worker(self.workers.len(), replica, spec, None);
+            self.workers.push(worker);
+        }
+        Ok(())
+    }
+
+    /// The worker process dies and a new one starts in its place, naming
+    /// itself as the one that died did, as a process restarted in place
+    /// with its id file does.
+    pub(crate) fn restart_worker(&mut self, index: usize, half_open: bool) {
+        let Some(old) = self.workers.get(index) else {
+            return;
+        };
+        if old.task.is_finished() {
+            return;
+        }
+        old.task.abort();
+        if !half_open {
+            self.net.cut(&worker_name(index));
+        }
+        self.trace.record(Event::WorkerStopped {
+            worker: worker_name(index),
+        });
+        let (replica, spec, worker_id) = (
+            old.home.load(Ordering::Acquire),
+            old.spec.clone(),
+            old.id.clone(),
+        );
+        self.workers[index] = self.new_worker(index, replica, &spec, worker_id);
+    }
+
+    fn new_worker(
+        &self,
+        index: usize,
+        replica: usize,
+        spec: &WorkerSpec,
+        worker_id: Option<String>,
+    ) -> Worker {
+        {
             let name = worker_name(index);
             let config = LocalWorkerConfig {
                 name: name.clone(),
@@ -542,14 +702,14 @@ impl World {
             if let Some(keeps) = spec.keeps {
                 let task =
                     adopting_worker::spawn(&name, &self.net, &manager, spec, keeps, home.clone());
-                self.workers.push(Worker {
+                return Worker {
                     task,
                     manager,
                     spec: spec.clone(),
                     home,
                     shutdown: broadcast::channel(1).0,
-                });
-                continue;
+                    id: None,
+                };
             }
             let net = self.net.clone();
             let connect_name = name.clone();
@@ -564,7 +724,7 @@ impl World {
                 Box::new(move || {
                     let client = InProcessWorkerClient::connect(
                         &connect_name,
-                        connect_home.load(Ordering::Acquire),
+                        net.route(connect_home.load(Ordering::Acquire)),
                         &net,
                     );
                     Box::pin(async move { client })
@@ -577,6 +737,11 @@ impl World {
             .with_observed_capacity(None)
             .with_memory_limited(false)
             .with_fixed_free_memory(None);
+            let worker = match worker_id {
+                Some(worker_id) => worker.with_worker_id(worker_id),
+                None => worker,
+            };
+            let worker_id = Some(worker.worker_id().to_string());
             let (shutdown, shutdown_rx) = broadcast::channel(1);
             let trace = self.trace.clone();
             let stopped_name = name.clone();
@@ -588,15 +753,15 @@ impl World {
                 result
             });
             self.trace.record(Event::WorkerStarted { worker: name });
-            self.workers.push(Worker {
+            Worker {
                 task,
                 manager,
                 spec: spec.clone(),
                 home,
                 shutdown,
-            });
+                id: worker_id,
+            }
         }
-        Ok(())
     }
 
     /// The worker's connection closes and it reconnects to `replica`, as
@@ -830,10 +995,14 @@ impl World {
     }
 
     /// Records what the scheduler has executing next to what the workers
-    /// run. Replicas share the store, so any that reaches it answers for
-    /// all of them.
+    /// run. Replicas share the store, so the leader answers for all of
+    /// them; a standby answers nothing.
     pub(crate) async fn record_ledger(&self) -> Result<(), Error> {
-        let scheduler = self.schedulers.iter().flatten().find(|s| !s.partitioned);
+        let scheduler = self
+            .schedulers
+            .iter()
+            .flatten()
+            .find(|s| !s.partitioned && s.client.leadership().is_leading());
         let scheduler_executing = match scheduler {
             Some(scheduler) => {
                 let stream = scheduler
@@ -924,6 +1093,9 @@ fn outcome_of(operation: &Operation) -> Outcome {
 /// gives up, as Bazel's `--remote_retries` does.
 const CLIENT_RETRIES: u32 = 5;
 const CLIENT_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Retries at once on another connection after a not-leader answer, before
+/// one waits `CLIENT_RETRY_DELAY`.
+const NOT_LEADER_RETRIES: u32 = 8;
 
 /// One client operation: `Execute`, then read the stream to the end. A
 /// stream that ends or fails early is re-subscribed with `WaitExecution`;
@@ -942,6 +1114,10 @@ async fn run_client(
     let trace = net.trace().clone();
     let mut name: Option<String> = None;
     let mut failures = 0;
+    let mut not_leader = 0;
+    // Until when a stream that ended before its operation is subscribed to
+    // again without counting a failure, as the gRPC scheduler does.
+    let mut resubscribe_until: Option<tokio::time::Instant> = None;
     let mut last_stage = None;
     // Set when the client comes back from stepping away, which it does at
     // once rather than after the retry delay.
@@ -950,7 +1126,7 @@ async fn run_client(
         if *gone.borrow() {
             break;
         }
-        let replica = *home.borrow_and_update();
+        let replica = net.route(*home.borrow_and_update());
         let Some(server) = net.execution(replica) else {
             if wait_or_gone(&mut gone, CLIENT_RETRY_DELAY).await {
                 break;
@@ -968,8 +1144,36 @@ async fn run_client(
             }
         };
         let mut stream = match response {
-            Ok(response) => response.into_inner(),
+            Ok(response) => {
+                not_leader = 0;
+                resubscribe_until = None;
+                response.into_inner()
+            }
+            // At once on another connection, a few times, as the gRPC
+            // scheduler retries; then as any other refusal.
+            Err(status)
+                if status.metadata().get(NOT_LEADER_KEY).is_some()
+                    && not_leader < NOT_LEADER_RETRIES =>
+            {
+                not_leader += 1;
+                continue;
+            }
+            // Within the window of a stream that ended early, the try is
+            // made again without counting it, unless the scheduler no longer
+            // knows the operation: the gRPC scheduler ends the stream then.
+            Err(status)
+                if status.code() != TonicCode::NotFound
+                    && resubscribe_until
+                        .is_some_and(|until| tokio::time::Instant::now() < until) =>
+            {
+                not_leader = 0;
+                if wait_or_gone(&mut gone, CLIENT_RETRY_DELAY).await {
+                    break;
+                }
+                continue;
+            }
             Err(status) => {
+                not_leader = 0;
                 if name.is_some() && status.code() == TonicCode::NotFound {
                     trace.record(Event::ClientResubmit { op: op.clone() });
                     name = None;
@@ -1016,10 +1220,12 @@ async fn run_client(
                     }
                     Some(Err(status)) => {
                         trace.record(Event::ClientReconnect { op: op.clone(), code: status.code() as i32 });
+                        resubscribe_until.get_or_insert_with(|| tokio::time::Instant::now() + ADOPTION_WINDOW);
                         break;
                     }
                     None => {
                         trace.record(Event::ClientReconnect { op: op.clone(), code: -1 });
+                        resubscribe_until.get_or_insert_with(|| tokio::time::Instant::now() + ADOPTION_WINDOW);
                         break;
                     }
                 },
@@ -1034,6 +1240,7 @@ async fn run_client(
                 changed = epoch.changed() => {
                     if changed.is_err() || *epoch.borrow() != start_epoch {
                         trace.record(Event::ClientReconnect { op: op.clone(), code: Code::Unavailable as i32 });
+                        resubscribe_until.get_or_insert_with(|| tokio::time::Instant::now() + ADOPTION_WINDOW);
                         break;
                     }
                 }

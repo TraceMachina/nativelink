@@ -18,7 +18,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use async_trait::async_trait;
 use futures::{FutureExt, Stream, StreamExt, future, stream};
 use mock_instant::thread_local::MockClock;
 use nativelink_config::schedulers::SimpleSpec;
@@ -40,7 +39,7 @@ use nativelink_scheduler::simple_scheduler_state_manager::{
     OnWorker, SimpleSchedulerStateManager, SweptAttempt, TimeoutCause,
 };
 use nativelink_scheduler::worker::Worker;
-use nativelink_scheduler::worker_registry::{WorkerLeases, WorkerRegistry};
+use nativelink_scheduler::worker_registry::WorkerRegistry;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, ActionState, ActionUniqueKey, ActionUniqueQualifier,
@@ -195,16 +194,12 @@ fn state_manager_no_executing_ceiling(
     )
 }
 
-/// An orphan must still be reaped when `max_action_executing_timeout_s` is
-/// disabled, which is its default.
-///
-/// An HPA scaling a replica down leaves its workers' actions Executing in
-/// shared state, naming worker ids no surviving instance recognises. If the
-/// only ceiling for Unknown were the executing timeout, the default config
-/// would never reap them and every scale-down would leak actions until the
-/// client gave up.
+/// An action executing on a worker this scheduler does not know, with no
+/// hold after taking the lease running: no worker can still run it, so it
+/// is reaped once silent for the worker timeout, with
+/// `max_action_executing_timeout_s` disabled as it is by default.
 #[nativelink_test]
-async fn reaps_an_orphan_even_with_the_executing_ceiling_disabled() -> Result<(), Error> {
+async fn reaps_an_action_on_a_worker_not_known_here_at_the_worker_timeout() -> Result<(), Error> {
     MockClock::set_time(Duration::from_secs(NOW_TIME));
     let action = executing_action(
         &WorkerId::from(String::from("owner-was-scaled-down")),
@@ -212,40 +207,34 @@ async fn reaps_an_orphan_even_with_the_executing_ceiling_disabled() -> Result<()
     );
     let state_mgr = state_manager_no_executing_ceiling(Arc::new(WorkerRegistry::new()));
 
-    // Past worker_timeout_s: still must not fire, this could be a healthy
-    // action on a peer's worker.
     MockClock::advance(WORKER_TIMEOUT + Duration::from_mins(1));
     assert!(
-        !state_mgr.should_timeout_operation(&action).await,
-        "must not reap at worker_timeout_s just because the ceiling is disabled"
-    );
-
-    // Past the orphan backstop: now it has to go, or it never will.
-    MockClock::advance(Duration::from_mins(61));
-    assert!(
         state_mgr.should_timeout_operation(&action).await,
-        "an orphan must be reaped by the backstop when no ceiling is configured"
+        "an action no worker can run must not wait an hour"
     );
     Ok(())
 }
 
-/// An action on a worker connected to a DIFFERENT scheduler instance must not
-/// be timed out here. This instance never sees that worker's heartbeats, so
-/// the action's timestamp looks frozen however healthy it is.
+/// While the hold after taking the lease runs, an action on a worker the
+/// last leader had is not timed out here: this process never sees that
+/// worker's heartbeats, so the action's timestamp looks frozen however
+/// healthy it is.
 #[nativelink_test]
-async fn does_not_time_out_a_peer_instances_worker() -> Result<(), Error> {
+async fn does_not_time_out_the_last_leaders_worker_during_the_hold() -> Result<(), Error> {
     MockClock::set_time(Duration::from_secs(NOW_TIME));
-    // Deliberately not registered here: it belongs to another instance.
+    // Deliberately not registered here: the last leader had it.
     let action = executing_action(
-        &WorkerId::from(String::from("owned-by-another-scheduler")),
+        &WorkerId::from(String::from("owned-by-the-last-leader")),
         make_system_time(0),
     );
-    let state_mgr = state_manager(Arc::new(WorkerRegistry::new()));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.hold_after_takeover(Duration::from_hours(1));
+    let state_mgr = state_manager(registry);
 
     MockClock::advance(WORKER_TIMEOUT + Duration::from_mins(1));
     assert!(
         !state_mgr.should_timeout_operation(&action).await,
-        "must not time out an action on a peer instance's worker"
+        "must not time out an action on the last leader's worker during the hold"
     );
     Ok(())
 }
@@ -476,29 +465,30 @@ async fn measures_the_grace_from_the_workers_last_update() -> Result<(), Error> 
     Ok(())
 }
 
-/// A peer instance's live worker enforces `Action.timeout` itself too, so it
-/// gets the same grace here.
+/// The last leader's worker, still live during the hold, enforces
+/// `Action.timeout` itself too, so it gets the same grace here.
 #[nativelink_test]
-async fn gives_a_peer_instances_worker_the_grace() -> Result<(), Error> {
+async fn gives_the_last_leaders_worker_the_grace() -> Result<(), Error> {
     MockClock::set_time(Duration::from_secs(NOW_TIME));
-    // Deliberately not registered here: it belongs to another instance.
+    // Deliberately not registered here: the last leader had it.
     let action = action_with_timeout(
-        &WorkerId::from(String::from("owned-by-another-scheduler")),
+        &WorkerId::from(String::from("owned-by-the-last-leader")),
         make_system_time(0),
     );
-    let state_mgr = state_manager_no_executing_ceiling(Arc::new(WorkerRegistry::new()));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.hold_after_takeover(Duration::from_hours(1));
+    let state_mgr = state_manager_no_executing_ceiling(registry);
 
     MockClock::advance(WITHIN_GRACE);
     assert!(
         !state_mgr.should_timeout_operation(&action).await,
-        "a peer's worker's action within the grace is the worker's to end"
+        "the last leader's worker's action within the grace is the worker's to end"
     );
     Ok(())
 }
 
-/// An orphan nobody reaps, or a peer's worker that never reports, is timed
-/// out by `Action.timeout` past the grace rather than waiting for the orphan
-/// ceiling.
+/// An action on a worker not known here is timed out by `Action.timeout`
+/// past the grace too.
 #[nativelink_test]
 async fn times_out_an_orphan_on_action_timeout_past_the_grace() -> Result<(), Error> {
     MockClock::set_time(Duration::from_secs(NOW_TIME));
@@ -1676,53 +1666,6 @@ async fn executing_sweep_rechecks_the_worker_before_it_queues_an_overdue_action_
         .sweep_executing_actions(&first_stopped, &mut HashMap::new(), Duration::from_mins(1))
         .await?;
     assert_eq!(report.retired, 0);
-    assert_eq!(
-        count_in_stage(&state_mgr, OperationStageFlags::Executing).await?,
-        1
-    );
-    Ok(())
-}
-
-/// Another scheduler replica holding every worker's lease, renewed now.
-#[derive(Debug)]
-struct PeerHoldsEveryLease;
-
-#[async_trait]
-impl WorkerLeases for PeerHoldsEveryLease {
-    async fn renew(
-        &self,
-        _scheduler_id: &str,
-        _worker_ids: &[WorkerId],
-        _now: SystemTime,
-        _ttl: Duration,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-
-    async fn renewed_at(&self, _worker_id: &WorkerId) -> Result<Option<SystemTime>, Error> {
-        Ok(Some(SystemTime::UNIX_EPOCH + MockClock::time()))
-    }
-}
-
-/// Past the ceiling, an action on a worker another replica holds by a
-/// current lease is left to that replica: it may still be running there,
-/// so this sweep neither queues it again nor has a worker to tell.
-#[nativelink_test]
-async fn executing_sweep_leaves_an_overdue_action_on_a_peers_live_worker() -> Result<(), Error> {
-    MockClock::set_time(Duration::from_secs(NOW_TIME));
-    let worker_id = WorkerId::from(String::from("held-by-a-peer"));
-    let registry = Arc::new(WorkerRegistry::new());
-    registry.set_leases(Arc::new(PeerHoldsEveryLease));
-    let state_mgr = state_manager(registry);
-    queue_and_assign(&state_mgr, &worker_id).await?;
-
-    let not_ours = |_: WorkerId, _: OperationId| future::ready(None).boxed();
-    MockClock::advance(MAX_EXECUTING + Duration::from_mins(1));
-    let report = state_mgr
-        .sweep_executing_actions(&not_ours, &mut HashMap::new(), Duration::from_mins(1))
-        .await?;
-    assert_eq!(report.retired, 0);
-    assert_eq!(report.kills, Vec::new());
     assert_eq!(
         count_in_stage(&state_mgr, OperationStageFlags::Executing).await?,
         1

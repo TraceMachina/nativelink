@@ -24,8 +24,6 @@ use nativelink_macro::nativelink_test;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     UpdateForWorker, WorkerLoad, update_for_worker,
 };
-use nativelink_scheduler::api_worker_scheduler::hold_owner;
-use nativelink_scheduler::awaited_action_db::PeerScheduler;
 use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::Worker;
@@ -1147,79 +1145,6 @@ async fn at_most_the_cap_is_held() -> Result<(), Error> {
         add_action(&scheduler, &mut listeners, 12, SMALL_KB).await?;
         assert_eq!(dispatches(&mut a).len() + dispatches(&mut b).len(), 2);
     }
-    Ok(())
-}
-
-/// Scheduler replicas sharing a queue take turns holding, by a hash of the
-/// action over the replicas whose workers would fit it: a peer whose
-/// workers would not fit it is never the owner, and when the peer would,
-/// this scheduler holds only for the actions that fall to it.
-#[nativelink_test]
-async fn replicas_take_turns_holding() -> Result<(), Error> {
-    let scheduler = make_scheduler(Options::default());
-    let mut listeners = Listeners::new();
-    let mut a = add_worker(&scheduler, "a").await?;
-    let mut b = add_worker(&scheduler, "b").await?;
-    let shape = |memory_kb: u64| {
-        PlatformProperties::new(HashMap::from([(
-            "memory_kb".to_string(),
-            PlatformPropertyValue::Minimum(memory_kb),
-        )]))
-    };
-    // A peer with workers too small for the large action: this scheduler
-    // holds for it whatever the hash says.
-    scheduler
-        .set_peer_schedulers_for_test(vec![PeerScheduler {
-            scheduler_id: "peer".to_string(),
-            workers: vec![shape(LARGE_KB - 1)],
-            renews_worker_leases: true,
-        }])
-        .await;
-    let (_, _, large) =
-        two_busy_workers_and_a_large_action(&scheduler, &mut listeners, &mut a, &mut b).await?;
-    pass_after(&scheduler, HOLD_AFTER_S).await?;
-    assert_eq!(held(&scheduler).await.len(), 1);
-
-    // A peer whose workers would fit it: whichever of the two the hash
-    // names holds, and the other does not.
-    let local = scheduler.scheduler_id_for_test().to_string();
-    let mut owners = vec![local.as_str(), "peer"];
-    owners.sort_unstable();
-    let local_owns = hold_owner(&large, &owners) == local;
-    scheduler
-        .set_peer_schedulers_for_test(vec![PeerScheduler {
-            scheduler_id: "peer".to_string(),
-            workers: vec![shape(WORKER_KB)],
-            renews_worker_leases: true,
-        }])
-        .await;
-    // The existing hold stands; a fresh one goes by the owner. Expire it
-    // and let the cooldown pass, then see whether it comes back.
-    pass_after(&scheduler, MAX_HOLD_S).await?;
-    assert_eq!(held(&scheduler).await, Vec::<String>::new());
-    pass_after(&scheduler, MAX_HOLD_S).await?;
-    assert_eq!(
-        held(&scheduler).await.len(),
-        usize::from(local_owns),
-        "held here only when the hash names this scheduler (owner: {})",
-        hold_owner(&large, &owners)
-    );
-    // Another action, which the hash sends to the other owner, shows the
-    // turn-taking rather than a fixed verdict.
-    let other = loop {
-        let digest = u8::try_from(30 + listeners.len()).unwrap_or(250);
-        let action = add_action(&scheduler, &mut listeners, digest, LARGE_KB).await?;
-        if (hold_owner(&action, &owners) == local) != local_owns {
-            break action;
-        }
-    };
-    pass_after(&scheduler, HOLD_AFTER_S).await?;
-    assert_eq!(
-        held(&scheduler).await.len(),
-        usize::from(!local_owns),
-        "the other action falls to the other owner ({})",
-        hold_owner(&other, &owners)
-    );
     Ok(())
 }
 

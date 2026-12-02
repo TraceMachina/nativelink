@@ -18,7 +18,6 @@
 //! through the error path.
 
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -118,9 +117,6 @@ async fn dispatched() -> Result<Fixture, Error> {
         Arc::new(WorkerRegistry::new()),
         None,
         None,
-        false,
-        Duration::from_secs(15),
-        "scheduler".to_string(),
     );
     let worker_id = WorkerId::from(String::from("worker"));
     let (tx, mut rx) = mpsc::channel(8);

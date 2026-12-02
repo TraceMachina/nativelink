@@ -11,6 +11,7 @@ nativelink-util = { path = "../nativelink-util" }
 
 either = { version = "1.15.0", default-features = false }
 redis = { version = "1.0.2", default-features = false, features = [
+  "script",
   "tokio-comp",
 ] }
 redis-protocol = { version = "6.0.0", default-features = false, features = [
