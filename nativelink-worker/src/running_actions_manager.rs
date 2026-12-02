@@ -223,7 +223,7 @@ async fn stop_action(
     why: &str,
 ) -> Fuse<BoxFuture<'static, ()>> {
     debug!(grace_ms = grace.as_millis(), why, "Stopping action");
-    #[cfg(target_os = "linux")]
+    #[cfg(target_family = "unix")]
     if !grace.is_zero()
         && let Some(pgid) = child.id()
     {
@@ -2478,12 +2478,16 @@ async fn upload_file(
 }
 
 async fn upload_symlink(
-    full_path: impl AsRef<Path> + Debug,
-    full_work_directory_path: impl AsRef<Path>,
+    full_path: impl AsRef<Path> + Debug + Send + Sync,
+    full_work_directory_path: impl AsRef<Path> + Send + Sync,
 ) -> Result<SymlinkInfo, Error> {
-    let full_target_path = fs::read_link(full_path.as_ref())
-        .await
-        .err_tip(|| format!("Could not get read_link path of {full_path:?}"))?;
+    let full_target_path = with_open_directories(
+        full_path.as_ref(),
+        full_work_directory_path.as_ref(),
+        || fs::read_link(full_path.as_ref()),
+    )
+    .await
+    .err_tip(|| format!("Could not get read_link path of {full_path:?}"))?;
 
     // Detect if our symlink is inside our work directory, if it is find the
     // relative path otherwise use the absolute path.
@@ -2528,6 +2532,163 @@ async fn upload_symlink(
     })
 }
 
+#[cfg(target_family = "unix")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirOpenOutcome {
+    /// Path is a real directory and now has owner read/search (`u+rx`).
+    Ready,
+    /// Path is missing or not a real directory (file or symlink).
+    NotDirectory,
+    /// Path is a real directory lacking `u+rx`, and `chmod` failed.
+    Failed,
+}
+
+/// Grants the owner `rwx` on `dir_path` if it is a real directory lacking
+/// owner read or search (`u+rx`).
+#[cfg(target_family = "unix")]
+fn open_directory(dir_path: &Path) -> DirOpenOutcome {
+    let Ok(metadata) = std::fs::symlink_metadata(dir_path) else {
+        return DirOpenOutcome::NotDirectory;
+    };
+    if !metadata.is_dir() {
+        return DirOpenOutcome::NotDirectory;
+    }
+    let mode = metadata.permissions().mode();
+    if mode & 0o500 != 0o500 {
+        let new_mode = mode | 0o700;
+        if let Err(err) = std::fs::set_permissions(dir_path, Permissions::from_mode(new_mode)) {
+            debug!(
+                path = %dir_path.display(),
+                ?err,
+                "Failed to grant owner rwx on non-searchable output directory"
+            );
+            return DirOpenOutcome::Failed;
+        }
+        debug!(
+            path = %dir_path.display(),
+            old_mode = format_args!("{:o}", mode & 0o7777),
+            new_mode = format_args!("{:o}", new_mode & 0o7777),
+            "Granted owner rwx on non-searchable output directory before upload"
+        );
+    }
+    DirOpenOutcome::Ready
+}
+
+/// Grants the owner `rwx` on `work_directory` and every directory from
+/// `work_directory` down to `path` that the owner cannot both list and search.
+///
+/// Each component is checked with `symlink_metadata` before descending: the
+/// walk ends at the first component that is missing or is not a real
+/// directory, avoiding symlinks and files (which may be hardlinks shared with
+/// the CAS). Returns whether every directory above `path` was reached, which
+/// is when repeating a denied access to `path` can succeed.
+#[cfg(target_family = "unix")]
+fn open_directories(path: &Path, work_directory: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(work_directory) else {
+        return false;
+    };
+    if open_directory(work_directory) != DirOpenOutcome::Ready {
+        return false;
+    }
+    let mut current = work_directory.to_path_buf();
+    let mut components = relative
+        .components()
+        .filter(|component| *component != std::path::Component::CurDir)
+        .peekable();
+    while let Some(component) = components.next() {
+        let std::path::Component::Normal(name) = component else {
+            return false;
+        };
+        current.push(name);
+        match open_directory(&current) {
+            DirOpenOutcome::Ready => {}
+            DirOpenOutcome::Failed => return false,
+            DirOpenOutcome::NotDirectory => return components.peek().is_none(),
+        }
+    }
+    true
+}
+
+/// Resolves a relative symlink `target` from `link_path` lexically inside
+/// `work_directory`, returning `None` if it escapes `work_directory`.
+#[cfg(target_family = "unix")]
+fn resolve_relative_within_work_directory(
+    link_path: &Path,
+    target: &Path,
+    work_directory: &Path,
+) -> Option<PathBuf> {
+    let parent = link_path.parent()?;
+    let relative_parent = parent.strip_prefix(work_directory).ok()?;
+    let mut parts = Vec::new();
+    for component in relative_parent.components().chain(target.components()) {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => parts.push(name),
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    let mut resolved = work_directory.to_path_buf();
+    for part in parts {
+        resolved.push(part);
+    }
+    Some(resolved)
+}
+
+/// Runs [`open_directories`] on the blocking pool without acquiring an
+/// `OPEN_FILE_SEMAPHORE` permit. `open_directories` only calls `lstat` and
+/// `chmod` (never opening an FD), and callers such as `upload_directory`
+/// may already hold a semaphore permit for an open `ReadDir`.
+#[cfg(target_family = "unix")]
+async fn try_open_directories(path: &Path, work_directory: &Path) -> bool {
+    let (path, work_directory) = (path.to_path_buf(), work_directory.to_path_buf());
+    spawn_blocking!("open_directories", move || {
+        open_directories(&path, &work_directory)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Runs `access` on `path`, and once more when it was denied and the
+/// directories leading to `path` could be opened.
+///
+/// An archive may record a directory without its search bit, and an action
+/// that extracts it leaves a tree its own user cannot traverse. Only the
+/// denied access is repeated, never the walk above it, so a file an earlier
+/// access already moved into the CAS is not listed a second time.
+#[cfg(target_family = "unix")]
+async fn with_open_directories<T, Fut>(
+    path: &Path,
+    work_directory: &Path,
+    access: impl Fn() -> Fut,
+) -> Result<T, Error>
+where
+    Fut: Future<Output = Result<T, Error>>,
+{
+    let result = access().await;
+    if !matches!(&result, Err(err) if err.code == Code::PermissionDenied) {
+        return result;
+    }
+    if try_open_directories(path, work_directory).await {
+        return access().await;
+    }
+    result
+}
+
+#[cfg(not(target_family = "unix"))]
+async fn with_open_directories<T, Fut>(
+    _path: &Path,
+    _work_directory: &Path,
+    access: impl Fn() -> Fut,
+) -> Result<T, Error>
+where
+    Fut: Future<Output = Result<T, Error>>,
+{
+    access().await
+}
+
 fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
     cas_store: Pin<&'a impl StoreLike>,
     full_dir_path: P,
@@ -2541,10 +2702,14 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
         let mut dir_futures = Vec::new();
         let mut symlink_futures = Vec::new();
         {
-            let (_permit, dir_handle) = fs::read_dir(&full_dir_path)
-                .await
-                .err_tip(|| format!("Error reading dir for reading {full_dir_path:?}"))?
-                .into_inner();
+            let (_permit, dir_handle) = with_open_directories(
+                full_dir_path.as_ref(),
+                Path::new(full_work_directory),
+                || fs::read_dir(&full_dir_path),
+            )
+            .await
+            .err_tip(|| format!("Error reading dir for reading {full_dir_path:?}"))?
+            .into_inner();
             let mut dir_stream = ReadDirStream::new(dir_handle);
             // Note: Try very hard to not leave file descriptors open. Try to keep them as short
             // lived as possible. This is why we iterate the directory and then build a bunch of
@@ -2552,11 +2717,13 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
             // close the directory iterator file descriptor, then open the child files/folders.
             while let Some(entry_result) = dir_stream.next().await {
                 let entry = entry_result.err_tip(|| "Error while iterating directory")?;
-                let file_type = entry
-                    .file_type()
+                let full_path = full_dir_path.as_ref().join(entry.path());
+                let file_type =
+                    with_open_directories(&full_path, Path::new(full_work_directory), || {
+                        entry.file_type().map_err(Error::from)
+                    })
                     .await
                     .err_tip(|| format!("Error running file_type() on {entry:?}"))?;
-                let full_path = full_dir_path.as_ref().join(entry.path());
                 if file_type.is_dir() {
                     let full_dir_path = full_dir_path.clone();
                     dir_futures.push(
@@ -2603,9 +2770,13 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                     let digest_uploaders = digest_uploaders.clone();
                     let uploads = uploads.clone();
                     file_futures.push(async move {
-                        let metadata = fs::metadata(&full_path)
-                            .await
-                            .err_tip(|| format!("Could not open file {}", full_path.display()))?;
+                        let metadata = with_open_directories(
+                            &full_path,
+                            Path::new(full_work_directory),
+                            || fs::metadata(&full_path),
+                        )
+                        .await
+                        .err_tip(|| format!("Could not open file {}", full_path.display()))?;
                         upload_file(
                             cas_store,
                             &full_path,
@@ -4095,6 +4266,12 @@ impl RunningActionImpl {
                     );
                     background_spawn!("running_actions_manager_kill_child_process", async move {
                         drop(child_process.kill().await);
+                        // The leader is gone; take its group with it so
+                        // helpers it forked do not outlive the action.
+                        #[cfg(target_family = "unix")]
+                        if let Some(pgid) = action_pgid {
+                            signal_process_group(pgid, libc::SIGKILL);
+                        }
                     });
                 }
             }
@@ -4537,7 +4714,13 @@ impl RunningActionImpl {
             output_path_futures.push(
                 async move {
                     let metadata = {
-                        let metadata = match fs::symlink_metadata(&full_path).await {
+                        let metadata = match with_open_directories(
+                            Path::new(&full_path),
+                            Path::new(work_directory),
+                            || fs::symlink_metadata(&full_path),
+                        )
+                        .await
+                        {
                             Ok(file) => file,
                             Err(e) => {
                                 if e.code == Code::NotFound {
@@ -4704,7 +4887,29 @@ impl RunningActionImpl {
                                     symlink_info
                                 })
                                 .err_tip(|| format!("Uploading symlink {}", full_path.display()))?;
-                            match fs::metadata(&full_path).await {
+                            let target_metadata = match fs::metadata(&full_path).await {
+                                #[cfg(target_family = "unix")]
+                                Err(e) if e.code == Code::PermissionDenied => {
+                                    if let Some(target_path) =
+                                        resolve_relative_within_work_directory(
+                                            Path::new(&full_path),
+                                            &target,
+                                            Path::new(work_directory),
+                                        )
+                                        && try_open_directories(
+                                            &target_path,
+                                            Path::new(work_directory),
+                                        )
+                                        .await
+                                    {
+                                        fs::metadata(&full_path).await
+                                    } else {
+                                        Err(e)
+                                    }
+                                }
+                                other => other,
+                            };
+                            match target_metadata {
                                 Ok(metadata) => {
                                     if metadata.is_dir() {
                                         Ok(OutputType::DirectorySymlink(output_symlink))
