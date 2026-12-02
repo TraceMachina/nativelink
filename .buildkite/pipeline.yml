@@ -69,10 +69,11 @@ steps:
           limit: 2
 
   # Expensive, so release pull requests only, as on GitHub. CI_FULL=1 runs it on any build.
+  # A fork's branch is named owner:branch, as in MarcusSorealheis:release/v1.9.2.
   - label: ":bazel: asan"
     key: asan
     if: >-
-      (build.pull_request.id != null && build.branch =~ /^release\//) || build.env("CI_FULL") == "1"
+      (build.pull_request.id != null && build.branch =~ /(^|:)release\//) || build.env("CI_FULL") == "1"
     command: .buildkite/test-bazel.sh test --config=asan //...
     timeout_in_minutes: 60
     retry:
@@ -92,7 +93,7 @@ steps:
     if: >-
       pipeline.slug !~ /-forks$/ &&
       (build.branch == "main" || build.branch =~ /^gh-readonly-queue\// || build.env("CI_FULL") == "1" ||
-       (build.pull_request.id != null && build.branch =~ /^release\//))
+       (build.pull_request.id != null && build.branch =~ /(^|:)release\//))
     command: .buildkite/integration.sh
     timeout_in_minutes: 60
     retry:
