@@ -34,6 +34,7 @@ use nativelink_util::instant_wrapper::InstantWrapper;
 use nativelink_util::metrics::{
     AgeBuckets, EXECUTION_METRICS, EXECUTION_RESULT, EXECUTION_STAGE, ExecutionResult,
     ExecutionStage, record_awaited_action_orphan, record_dispatch_requeue, record_queue_retired,
+    record_retry_outcome,
 };
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, DispatchFacts, Escalation,
@@ -980,14 +981,15 @@ where
             new_awaited_action.worker_set_state(Arc::new(state), now);
             // A conflict means something else is already changing this
             // action, which is the outcome this sweep wants anyway. Leave it
-            // for the next pass rather than fighting for it.
+            // for the next pass rather than fighting for it; so too a write
+            // whose outcome is unknown, which may have retired it.
             match self
                 .action_db
                 .update_awaited_action(new_awaited_action)
                 .await
             {
                 Ok(()) => retired += 1,
-                Err(err) if err.code == Code::Aborted => {}
+                Err(err) if matches!(err.code, Code::Aborted | Code::Unavailable) => {}
                 Err(err) => {
                     return Err(err).err_tip(|| "In sweep_abandoned_queued_actions");
                 }
@@ -1071,7 +1073,10 @@ where
                     record_execution_metrics(&new_awaited_action, false);
                     return Ok(true);
                 }
-                Err(err) if err.code == Code::Aborted => last_err = Some(err),
+                // A write whose outcome is unknown is read back the same way.
+                Err(err) if matches!(err.code, Code::Aborted | Code::Unavailable) => {
+                    last_err = Some(err);
+                }
                 Err(err) => {
                     return Err(err)
                         .err_tip(|| "In SimpleSchedulerStateManager::fail_queued_operation");
@@ -1425,6 +1430,27 @@ where
         worker_node: Option<&str>,
         update: UpdateOperationType,
     ) -> Result<(), Error> {
+        self.update_operation_noting_unknown_writes(
+            operation_id,
+            maybe_worker_id,
+            worker_node,
+            update,
+            &mut Vec::new(),
+        )
+        .await
+    }
+
+    /// `inner_update_operation`, adding to `unknown_writes` the stamp of
+    /// each write of the record that failed other than on its version, and
+    /// so may have landed.
+    async fn update_operation_noting_unknown_writes(
+        &self,
+        operation_id: &OperationId,
+        maybe_worker_id: Option<&WorkerId>,
+        worker_node: Option<&str>,
+        update: UpdateOperationType,
+        unknown_writes: &mut Vec<SystemTime>,
+    ) -> Result<(), Error> {
         let update_type_str = match &update {
             UpdateOperationType::KeepAlive => "KeepAlive",
             UpdateOperationType::UpdateWithActionStage(stage) => match stage {
@@ -1563,6 +1589,14 @@ where
                     if stage == &ActionStage::Executing
                         && awaited_action.state().stage == ActionStage::Executing
                     {
+                        // The assignment is this call's own write, whose
+                        // reply was lost, when it carries that write's stamp.
+                        if awaited_action.worker_id() == maybe_worker_id
+                            && unknown_writes
+                                .contains(&awaited_action.state().last_transition_timestamp)
+                        {
+                            return Ok(());
+                        }
                         warn!(state = ?awaited_action.state(), "Action already assigned");
                         return Err(make_err!(Code::Aborted, "Action already assigned"));
                     }
@@ -1822,6 +1856,9 @@ where
                 // same bounded budget and backoff cover both; a store that
                 // stays down fails the update as before.
                 if is_transient_store_error(err.code) {
+                    if err.code != Code::Aborted {
+                        unknown_writes.push(now);
+                    }
                     debug!(
                         %operation_id,
                         retry_count,
@@ -1865,6 +1902,86 @@ where
                 MAX_UPDATE_RETRIES,
             )
         }))
+    }
+
+    /// An assignment to `worker_id` failed after writes that may have
+    /// landed, stamped `unknown_writes`: the record may name a worker that
+    /// is never sent the action, and nothing else would send it until the
+    /// executing sweep gives it up as a lost result. Sends it back to the
+    /// queue untried, but only while the record is one of those writes: a
+    /// record naming no worker, another worker, or this one by another
+    /// scheduler's assignment is left as it is. A store that still fails
+    /// leaves it to the sweep.
+    async fn undo_unknown_assignment(
+        &self,
+        operation_id: &OperationId,
+        worker_id: &WorkerId,
+        unknown_writes: &[SystemTime],
+        err: &Error,
+    ) {
+        let mut last_err = None;
+        for attempt in 1..=MAX_UPDATE_RETRIES {
+            if attempt > 1 {
+                tokio::time::sleep(version_conflict_backoff(attempt)).await;
+            }
+            let read = match self.action_db.get_by_operation_id(operation_id).await {
+                Ok(Some(subscriber)) => subscriber.borrow().await,
+                Ok(None) => return,
+                Err(read_err) => Err(read_err),
+            };
+            let mut awaited_action = match read {
+                Ok(awaited_action) => awaited_action,
+                Err(read_err) if is_lost_record(&read_err) => return,
+                Err(read_err) => {
+                    last_err = Some(read_err);
+                    continue;
+                }
+            };
+            if awaited_action.worker_id() != Some(worker_id)
+                || awaited_action.state().stage != ActionStage::Executing
+                || !unknown_writes.contains(&awaited_action.state().last_transition_timestamp)
+            {
+                return;
+            }
+            let now = (self.now_fn)().now();
+            awaited_action.set_worker_id(None, now);
+            awaited_action.worker_set_state(
+                Arc::new(ActionState {
+                    stage: ActionStage::Queued,
+                    last_transition_timestamp: now,
+                    ..awaited_action.state().as_ref().clone()
+                }),
+                now,
+            );
+            match self.action_db.update_awaited_action(awaited_action).await {
+                Ok(()) => {
+                    warn!(%operation_id, %worker_id, ?err, "Assignment outcome unknown; queued again untried");
+                    record_dispatch_requeue("assignment_unknown");
+                    return;
+                }
+                Err(undo_err) if is_transient_store_error(undo_err.code) => {
+                    last_err = Some(undo_err);
+                }
+                Err(undo_err) => {
+                    warn!(
+                        %operation_id,
+                        %worker_id,
+                        ?err,
+                        ?undo_err,
+                        "Assignment outcome unknown and the store refused the requeue; the executing sweep requeues it if it landed"
+                    );
+                    return;
+                }
+            }
+        }
+        warn!(
+            %operation_id,
+            %worker_id,
+            ?err,
+            ?last_err,
+            "Assignment outcome unknown and the store still fails; the executing sweep requeues it if it landed"
+        );
+        record_retry_outcome("scheduler_assignment", "exhausted");
     }
 
     async fn inner_add_operation(
@@ -2199,8 +2316,23 @@ where
             ),
             Err(err) => (None, UpdateOperationType::UpdateWithError(err)),
         };
-        self.inner_update_operation(operation_id, maybe_worker_id, None, update)
-            .await
+        let mut unknown_writes = Vec::new();
+        let result = self
+            .update_operation_noting_unknown_writes(
+                operation_id,
+                maybe_worker_id,
+                None,
+                update,
+                &mut unknown_writes,
+            )
+            .await;
+        if let (Err(err), Some(worker_id)) = (&result, maybe_worker_id)
+            && !unknown_writes.is_empty()
+        {
+            self.undo_unknown_assignment(operation_id, worker_id, &unknown_writes, err)
+                .await;
+        }
+        result
     }
 
     async fn fail_queued_operation(

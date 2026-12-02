@@ -1291,6 +1291,10 @@ where
         action_info: Arc<ActionInfo>,
         no_event_action_timeout: Duration,
     ) -> Result<Self::Subscriber, Error> {
+        // Writes whose outcome was unknown that `add_action` reads back and
+        // tries again before giving up.
+        const MAX_UNKNOWN_OUTCOMES: usize = 3;
+        let mut unknown_outcomes = 0;
         loop {
             // Check to see if the action is already known and subscribe if it is.
             let mut awaited_action = self
@@ -1333,19 +1337,34 @@ where
             } else {
                 None
             };
-            if self
+            match self
                 .store
                 .update_data(UpdateOperationIdToAwaitedAction(awaited_action), expiry)
                 .await
-                .err_tip(|| "In RedisAwaitedActionDb::add_action")?
-                .is_none()
             {
-                // The version was out of date, try again.
-                tracing::info!(
-                    "Version out of date for {:?} {operation_id} {version}, retrying.",
-                    action_info.digest()
-                );
-                continue;
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    // The version was out of date, try again.
+                    tracing::info!(
+                        "Version out of date for {:?} {operation_id} {version}, retrying.",
+                        action_info.digest()
+                    );
+                    continue;
+                }
+                // The write may have landed, and the next round finds it the
+                // way it finds a conflicting writer's.
+                Err(err)
+                    if err.code == Code::Unavailable && unknown_outcomes < MAX_UNKNOWN_OUTCOMES =>
+                {
+                    unknown_outcomes += 1;
+                    tracing::info!(
+                        ?err,
+                        "Outcome of the write for {:?} {operation_id} unknown, retrying.",
+                        action_info.digest()
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err).err_tip(|| "In RedisAwaitedActionDb::add_action"),
             }
 
             // Bound the cid_* mapping's lifetime (see CLIENT_ID_MAPPING_TTL).

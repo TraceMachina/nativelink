@@ -44,7 +44,7 @@ use nativelink_scheduler::store_awaited_action_db::StoreAwaitedActionDb;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_store::redis_store::{RedisStore, RedisSubscriptionManager};
 use nativelink_util::action_messages::{
-    ActionInfo, ActionState, ActionUniqueKey, ActionUniqueQualifier, OperationId,
+    ActionInfo, ActionState, ActionUniqueKey, ActionUniqueQualifier, OperationId, WorkerId,
 };
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
@@ -82,7 +82,7 @@ pub(crate) async fn verify_overlapping_invocations(
     scheduler: &SimpleScheduler,
 ) -> Result<(), Error> {
     use nativelink_scheduler::worker::Worker;
-    use nativelink_util::action_messages::{ActionStage, WorkerId};
+    use nativelink_util::action_messages::ActionStage;
     use nativelink_util::operation_state_manager::ClientStateManager;
     use nativelink_util::platform_properties::PlatformProperties;
     use tokio::sync::mpsc;
@@ -340,7 +340,7 @@ pub(crate) async fn scheduler_on(
 
 /// A Redis store on a fake Redis of its own, whose keys expire on the test's
 /// clock, as records do on the memory backend.
-async fn fake_redis_store() -> Result<
+pub(crate) async fn fake_redis_store() -> Result<
     (
         Arc<impl SchedulerStore>,
         FakeRedisBackend<RedisSubscriptionManager>,
@@ -542,6 +542,10 @@ impl Write {
 #[derive(Default)]
 pub(crate) struct DbScript {
     write_faults: parking_lot::Mutex<Vec<(Write, Error)>>,
+    landed_write_faults: parking_lot::Mutex<Vec<(Write, Error)>>,
+    rival_writes: parking_lot::Mutex<Vec<(Write, WorkerId, Error)>>,
+    reads_after: parking_lot::Mutex<Vec<(Write, Vec<Error>)>>,
+    read_faults: parking_lot::Mutex<Vec<Error>>,
     queued_listing_faults: parking_lot::Mutex<Vec<Error>>,
     park: parking_lot::Mutex<Option<(Write, Arc<Semaphore>)>>,
     parked: Notify,
@@ -554,6 +558,40 @@ impl DbScript {
         self.write_faults
             .lock()
             .extend(errors.into_iter().map(|err| (write, err)));
+    }
+
+    /// Reports the next writes of this kind as failed once the backend has
+    /// taken them, one for each error, in order: a reply lost after the
+    /// write landed.
+    pub(crate) fn fail_writes_after_landing(
+        &self,
+        write: Write,
+        errors: impl IntoIterator<Item = Error>,
+    ) {
+        self.landed_write_faults
+            .lock()
+            .extend(errors.into_iter().map(|err| (write, err)));
+    }
+
+    /// The next write of this kind does not land. Another writer's does
+    /// instead, as another scheduler's assignment would: stamped a second
+    /// later and naming `worker`. The caller gets `err`.
+    pub(crate) fn lose_next_write_to(&self, write: Write, worker: WorkerId, err: Error) {
+        self.rival_writes.lock().push((write, worker, err));
+    }
+
+    /// Once the next write of this kind is asked for, landed or not,
+    /// refuses the reads of a record that follow it, one for each error.
+    pub(crate) fn fail_reads_after(&self, write: Write, errors: impl IntoIterator<Item = Error>) {
+        self.reads_after
+            .lock()
+            .push((write, errors.into_iter().collect()));
+    }
+
+    /// Refuses the next reads of a record by operation id, one for each
+    /// error, in order.
+    pub(crate) fn fail_record_reads(&self, errors: impl IntoIterator<Item = Error>) {
+        self.read_faults.lock().extend(errors);
     }
 
     /// Refuses the next reads of the queue, one for each error, in order.
@@ -586,9 +624,8 @@ impl DbScript {
 }
 
 /// A real `AwaitedActionDb` that fails, holds and records calls as its
-/// `DbScript` says. A fault is raised here and the call never reaches the
-/// backend, so it stands for a write the store did not take, not for one
-/// the store took and then reported as failed.
+/// `DbScript` says. A refused write never reaches the backend; a write
+/// failed after landing reaches it and is then reported as failed.
 #[derive(MetricsComponent)]
 pub(crate) struct ScriptedDb<A: AwaitedActionDb> {
     inner: A,
@@ -617,6 +654,12 @@ impl<A: AwaitedActionDb> AwaitedActionDb for ScriptedDb<A> {
         &self,
         operation_id: &OperationId,
     ) -> Result<Option<Self::Subscriber>, Error> {
+        {
+            let mut faults = self.script.read_faults.lock();
+            if !faults.is_empty() {
+                return Err(faults.remove(0));
+            }
+        }
         self.inner.get_by_operation_id(operation_id).await
     }
 
@@ -641,6 +684,16 @@ impl<A: AwaitedActionDb> AwaitedActionDb for ScriptedDb<A> {
     async fn update_awaited_action(&self, new_awaited_action: AwaitedAction) -> Result<(), Error> {
         let write = Write::of(&new_awaited_action);
         self.script.writes.lock().push(new_awaited_action.clone());
+        let reads = {
+            let mut armed = self.script.reads_after.lock();
+            armed
+                .iter()
+                .position(|(after, _)| *after == write)
+                .map(|at| armed.remove(at).1)
+        };
+        if let Some(reads) = reads {
+            self.script.read_faults.lock().extend(reads);
+        }
         let fault = {
             let mut faults = self.script.write_faults.lock();
             faults
@@ -649,6 +702,28 @@ impl<A: AwaitedActionDb> AwaitedActionDb for ScriptedDb<A> {
                 .map(|at| faults.remove(at).1)
         };
         if let Some(err) = fault {
+            return Err(err);
+        }
+        let rival = {
+            let mut rivals = self.script.rival_writes.lock();
+            rivals
+                .iter()
+                .position(|(rivalled, _, _)| *rivalled == write)
+                .map(|at| rivals.remove(at))
+        };
+        if let Some((_, worker, err)) = rival {
+            let stamp =
+                new_awaited_action.state().last_transition_timestamp + Duration::from_secs(1);
+            let mut theirs = new_awaited_action;
+            theirs.set_worker_id(Some(worker), stamp);
+            theirs.worker_set_state(
+                Arc::new(ActionState {
+                    last_transition_timestamp: stamp,
+                    ..theirs.state().as_ref().clone()
+                }),
+                stamp,
+            );
+            self.inner.update_awaited_action(theirs).await?;
             return Err(err);
         }
         self.inner.update_awaited_action(new_awaited_action).await?;
@@ -666,7 +741,14 @@ impl<A: AwaitedActionDb> AwaitedActionDb for ScriptedDb<A> {
             self.script.parked.notify_one();
             gate.acquire().await.expect("gate closed").forget();
         }
-        Ok(())
+        let landed_fault = {
+            let mut faults = self.script.landed_write_faults.lock();
+            faults
+                .iter()
+                .position(|(faulted, _)| *faulted == write)
+                .map(|at| faults.remove(at).1)
+        };
+        landed_fault.map_or(Ok(()), Err)
     }
 
     async fn add_action(

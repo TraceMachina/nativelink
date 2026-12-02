@@ -193,13 +193,17 @@ Parking does not help an action whose reservation only fits a worker with
 nothing else on it. Every pass tries it first and finds each worker partly
 busy, then fills the room that opens with newer, smaller actions, so no
 worker ever drains for it while the fleet reads as free. **`reservation_hold`**
-is for that action: once it has waited `hold_after_s` and fits no busy worker
-until more than one of that worker's actions finish (an action one completion
-would make room for is only waiting its turn, which the pass order gives it),
-the pass holds a worker that would fit it idle (fewest actions running, then
-most memory free as last reported, never one that declined that much while
-idle) and offers it nothing else; as its actions finish the held action is
-placed there the moment the ledger and the live veto allow. The hold stays
+is for that action: once it has waited `hold_after_s` and no busy worker will
+make room for it by itself, the pass holds a worker that would fit it idle (the
+one it fits after the fewest of its actions finish, then fewest actions
+running, then most memory free as last reported, never one that declined that
+much while idle) and offers it nothing else. A busy worker makes room by itself
+when one of its actions finishing would and it runs nothing queued behind the
+action, which is then only waiting its turn and the pass order gives it that
+room. A worker that runs newer work has the room taken as it opens: under
+steady arrivals of smaller actions it never forms, however close it comes. As
+the held worker's actions finish the held action is placed there the moment
+the ledger and the live veto allow. The hold stays
 through the dispatch until the worker takes the action; a worker that declines
 it sends it back to the queue with the hold kept, unless it declined idle, in
 which case the hold moves to another worker. The hold ends when a worker takes

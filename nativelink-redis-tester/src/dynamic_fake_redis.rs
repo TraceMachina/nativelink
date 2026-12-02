@@ -41,6 +41,9 @@ pub enum Fault {
     /// The command runs, then the client reads `-ERR <message>`: a reply
     /// lost after the write landed, as a timeout loses it.
     AppliedThenError(String),
+    /// The command runs, then the connection closes before the reply, as
+    /// when the server or the network goes with the write landed.
+    AppliedThenDropped,
 }
 
 impl Fault {
@@ -51,6 +54,7 @@ impl Fault {
             }
             Self::ReadOnly => "-READONLY You can't write against a read only replica.\r\n".into(),
             Self::Oom => "-OOM command not allowed when used memory > 'maxmemory'.\r\n".into(),
+            Self::AppliedThenDropped => String::new(),
         }
     }
 }
@@ -87,9 +91,9 @@ struct FaultPolicy {
 }
 
 impl FaultPolicy {
-    /// The reply that replaces the command's, and whether the command
-    /// still runs.
-    fn on_command(&mut self, command: &str, key: Option<&str>) -> Option<(String, bool)> {
+    /// The reply that replaces the command's, whether the command still
+    /// runs, and whether the connection then closes instead of replying.
+    fn on_command(&mut self, command: &str, key: Option<&str>) -> Option<(String, bool, bool)> {
         *self.counts.entry(command.to_string()).or_default() += 1;
         self.total += 1;
         let index = self.rules.iter().position(|rule| {
@@ -102,7 +106,11 @@ impl FaultPolicy {
         let rule = &mut self.rules[index];
         let reply = (
             rule.fault.reply(),
-            matches!(rule.fault, Fault::AppliedThenError(_)),
+            matches!(
+                rule.fault,
+                Fault::AppliedThenError(_) | Fault::AppliedThenDropped
+            ),
+            matches!(rule.fault, Fault::AppliedThenDropped),
         );
         if let Some(remaining) = &mut rule.remaining {
             *remaining -= 1;
@@ -356,8 +364,10 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
     async fn dynamic_fake_redis(self, listener: TcpListener, listener_ready_tx: Sender<()>) {
         let faults = self.faults.clone();
         let port = listener.local_addr().map_or(0, |addr| addr.port());
-        let inner = move |buf: &[u8]| -> String {
+        // The replies, and whether the connection closes instead.
+        let inner = move |buf: &[u8]| -> (String, bool) {
             let mut output = String::new();
+            let mut dropped = false;
             let mut buf_index = 0;
             loop {
                 let frame = match decode(&buf[buf_index..]).unwrap() {
@@ -401,7 +411,7 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                     .lock()
                     .unwrap()
                     .on_command(&cmd.to_ascii_uppercase(), key);
-                if let Some((reply, false)) = &fault {
+                if let Some((reply, false, _)) = &fault {
                     output.push_str(reply);
                     if buf_index == buf.len() {
                         break;
@@ -772,14 +782,15 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                 };
 
                 match fault {
-                    Some((reply, true)) => output.push_str(&reply),
+                    Some((_, true, true)) => dropped = true,
+                    Some((reply, true, false)) => output.push_str(&reply),
                     _ => arg_as_string(&mut output, ret),
                 }
                 if buf_index == buf.len() {
                     break;
                 }
             }
-            output
+            (output, dropped)
         };
         listener_ready_tx
             .send(())
@@ -825,7 +836,10 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                         continue;
                     }
                     let commands: Vec<u8> = pending.drain(..complete).collect();
-                    let output = handler(&commands);
+                    let (output, dropped) = handler(&commands);
+                    if dropped {
+                        return;
+                    }
                     let latency = faults.lock().unwrap().latency;
                     if let Some(latency) = latency {
                         tokio::time::sleep(latency).await;

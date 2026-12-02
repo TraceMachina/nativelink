@@ -41,7 +41,7 @@ use nativelink_util::operation_state_manager::{
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use pretty_assertions::assert_eq;
 use tokio::sync::{Notify, mpsc};
-use utils::scheduler_utils::make_base_action_info;
+use utils::scheduler_utils::{Backend, BackendScheduler, make_base_action_info, scheduler_on};
 
 mod utils {
     pub(crate) mod scheduler_utils;
@@ -82,9 +82,8 @@ impl Default for Options {
     }
 }
 
-fn make_scheduler(options: Options) -> Arc<SimpleScheduler> {
-    MockClock::set_time(Duration::from_secs(NOW_TIME));
-    let spec = SimpleSpec {
+fn hold_spec(options: Options) -> SimpleSpec {
+    SimpleSpec {
         supported_platform_properties: Some(HashMap::from([(
             "memory_kb".to_string(),
             PropertyType::Minimum,
@@ -96,8 +95,14 @@ fn make_scheduler(options: Options) -> Arc<SimpleScheduler> {
         }),
         live_memory_veto: options.live_memory_veto.then(|| "memory_kb".to_string()),
         client_action_timeout_s: options.client_action_timeout_s,
+        retain_completed_for_s: 100_000,
         ..SimpleSpec::default()
-    };
+    }
+}
+
+fn make_scheduler(options: Options) -> Arc<SimpleScheduler> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let spec = hold_spec(options);
     let task_change_notify = Arc::new(Notify::new());
     let (scheduler, _worker_scheduler) = SimpleScheduler::new_with_callback(
         &spec,
@@ -110,6 +115,11 @@ fn make_scheduler(options: Options) -> Arc<SimpleScheduler> {
     scheduler
 }
 
+async fn make_scheduler_on(backend: Backend, options: Options) -> Result<BackendScheduler, Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    scheduler_on(backend, &hold_spec(options)).await
+}
+
 fn worker_id(name: &str) -> WorkerId {
     WorkerId(name.to_string())
 }
@@ -118,6 +128,7 @@ async fn add_worker_with(
     scheduler: &SimpleScheduler,
     name: &str,
     admits_when_idle: bool,
+    max_inflight_tasks: u64,
 ) -> Result<mpsc::Receiver<UpdateForWorker>, Error> {
     let (tx, mut rx) = mpsc::channel(64);
     let mut worker = Worker::new(
@@ -128,7 +139,7 @@ async fn add_worker_with(
         )])),
         tx,
         NOW_TIME,
-        /* max_inflight_tasks */ 4,
+        max_inflight_tasks,
     );
     worker.admits_when_idle = admits_when_idle;
     scheduler
@@ -148,7 +159,7 @@ async fn add_worker(
     scheduler: &SimpleScheduler,
     name: &str,
 ) -> Result<mpsc::Receiver<UpdateForWorker>, Error> {
-    add_worker_with(scheduler, name, false).await
+    add_worker_with(scheduler, name, false, 4).await
 }
 
 async fn add_action(
@@ -157,12 +168,23 @@ async fn add_action(
     digest_byte: u8,
     kb: u64,
 ) -> Result<ActionUniqueQualifier, Error> {
+    add_action_at_priority(scheduler, listeners, digest_byte, kb, 0).await
+}
+
+async fn add_action_at_priority(
+    scheduler: &SimpleScheduler,
+    listeners: &mut Listeners,
+    digest_byte: u8,
+    kb: u64,
+    priority: i32,
+) -> Result<ActionUniqueQualifier, Error> {
     let mut action_info = make_base_action_info(
         UNIX_EPOCH + MockClock::time(),
         DigestInfo::new([digest_byte; 32], 512),
     );
-    Arc::make_mut(&mut action_info).platform_properties =
-        HashMap::from([("memory_kb".to_string(), kb.to_string())]);
+    let info = Arc::make_mut(&mut action_info);
+    info.platform_properties = HashMap::from([("memory_kb".to_string(), kb.to_string())]);
+    info.priority = priority;
     let unique_qualifier = action_info.unique_qualifier.clone();
     let listener = scheduler
         .add_action(OperationId::default(), action_info)
@@ -404,8 +426,9 @@ async fn a_starving_reservation_gets_a_worker_held_then_runs_there() -> Result<(
 }
 
 /// Small actions queued behind a full fleet are only waiting their turn:
-/// one action finishing anywhere makes room for one of them. However long
-/// they wait, no worker is held.
+/// every action running is ahead of them in the queue, and one finishing
+/// anywhere makes room for one of them. However long they wait, no worker
+/// is held.
 #[nativelink_test]
 async fn an_action_one_completion_makes_room_for_gets_no_hold() -> Result<(), Error> {
     let scheduler = make_scheduler(Options::default());
@@ -427,6 +450,311 @@ async fn an_action_one_completion_makes_room_for_gets_no_hold() -> Result<(), Er
     add_action(&scheduler, &mut listeners, 12, WORKER_KB - 3 * SMALL_KB).await?;
     pass_after(&scheduler, HOLD_AFTER_S).await?;
     assert_eq!(held(&scheduler).await, Vec::<String>::new());
+    Ok(())
+}
+
+/// The action each worker runs before `NEXT_KB` is queued.
+const OLDER_KB: u64 = 60_000;
+/// Fits a worker once its older action finishes, beside one small action
+/// but not beside two.
+const NEXT_KB: u64 = 90_000;
+
+/// What `a` and `b` are sent by passes run until each has been sent
+/// something. A pass that loses an action to the matcher's own pass leaves
+/// the rest of that shape to the next one.
+async fn sent_to_both(
+    scheduler: &SimpleScheduler,
+    a: &mut mpsc::Receiver<UpdateForWorker>,
+    b: &mut mpsc::Receiver<UpdateForWorker>,
+) -> Result<(Vec<(String, u64)>, Vec<(String, u64)>), Error> {
+    let (mut on_a, mut on_b) = (Vec::new(), Vec::new());
+    for _ in 0..10 {
+        scheduler.do_try_match_for_test().await?;
+        tokio::task::yield_now().await;
+        on_a.extend(dispatches(a));
+        on_b.extend(dispatches(b));
+        if !on_a.is_empty() && !on_b.is_empty() {
+            break;
+        }
+    }
+    Ok((on_a, on_b))
+}
+
+/// Two workers that each run one older action and have one slot left, and
+/// an action that fits either once its older action finishes. Returns the
+/// older actions' operation ids on a and on b.
+async fn one_completion_from_fitting(
+    scheduler: &SimpleScheduler,
+    listeners: &mut Listeners,
+    a: &mut mpsc::Receiver<UpdateForWorker>,
+    b: &mut mpsc::Receiver<UpdateForWorker>,
+) -> Result<(String, String), Error> {
+    add_action(scheduler, listeners, 1, OLDER_KB).await?;
+    add_action(scheduler, listeners, 2, OLDER_KB).await?;
+    let (on_a, on_b) = sent_to_both(scheduler, a, b).await?;
+    assert_eq!(
+        (memory_of(&on_a), memory_of(&on_b)),
+        (vec![OLDER_KB], vec![OLDER_KB])
+    );
+    add_action(scheduler, listeners, 9, NEXT_KB).await?;
+    scheduler.do_try_match_for_test().await?;
+    Ok((on_a[0].0.clone(), on_b[0].0.clone()))
+}
+
+/// A newer small action at `priority` on each worker of
+/// `one_completion_from_fitting`, a second after it. Returns their
+/// operation ids on a and on b.
+async fn newer_small_on_each(
+    scheduler: &SimpleScheduler,
+    listeners: &mut Listeners,
+    a: &mut mpsc::Receiver<UpdateForWorker>,
+    b: &mut mpsc::Receiver<UpdateForWorker>,
+    priority: i32,
+) -> Result<(String, String), Error> {
+    MockClock::advance(Duration::from_secs(1));
+    add_action_at_priority(scheduler, listeners, 10, SMALL_KB, priority).await?;
+    add_action_at_priority(scheduler, listeners, 11, SMALL_KB, priority).await?;
+    let (on_a, on_b) = sent_to_both(scheduler, a, b).await?;
+    assert_eq!(
+        (memory_of(&on_a), memory_of(&on_b)),
+        (vec![SMALL_KB], vec![SMALL_KB])
+    );
+    Ok((on_a[0].0.clone(), on_b[0].0.clone()))
+}
+
+/// An action one completion from fitting a worker that runs only actions
+/// ahead of it is waiting its turn and gets no hold. Once each such worker
+/// runs a newer action, the room opening there goes to newer work first, a
+/// worker is held, and the action runs there when its older action
+/// finishes. Newer actions of a higher priority are ahead of it in the
+/// queue and change nothing.
+#[nativelink_test]
+async fn an_action_one_completion_from_fitting_is_held_once_newer_work_takes_its_room()
+-> Result<(), Error> {
+    for backend in Backend::ALL {
+        for newer_priority in [0, 1] {
+            let case = format!("{backend:?}, newer work at priority {newer_priority}");
+            let on = make_scheduler_on(backend, Options::default()).await?;
+            let scheduler = on.scheduler.as_ref();
+            let mut listeners = Listeners::new();
+            let mut a = add_worker_with(scheduler, "a", false, 2).await?;
+            let mut b = add_worker_with(scheduler, "b", false, 2).await?;
+            let (older_on_a, older_on_b) =
+                one_completion_from_fitting(scheduler, &mut listeners, &mut a, &mut b).await?;
+            pass_after(scheduler, HOLD_AFTER_S).await?;
+            assert_eq!(held(scheduler).await, Vec::<String>::new(), "{case}");
+
+            newer_small_on_each(scheduler, &mut listeners, &mut a, &mut b, newer_priority).await?;
+            pass_after(scheduler, 1).await?;
+            let held_now = held(scheduler).await;
+            if newer_priority > 0 {
+                assert_eq!(held_now, Vec::<String>::new(), "{case}");
+                continue;
+            }
+            assert_eq!(held_now.len(), 1, "{case}");
+            let (held_rx, older) = if held_now[0] == "a" {
+                (&mut a, &older_on_a)
+            } else {
+                (&mut b, &older_on_b)
+            };
+            complete(scheduler, &held_now[0], older).await?;
+            scheduler.do_try_match_for_test().await?;
+            tokio::task::yield_now().await;
+            assert_eq!(memory_of(&dispatches(held_rx)), vec![NEXT_KB], "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// An action queued again after its worker went waits `hold_after_s` from
+/// then, not from when its client submitted it.
+#[nativelink_test]
+async fn a_requeued_action_waits_the_hold_delay_from_its_requeue() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options::default());
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    for digest in 1..5 {
+        add_action(&scheduler, &mut listeners, digest, SMALL_KB).await?;
+    }
+    assert_eq!((dispatches(&mut a).len(), dispatches(&mut b).len()), (2, 2));
+    // The large action runs on a third worker for a while, and it goes.
+    let mut c = add_worker_with(&scheduler, "c", false, 1).await?;
+    add_action(&scheduler, &mut listeners, 9, LARGE_KB).await?;
+    assert_eq!(memory_of(&dispatches(&mut c)), vec![LARGE_KB]);
+    pass_after(&scheduler, MAX_HOLD_S).await?;
+    scheduler.remove_worker(&worker_id("c")).await?;
+    scheduler.do_try_match_for_test().await?;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "just requeued"
+    );
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    assert_eq!(held(&scheduler).await.len(), 1, "a delay after the requeue");
+    Ok(())
+}
+
+/// Work sent to a worker before an action was queued again took no room
+/// from it, however much newer that work is: the action is one completion
+/// from fitting either worker, and waits its turn unheld. Work sent after
+/// the requeue does take its room, and a worker is held.
+#[nativelink_test]
+async fn work_sent_before_a_requeue_does_not_count_as_taking_its_room() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options::default());
+    let mut listeners = Listeners::new();
+    let mut c = add_worker_with(&scheduler, "c", false, 1).await?;
+    add_action(&scheduler, &mut listeners, 9, NEXT_KB).await?;
+    assert_eq!(memory_of(&dispatches(&mut c)), vec![NEXT_KB]);
+    // Newer work on two more workers while the action runs on the first.
+    pass_after(&scheduler, 1).await?;
+    let mut a = add_worker_with(&scheduler, "a", false, 2).await?;
+    let mut b = add_worker_with(&scheduler, "b", false, 2).await?;
+    add_action(&scheduler, &mut listeners, 1, OLDER_KB).await?;
+    add_action(&scheduler, &mut listeners, 2, OLDER_KB).await?;
+    scheduler.do_try_match_for_test().await?;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        (
+            memory_of(&dispatches(&mut a)),
+            memory_of(&dispatches(&mut b))
+        ),
+        (vec![OLDER_KB], vec![OLDER_KB])
+    );
+    pass_after(&scheduler, 4).await?;
+    scheduler.remove_worker(&worker_id("c")).await?;
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "waiting its turn"
+    );
+
+    newer_small_on_each(&scheduler, &mut listeners, &mut a, &mut b, 0).await?;
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(held(&scheduler).await.len(), 1, "newer work took its room");
+    Ok(())
+}
+
+/// A worker held for one action does not make room for another by itself:
+/// its room goes to the action it is held for. With two held at most, the
+/// second action is held a worker of its own, though the first one's
+/// worker runs only older work and would fit it after one completion.
+#[nativelink_test]
+async fn a_worker_held_for_another_action_makes_no_room_for_this_one() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options {
+        max_held_workers: 2,
+        ..Options::default()
+    });
+    let mut listeners = Listeners::new();
+    let mut a = add_worker_with(&scheduler, "a", false, 2).await?;
+    add_action(&scheduler, &mut listeners, 1, 30_000).await?;
+    add_action(&scheduler, &mut listeners, 2, 30_000).await?;
+    assert_eq!(dispatches(&mut a).len(), 2);
+    let mut b = add_worker(&scheduler, "b").await?;
+    for digest in 3..6 {
+        add_action(&scheduler, &mut listeners, digest, 30_000).await?;
+    }
+    assert_eq!(dispatches(&mut b).len(), 3);
+    // The first fits a after both its actions finish and b after all three:
+    // a is held for it. The second fits a after one finishes, b after two.
+    add_action(&scheduler, &mut listeners, 9, LARGE_KB).await?;
+    pass_after(&scheduler, 1).await?;
+    add_action(&scheduler, &mut listeners, 10, 70_000).await?;
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    scheduler.do_try_match_for_test().await?;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        held(&scheduler).await,
+        vec!["a".to_string(), "b".to_string()]
+    );
+    Ok(())
+}
+
+/// Of the busy workers, the one the action fits after the fewest of its
+/// actions finish is held, though it runs more actions than the other.
+#[nativelink_test]
+async fn the_worker_fewest_completions_from_fitting_is_held() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options::default());
+    let mut listeners = Listeners::new();
+    // Three actions on a, one of them large, and a slot left.
+    let mut a = add_worker(&scheduler, "a").await?;
+    for (digest, kb) in [(1, 5_000), (2, 5_000), (3, 65_000)] {
+        add_action(&scheduler, &mut listeners, digest, kb).await?;
+    }
+    assert_eq!(dispatches(&mut a).len(), 3);
+    // Two on b, each too large for what a has left, and no slot left.
+    let mut b = add_worker_with(&scheduler, "b", false, 2).await?;
+    add_action(&scheduler, &mut listeners, 4, 36_000).await?;
+    add_action(&scheduler, &mut listeners, 5, 36_000).await?;
+    assert_eq!((dispatches(&mut a).len(), dispatches(&mut b).len()), (0, 2));
+    add_action(&scheduler, &mut listeners, 9, 85_000).await?;
+    // A newer action takes a's last slot. The large action finishing on a
+    // makes room; on b both have to.
+    pass_after(&scheduler, 1).await?;
+    add_action(&scheduler, &mut listeners, 10, 5_000).await?;
+    assert_eq!(dispatches(&mut a).len(), 1);
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    assert_eq!(held(&scheduler).await, vec!["a".to_string()]);
+    Ok(())
+}
+
+/// A hold taken because newer work takes the room keeps the bounds: it is
+/// given up after `max_hold_s`, and the action is not held for again until
+/// as long has passed.
+#[nativelink_test]
+async fn a_hold_taken_for_newer_work_expires_and_cools_down() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options::default());
+    let mut listeners = Listeners::new();
+    let mut a = add_worker_with(&scheduler, "a", false, 2).await?;
+    let mut b = add_worker_with(&scheduler, "b", false, 2).await?;
+    one_completion_from_fitting(&scheduler, &mut listeners, &mut a, &mut b).await?;
+    newer_small_on_each(&scheduler, &mut listeners, &mut a, &mut b, 0).await?;
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    assert_eq!(held(&scheduler).await.len(), 1);
+
+    // Nothing finishes.
+    pass_after(&scheduler, MAX_HOLD_S).await?;
+    assert_eq!(held(&scheduler).await, Vec::<String>::new(), "expired");
+    pass_after(&scheduler, MAX_HOLD_S - 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "still cooling down"
+    );
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(held(&scheduler).await.len(), 1, "held again");
+    Ok(())
+}
+
+/// Work that fits elsewhere passes the held worker by: with room for a
+/// small action on both workers, it goes to the one not held.
+#[nativelink_test]
+async fn work_that_fits_elsewhere_passes_the_held_worker_by() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options::default());
+    let mut listeners = Listeners::new();
+    let mut a = add_worker_with(&scheduler, "a", false, 2).await?;
+    let mut b = add_worker_with(&scheduler, "b", false, 2).await?;
+    one_completion_from_fitting(&scheduler, &mut listeners, &mut a, &mut b).await?;
+    let (newer_on_a, newer_on_b) =
+        newer_small_on_each(&scheduler, &mut listeners, &mut a, &mut b, 0).await?;
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    let held_now = held(&scheduler).await;
+    assert_eq!(held_now.len(), 1);
+    let (held_rx, free_rx) = if held_now[0] == "a" {
+        (&mut a, &mut b)
+    } else {
+        (&mut b, &mut a)
+    };
+    complete(&scheduler, "a", &newer_on_a).await?;
+    complete(&scheduler, "b", &newer_on_b).await?;
+    add_action(&scheduler, &mut listeners, 12, SMALL_KB).await?;
+    scheduler.do_try_match_for_test().await?;
+    tokio::task::yield_now().await;
+    assert_eq!(dispatches(held_rx).len(), 0);
+    assert_eq!(memory_of(&dispatches(free_rx)), vec![SMALL_KB]);
+    assert_eq!(held(&scheduler).await, held_now, "the hold stands");
     Ok(())
 }
 
@@ -533,8 +861,8 @@ async fn a_declined_dispatch_keeps_the_hold() -> Result<(), Error> {
     let mut listeners = Listeners::new();
     // Workers that admit when idle: a decline for load from one is about
     // what else it runs, not a verdict on the action.
-    let mut a = add_worker_with(&scheduler, "a", true).await?;
-    let mut b = add_worker_with(&scheduler, "b", true).await?;
+    let mut a = add_worker_with(&scheduler, "a", true, 4).await?;
+    let mut b = add_worker_with(&scheduler, "b", true, 4).await?;
     let (small_on_a, small_on_b, _) =
         two_busy_workers_and_a_large_action(&scheduler, &mut listeners, &mut a, &mut b).await?;
     pass_after(&scheduler, HOLD_AFTER_S).await?;
@@ -907,6 +1235,8 @@ const FLEET_MAX_HOLD_S: u64 = 120;
 /// one second at a time.
 struct SteadyFleet {
     scheduler: Arc<SimpleScheduler>,
+    /// Keeps the backend alive.
+    _on: BackendScheduler,
     workers: Vec<(String, mpsc::Receiver<UpdateForWorker>)>,
     /// Finish second, worker and operation of each small action running.
     running: Vec<(u64, String, String)>,
@@ -919,7 +1249,12 @@ struct SteadyFleet {
 }
 
 impl SteadyFleet {
-    async fn new(hold: bool, small_kb: u64, load_percent: u64) -> Result<Self, Error> {
+    async fn new(
+        backend: Backend,
+        hold: bool,
+        small_kb: u64,
+        load_percent: u64,
+    ) -> Result<Self, Error> {
         MockClock::set_time(Duration::from_secs(NOW_TIME));
         let spec = SimpleSpec {
             supported_platform_properties: Some(HashMap::from([(
@@ -932,22 +1267,12 @@ impl SteadyFleet {
                 max_held_workers: 1,
             }),
             client_action_timeout_s: 100_000,
+            retain_completed_for_s: 100_000,
             unsatisfiable_action_timeout_s: HOLD_AFTER_S,
             ..SimpleSpec::default()
         };
-        let task_change_notify = Arc::new(Notify::new());
-        let (scheduler, _worker_scheduler) = SimpleScheduler::new_with_callback(
-            &spec,
-            memory_awaited_action_db_factory(
-                100_000,
-                &task_change_notify,
-                MockInstantWrapped::default,
-            ),
-            || async move {},
-            task_change_notify,
-            MockInstantWrapped::default,
-            None,
-        );
+        let on = scheduler_on(backend, &spec).await?;
+        let scheduler = on.scheduler.clone();
         let mut workers = Vec::new();
         for n in 0..FLEET_WORKERS {
             let name = format!("worker-{n}");
@@ -971,6 +1296,7 @@ impl SteadyFleet {
         let slots = FLEET_WORKERS as u64 * (FLEET_WORKER_KB / small_kb);
         Ok(Self {
             scheduler,
+            _on: on,
             workers,
             running: Vec::new(),
             listeners: Listeners::new(),
@@ -998,8 +1324,8 @@ impl SteadyFleet {
     }
 
     /// One second: the small actions due finish, new ones arrive, and a
-    /// pass runs. Returns whether an action of `big_kb` was dispatched.
-    async fn second(&mut self, big_kb: u64) -> Result<bool, Error> {
+    /// pass runs. Returns how many actions of `big_kb` were dispatched.
+    async fn second(&mut self, big_kb: u64) -> Result<usize, Error> {
         MockClock::advance(Duration::from_secs(1));
         let now = MockClock::time().as_secs();
         let (due, running) = core::mem::take(&mut self.running)
@@ -1016,11 +1342,11 @@ impl SteadyFleet {
         }
         self.scheduler.do_try_match_for_test().await?;
         tokio::task::yield_now().await;
-        let mut big_dispatched = false;
+        let mut big_dispatched = 0;
         for (worker, rx) in &mut self.workers {
             for (operation_id, kb) in dispatches(rx) {
                 if kb == big_kb {
-                    big_dispatched = true;
+                    big_dispatched += 1;
                 } else {
                     self.running
                         .push((now + SMALL_RUN_S, worker.clone(), operation_id));
@@ -1038,19 +1364,20 @@ impl SteadyFleet {
 /// The second after `big_kb` is submitted, at steady state, that it is
 /// dispatched, if it is within `limit_s`.
 async fn big_action_dispatched_after(
+    backend: Backend,
     big_kb: u64,
     small_kb: u64,
     load_percent: u64,
     hold: bool,
     limit_s: u64,
 ) -> Result<Option<u64>, Error> {
-    let mut fleet = SteadyFleet::new(hold, small_kb, load_percent).await?;
+    let mut fleet = SteadyFleet::new(backend, hold, small_kb, load_percent).await?;
     for _ in 0..SMALL_RUN_S {
         fleet.second(big_kb).await?;
     }
     fleet.submit(big_kb).await?;
     for second in 1..=limit_s {
-        if fleet.second(big_kb).await? {
+        if fleet.second(big_kb).await? > 0 {
             return Ok(Some(second));
         }
     }
@@ -1075,17 +1402,19 @@ async fn a_big_action_at_real_sizes_gets_a_worker_under_steady_small_load() -> R
             // Without the hold only a full fleet is checked: below it a worker
             // can find room for the big action on its own.
             for (hold, load_percent) in [(true, 50), (true, 90), (true, 100), (false, 100)] {
-                if big_kb < FLEET_WORKER_KB && small_kb == 4 * GIB_KB && load_percent == 50 {
-                    // In the ignored case below.
-                    continue;
-                }
                 let case = format!(
                     "big {big_kb} kB, small {small_kb} kB, load {load_percent}%, hold {hold}"
                 );
                 let limit_s = if hold { bound_s } else { 10 * FLEET_MAX_HOLD_S };
-                let dispatched =
-                    big_action_dispatched_after(big_kb, small_kb, load_percent, hold, limit_s)
-                        .await?;
+                let dispatched = big_action_dispatched_after(
+                    Backend::Memory,
+                    big_kb,
+                    small_kb,
+                    load_percent,
+                    hold,
+                    limit_s,
+                )
+                .await?;
                 assert_eq!(dispatched.is_some(), hold, "{case}: {dispatched:?}");
             }
         }
@@ -1093,14 +1422,14 @@ async fn a_big_action_at_real_sizes_gets_a_worker_under_steady_small_load() -> R
 
     // One byte more than a whole worker.
     let too_big_kb = FLEET_WORKER_KB + 1;
-    let mut fleet = SteadyFleet::new(true, 2 * GIB_KB, 90).await?;
+    let mut fleet = SteadyFleet::new(Backend::Memory, true, 2 * GIB_KB, 90).await?;
     for _ in 0..SMALL_RUN_S {
         fleet.second(too_big_kb).await?;
     }
     fleet.submit(too_big_kb).await?;
     let too_big = fleet.listeners.len() - 1;
     for _ in 0..bound_s {
-        assert!(!fleet.second(too_big_kb).await?);
+        assert_eq!(fleet.second(too_big_kb).await?, 0);
         assert_eq!(held(&fleet.scheduler).await, Vec::<String>::new());
     }
     let stage = fleet.listeners[too_big].as_state().await?.0.stage.clone();
@@ -1115,20 +1444,76 @@ async fn a_big_action_at_real_sizes_gets_a_worker_under_steady_small_load() -> R
     Ok(())
 }
 
-/// An action that one completion on a busy worker would make room for gets
-/// no hold, as it is taken to be only waiting its turn. Under a steady
-/// stream of small actions that room never forms: the matcher spreads the
-/// small ones, so every worker the action could fit after one completion
-/// takes a new small action before that completion comes, and the action
-/// waits for good.
+/// An action that one completion on a busy worker would make room for is
+/// still held under a steady stream of small actions: the matcher spreads
+/// the small ones, so every worker the action could fit after one
+/// completion takes a new small action before that completion comes, and
+/// the room never forms on its own. It gets a worker within the hold's
+/// bounds, on both backends.
 #[nativelink_test]
-#[ignore = "an action one completion from fitting is never held and starves under steady load"]
-async fn a_big_action_one_completion_from_fitting_starves_under_steady_load() -> Result<(), Error> {
-    for big_kb in [16_766_730, 16 * GIB_KB] {
-        let dispatched =
-            big_action_dispatched_after(big_kb, 4 * GIB_KB, 50, true, 10 * FLEET_MAX_HOLD_S)
-                .await?;
-        assert!(dispatched.is_some(), "big {big_kb} kB never dispatched");
+async fn a_big_action_one_completion_from_fitting_gets_a_worker_under_steady_load()
+-> Result<(), Error> {
+    let bound_s = HOLD_AFTER_S + FLEET_MAX_HOLD_S + 1;
+    for backend in Backend::ALL {
+        for big_kb in [16_766_730, 16 * GIB_KB] {
+            let dispatched =
+                big_action_dispatched_after(backend, big_kb, 4 * GIB_KB, 50, true, bound_s).await?;
+            assert!(
+                dispatched.is_some(),
+                "{backend:?}: big {big_kb} kB not dispatched within {bound_s} s"
+            );
+        }
     }
+    Ok(())
+}
+
+/// Under lighter steady load the room a big action needs forms on its own
+/// within the hold delay (at once at 20%, after a few seconds at 44%): it
+/// is placed and no worker is ever held.
+#[nativelink_test]
+async fn under_light_load_a_big_action_is_placed_without_a_hold() -> Result<(), Error> {
+    let big_kb = 16 * GIB_KB;
+    for load_percent in [20, 44] {
+        let mut fleet = SteadyFleet::new(Backend::Memory, true, 4 * GIB_KB, load_percent).await?;
+        for _ in 0..SMALL_RUN_S {
+            fleet.second(big_kb).await?;
+        }
+        fleet.submit(big_kb).await?;
+        let mut placed = None;
+        for second in 1..HOLD_AFTER_S + FLEET_MAX_HOLD_S {
+            if fleet.second(big_kb).await? > 0 {
+                placed.get_or_insert(second);
+            }
+            assert_eq!(
+                held(&fleet.scheduler).await,
+                Vec::<String>::new(),
+                "load {load_percent}%"
+            );
+        }
+        assert!(
+            placed.is_some_and(|second| second < HOLD_AFTER_S),
+            "load {load_percent}%: placed at {placed:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Two big actions one completion from fitting under steady load, with one
+/// worker held at most: both get a worker, one hold after the other.
+#[nativelink_test]
+async fn two_big_actions_under_steady_load_are_held_one_at_a_time() -> Result<(), Error> {
+    let bound_s = 2 * (HOLD_AFTER_S + FLEET_MAX_HOLD_S + 1);
+    let big_kb = 16 * GIB_KB;
+    let mut fleet = SteadyFleet::new(Backend::Memory, true, 4 * GIB_KB, 50).await?;
+    for _ in 0..SMALL_RUN_S {
+        fleet.second(big_kb).await?;
+    }
+    fleet.submit(big_kb).await?;
+    fleet.submit(big_kb).await?;
+    let mut dispatched = 0;
+    for _ in 0..bound_s {
+        dispatched += fleet.second(big_kb).await?;
+    }
+    assert_eq!(dispatched, 2, "within {bound_s} s");
     Ok(())
 }

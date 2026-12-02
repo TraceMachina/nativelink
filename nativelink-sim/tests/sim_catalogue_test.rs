@@ -277,6 +277,30 @@ fn journal_write_times_out_after_applying() -> Result<(), Error> {
         .map(drop)
 }
 
+/// The write that assigns the action lands and its reply is lost: an
+/// error, or the connection drops and the store runs the write again. The
+/// record names a worker that was never told; the action still runs once,
+/// within the settle, not when the executing sweep gives it up.
+#[test]
+fn assignment_reply_lost_after_applying() -> Result<(), Error> {
+    for (name, fault) in [
+        ("error", Fault::AppliedThenError("timeout".into())),
+        ("dropped", Fault::AppliedThenDropped),
+    ] {
+        let reports = Scenario::new(&format!("assignment-reply-lost-{name}"), 45)
+            .at(0, Step::execute("c1", Action::new(1).run_ms(3_000)))
+            // Queued with no worker, so the next write of its record is
+            // the assignment.
+            .at(1_000, Step::redis_fail("EVALSHA", fault, 1))
+            .at(1_000, Step::add_workers(1, WorkerSpec::default()))
+            .run()?;
+        for r in &reports {
+            assert_eq!(executions(r, "a1"), 1, "{name} on {:?}", r.backend);
+        }
+    }
+    Ok(())
+}
+
 /// Found by the harness on 2026-11-04: a result whose store write was
 /// refused was dropped, because `update_operation` retried only a version
 /// conflict; the worker had already reported it and the client waited until

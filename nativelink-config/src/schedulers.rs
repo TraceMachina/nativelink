@@ -364,14 +364,16 @@ pub struct SimpleSpec {
     /// load: every pass tries it first and finds each worker partly busy,
     /// then fills the room that opens with newer, smaller actions, so no
     /// worker ever drains for it. With this set, once such an action has
-    /// waited `hold_after_s` and fits no busy worker until more than one
-    /// of that worker's actions finish (one finishing would make room for
-    /// an action that is only waiting its turn), the scheduler picks a
-    /// worker that would fit it idle and offers it nothing else until a
+    /// waited `hold_after_s` and no busy worker will make room for it by
+    /// itself, the scheduler picks the worker that would fit it after the
+    /// fewest of its actions finish and offers it nothing else until a
     /// worker takes the action, it leaves the queue, or `max_hold_s`
-    /// passes. An action no connected worker would fit even idle gets no
-    /// hold. Each scheduler replica holds only workers connected to it;
-    /// replicas sharing a queue take turns per action, by a hash of the
+    /// passes. A busy worker makes room by itself when one of its actions
+    /// finishing would and it runs nothing queued behind this action, which
+    /// is then only waiting its turn; one that runs newer work has the room
+    /// taken as it opens. An action no connected worker would fit even idle
+    /// gets no hold. Each scheduler replica holds only workers connected to
+    /// it; replicas sharing a queue take turns per action, by a hash of the
     /// action over the replicas whose workers would fit it as the fleet
     /// census last read them, so one worker is held for it fleet-wide.
     /// While a replica cannot read the census it holds on its own.
@@ -694,7 +696,12 @@ const fn default_memory_escalation_percent() -> u64 {
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub struct ReservationHoldSpec {
     /// Seconds a queued action has to have waited, finding no room on
-    /// every pass, before a worker is held for it. Must be above zero.
+    /// every pass, before a worker is held for it, counted from when it was
+    /// last queued. Every return to the queue starts the wait again: a
+    /// worker lost under it, an escalation, and a dispatch sent back untried
+    /// (a decline, a full worker channel, a worker gone before the dispatch
+    /// reached it). Only an action whose held worker declined it idle is
+    /// held again at once. Must be above zero.
     /// Default: 30
     #[serde(
         default = "default_reservation_hold_after_s",

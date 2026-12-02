@@ -24,9 +24,9 @@ use nativelink_config::stores::{ExistenceCacheSpec, RedisMode, RedisSpec, StoreS
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_redis_tester::{
-    ReadOnlyRedis, SubscriptionManagerNotify, add_lua_script, add_to_response, add_to_response_raw,
-    fake_redis_sentinel_master_stream, fake_redis_sentinel_stream, fake_redis_stream,
-    make_fake_redis_with_responses,
+    FakeRedisBackend, Fault, ReadOnlyRedis, SubscriptionManagerNotify, add_lua_script,
+    add_to_response, add_to_response_raw, fake_redis_sentinel_master_stream,
+    fake_redis_sentinel_stream, fake_redis_stream, make_fake_redis_with_responses,
 };
 use nativelink_store::cas_utils::ZERO_BYTE_DIGESTS;
 use nativelink_store::existence_cache_store::ExistenceCacheStore;
@@ -2594,6 +2594,62 @@ async fn test_update_data_versioned_with_expiry() {
         .update_data(data, Some(Duration::from_mins(1)))
         .await
         .expect("working update");
+}
+
+/// A versioned write whose connection drops after it landed is run again
+/// once the store reconnects, and that run meets the version the first one
+/// wrote. That conflict is the write's own, so the outcome is unknown, not
+/// another writer's win. A conflict with no reconnect is still a conflict.
+#[nativelink_test]
+async fn a_version_conflict_after_a_reconnect_is_an_unknown_outcome() -> Result<(), Error> {
+    let fake: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
+    let port = fake.clone().run().await;
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{port}/")],
+        ..Default::default()
+    })
+    .await?;
+    let data = || TestSchedulerDataVersioned {
+        key: "test:reconnect".to_string(),
+        content: "landed".to_string(),
+        version: 0,
+    };
+    fake.fail_commands(
+        "EVALSHA",
+        Some("test:reconnect"),
+        Fault::AppliedThenDropped,
+        Some(1),
+    );
+    let err = store
+        .update_data(data(), None)
+        .await
+        .expect_err("the outcome is unknown");
+    assert_eq!(err.code, Code::Unavailable, "{err:?}");
+    assert_eq!(store.update_data(data(), None).await?, None);
+    Ok(())
+}
+
+/// A versioned write refused as read-only did not land, so a conflict on
+/// its retry after the reconnect is another writer's: a plain conflict.
+#[nativelink_test]
+async fn a_version_conflict_after_a_read_only_refusal_is_a_conflict() -> Result<(), Error> {
+    let fake: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
+    let port = fake.clone().run().await;
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{port}/")],
+        ..Default::default()
+    })
+    .await?;
+    let data = || TestSchedulerDataVersioned {
+        key: "test:read_only".to_string(),
+        content: "refused".to_string(),
+        version: 0,
+    };
+    // Another writer has moved the record past the version this one read.
+    assert!(store.update_data(data(), None).await?.is_some());
+    fake.fail_commands("EVALSHA", Some("test:read_only"), Fault::ReadOnly, Some(1));
+    assert_eq!(store.update_data(data(), None).await?, None);
+    Ok(())
 }
 
 /// Test key provider that just wraps a string. Reused across the

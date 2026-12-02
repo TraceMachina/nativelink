@@ -2908,10 +2908,22 @@ where
                 Ok(v) => v,
                 Err(err) if is_retryable_redis_error(&err) => {
                     client.reconnect(&self.connection_manager).await?;
-                    script_invocation
+                    let (success, new_version): (bool, i64) = script_invocation
                         .invoke_async(&mut client.connection_manager)
                         .await
-                        .err_tip(|| format!("(after reconnect) In RedisStore::update_data::versioned for {key:?}"))?
+                        .err_tip(|| format!("(after reconnect) In RedisStore::update_data::versioned for {key:?}"))?;
+                    // A timeout or a dropped connection may have let the
+                    // first attempt land, and then this conflict is with
+                    // it: the outcome is unknown, not another writer's win.
+                    let refused = err.is_connection_refusal()
+                        || err.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly);
+                    if !success && !refused {
+                        return Err(make_err!(
+                            Code::Unavailable,
+                            "Version conflict after a reconnect in RedisStore::update_data::versioned for {key:?}; the attempt before it may have landed: {err}"
+                        ));
+                    }
+                    (success, new_version)
                 }
                 Err(err) => {
                     let mut error: Error = err.into();
