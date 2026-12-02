@@ -199,7 +199,8 @@ unknown resource returns `NOT_FOUND`. NativeLink instead answers
 example one whose first message never arrived, or one that reached a
 different instance behind a load balancer. Bazel's `ByteStreamUploader` fails
 the upload on `NOT_FOUND` but restarts it from offset 0 when told 0, so this
-answer lets the upload recover.
+answer lets the upload recover. Whenever the store holds the blob the answer is
+`complete: true`, whoever uploaded it.
 
 ## Related [#related]
 

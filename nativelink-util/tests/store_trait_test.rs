@@ -29,7 +29,7 @@ use nativelink_util::default_health_status_indicator;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use nativelink_util::health_utils::HealthStatusIndicator;
 use nativelink_util::store_trait::{
-    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
+    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo, blob_presence,
 };
 use tonic::async_trait;
 
@@ -939,4 +939,19 @@ async fn read_check_cost() -> Result<(), Error> {
         );
     }
     Ok(())
+}
+
+/// A `has` answer names the blob only when it is the digest's size: an
+/// empty copy left by a failed upload, a truncated one and an over-long one
+/// are all missing, so a client uploads the blob over them.
+#[test]
+fn blob_presence_counts_a_copy_of_another_length_missing() {
+    let blob = digest(42);
+    assert_eq!(blob_presence(&blob, Some(42)), Some(42));
+    assert_eq!(blob_presence(&blob, None), None);
+    assert_eq!(blob_presence(&blob, Some(0)), None);
+    assert_eq!(blob_presence(&blob, Some(41)), None);
+    assert_eq!(blob_presence(&blob, Some(43)), None);
+    assert_eq!(blob_presence(&digest(0), Some(0)), Some(0));
+    assert_eq!(blob_presence(&blob, Some(u64::MAX)), None);
 }

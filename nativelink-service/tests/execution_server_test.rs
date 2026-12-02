@@ -44,7 +44,7 @@ use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, ActionState, ActionUniqueQualifier, OperationId, TypeUrl,
 };
 use nativelink_util::common::DigestInfo;
-use nativelink_util::digest_hasher::DigestHasherFunc;
+use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::operation_state_manager::{ActionStateResult, ActionStateResultStream};
 use nativelink_util::origin_event::{
@@ -707,6 +707,42 @@ async fn execute_missing_command_returns_precondition_failure()
     Ok(())
 }
 
+/// A command the CAS holds at another length than its digest names (empty,
+/// as a failed upload leaves it) is reported missing like an absent one, so
+/// the client uploads it again instead of a worker failing to read it.
+#[nativelink_test]
+async fn execute_reports_a_short_command_missing() -> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = make_store_manager().await?;
+    let (execution_server, _) = make_execution_server(&store_manager)?;
+    let cas_store = store_manager.get_store("main_cas").unwrap();
+    let command_digest = make_fake_digest(0xc1, 8);
+    cas_store
+        .update_oneshot(command_digest, bytes::Bytes::new())
+        .await?;
+    let input_root_digest = upload_action(&cas_store, &Action::default()).await?;
+    let action_digest = upload_action(
+        &cas_store,
+        &Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(input_root_digest.into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let Err(status) = execution_server
+        .execute(Request::new(make_execute_request(action_digest)))
+        .await
+    else {
+        panic!("execute should fail while the command is short");
+    };
+    assert_eq!(status.code(), TonicCode::FailedPrecondition);
+    let pf = decode_precondition_failure(&status)?;
+    assert_eq!(pf.violations.len(), 1);
+    assert_eq!(pf.violations[0].subject, blob_subject(&command_digest));
+    Ok(())
+}
+
 // REv2 (remote_execution.proto, Execution.Execute): the MISSING subject is
 // `blobs/{digest_function/}{hash}/{size}`, and the digest function may only
 // be omitted for MD5, MURMUR3, SHA1, SHA256, SHA384, SHA512 or VSO. A BLAKE3
@@ -1069,6 +1105,92 @@ async fn missing_input_drops_the_blob_from_the_existence_cache()
         "the execution server must drop a missing input from the existence cache"
     );
     assert_eq!(Store::new(cache).has(digest).await?, None);
+    Ok(())
+}
+
+/// Two CAS pods over one tier of record. The tier holds a short copy of a
+/// command, and pod C's existence cache learned that copy. The client
+/// uploads the command through pod B, which replaces the copy, and then
+/// executes through pod C. C's cache still answers the short copy, so its
+/// first Execute is refused, but the refusal drops the entry, and the
+/// client's retry passes the check instead of failing until the TTL runs
+/// out.
+#[nativelink_test]
+async fn a_refused_input_is_dropped_from_the_existence_cache()
+-> Result<(), Box<dyn core::error::Error>> {
+    use nativelink_config::stores::{ExistenceCacheSpec, NoopSpec};
+    use nativelink_store::existence_cache_store::ExistenceCacheStore;
+    use nativelink_store::memory_store::MemoryStore;
+    use nativelink_util::store_trait::Store;
+
+    let tier_of_record = Store::new(Arc::new(SilentStore {
+        inner: MemoryStore::new(&MemorySpec::default()),
+    }));
+    let cache = ExistenceCacheStore::new(
+        &ExistenceCacheSpec {
+            backend: StoreSpec::Noop(NoopSpec::default()),
+            eviction_policy: None,
+        },
+        tier_of_record.clone(),
+    );
+    let pod_c = StoreManager::new();
+    pod_c.add_store("main_cas", Store::new(cache.clone()))?;
+    let pod_c_cas = pod_c.get_store("main_cas").unwrap();
+    let (execution_server, mock_scheduler) = make_execution_server(&pod_c)?;
+
+    let command = Command {
+        arguments: vec!["true".to_string()],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let mut hasher = DigestHasherFunc::Sha256.hasher();
+    hasher.update(&command);
+    let command_digest = hasher.finalize_digest();
+    tier_of_record
+        .update_oneshot(command_digest, command[..command.len() - 1].to_vec().into())
+        .await?;
+    assert_eq!(
+        pod_c_cas.has(command_digest).await?,
+        Some(command.len() as u64 - 1),
+        "pod C learned the short copy"
+    );
+    // Pod B takes the upload and the tier holds the command whole.
+    tier_of_record
+        .update_oneshot(command_digest, command.clone().into())
+        .await?;
+
+    let input_root_digest = upload_action(&pod_c_cas, &Action::default()).await?;
+    let action = Action {
+        command_digest: Some(command_digest.into()),
+        input_root_digest: Some(input_root_digest.into()),
+        ..Default::default()
+    };
+    let action_digest = upload_action(&pod_c_cas, &action).await?;
+
+    let Err(status) = execution_server
+        .execute(Request::new(make_execute_request(action_digest)))
+        .await
+    else {
+        panic!("pod C's cache still answers the short copy");
+    };
+    assert_eq!(status.code(), TonicCode::FailedPrecondition);
+    assert!(!cache.exists_in_cache(&command_digest).await);
+
+    let state = MockActionStateResult {
+        states: vec![Arc::new(ActionState {
+            client_operation_id: OperationId::default(),
+            stage: ActionStage::Queued,
+            action_digest,
+            last_transition_timestamp: SystemTime::now(),
+        })],
+    };
+    let (response, _) = tokio::join!(
+        execution_server.execute(Request::new(make_execute_request(action_digest))),
+        mock_scheduler.expect_add_action(Ok(Box::new(state))),
+    );
+    if let Err(status) = response {
+        panic!("the retry is refused again: {status:?}");
+    }
     Ok(())
 }
 

@@ -191,6 +191,14 @@ a small map of digests, so it can hold far more entries than the store itself.
 This is the highest-leverage wrapper in front of object storage, where every
 existence check is a billed request.
 
+Its `max_seconds` is how long an answer is trusted without asking the backend
+again, and it is always bounded: unset is 600, or a tenth of the shortest
+`consider_expired_after_s` of an object store beneath the cache when that is
+less. A value set above that tenth is lowered to it at startup, with a warning;
+with no expiry beneath the cache, any value set is used as it is. An entry comes from the
+backend's answer to an existence check or from a write that reached it, never
+from a read, and a read that finds the blob gone drops it at once.
+
 A `remove` or `remove_cached` through this wrapper drops that local presence
 entry, so the next `has()` asks the backend again, then forwards the call to
 the wrapped store. `removed=true` means a copy below this wrapper was

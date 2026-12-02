@@ -159,8 +159,10 @@ impl StoreDriver for CacheTier {
         self
     }
 
-    fn register_remove_callback(self: Arc<Self>, callback: RemoveCallback) -> Result<(), Error> {
-        self.inner.clone().register_remove_callback(callback)
+    // Like the object stores that hold a blob's record, it tells nobody when
+    // a copy goes.
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
     }
 }
 
@@ -400,6 +402,44 @@ async fn a_good_copy_reads_back_through_every_wrapper() -> Result<(), Error> {
             0,
             "{name}"
         );
+    }
+    Ok(())
+}
+
+/// A blob the tier of record no longer holds, with no event to say so (a
+/// lifecycle rule, a manual delete), stops being vouched for by an existence
+/// cache above any wrapper after the first read that finds it gone. A
+/// `fast_slow` is left out: its fast tier still serves the bytes, which is
+/// the TTL's case, not this one.
+#[nativelink_test]
+async fn a_blob_gone_beneath_every_wrapper_is_missing_after_one_read() -> Result<(), Error> {
+    let key = good_digest();
+    for name in WRAPPERS.into_iter().filter(|name| *name != "fast_slow") {
+        let wrapped = wrapped(name).await?;
+        wrapped
+            .plant_through
+            .update_oneshot(key, GOOD.into())
+            .await?;
+        let cache = ExistenceCacheStore::new(
+            &ExistenceCacheSpec {
+                backend: noop(),
+                eviction_policy: None,
+            },
+            wrapped.store.clone(),
+        );
+        let store = Store::new(cache.clone());
+        assert_eq!(store.has(key).await?, Some(GOOD.len() as u64), "{name}");
+
+        assert!(wrapped.tier.inner.remove_entry(key.into()).await, "{name}");
+        assert_eq!(
+            store.has(key).await?,
+            Some(GOOD.len() as u64),
+            "{name}: nothing has told the cache yet"
+        );
+        let err = store.get_part_unchunked(key, 0, None).await.unwrap_err();
+        assert_eq!(err.code, Code::NotFound, "{name}: {err:?}");
+        assert!(!cache.exists_in_cache(&key).await, "{name}");
+        assert_eq!(store.has(key).await?, None, "{name}");
     }
     Ok(())
 }

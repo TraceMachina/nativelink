@@ -33,12 +33,13 @@ process.
 <SourceLink file="nativelink-service/src/bytestream_server.rs" symbol="ByteStreamServer" />
 
 When a client asks `QueryWriteStatus` to resume an interrupted upload, the
-server looks the UUID up in that map. If the request lands on a replica that
-never saw the upload, the lookup misses, the fallback checks whether the blob is
-already complete in the store, and on a miss the client is told to start over
-from byte zero. The source comment at that branch says so in as many words. A
-large blob interrupted at 90% and resumed against a different replica is
-re-uploaded in full.
+server first asks the store: if it holds the blob, the write is complete,
+whichever replica took it. Otherwise it looks the UUID up in that map and
+answers the bytes it received; a replica that never saw the upload, or whose
+stream for it is gone (it keeps one for at most ten seconds after the client
+leaves), answers zero and the client starts over from byte zero. A large blob
+interrupted at 90% and resumed against a different replica is re-uploaded in
+full.
 
 **LRU state is per process.** The eviction index (recency ordering, running
 size total, entry count) belongs to the process that built it.
@@ -53,7 +54,9 @@ remembers "this digest exists" in memory and is invalidated by its backend's
 remove callbacks. Those callbacks are in-process for a filesystem or memory
 backend, and there is no cross-process path at all for S3, GCS or Azure, so
 a blob removed underneath one replica (an object lifecycle rule, another
-replica's eviction, an operator) leaves the other replicas answering "present".
+replica's eviction, an operator) leaves the other replicas answering "present"
+until their entry is older than the cache's TTL, or a read through them finds
+the blob gone.
 The client skips the upload, and a later fetch fails. The one backend with a
 cross-process signal is Redis: with `notify-keyspace-events` set to include
 `K` and `A`, every process subscribed to the store hears Redis-side
@@ -465,7 +468,8 @@ on the load balancer, keyed so a single client's stream stays on one replica.
 An `existence_cache` served a stale positive. It caches "digest present" in
 memory, and unless the backend is Redis with keyspace notifications on there
 is no cross-process invalidation, so it will keep answering yes after the blob
-was removed underneath it. Remove the wrapper from any replicated
+was removed underneath it, until its TTL runs out or a read through that
+replica finds the blob gone. Remove the wrapper from any replicated
 deployment, or accept the failure mode. `completeness_checking` on the AC path
 catches the related case where an AC hit points at an evicted CAS blob.
 

@@ -1363,96 +1363,79 @@ async fn dropping_a_follower_does_not_cancel_the_leader() -> Result<(), Error> {
     Ok(())
 }
 
-/// While one writer's slow-store write is in flight, a concurrent `has()`
-/// must report the blob as present so the second writer does not race and
-/// re-upload the same data.
-#[nativelink_test]
-async fn has_sees_in_flight_slow_writes() -> Result<(), Error> {
-    #[derive(MetricsComponent)]
-    struct GatedSlowStore {
-        /// Released by the test to let the in-flight slow write complete.
-        gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-        /// Signalled once the slow-store `update` has begun draining.
-        started_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+/// A slow store whose writes each wait for the test to let them through,
+/// in arrival order, and that otherwise behaves as the memory store it
+/// wraps: `has` and reads see only what a released write committed.
+#[derive(MetricsComponent)]
+struct GatedMemorySlowStore {
+    inner: Store,
+    gates: Mutex<std::collections::VecDeque<tokio::sync::oneshot::Receiver<()>>>,
+    started_tx: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+#[async_trait]
+impl StoreDriver for GatedMemorySlowStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
     }
 
-    #[async_trait]
-    impl StoreDriver for GatedSlowStore {
-        async fn post_init(self: Arc<Self>) -> Result<(), Error> {
-            Ok(())
-        }
-
-        async fn has_with_results(
-            self: Pin<&Self>,
-            _keys: &[StoreKey<'_>],
-            _results: &mut [Option<u64>],
-        ) -> Result<(), Error> {
-            // Slow store reports nothing — the in-flight tracking is what
-            // should fill the result in.
-            Ok(())
-        }
-
-        async fn update(
-            self: Pin<&Self>,
-            _key: StoreKey<'_>,
-            mut reader: DropCloserReadHalf,
-            _size_info: UploadSizeInfo,
-        ) -> Result<u64, Error> {
-            let started_tx = self.started_tx.lock().unwrap().take();
-            if let Some(tx) = started_tx {
-                let _ = tx.send(());
-            }
-            let gate = self.gate.lock().unwrap().take();
-            if let Some(rx) = gate {
-                let _ = rx.await;
-            }
-            reader.drain().await
-        }
-
-        async fn get_part(
-            self: Pin<&Self>,
-            _key: StoreKey<'_>,
-            writer: &mut DropCloserWriteHalf,
-            _offset: u64,
-            _length: Option<u64>,
-        ) -> Result<(), Error> {
-            writer.send_eof()
-        }
-
-        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
-            Ok(false)
-        }
-
-        fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
-            self
-        }
-
-        fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
-            self
-        }
-
-        fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
-            self
-        }
-
-        fn register_remove_callback(
-            self: Arc<Self>,
-            _callback: RemoveCallback,
-        ) -> Result<(), Error> {
-            Ok(())
-        }
+    async fn has_with_results(
+        self: Pin<&Self>,
+        keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        self.inner.has_with_results(keys, results).await
     }
 
-    default_health_status_indicator!(GatedSlowStore);
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        let gate = self.gates.lock().unwrap().pop_front();
+        let _ = self.started_tx.send(());
+        if let Some(gate) = gate {
+            drop(gate.await);
+        }
+        self.inner.update(key, reader, size_info).await
+    }
 
-    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
-    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-    let slow = Arc::new(GatedSlowStore {
-        gate: Mutex::new(Some(gate_rx)),
-        started_tx: Mutex::new(Some(started_tx)),
-    });
-    let fast = Store::new(MemoryStore::new(&MemorySpec::default()));
-    let fast_slow = Arc::new(FastSlowStore::new(
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.inner.get_part(key, writer, offset, length).await
+    }
+
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(GatedMemorySlowStore);
+
+fn fast_slow_over(slow: Store) -> Arc<FastSlowStore> {
+    FastSlowStore::new(
         &FastSlowSpec {
             fast: StoreSpec::Memory(MemorySpec::default()),
             slow: StoreSpec::Memory(MemorySpec::default()),
@@ -1462,182 +1445,24 @@ async fn has_sees_in_flight_slow_writes() -> Result<(), Error> {
             has_slow_write_wait_timeout_s: 0,
             leader_inactivity_timeout_s: 0,
         },
-        fast,
-        Store::new(slow.clone()),
-    ));
-
-    let data = make_random_data(256);
-    let digest = DigestInfo::try_new(VALID_HASH, data.len()).unwrap();
-
-    // Sanity: nothing in flight, slow store has nothing, fast store has
-    // nothing -> NotFound.
-    assert_eq!(
-        fast_slow.has(digest).await?,
-        None,
-        "Pre-condition: blob should be absent before any writer starts",
-    );
-
-    let writer_store = fast_slow.clone();
-    let writer_data = data.clone();
-    let writer = tokio::spawn(async move {
-        writer_store
-            .update_oneshot(digest, writer_data.into())
-            .await
-    });
-
-    // Wait until the slow store's update is actually being driven, which
-    // proves the in-flight registration is live.
-    started_rx
-        .await
-        .map_err(|e| make_err!(Code::Internal, "started signal lost: {e:?}"))?;
-
-    // Concurrent observer: the slow store will return None (its
-    // has_with_results above), so the only way this can be Some is via
-    // the in-flight map wait.
-    let observer_store = fast_slow.clone();
-    let mut observer = tokio::spawn(async move { observer_store.has(digest).await });
-
-    // Prove that the observer is blocked waiting for the in-flight write.
-    // It should not resolve before the gate is released.
-    tokio::select! {
-        _ = &mut observer => panic!("Observer resolved before writer completed"),
-        () = tokio::time::sleep(Duration::from_millis(10)) => {}
-    }
-
-    // Release the writer and confirm the in-flight tracker is cleaned up.
-    gate_tx
-        .send(())
-        .map_err(|()| make_err!(Code::Internal, "Failed to release slow-store gate"))?;
-    writer
-        .await
-        .map_err(|e| make_err!(Code::Internal, "writer join error: {e:?}"))??;
-
-    let has_result = observer
-        .await
-        .map_err(|e| make_err!(Code::Internal, "observer join error: {e:?}"))??;
-
-    assert_eq!(
-        has_result,
-        Some(data.len() as u64),
-        "Concurrent has() must wait for and see in-flight slow write",
-    );
-
-    // After completion the fast store still has the blob, but has() should
-    // return None since we never fallback to checking the fast store.
-    assert_eq!(
-        fast_slow.has(digest).await?,
-        None,
-        "Post-write has() should not see the blob via fast-store fallback",
-    );
-
-    Ok(())
+        Store::new(MemoryStore::new(&MemorySpec::default())),
+        slow,
+    )
 }
 
-/// A wedged slow write must not hang `has()` with it: past the in-flight
-/// wait timeout the key is reported missing, so `FindMissingBlobs` and
-/// reads of a just-uploaded blob degrade to a re-upload instead of
-/// blocking for as long as the stuck writer lives.
+/// A slow write that never finishes (a parked upload, a wedged backend)
+/// must not take existence checks of its key with it: `has` answers at
+/// once, and the key is missing because the slow store does not hold it.
+/// The clock is paused, so a `has` that waited would let the timeout fire.
 #[nativelink_test(start_paused = true)]
-async fn has_stops_waiting_on_wedged_in_flight_write() -> Result<(), Error> {
-    #[derive(MetricsComponent)]
-    struct WedgedSlowStore {
-        /// Held open for the whole test, so the slow write never finishes.
-        _gate_tx: tokio::sync::oneshot::Sender<()>,
-        gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-        started_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    }
-
-    #[async_trait]
-    impl StoreDriver for WedgedSlowStore {
-        async fn post_init(self: Arc<Self>) -> Result<(), Error> {
-            Ok(())
-        }
-
-        async fn has_with_results(
-            self: Pin<&Self>,
-            _keys: &[StoreKey<'_>],
-            _results: &mut [Option<u64>],
-        ) -> Result<(), Error> {
-            Ok(())
-        }
-
-        async fn update(
-            self: Pin<&Self>,
-            _key: StoreKey<'_>,
-            mut reader: DropCloserReadHalf,
-            _size_info: UploadSizeInfo,
-        ) -> Result<u64, Error> {
-            let started_tx = self.started_tx.lock().unwrap().take();
-            if let Some(tx) = started_tx {
-                let _ = tx.send(());
-            }
-            // Wait on a sender the test never drops or fires: the write is
-            // wedged, holding its in-flight entry's lock.
-            let gate = self.gate.lock().unwrap().take();
-            if let Some(rx) = gate {
-                let _ = rx.await;
-            }
-            reader.drain().await
-        }
-
-        async fn get_part(
-            self: Pin<&Self>,
-            _key: StoreKey<'_>,
-            writer: &mut DropCloserWriteHalf,
-            _offset: u64,
-            _length: Option<u64>,
-        ) -> Result<(), Error> {
-            writer.send_eof()
-        }
-
-        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
-            Ok(false)
-        }
-
-        fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
-            self
-        }
-
-        fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
-            self
-        }
-
-        fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
-            self
-        }
-
-        fn register_remove_callback(
-            self: Arc<Self>,
-            _callback: RemoveCallback,
-        ) -> Result<(), Error> {
-            Ok(())
-        }
-    }
-
-    default_health_status_indicator!(WedgedSlowStore);
-
-    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+async fn has_answers_at_once_while_a_write_is_wedged() -> Result<(), Error> {
+    let (_never_released, gate_rx) = tokio::sync::oneshot::channel::<()>();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-    let slow = Arc::new(WedgedSlowStore {
-        _gate_tx: gate_tx,
+    let slow = Arc::new(GatedSlowStore2 {
         gate: Mutex::new(Some(gate_rx)),
         started_tx: Mutex::new(Some(started_tx)),
     });
-    let fast = Store::new(MemoryStore::new(&MemorySpec::default()));
-    let fast_slow = Arc::new(FastSlowStore::new(
-        &FastSlowSpec {
-            fast: StoreSpec::Memory(MemorySpec::default()),
-            slow: StoreSpec::Memory(MemorySpec::default()),
-            fast_direction: StoreDirection::default(),
-            slow_direction: StoreDirection::default(),
-            bypass_dedup_threshold_bytes: 0,
-            has_slow_write_wait_timeout_s: 30,
-            leader_inactivity_timeout_s: 0,
-        },
-        fast,
-        Store::new(slow),
-    ));
-
+    let fast_slow = fast_slow_over(Store::new(slow));
     let data = make_random_data(256);
     let digest = DigestInfo::try_new(VALID_HASH, data.len()).unwrap();
 
@@ -1648,188 +1473,154 @@ async fn has_stops_waiting_on_wedged_in_flight_write() -> Result<(), Error> {
         .await
         .map_err(|e| make_err!(Code::Internal, "started signal lost: {e:?}"))?;
 
-    // The observer must come back on its own, reporting the key missing,
-    // once the in-flight wait timeout elapses (paused time auto-advances).
-    assert_eq!(
-        fast_slow.has(digest).await?,
-        None,
-        "has() must report a key missing once its wedged in-flight write exceeds the wait timeout",
-    );
-
-    // The write is now older than the deadline, so later checks must not
-    // pay the wait again: this resolves without the clock advancing.
-    let second = fast_slow.has(digest);
-    tokio::select! {
-        biased;
-        res = second => assert_eq!(
-            res?,
-            None,
-            "a stale in-flight entry must be reported missing",
-        ),
-        () = tokio::time::sleep(Duration::from_millis(1)) => {
-            panic!("has() on a stale in-flight entry waited on the clock again")
-        }
+    for attempt in 0..3 {
+        let answer = tokio::time::timeout(Duration::from_secs(1), fast_slow.has(digest))
+            .await
+            .map_err(|_| make_err!(Code::Internal, "has() waited on a wedged write"))??;
+        assert_eq!(answer, None, "attempt {attempt}");
     }
-
+    assert!(!writer.is_finished(), "the slow write is still wedged");
     writer.abort();
     Ok(())
 }
 
-/// The timeout above invites a re-upload while the wedged writer still
-/// exists, so two writers of one key overlap. The first writer's guard must
-/// not remove the second writer's in-flight entry when it is dropped: an
-/// observer that starts after the wedged writer dies must still see the
-/// live writer's result.
+/// The largest input: one existence check of 50,000 digests while a
+/// thousand of them are being written answers at once, and every digest is
+/// missing because the slow store holds none of them yet.
 #[nativelink_test(start_paused = true)]
-async fn dropped_writer_does_not_remove_successors_in_flight_entry() -> Result<(), Error> {
-    #[derive(MetricsComponent)]
-    struct QueuedGatesSlowStore {
-        /// One (started, gate) pair per expected `update` call, in order.
-        calls: Mutex<
-            Vec<(
-                tokio::sync::oneshot::Sender<()>,
-                tokio::sync::oneshot::Receiver<()>,
-            )>,
-        >,
+async fn has_many_of_fifty_thousand_answers_while_a_thousand_writes_are_open() -> Result<(), Error>
+{
+    const DIGESTS: u64 = 50_000;
+    const OPEN_WRITES: u64 = 1_000;
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut gate_senders = Vec::new();
+    let mut gates = std::collections::VecDeque::new();
+    for _ in 0..OPEN_WRITES {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        gate_senders.push(tx);
+        gates.push_back(rx);
     }
-
-    #[async_trait]
-    impl StoreDriver for QueuedGatesSlowStore {
-        async fn post_init(self: Arc<Self>) -> Result<(), Error> {
-            Ok(())
-        }
-
-        async fn has_with_results(
-            self: Pin<&Self>,
-            _keys: &[StoreKey<'_>],
-            _results: &mut [Option<u64>],
-        ) -> Result<(), Error> {
-            Ok(())
-        }
-
-        async fn update(
-            self: Pin<&Self>,
-            _key: StoreKey<'_>,
-            mut reader: DropCloserReadHalf,
-            _size_info: UploadSizeInfo,
-        ) -> Result<u64, Error> {
-            let maybe_call = {
-                let mut calls = self.calls.lock().unwrap();
-                if calls.is_empty() {
-                    None
-                } else {
-                    Some(calls.remove(0))
-                }
-            };
-            if let Some((started_tx, gate_rx)) = maybe_call {
-                let _ = started_tx.send(());
-                let _ = gate_rx.await;
-            }
-            reader.drain().await
-        }
-
-        async fn get_part(
-            self: Pin<&Self>,
-            _key: StoreKey<'_>,
-            writer: &mut DropCloserWriteHalf,
-            _offset: u64,
-            _length: Option<u64>,
-        ) -> Result<(), Error> {
-            writer.send_eof()
-        }
-
-        async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
-            Ok(false)
-        }
-
-        fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
-            self
-        }
-
-        fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
-            self
-        }
-
-        fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
-            self
-        }
-
-        fn register_remove_callback(
-            self: Arc<Self>,
-            _callback: RemoveCallback,
-        ) -> Result<(), Error> {
-            Ok(())
-        }
-    }
-
-    default_health_status_indicator!(QueuedGatesSlowStore);
-
-    let (started_a_tx, started_a_rx) = tokio::sync::oneshot::channel::<()>();
-    let (_gate_a_tx, gate_a_rx) = tokio::sync::oneshot::channel::<()>();
-    let (started_b_tx, started_b_rx) = tokio::sync::oneshot::channel::<()>();
-    let (gate_b_tx, gate_b_rx) = tokio::sync::oneshot::channel::<()>();
-    let slow = Arc::new(QueuedGatesSlowStore {
-        calls: Mutex::new(vec![(started_a_tx, gate_a_rx), (started_b_tx, gate_b_rx)]),
+    let slow = Arc::new(GatedMemorySlowStore {
+        inner: Store::new(MemoryStore::new(&MemorySpec::default())),
+        gates: Mutex::new(gates),
+        started_tx,
     });
-    let fast = Store::new(MemoryStore::new(&MemorySpec::default()));
-    let fast_slow = Arc::new(FastSlowStore::new(
-        &FastSlowSpec {
-            fast: StoreSpec::Memory(MemorySpec::default()),
-            slow: StoreSpec::Memory(MemorySpec::default()),
-            fast_direction: StoreDirection::default(),
-            slow_direction: StoreDirection::default(),
-            bypass_dedup_threshold_bytes: 0,
-            has_slow_write_wait_timeout_s: 0,
-            leader_inactivity_timeout_s: 0,
-        },
-        fast,
-        Store::new(slow),
-    ));
+    let fast_slow = fast_slow_over(Store::new(slow));
+    let digests: Vec<StoreKey<'static>> = (0..DIGESTS)
+        .map(|i| {
+            let mut hash = [0u8; 32];
+            hash[..8].copy_from_slice(&i.to_le_bytes());
+            StoreKey::Digest(DigestInfo::new(hash, 8))
+        })
+        .collect();
+    let writers: Vec<_> = digests[..usize::try_from(OPEN_WRITES).unwrap()]
+        .iter()
+        .map(|key| {
+            let store = fast_slow.clone();
+            let key = key.borrow().into_owned();
+            tokio::spawn(
+                async move { store.update_oneshot(key, Bytes::from_static(&[7; 8])).await },
+            )
+        })
+        .collect();
+    for _ in 0..OPEN_WRITES {
+        started_rx
+            .recv()
+            .await
+            .err_tip(|| "a writer never reached the slow store")?;
+    }
 
-    let data = make_random_data(256);
+    let answers = tokio::time::timeout(Duration::from_secs(1), fast_slow.has_many(&digests))
+        .await
+        .map_err(|_| make_err!(Code::Internal, "has_many waited on the open writes"))??;
+    assert_eq!(answers.len(), digests.len());
+    assert!(answers.iter().all(Option::is_none));
+
+    drop(gate_senders);
+    for writer in writers {
+        writer.abort();
+    }
+    Ok(())
+}
+
+/// Two uploads of one digest at once, with readers asking about it
+/// throughout: the digest is missing until the first upload reaches the
+/// slow store and present from then on, both uploads succeed, and a read
+/// returns the bytes. No reader waits on either upload, and the second
+/// upload is counted as one that overlapped another.
+#[nativelink_test(start_paused = true)]
+async fn concurrent_writers_and_readers_of_one_digest() -> Result<(), Error> {
+    let (first_tx, first_rx) = tokio::sync::oneshot::channel::<()>();
+    let (second_tx, second_rx) = tokio::sync::oneshot::channel::<()>();
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let slow = Arc::new(GatedMemorySlowStore {
+        inner: Store::new(MemoryStore::new(&MemorySpec::default())),
+        gates: Mutex::new([first_rx, second_rx].into()),
+        started_tx,
+    });
+    let fast_slow = fast_slow_over(Store::new(slow));
+    let data = make_random_data(4096);
     let digest = DigestInfo::try_new(VALID_HASH, data.len()).unwrap();
+    let has_at_once = async |store: &Arc<FastSlowStore>| -> Result<Option<u64>, Error> {
+        tokio::time::timeout(Duration::from_secs(1), store.has(digest))
+            .await
+            .map_err(|_| make_err!(Code::Internal, "has() waited on a write in flight"))?
+    };
 
-    // Writer A wedges (its gate sender is kept but never fired).
-    let store_a = fast_slow.clone();
-    let data_a = data.clone();
-    let writer_a = tokio::spawn(async move { store_a.update_oneshot(digest, data_a.into()).await });
-    started_a_rx
-        .await
-        .map_err(|e| make_err!(Code::Internal, "writer A started signal lost: {e:?}"))?;
+    let writers: Vec<_> = (0..2)
+        .map(|_| {
+            let store = fast_slow.clone();
+            let data = Bytes::from(data.clone());
+            tokio::spawn(async move { store.update_oneshot(digest, data).await })
+        })
+        .collect();
+    for _ in 0..2 {
+        started_rx
+            .recv()
+            .await
+            .err_tip(|| "a writer never reached the slow store")?;
+    }
 
-    // Writer B re-uploads the same key, replacing A's in-flight entry.
-    let store_b = fast_slow.clone();
-    let data_b = data.clone();
-    let writer_b = tokio::spawn(async move { store_b.update_oneshot(digest, data_b.into()).await });
-    started_b_rx
-        .await
-        .map_err(|e| make_err!(Code::Internal, "writer B started signal lost: {e:?}"))?;
-
-    // The wedged writer dies. Its guard must leave B's entry alone.
-    writer_a.abort();
-    drop(writer_a.await);
-
-    // An observer must still see B's in-flight write...
-    let observer_store = fast_slow.clone();
-    let observer = tokio::spawn(async move { observer_store.has(digest).await });
-
-    // ...so once B completes, the observer reports the size instead of the
-    // immediate "missing" a removed entry would give.
-    gate_b_tx
-        .send(())
-        .map_err(|()| make_err!(Code::Internal, "Failed to release writer B's gate"))?;
-    writer_b
-        .await
-        .map_err(|e| make_err!(Code::Internal, "writer B join error: {e:?}"))??;
-    let has_result = observer
-        .await
-        .map_err(|e| make_err!(Code::Internal, "observer join error: {e:?}"))??;
     assert_eq!(
-        has_result,
-        Some(data.len() as u64),
-        "Observer must see writer B's in-flight write after writer A's guard dropped",
+        has_at_once(&fast_slow).await?,
+        None,
+        "both writes in flight"
+    );
+    assert_eq!(
+        fast_slow.slow_store_concurrent_duplicate_writes(),
+        1,
+        "the second write started while the first was open"
     );
 
+    first_tx
+        .send(())
+        .map_err(|()| make_err!(Code::Internal, "first gate"))?;
+    let mut present = None;
+    for _ in 0..100 {
+        present = has_at_once(&fast_slow).await?;
+        if present.is_some() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(present, Some(data.len() as u64), "the first write landed");
+
+    second_tx
+        .send(())
+        .map_err(|()| make_err!(Code::Internal, "second gate"))?;
+    for writer in writers {
+        writer
+            .await
+            .map_err(|e| make_err!(Code::Internal, "writer join error: {e:?}"))??;
+    }
+    assert_eq!(has_at_once(&fast_slow).await?, Some(data.len() as u64));
+    assert_eq!(
+        fast_slow.get_part_unchunked(digest, 0, None).await?,
+        Bytes::from(data.clone())
+    );
+    // A write after both have finished overlaps nothing.
+    fast_slow.update_oneshot(digest, Bytes::from(data)).await?;
+    assert_eq!(fast_slow.slow_store_concurrent_duplicate_writes(), 1);
     Ok(())
 }
 
@@ -1951,10 +1742,9 @@ async fn has_does_not_consult_fast_store_when_slow_store_hits() -> Result<(), Er
     Ok(())
 }
 
-// Helpers for the gated-slow-store tests below. A `GatedSlowStore2` that
-// blocks `update()` on a oneshot gate and signals when it starts, with
-// `has_with_results` always returning all-None so the in-flight map is the
-// only thing that can satisfy a concurrent `has()`.
+// A slow store that blocks `update()` on a oneshot gate and signals when it
+// starts, and whose `has_with_results` reports nothing: a write held at its
+// gate is in flight and the slow store does not hold it.
 #[derive(MetricsComponent)]
 struct GatedSlowStore2 {
     gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -2021,96 +1811,6 @@ impl StoreDriver for GatedSlowStore2 {
 }
 
 default_health_status_indicator!(GatedSlowStore2);
-
-/// Cancel-safety: if the surrounding `update()` future is dropped before the
-/// slow-store write completes, the `InFlightSlowWriteGuard` must remove the
-/// key from `in_flight_slow_writes`. Otherwise the map would leak entries on
-/// every cancelled upload and `has()` would falsely report cancelled blobs as
-/// present forever.
-///
-/// This test fails against the pre-fix code (which had no guard at all) and
-/// would also fail if the guard's `Drop` impl were removed/broken.
-#[nativelink_test]
-async fn dropping_update_future_cleans_up_in_flight_entry() -> Result<(), Error> {
-    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
-    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-    let slow = Arc::new(GatedSlowStore2 {
-        gate: Mutex::new(Some(gate_rx)),
-        started_tx: Mutex::new(Some(started_tx)),
-    });
-    // Use a fast store that holds nothing (NoopStore) AND set fast_direction
-    // to ReadOnly so the update path is `ignore_fast` -> single slow call,
-    // and so the fast-store fallback in `has` returns None. This isolates
-    // the in-flight map as the only signal of presence during the upload.
-    let fast = Store::new(NoopStore::new());
-    let fast_slow = Arc::new(FastSlowStore::new(
-        &FastSlowSpec {
-            fast: StoreSpec::Noop(NoopSpec::default()),
-            slow: StoreSpec::Memory(MemorySpec::default()),
-            fast_direction: StoreDirection::ReadOnly,
-            slow_direction: StoreDirection::default(),
-            bypass_dedup_threshold_bytes: 0,
-            has_slow_write_wait_timeout_s: 0,
-            leader_inactivity_timeout_s: 0,
-        },
-        fast,
-        Store::new(slow.clone()),
-    ));
-
-    let data = make_random_data(64);
-    let digest = DigestInfo::try_new(VALID_HASH, data.len()).unwrap();
-
-    let writer_store = fast_slow.clone();
-    let writer_data = data.clone();
-    let writer = tokio::spawn(async move {
-        writer_store
-            .update_oneshot(digest, writer_data.into())
-            .await
-    });
-
-    // Confirm the writer is parked inside slow_store.update() — at this
-    // point the in-flight guard is alive.
-    started_rx
-        .await
-        .map_err(|e| make_err!(Code::Internal, "started signal lost: {e:?}"))?;
-
-    let observer_store = fast_slow.clone();
-    let mut observer = tokio::spawn(async move { observer_store.has(digest).await });
-
-    // Prove that the observer is blocked waiting for the in-flight write.
-    // It should not resolve before the gate is released.
-    tokio::select! {
-        _ = &mut observer => panic!("Observer resolved before writer completed"),
-        () = tokio::time::sleep(Duration::from_millis(10)) => {}
-    }
-
-    // Cancel the writer. The guard's Drop should remove the entry.
-    writer.abort();
-    // Awaiting a cancelled JoinHandle resolves; ignore the JoinError.
-    drop(writer.await);
-
-    // The gate is now stale (writer is gone) — drop the receiver explicitly
-    // by releasing the sender to avoid any hang in unrelated code paths.
-    drop(gate_tx);
-
-    let has_result = observer
-        .await
-        .map_err(|e| make_err!(Code::Internal, "observer join error: {e:?}"))??;
-
-    assert_eq!(
-        has_result, None,
-        "Pre-cancel: in-flight slow write must be aborted and return None",
-    );
-
-    assert_eq!(
-        fast_slow.has(digest).await?,
-        None,
-        "Post-cancel: in-flight entry must be removed; \
-         has() must NOT see the cancelled upload",
-    );
-
-    Ok(())
-}
 
 // Two more valid 64-hex-char digests for the multi-key mixed test below.
 const VALID_HASH_B: &str = "0123456789abcdef000000000000000000020000000000000123456789abcdef";
@@ -2184,12 +1884,11 @@ impl StoreDriver for MapBackedSlow {
 }
 default_health_status_indicator!(MapBackedSlow);
 
-/// `has_with_results` must independently classify each requested key. With
-/// four keys — one only in the slow store, one with an in-flight slow write,
-/// one only in the fast store, and one absent everywhere — the returned
-/// slice must reflect each key's true state and not e.g. report the
-/// in-flight size for unrelated keys.
-#[nativelink_test]
+/// `has_with_results` classifies each requested key on its own. With four
+/// keys, one only in the slow store, one whose slow write is in flight, one
+/// only in the fast store and one absent everywhere, only the slow store's
+/// key is present, and the answer does not wait for the write in flight.
+#[nativelink_test(start_paused = true)]
 async fn has_with_results_handles_mixed_key_sources() -> Result<(), Error> {
     let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2259,24 +1958,16 @@ async fn has_with_results_handles_mixed_key_sources() -> Result<(), Error> {
         StoreKey::Digest(missing_digest),
     ];
 
-    let observer_store = fast_slow.clone();
-    let mut observer = tokio::spawn(async move {
-        let mut results: [Option<u64>; 4] = [None; 4];
-        observer_store
+    let mut results: [Option<u64>; 4] = [None; 4];
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        fast_slow
             .as_store_driver_pin()
-            .has_with_results(&keys, &mut results)
-            .await?;
-        Ok::<_, Error>(results)
-    });
+            .has_with_results(&keys, &mut results),
+    )
+    .await
+    .map_err(|_| make_err!(Code::Internal, "has_with_results waited on the write"))??;
 
-    // Prove that the observer is blocked waiting for the in-flight write.
-    // It should not resolve before the gate is released.
-    tokio::select! {
-        _ = &mut observer => panic!("Observer resolved before writer completed"),
-        () = tokio::time::sleep(Duration::from_millis(10)) => {}
-    }
-
-    // Cleanup: release the gated writer.
     gate_tx
         .send(())
         .map_err(|()| make_err!(Code::Internal, "Failed to release slow-store gate"))?;
@@ -2284,12 +1975,11 @@ async fn has_with_results_handles_mixed_key_sources() -> Result<(), Error> {
         .await
         .map_err(|e| make_err!(Code::Internal, "writer join error: {e:?}"))??;
 
-    let results = observer
-        .await
-        .map_err(|e| make_err!(Code::Internal, "observer join error: {e:?}"))??;
-
     assert_eq!(results[0], Some(slow_only_size), "slow-only key");
-    assert_eq!(results[1], Some(in_flight_size), "in-flight key");
+    assert_eq!(
+        results[1], None,
+        "a key whose write is in flight is missing until the slow store holds it"
+    );
     assert_eq!(
         results[2], None,
         "fast-only key should be None because we do not check fast store"

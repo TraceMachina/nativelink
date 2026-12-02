@@ -27,7 +27,7 @@ use nativelink_util::common::DigestInfo;
 use nativelink_util::fastcdc::FastCDC;
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::store_trait::{
-    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
+    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo, blob_presence,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::codec::FramedRead;
@@ -231,14 +231,14 @@ impl StoreDriver for DedupStore {
             .map_ok(|frame| async move {
                 let hash = blake3::hash(&frame[..]).into();
                 let index_entry = DigestInfo::new(hash, frame.len() as u64);
-                if self
+                let held = self
                     .content_store
                     .has(index_entry)
                     .await
-                    .err_tip(|| "Failed to call .has() in DedupStore::update()")?
-                    .is_some()
-                {
-                    // If our store has this digest, we don't need to upload it.
+                    .err_tip(|| "Failed to call .has() in DedupStore::update()")?;
+                // A chunk of another length is not the chunk, so it is
+                // uploaded over.
+                if blob_presence(&index_entry, held).is_some() {
                     return Result::<_, Error>::Ok(index_entry);
                 }
                 self.content_store

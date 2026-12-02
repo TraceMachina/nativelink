@@ -234,6 +234,18 @@ async fn verify_has_function_call_checks_cas() -> Result<(), Error> {
     Ok(())
 }
 
+/// An output whose copy in the CAS has another length than its digest
+/// names is missing, so the result is not served and the action runs again,
+/// which uploads the output over the bad copy.
+#[nativelink_test]
+async fn an_output_of_another_length_is_not_complete() -> Result<(), Error> {
+    let (ac_store, cas_store, action_result_digest) = setup().await?;
+    cas_store.update_oneshot(OUTPUT_FILE, "abc".into()).await?;
+    let res = ac_store.has_many(&[action_result_digest.into()]).await?;
+    assert_eq!(res[0], None);
+    Ok(())
+}
+
 #[nativelink_test]
 async fn verify_completeness_get() -> Result<(), Error> {
     {

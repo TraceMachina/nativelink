@@ -669,6 +669,77 @@ pub enum StoreSpec {
 }
 
 impl StoreSpec {
+    /// The stores this spec is built over. A `ref_store` names its store
+    /// rather than holding it, so it has none here.
+    pub(crate) fn children(&self) -> Vec<&Self> {
+        match self {
+            Self::CacheMetrics(spec) => vec![&spec.backend],
+            Self::Verify(spec) => vec![&spec.backend],
+            Self::Compression(spec) => vec![&spec.backend],
+            Self::ExistenceCache(spec) => vec![&spec.backend],
+            Self::Dedup(spec) => vec![&spec.index_store, &spec.content_store],
+            Self::CompletenessChecking(spec) => vec![&spec.backend, &spec.cas_store],
+            Self::FastSlow(spec) => vec![&spec.fast, &spec.slow],
+            Self::SizePartitioning(spec) => vec![&spec.lower_store, &spec.upper_store],
+            Self::Shard(spec) => spec.stores.iter().map(|shard| &shard.store).collect(),
+            Self::Memory(_)
+            | Self::ExperimentalCloudObjectStore(_)
+            | Self::OntapS3ExistenceCache(_)
+            | Self::Filesystem(_)
+            | Self::RefStore(_)
+            | Self::RedisStore(_)
+            | Self::Grpc(_)
+            | Self::Noop(_)
+            | Self::ExperimentalMongo(_) => vec![],
+        }
+    }
+
+    /// As [`Self::children`], mutably.
+    pub(crate) fn children_mut(&mut self) -> Vec<&mut Self> {
+        match self {
+            Self::CacheMetrics(spec) => vec![&mut spec.backend],
+            Self::Verify(spec) => vec![&mut spec.backend],
+            Self::Compression(spec) => vec![&mut spec.backend],
+            Self::ExistenceCache(spec) => vec![&mut spec.backend],
+            Self::Dedup(spec) => vec![&mut spec.index_store, &mut spec.content_store],
+            Self::CompletenessChecking(spec) => vec![&mut spec.backend, &mut spec.cas_store],
+            Self::FastSlow(spec) => vec![&mut spec.fast, &mut spec.slow],
+            Self::SizePartitioning(spec) => vec![&mut spec.lower_store, &mut spec.upper_store],
+            Self::Shard(spec) => spec
+                .stores
+                .iter_mut()
+                .map(|shard| &mut shard.store)
+                .collect(),
+            Self::Memory(_)
+            | Self::ExperimentalCloudObjectStore(_)
+            | Self::OntapS3ExistenceCache(_)
+            | Self::Filesystem(_)
+            | Self::RefStore(_)
+            | Self::RedisStore(_)
+            | Self::Grpc(_)
+            | Self::Noop(_)
+            | Self::ExperimentalMongo(_) => vec![],
+        }
+    }
+
+    /// The object expiry (`consider_expired_after_s`) this spec itself sets,
+    /// or 0 when it sets none.
+    pub(crate) const fn own_object_expiry_s(&self) -> u32 {
+        match self {
+            Self::ExperimentalCloudObjectStore(spec) => match spec {
+                ExperimentalCloudObjectSpec::Aws(spec) => spec.common.consider_expired_after_s,
+                ExperimentalCloudObjectSpec::Gcs(spec) => spec.common.consider_expired_after_s,
+                ExperimentalCloudObjectSpec::Azure(spec) => spec.common.consider_expired_after_s,
+                ExperimentalCloudObjectSpec::Ontap(spec) => spec.common.consider_expired_after_s,
+                ExperimentalCloudObjectSpec::R2(spec) => spec.common.consider_expired_after_s,
+                ExperimentalCloudObjectSpec::Oci(spec) => spec.common.consider_expired_after_s,
+                ExperimentalCloudObjectSpec::Oss(_) => 0,
+            },
+            Self::OntapS3ExistenceCache(spec) => spec.backend.common.consider_expired_after_s,
+            _ => 0,
+        }
+    }
+
     pub(crate) fn visit_grpc_specs(&self, visitor: &mut dyn FnMut(&GrpcSpec)) {
         match self {
             Self::CacheMetrics(spec) => spec.backend.visit_grpc_specs(visitor),
@@ -1113,20 +1184,12 @@ pub struct FastSlowSpec {
     #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
     pub bypass_dedup_threshold_bytes: u64,
 
-    /// Maximum seconds an existence check (`has`, which serves
-    /// `FindMissingBlobs` and upload checks) waits on a key whose
-    /// slow-store write is still in flight before reporting the key
-    /// missing. The clock runs from when the write registered, not per
-    /// call, so a wedged write delays existence checks at most once. A
-    /// missing report costs at worst a duplicate upload of a blob that was
-    /// landing anyway — or, through a completeness check over an action
-    /// result, a rebuild of that action — while an unbounded wait hands
-    /// every existence check a wedged writer's fate. Size it under your
-    /// clients' own deadlines (Bazel's default `--remote_timeout` is 60)
-    /// and above your slow store's usual worst-case write; 30 is a sound
-    /// starting point. `0` (the default) waits indefinitely — the behavior
-    /// before this field existed — so nothing changes until it is set.
-    /// Default: 0 (wait indefinitely)
+    /// Ignored, and kept only so configurations that set it still load. An
+    /// existence check (`has`, which serves `FindMissingBlobs` and upload
+    /// checks) answers from the slow store at once and never waits on a
+    /// write in flight: a blob is present once the slow store holds it.
+    /// The store logs a warning when this is set.
+    /// Default: 0
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
     pub has_slow_write_wait_timeout_s: usize,
 
@@ -1226,11 +1289,24 @@ pub struct ExistenceCacheSpec {
     /// updates to fail on the backend.
     pub backend: StoreSpec,
 
-    /// Policy used to evict items out of the store. Failure to set this
-    /// value will cause items to never be removed from the store causing
-    /// infinite memory usage.
+    /// Policy used to evict entries out of the cache. Its `max_seconds` is
+    /// how long the cache vouches for a blob without asking the backend
+    /// again, and it is never unbounded: unset (or 0) is 600, or a tenth of
+    /// the shortest `consider_expired_after_s` of an object store beneath
+    /// this cache when that is less, following `ref_store` names. A value
+    /// above that tenth is lowered to it, with a warning, because a cached
+    /// entry could otherwise outlive the margin the expiry leaves before the
+    /// provider's lifecycle rule deletes the object; an expiry under ten
+    /// seconds gives a TTL of one. With no expiry beneath the cache any
+    /// value set is used as it is. Without `max_count` or `max_bytes` the
+    /// number of entries is bounded only by what the TTL lets accumulate.
     pub eviction_policy: Option<EvictionPolicy>,
 }
+
+/// An existence cache's TTL when none is configured and no object expiry
+/// beneath it asks for less: builds repeat the same inputs within minutes,
+/// which is all a cached entry needs to live.
+pub const EXISTENCE_CACHE_DEFAULT_MAX_SECONDS: u32 = 600;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]

@@ -283,6 +283,23 @@ async fn cold_fetch_warm_reuse_and_evicted_cas_refetch() {
     assert_eq!(origin.hits.load(Ordering::SeqCst), 2);
 }
 
+/// A cached fetch whose blob the CAS now holds at another length (empty,
+/// as a failed upload leaves it) is not served from the cache: the blob is
+/// fetched again and replaces the bad copy.
+#[nativelink_test]
+async fn a_cached_fetch_whose_blob_is_short_is_fetched_again() {
+    let body = Bytes::from_static(b"shared dependency");
+    let origin = http_fixture(body.clone(), StatusCode::OK, Duration::ZERO).await;
+    let (server, _stores, cas) = downloader_server(downloader_config()).await;
+    let request = fetch_request(&origin.url);
+    let digest = assert_cas(&cas, &fetch(&server, request.clone()).await, &body).await;
+    cas.update_oneshot(digest, Bytes::new()).await.unwrap();
+
+    let again = fetch(&server, request).await;
+    assert_cas(&cas, &again, &body).await;
+    assert_eq!(origin.hits.load(Ordering::SeqCst), 2);
+}
+
 #[nativelink_test]
 async fn explicit_proxy_fetches_an_unresolvable_origin() {
     let body = Bytes::from_static(b"from proxy");

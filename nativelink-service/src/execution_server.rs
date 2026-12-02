@@ -53,7 +53,7 @@ use nativelink_util::metrics::{record_execute_stream_drop, record_execute_stream
 use nativelink_util::operation_state_manager::{ActionStateResult, OperationFilter};
 use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_from_baggage};
 use nativelink_util::spawn;
-use nativelink_util::store_trait::{Store, StoreLike};
+use nativelink_util::store_trait::{Store, StoreLike, blob_presence};
 use nativelink_util::task::JoinHandleDropGuard;
 use opentelemetry::Context;
 use opentelemetry::baggage::BaggageExt;
@@ -86,9 +86,16 @@ async fn forget_missing_input(cas_store: &Store, stage: &ActionStage) {
     let Ok(digest) = DigestInfo::try_new(hash, *size) else {
         return;
     };
+    forget_in_existence_cache(cas_store, &digest).await;
+}
+
+/// Stops this instance's existence cache vouching for a blob found missing,
+/// so the client's retry asks the store again. Its entry may be stale: the
+/// blob left the store, or another instance has since replaced a bad copy.
+async fn forget_in_existence_cache(cas_store: &Store, digest: &DigestInfo) {
     if let Some(cache) = cas_store.downcast_ref::<ExistenceCacheStore<SystemTime>>(None) {
-        cache.remove_from_cache(&digest).await;
-        debug!(%digest, "Action input missing; dropped it from the existence cache");
+        cache.remove_from_cache(digest).await;
+        debug!(%digest, "Input missing; dropped it from the existence cache");
     }
 }
 
@@ -718,7 +725,7 @@ impl ExecutionServer {
                 .zip(sizes.iter())
                 .zip(["Action.command_digest", "Action.input_root_digest"].iter())
             {
-                if present.is_none() {
+                if blob_presence(digest, *present).is_none() {
                     missing.push((*digest, label));
                 }
             }
@@ -728,6 +735,9 @@ impl ExecutionServer {
                     %digest,
                     "Execute pre-check found missing CAS blobs; returning FAILED_PRECONDITION with PreconditionFailure detail so Bazel can re-upload"
                 );
+                for (missing_digest, _) in &missing {
+                    forget_in_existence_cache(&instance_info.cas_store, missing_digest).await;
+                }
                 let summary = format!(
                     "{} CAS blob(s) referenced by action {} are missing; client should re-upload them and retry",
                     missing.len(),

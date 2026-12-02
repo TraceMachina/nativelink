@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -104,8 +104,10 @@ async fn update_flags_existence_cache_test() -> Result<(), Error> {
     Ok(())
 }
 
+/// A read is not the tier of record's answer, so it does not make the
+/// cache vouch for a blob; the next `has` asks the store below.
 #[nativelink_test]
-async fn get_part_caches_if_exact_size_set() -> Result<(), Error> {
+async fn a_read_does_not_make_the_cache_vouch() -> Result<(), Error> {
     const VALUE: &str = "123";
     let spec = ExistenceCacheSpec {
         backend: StoreSpec::Noop(NoopSpec::default()),
@@ -127,9 +129,11 @@ async fn get_part_caches_if_exact_size_set() -> Result<(), Error> {
     );
 
     assert!(
-        store.exists_in_cache(&digest).await,
-        "Expected digest to exist in cache"
+        !store.exists_in_cache(&digest).await,
+        "a read put the digest in the cache"
     );
+    assert_eq!(store.has(digest).await?, Some(3));
+    assert!(store.exists_in_cache(&digest).await);
     Ok(())
 }
 
@@ -377,6 +381,89 @@ async fn an_aged_positive_asks_the_inner_store_again() -> Result<(), Error> {
     Ok(())
 }
 
+/// A cache configured without a TTL does not vouch forever: a blob lost
+/// below it with no event (a lifecycle rule, a manual delete) is reported
+/// missing once the default ten minutes have passed.
+#[nativelink_test]
+async fn a_cache_built_without_a_ttl_stops_vouching() -> Result<(), Error> {
+    const VALUE: &str = "123";
+    let lossy = SilentlyEvictingStore::new();
+    let store = ExistenceCacheStore::new_with_time(
+        &ExistenceCacheSpec {
+            backend: StoreSpec::Noop(NoopSpec::default()),
+            eviction_policy: None,
+        },
+        Store::new(lossy.clone()),
+        MockInstantWrapped::default(),
+    );
+    let digest = DigestInfo::try_new(VALID_HASH1, 3).unwrap();
+    store.update_oneshot(digest, VALUE.into()).await?;
+    lossy.lose(digest).await;
+
+    MockClock::advance(Duration::from_secs(599));
+    assert_eq!(store.has(digest).await?, Some(VALUE.len() as u64));
+    MockClock::advance(Duration::from_secs(2));
+    assert_eq!(
+        store.has(digest).await?,
+        None,
+        "an entry older than the default TTL must not be trusted"
+    );
+    Ok(())
+}
+
+/// The lifecycle delete through a local tier: the tier of record lost the
+/// blob with no event, but the fast tier beneath the cache still serves it.
+/// Reads keep succeeding, and they must not keep the cache vouching: once
+/// the TTL has passed since the tier of record last answered, the cache asks
+/// it again and reports the blob missing, so a client uploads it again.
+#[nativelink_test]
+async fn reads_served_by_a_fast_tier_do_not_extend_the_ttl() -> Result<(), Error> {
+    const VALUE: &str = "123";
+    let lossy = SilentlyEvictingStore::new();
+    let fast_slow = FastSlowStore::new(
+        &FastSlowSpec {
+            fast: StoreSpec::Noop(NoopSpec::default()),
+            slow: StoreSpec::Noop(NoopSpec::default()),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        Store::new(MemoryStore::new(&MemorySpec::default())),
+        Store::new(lossy.clone()),
+    );
+    let store = ExistenceCacheStore::new_with_time(
+        &ExistenceCacheSpec {
+            backend: StoreSpec::Noop(NoopSpec::default()),
+            eviction_policy: Some(EvictionPolicy {
+                max_seconds: 600,
+                ..Default::default()
+            }),
+        },
+        Store::new(fast_slow),
+        MockInstantWrapped::default(),
+    );
+    let digest = DigestInfo::try_new(VALID_HASH1, 3).unwrap();
+    store.update_oneshot(digest, VALUE.into()).await?;
+    lossy.lose(digest).await;
+
+    for _ in 0..3 {
+        MockClock::advance(Duration::from_secs(300));
+        assert_eq!(
+            store.get_part_unchunked(digest, 0, None).await?,
+            VALUE.as_bytes(),
+            "the fast tier still serves the bytes"
+        );
+    }
+    assert_eq!(
+        store.has(digest).await?,
+        None,
+        "900 s after the tier of record last answered, the cache still vouches"
+    );
+    Ok(())
+}
+
 /// A read that finds no blob below the cache drops the digest from the
 /// cache at once. Without that, a blob that left the object store keeps
 /// being reported present for the whole TTL while every read of it fails.
@@ -586,8 +673,9 @@ impl StoreDriver for GatedHasStore {
         self
     }
 
-    fn register_remove_callback(self: Arc<Self>, callback: RemoveCallback) -> Result<(), Error> {
-        self.inner.clone().register_remove_callback(callback)
+    // An object store sends no event when a blob goes.
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
     }
 }
 
@@ -825,5 +913,319 @@ async fn gated_has_during_remove_does_not_restore_stale_positive() -> Result<(),
     );
     assert_eq!(store.has(digest).await?, None);
     assert_eq!(inner.inner.has(digest).await?, None);
+    Ok(())
+}
+
+/// A lookup that asked the store before a read found the blob gone, and
+/// answers after it, must not put the blob back: the read's `NotFound` is
+/// the newer news.
+#[nativelink_test]
+async fn a_read_that_finds_the_blob_gone_outlasts_a_lookup_in_flight() -> Result<(), Error> {
+    const VALUE: &str = "123";
+    let inner = GatedHasStore::new();
+    let store = ExistenceCacheStore::new(&existence_spec(), Store::new(inner.clone()));
+    let digest = DigestInfo::try_new(VALID_HASH1, 3).unwrap();
+    store.update_oneshot(digest, VALUE.into()).await?;
+    store.remove_from_cache(&digest).await;
+
+    inner.gate_has.store(true, Ordering::SeqCst);
+    let has_store = store.clone();
+    let has_task = spawn!("lookup_before_the_read", async move {
+        has_store.has(digest).await
+    });
+    inner.started.notified().await;
+
+    assert!(inner.inner.remove_entry(digest.into()).await);
+    let err = store
+        .get_part_unchunked(digest, 0, None)
+        .await
+        .expect_err("the blob is gone");
+    assert_eq!(err.code, Code::NotFound);
+
+    inner.release.notify_one();
+    assert_eq!(
+        has_task.await.expect("the lookup finished")?,
+        Some(3),
+        "the lookup answers what it saw before the read"
+    );
+    inner.gate_has.store(false, Ordering::SeqCst);
+    assert!(
+        !store.exists_in_cache(&digest).await,
+        "the stale answer was cached after the read found the blob gone"
+    );
+    assert_eq!(store.has(digest).await?, None);
+    Ok(())
+}
+
+/// A store that reports every key present: the answer a lookup gets when it
+/// asks just before the blobs go. It counts its lookups and sends no events.
+#[derive(Debug, MetricsComponent)]
+struct StalePositiveStore {
+    lookups: AtomicU64,
+}
+
+#[async_trait]
+impl StoreDriver for StalePositiveStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        for (key, result) in keys.iter().zip(results.iter_mut()) {
+            *result = Some(key.borrow().into_digest().size_bytes());
+        }
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        _key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        _size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        let mut reader = reader;
+        reader.drain().await
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        _key: StoreKey<'_>,
+        _writer: &mut DropCloserWriteHalf,
+        _offset: u64,
+        _length: Option<u64>,
+    ) -> Result<(), Error> {
+        Err(make_err!(Code::NotFound, "gone"))
+    }
+
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(StalePositiveStore);
+
+/// A lookup checks the epoch and then inserts, and the two take separate
+/// locks. An invalidation that lands between them (here on another thread,
+/// once the lookup has asked the store, and while it collects a large
+/// batch) must still leave the blob uncached. The fixed code holds this on
+/// every interleaving; against the code before it, the window is wide
+/// enough that some rounds land in it.
+#[nativelink_test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalidation_between_a_lookups_check_and_its_insert_wins() -> Result<(), Error> {
+    const ROUNDS: u64 = 8;
+    const KEYS: u64 = 20_000;
+    let inner = Arc::new(StalePositiveStore {
+        lookups: AtomicU64::new(0),
+    });
+    let store = ExistenceCacheStore::new(&existence_spec(), Store::new(inner.clone()));
+    for round in 0..ROUNDS {
+        let keys: Vec<StoreKey<'static>> = (0..KEYS)
+            .map(|i| {
+                let mut hash = [0u8; 32];
+                hash[..8].copy_from_slice(&round.to_le_bytes());
+                hash[8..16].copy_from_slice(&i.to_le_bytes());
+                StoreKey::Digest(DigestInfo::new(hash, 3))
+            })
+            .collect();
+        let victim = keys[0].borrow().into_digest();
+        let asked_before = inner.lookups.load(Ordering::SeqCst);
+        let invalidator = {
+            let store = store.clone();
+            let inner = inner.clone();
+            std::thread::spawn(move || {
+                // A bound, not an ordering: a lookup that never asks the
+                // store fails the test instead of hanging it.
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while inner.lookups.load(Ordering::SeqCst) == asked_before {
+                    if std::time::Instant::now() > deadline {
+                        return false;
+                    }
+                    core::hint::spin_loop();
+                }
+                // Past the lookup's epoch check, inside its collect.
+                for _ in 0..20_000 {
+                    core::hint::spin_loop();
+                }
+                futures::executor::block_on(store.remove_from_cache(&victim));
+                true
+            })
+        };
+        store.has_many(&keys).await?;
+        assert!(
+            invalidator.join().expect("the invalidator finished"),
+            "round {round}: the lookup never asked the store"
+        );
+        assert!(
+            !store.exists_in_cache(&victim).await,
+            "round {round}: a lookup that asked the store before the blob went cached it after"
+        );
+    }
+    Ok(())
+}
+
+/// An invalidation of one digest does not keep a lookup of another, in a
+/// different slice of the digest space, from caching its answer. With one
+/// shared counter, every removal event a Redis tier sends for keys this
+/// cache never held stopped all caching on the pod.
+#[nativelink_test]
+async fn an_invalidation_of_another_digest_does_not_stop_caching() -> Result<(), Error> {
+    let inner = GatedHasStore::new();
+    let store = ExistenceCacheStore::new(&existence_spec(), Store::new(inner.clone()));
+    let asked = DigestInfo::new([0x11; 32], 3);
+    let other = DigestInfo::new([0x22; 32], 3);
+
+    inner.gate_has.store(true, Ordering::SeqCst);
+    let has_store = store.clone();
+    let has_task = spawn!(
+        "lookup_of_one_digest",
+        async move { has_store.has(asked).await }
+    );
+    inner.started.notified().await;
+    store.remove_from_cache(&other).await;
+    inner.release.notify_one();
+    assert_eq!(has_task.await.expect("the lookup finished")?, Some(3));
+    assert!(
+        store.exists_in_cache(&asked).await,
+        "a removal of another digest kept this answer out of the cache"
+    );
+    Ok(())
+}
+
+/// Inner store whose lookups, when gated, read the store first and then
+/// wait to be released before answering what they read.
+#[derive(Debug, MetricsComponent)]
+struct ReadThenGatedHasStore {
+    inner: Arc<MemoryStore>,
+    gate_has: AtomicBool,
+    started: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl StoreDriver for ReadThenGatedHasStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        Pin::new(self.inner.as_ref())
+            .has_with_results(keys, results)
+            .await?;
+        if self.gate_has.swap(false, Ordering::SeqCst) {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+        Ok(())
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        Pin::new(self.inner.as_ref())
+            .update(key, reader, size_info)
+            .await
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        Pin::new(self.inner.as_ref())
+            .get_part(key, writer, offset, length)
+            .await
+    }
+
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(ReadThenGatedHasStore);
+
+/// A lookup reads a short copy of a blob, a client's upload then replaces
+/// the copy through the cache, and only after that does the lookup answer.
+/// The short copy it read must not end up cached over the upload: the next
+/// check reports the blob the store now holds.
+#[nativelink_test]
+async fn a_lookup_older_than_a_write_does_not_cache_the_copy_it_replaced() -> Result<(), Error> {
+    const VALUE: &str = "the whole blob";
+    let inner = Arc::new(ReadThenGatedHasStore {
+        inner: MemoryStore::new(&MemorySpec::default()),
+        gate_has: AtomicBool::new(false),
+        started: Notify::new(),
+        release: Notify::new(),
+    });
+    let store = ExistenceCacheStore::new(&existence_spec(), Store::new(inner.clone()));
+    let digest = DigestInfo::try_new(VALID_HASH1, VALUE.len()).unwrap();
+    Store::new(inner.clone())
+        .update_oneshot(digest, VALUE[..4].into())
+        .await?;
+
+    inner.gate_has.store(true, Ordering::SeqCst);
+    let has_store = store.clone();
+    let lookup = spawn!("lookup_before_the_write", async move {
+        has_store.has(digest).await
+    });
+    inner.started.notified().await;
+    store.update_oneshot(digest, VALUE.into()).await?;
+    inner.release.notify_one();
+    assert_eq!(
+        lookup.await.expect("the lookup finished")?,
+        Some(4),
+        "the lookup answers what it read"
+    );
+
+    assert_eq!(
+        store.has(digest).await?,
+        Some(VALUE.len() as u64),
+        "the copy the upload replaced was cached after it"
+    );
     Ok(())
 }

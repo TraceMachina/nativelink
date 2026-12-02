@@ -50,7 +50,9 @@ use nativelink_util::digest_hasher::{
 };
 use nativelink_util::proto_stream_utils::WriteRequestStreamWrapper;
 use nativelink_util::resource_info::ResourceInfo;
-use nativelink_util::store_trait::{Store, StoreLike, StoreOptimizations, UploadSizeInfo};
+use nativelink_util::store_trait::{
+    Store, StoreLike, StoreOptimizations, UploadSizeInfo, blob_presence,
+};
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn};
 use opentelemetry::context::FutureExt;
@@ -61,8 +63,12 @@ use tracing::{Instrument, Level, debug, error, error_span, info, instrument, tra
 
 use crate::wire_compression::RemoteCacheCompressionInstances;
 
-/// If this value changes update the documentation in the config definition.
-const DEFAULT_PERSIST_STREAM_ON_DISCONNECT_TIMEOUT: Duration = Duration::from_mins(1);
+/// How long an upload whose client went away is kept for that client to
+/// resume, and the most a configuration may ask for. A parked upload holds
+/// whatever its store write acquired, and a client that reconnects does so
+/// after a retry backoff of seconds; past this it restarts the blob. If this
+/// value changes update the documentation in the config definition.
+const MAX_IDLE_STREAM: Duration = Duration::from_secs(10);
 
 /// If this value changes update the documentation in the config definition.
 const DEFAULT_MAX_BYTES_PER_STREAM: usize = 64 * 1024;
@@ -538,7 +544,7 @@ impl Drop for ActiveStreamGuard {
         };
         active_uploads_slot.1 = Some(IdleStream {
             stream_state,
-            idle_since: Instant::now(),
+            idle_since: tokio::time::Instant::now(),
         });
     }
 }
@@ -550,7 +556,7 @@ impl Drop for ActiveStreamGuard {
 struct IdleStream {
     stream_state: StreamState,
     /// When this stream became idle. Used by the global sweeper to determine expiration.
-    idle_since: Instant,
+    idle_since: tokio::time::Instant,
 }
 
 impl IdleStream {
@@ -593,10 +599,20 @@ impl ByteStreamServer {
     ) -> Result<Self, Error> {
         let mut instance_infos: HashMap<String, InstanceInfo> = HashMap::new();
         for config in configs {
-            let idle_stream_timeout = if config.persist_stream_on_disconnect_timeout_s == 0 {
-                DEFAULT_PERSIST_STREAM_ON_DISCONNECT_TIMEOUT
+            let configured =
+                Duration::from_secs(config.persist_stream_on_disconnect_timeout_s as u64);
+            if configured > MAX_IDLE_STREAM {
+                warn!(
+                    instance_name = config.instance_name,
+                    configured_s = configured.as_secs(),
+                    max_s = MAX_IDLE_STREAM.as_secs(),
+                    "persist_stream_on_disconnect_timeout_s is capped: an abandoned upload is kept for a resume at most this long"
+                );
+            }
+            let idle_stream_timeout = if configured.is_zero() {
+                MAX_IDLE_STREAM
             } else {
-                Duration::from_secs(config.persist_stream_on_disconnect_timeout_s as u64)
+                configured.min(MAX_IDLE_STREAM)
             };
             let remote_cache_compression_enabled =
                 remote_cache_compression_instances.enabled_for(&config.instance_name);
@@ -650,7 +666,7 @@ impl ByteStreamServer {
                 };
                 let metrics = sweeper_metrics.upgrade();
 
-                let now = Instant::now();
+                let now = tokio::time::Instant::now();
                 let mut expired_count = 0u64;
 
                 // Lock and sweep expired entries
@@ -1490,35 +1506,44 @@ impl ByteStreamServer {
             .ok_or_else(|| make_input_err!("UUID must be set if querying write status"))?;
         let uuid_key = parse_uuid_to_key(&uuid_str);
 
-        {
-            let active_uploads = instance.active_uploads.lock();
-            if let Some((received_bytes, _maybe_idle_stream)) = active_uploads.get(&uuid_key) {
-                return Ok(Response::new(QueryWriteStatusResponse {
-                    committed_size: received_bytes
-                        .load(Ordering::Acquire)
-                        .try_into()
-                        .unwrap_or(i64::MAX),
-                    // If we are in the active_uploads map, but the value is None,
-                    // it means the stream is not complete.
-                    complete: false,
-                }));
-            }
-        }
-
-        let has_fut = store_clone.has(digest);
-        let Some(item_size) = has_fut.await.err_tip(|| "Failed to call .has() on store")? else {
-            // We lie here and say that the stream needs to start over, even though
-            // it was never started. This can happen when the client disconnects
-            // before sending the first payload, but the client thinks it did send
-            // the payload.
+        // Complete is the store's answer, whoever wrote the blob and through
+        // whichever instance: an upload that committed while parked, or one
+        // another client finished, is done.
+        let stored = store_clone.has(digest).await;
+        if let Ok(Some(size)) = stored.as_ref().map(|size| blob_presence(&digest, *size)) {
             return Ok(Response::new(QueryWriteStatusResponse {
-                committed_size: 0,
-                complete: false,
+                committed_size: size.try_into().unwrap_or(i64::MAX),
+                complete: true,
             }));
+        }
+        // Otherwise a resume can continue only from the bytes this instance
+        // holds for the upload. Anywhere else, or once the stream is gone,
+        // that is nothing, and the client restarts the blob.
+        let received = instance
+            .active_uploads
+            .lock()
+            .get(&uuid_key)
+            .map(|(received_bytes, _)| received_bytes.load(Ordering::Acquire));
+        let received = match (stored, received) {
+            (Ok(_), Some(received)) => received,
+            (Err(err), Some(received)) => {
+                warn!(
+                    ?err,
+                    uuid = format!("{uuid_key:032x}"),
+                    "QueryWriteStatus could not ask the store; answering from this instance's stream"
+                );
+                received
+            }
+            (Ok(_), None) => 0,
+            // With no stream here the store's answer is the only one, so a
+            // failed check is the client's to retry.
+            (Err(err), None) => {
+                return Err(err.append("Failed to call .has() on store"));
+            }
         };
         Ok(Response::new(QueryWriteStatusResponse {
-            committed_size: item_size.try_into().unwrap_or(i64::MAX),
-            complete: true,
+            committed_size: received.try_into().unwrap_or(i64::MAX),
+            complete: false,
         }))
     }
 }
@@ -1729,11 +1754,14 @@ impl ByteStream for ByteStreamServer {
                 .lock()
                 .contains_key(&parse_uuid_to_key(resource_uuid))
         {
-            if store
-                .has(digest)
-                .await
-                .err_tip(|| "Checking blob existence for an unknown-UUID resume")?
-                .is_some()
+            if blob_presence(
+                &digest,
+                store
+                    .has(digest)
+                    .await
+                    .err_tip(|| "Checking blob existence for an unknown-UUID resume")?,
+            )
+            .is_some()
             {
                 instance
                     .metrics

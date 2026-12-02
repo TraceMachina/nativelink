@@ -29,7 +29,8 @@ use crate::serde_utils::{
     convert_string_with_shellexpand, convert_vec_string_with_shellexpand,
 };
 use crate::stores::{
-    ClientTlsConfig, ConfigDigestHashFunction, StoreRefName, StoreSpec, StoreType,
+    ClientTlsConfig, ConfigDigestHashFunction, EXISTENCE_CACHE_DEFAULT_MAX_SECONDS, EvictionPolicy,
+    StoreRefName, StoreSpec, StoreType,
 };
 
 /// Name of the scheduler. This type will be used when referencing a
@@ -433,7 +434,9 @@ pub struct ByteStreamConfig {
     /// In the event a client disconnects while uploading a blob, we will hold
     /// the internal stream open for this many seconds before closing it.
     /// This allows clients that disconnect to reconnect and continue uploading
-    /// the same blob.
+    /// the same blob. At most 10: an abandoned upload holds what its store
+    /// write acquired while it waits, and a client that reconnects later, or
+    /// to another instance, restarts the blob. A larger value is capped.
     ///
     /// Default: 10 seconds
     #[serde(
@@ -2032,8 +2035,35 @@ impl CasConfig {
             }
         }
         config.validate_single_use_worker()?;
+        config.bound_existence_cache_ttls();
         config.apply_zstd_grpc_store_defaults();
         Ok(config)
+    }
+
+    /// Gives every existence cache a TTL no longer than a tenth of the
+    /// shortest object expiry beneath it, so a cached entry never outlives
+    /// the margin that expiry leaves before the provider's lifecycle rule
+    /// deletes the object. Unset is that tenth, at most
+    /// [`EXISTENCE_CACHE_DEFAULT_MAX_SECONDS`]; a configured TTL above it
+    /// is lowered to it with a warning. Runs on the whole store list
+    /// because the backend of a cache is often a `ref_store`.
+    fn bound_existence_cache_ttls(&mut self) {
+        let named = self.stores.clone();
+        for store in &mut self.stores {
+            let mut pending = vec![&mut store.spec];
+            while let Some(spec) = pending.pop() {
+                if let StoreSpec::ExistenceCache(cache) = &mut *spec {
+                    let expiry_s =
+                        shortest_object_expiry_s(&cache.backend, &named, &mut Vec::new());
+                    let policy = cache
+                        .eviction_policy
+                        .get_or_insert_with(EvictionPolicy::default);
+                    policy.max_seconds =
+                        existence_cache_ttl(&store.name, policy.max_seconds, expiry_s);
+                }
+                pending.extend(spec.children_mut());
+            }
+        }
     }
 
     /// Map each instance name served by an Action Cache service to whether
@@ -2769,6 +2799,62 @@ impl<'a> ReferenceChecker<'a> {
             self.store(&format!("stores[{name}]"), ref_name.as_str());
         }
     }
+}
+
+/// The shortest nonzero `consider_expired_after_s` at or beneath `spec`,
+/// following `ref_store` names through `named` and visiting each name once.
+fn shortest_object_expiry_s<'a>(
+    spec: &'a StoreSpec,
+    named: &'a [StoreConfig],
+    seen: &mut Vec<&'a str>,
+) -> Option<u32> {
+    if let StoreSpec::RefStore(reference) = spec {
+        if seen.contains(&reference.name.as_str()) {
+            return None;
+        }
+        seen.push(&reference.name);
+        return named
+            .iter()
+            .find(|store| store.name == reference.name)
+            .and_then(|store| shortest_object_expiry_s(&store.spec, named, seen));
+    }
+    let own = spec.own_object_expiry_s();
+    spec.children()
+        .into_iter()
+        .filter_map(|child| shortest_object_expiry_s(child, named, seen))
+        .chain((own != 0).then_some(own))
+        .min()
+}
+
+/// The TTL an existence cache runs with, from the one configured (0 for
+/// unset) and the shortest object expiry beneath it. A configuration that
+/// asks for more is lowered rather than refused: the tenth stands in for a
+/// lifecycle margin the configuration does not state, so a larger TTL can
+/// be safe, and a configuration that loaded before keeps loading.
+fn existence_cache_ttl(store: &str, configured: u32, expiry_s: Option<u32>) -> u32 {
+    let Some(expiry_s) = expiry_s else {
+        return if configured == 0 {
+            EXISTENCE_CACHE_DEFAULT_MAX_SECONDS
+        } else {
+            configured
+        };
+    };
+    // 0 would mean no TTL at all, so an expiry under ten seconds gets one.
+    let bound = (expiry_s / 10).max(1);
+    if configured == 0 {
+        return bound.min(EXISTENCE_CACHE_DEFAULT_MAX_SECONDS);
+    }
+    if configured > bound {
+        warn!(
+            store,
+            configured_s = configured,
+            consider_expired_after_s = expiry_s,
+            max_s = bound,
+            "existence_cache max_seconds is lowered to a tenth of the object expiry beneath it, so a cached entry cannot outlive the margin before the lifecycle rule deletes the object"
+        );
+        return bound;
+    }
+    configured
 }
 
 #[cfg(test)]
@@ -3754,5 +3840,152 @@ mod tests {
         );
         cfg.validate_references()
             .expect("a ref_store cycle resolves without looping");
+    }
+
+    /// Every existence cache's TTL in `config` after loading, in visiting
+    /// order; 0 for a cache without a policy.
+    fn existence_cache_ttls(config: &str) -> Result<Vec<u32>, Error> {
+        let config = CasConfig::try_from_json5_str(config)?;
+        let mut ttls = Vec::new();
+        for store in &config.stores {
+            let mut pending = vec![&store.spec];
+            while let Some(spec) = pending.pop() {
+                if let StoreSpec::ExistenceCache(cache) = spec {
+                    ttls.push(cache.eviction_policy.map_or(0, |policy| policy.max_seconds));
+                }
+                pending.extend(spec.children());
+            }
+        }
+        Ok(ttls)
+    }
+
+    fn aws(expiry_s: u32) -> String {
+        format!(
+            r#"{{ experimental_cloud_object_store: {{ provider: "aws", region: "r", bucket: "b", consider_expired_after_s: {expiry_s} }} }}"#
+        )
+    }
+
+    fn cache_over(backend: &str, policy: &str) -> String {
+        format!(r#"{{ name: "CAS", existence_cache: {{ backend: {backend} {policy} }} }}"#)
+    }
+
+    fn stores(stores: &[String]) -> String {
+        format!("{{ stores: [{}], servers: [] }}", stores.join(", "))
+    }
+
+    #[test]
+    fn existence_cache_ttl_unset_is_ten_minutes_without_an_expiry() {
+        let config = stores(&[cache_over("{ memory: {} }", "")]);
+        assert_eq!(existence_cache_ttls(&config).unwrap(), vec![600]);
+        let config = stores(&[cache_over(&aws(0), ", eviction_policy: { max_count: 10 }")]);
+        assert_eq!(existence_cache_ttls(&config).unwrap(), vec![600]);
+    }
+
+    #[test]
+    fn existence_cache_ttl_unset_is_a_tenth_of_a_short_expiry() {
+        // The chart's default expiry, 16 days: a tenth is far above 600.
+        let config = stores(&[cache_over(&aws(1_382_400), "")]);
+        assert_eq!(existence_cache_ttls(&config).unwrap(), vec![600]);
+        let config = stores(&[cache_over(&aws(3_000), "")]);
+        assert_eq!(existence_cache_ttls(&config).unwrap(), vec![300]);
+        // The shortest expiry beneath the cache decides.
+        let config = stores(&[cache_over(
+            &format!(
+                "{{ fast_slow: {{ fast: {}, slow: {{ shard: {{ stores: [{{ store: {}, weight: 1 }}, {{ store: {}, weight: 1 }}] }} }} }} }}",
+                aws(100_000),
+                aws(900),
+                aws(50_000)
+            ),
+            "",
+        )]);
+        assert_eq!(existence_cache_ttls(&config).unwrap(), vec![90]);
+    }
+
+    #[test]
+    #[traced_test]
+    fn existence_cache_ttl_set_is_kept_up_to_the_bound_and_lowered_above() {
+        let config = stores(&[cache_over(
+            &aws(3_000),
+            ", eviction_policy: { max_seconds: 300 }",
+        )]);
+        assert_eq!(existence_cache_ttls(&config).unwrap(), vec![300]);
+        assert!(!logs_contain("is lowered"));
+        // A configuration that loads today keeps loading, at the bound.
+        let config = stores(&[cache_over(
+            &aws(3_000),
+            ", eviction_policy: { max_seconds: 3600 }",
+        )]);
+        assert_eq!(existence_cache_ttls(&config).unwrap(), vec![300]);
+        assert!(logs_contain("is lowered"));
+        let config = stores(&[cache_over(
+            &aws(86_400),
+            ", eviction_policy: { max_seconds: 3600 }",
+        )]);
+        assert_eq!(existence_cache_ttls(&config).unwrap(), vec![3600]);
+        // Without an expiry nothing bounds a configured TTL.
+        let config = stores(&[cache_over(
+            "{ memory: {} }",
+            ", eviction_policy: { max_seconds: 3600 }",
+        )]);
+        assert_eq!(existence_cache_ttls(&config).unwrap(), vec![3600]);
+    }
+
+    #[test]
+    fn existence_cache_ttl_reads_the_expiry_of_each_object_store() {
+        for (provider, fields) in [
+            ("aws", r#"region: "r", bucket: "b""#),
+            ("gcs", r#"bucket: "b""#),
+            ("azure", r#"account_name: "a", container: "c""#),
+        ] {
+            let backend = format!(
+                r#"{{ experimental_cloud_object_store: {{ provider: "{provider}", {fields}, consider_expired_after_s: 3000 }} }}"#
+            );
+            let config = stores(&[cache_over(&backend, "")]);
+            assert_eq!(
+                existence_cache_ttls(&config).unwrap(),
+                vec![300],
+                "{provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn existence_cache_ttl_over_an_expiry_with_no_room_is_one_second() {
+        let config = stores(&[cache_over(&aws(9), "")]);
+        assert_eq!(existence_cache_ttls(&config).unwrap(), vec![1]);
+        let config = stores(&[cache_over(
+            &aws(9),
+            ", eviction_policy: { max_seconds: 60 }",
+        )]);
+        assert_eq!(existence_cache_ttls(&config).unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn existence_cache_ttl_follows_ref_stores_and_stops_at_a_cycle() {
+        // The chart's shape: the cache over a ref to the fast_slow store.
+        let config = stores(&[
+            cache_over(r#"{ ref_store: { name: "FAST_SLOW" } }"#, ""),
+            format!(
+                r#"{{ name: "FAST_SLOW", fast_slow: {{ fast: {{ memory: {{}} }}, slow: {} }} }}"#,
+                aws(2_000)
+            ),
+        ]);
+        assert_eq!(existence_cache_ttls(&config).unwrap(), vec![200]);
+        // A cycle of refs ends the walk instead of looping.
+        let config = stores(&[
+            cache_over(r#"{ ref_store: { name: "A" } }"#, ""),
+            r#"{ name: "A", ref_store: { name: "B" } }"#.to_string(),
+            r#"{ name: "B", ref_store: { name: "A" } }"#.to_string(),
+        ]);
+        assert_eq!(existence_cache_ttls(&config).unwrap(), vec![600]);
+    }
+
+    #[test]
+    fn existence_cache_ttl_reaches_a_cache_nested_in_another_store() {
+        let config = stores(&[format!(
+            r#"{{ name: "CAS", verify: {{ verify_size: true, backend: {{ existence_cache: {{ backend: {} }} }} }} }}"#,
+            aws(1_000)
+        )]);
+        assert_eq!(existence_cache_ttls(&config).unwrap(), vec![100]);
     }
 }

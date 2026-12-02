@@ -21,7 +21,7 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use nativelink_config::stores::{EvictionPolicy, ExistenceCacheSpec};
+use nativelink_config::stores::{EXISTENCE_CACHE_DEFAULT_MAX_SECONDS, ExistenceCacheSpec};
 use nativelink_error::{Code, Error, ResultExt, error_if};
 use nativelink_metric::MetricsComponent;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
@@ -62,11 +62,17 @@ pub struct ExistenceCacheStore<I: InstantWrapper> {
     // store them in temporarily
     pause_remove_callbacks: Mutex<Option<Vec<StoreKey<'static>>>>,
 
-    // Bumped when a presence entry is dropped so an in-flight `has`/`get_part`
-    // that queried the backend before this invalidation cannot put the old
-    // positive back. A later backend lookup may legitimately repopulate it.
-    removal_epoch: AtomicU64,
+    // Bumped when a presence entry is dropped, or a write lands, so an
+    // in-flight `has` that queried the backend before cannot put the old
+    // answer back. A later backend lookup may legitimately repopulate it.
+    // One counter per slice of the digest space: a removal event arrives for
+    // every key a Redis tier drops, most of them never cached here, and one
+    // shared counter would stop every lookup on the pod from caching.
+    removal_epochs: Box<[AtomicU64]>,
 }
+
+/// How many slices the removal epochs split the digest space into.
+const REMOVAL_EPOCH_SLOTS: usize = 256;
 
 impl ExistenceCacheStore<SystemTime> {
     pub fn new(spec: &ExistenceCacheSpec, inner_store: Store) -> Arc<Self> {
@@ -125,13 +131,19 @@ impl<I: InstantWrapper> ExistenceCacheStore<I> {
         inner_store: Store,
         anchor_time: I,
     ) -> Arc<Self> {
-        let empty_policy = EvictionPolicy::default();
-        let eviction_policy = spec.eviction_policy.as_ref().unwrap_or(&empty_policy);
+        let mut eviction_policy = spec.eviction_policy.unwrap_or_default();
+        if eviction_policy.max_seconds == 0 {
+            // A blob can leave the store below with no event to say so, so
+            // no answer is trusted forever.
+            eviction_policy.max_seconds = EXISTENCE_CACHE_DEFAULT_MAX_SECONDS;
+        }
         let existence_cache_store = Arc::new(Self {
             inner_store,
-            existence_cache: EvictingMap::new(eviction_policy, anchor_time),
+            existence_cache: EvictingMap::new(&eviction_policy, anchor_time),
             pause_remove_callbacks: Mutex::new(None),
-            removal_epoch: AtomicU64::new(0),
+            removal_epochs: (0..REMOVAL_EPOCH_SLOTS)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
         });
         let other_ref = Arc::downgrade(&existence_cache_store);
         existence_cache_store
@@ -153,10 +165,16 @@ impl<I: InstantWrapper> ExistenceCacheStore<I> {
         let _ = self.invalidate_presence(digest).await;
     }
 
-    /// Drop the local presence entry and bump `removal_epoch`. Returns whether
-    /// an entry was present. This is metadata only: it does not delete a blob.
+    /// The removal epoch of the slice `digest` falls in.
+    fn removal_epoch(&self, digest: &DigestInfo) -> &AtomicU64 {
+        &self.removal_epochs[usize::from(digest.packed_hash()[0]) % REMOVAL_EPOCH_SLOTS]
+    }
+
+    /// Drop the local presence entry and bump its removal epoch. Returns
+    /// whether an entry was present. This is metadata only: it does not
+    /// delete a blob.
     async fn invalidate_presence(&self, digest: &DigestInfo) -> bool {
-        self.removal_epoch.fetch_add(1, Ordering::SeqCst);
+        self.removal_epoch(digest).fetch_add(1, Ordering::SeqCst);
         self.existence_cache.remove(digest).await
     }
 
@@ -182,7 +200,13 @@ impl<I: InstantWrapper> ExistenceCacheStore<I> {
 
         // Now query only the items not found in the cache.
         let mut inner_results = vec![None; not_cached_keys.len()];
-        let epoch = self.removal_epoch.load(Ordering::SeqCst);
+        let epochs: Vec<u64> = not_cached_keys
+            .iter()
+            .map(|key: &StoreKey<'_>| {
+                self.removal_epoch(&key.borrow().into_digest())
+                    .load(Ordering::SeqCst)
+            })
+            .collect();
         self.inner_store
             .has_with_results(&not_cached_keys, &mut inner_results)
             .await
@@ -190,17 +214,39 @@ impl<I: InstantWrapper> ExistenceCacheStore<I> {
 
         // Insert found from previous query into our cache, unless a concurrent
         // removal invalidated presence while this lookup was in flight.
-        if self.removal_epoch.load(Ordering::SeqCst) == epoch {
-            // Note: Sadly due to some weird lifetime issues we need to collect here, but
-            // in theory we don't actually need to collect.
-            let inserts = not_cached_keys
-                .iter()
-                .zip(inner_results.iter())
-                .filter_map(|(key, result)| {
-                    result.map(|size| (key.borrow().into_digest(), ExistenceItem(size)))
-                })
-                .collect::<Vec<_>>();
-            drop(self.existence_cache.insert_many(inserts).await);
+        let unchanged = |digest: &DigestInfo, epoch: u64| {
+            self.removal_epoch(digest).load(Ordering::SeqCst) == epoch
+        };
+        // Note: Sadly due to some weird lifetime issues we need to collect here, but
+        // in theory we don't actually need to collect.
+        let inserts = not_cached_keys
+            .iter()
+            .zip(inner_results.iter())
+            .zip(&epochs)
+            .filter_map(|((key, result), epoch)| {
+                let digest = key.borrow().into_digest();
+                result
+                    .filter(|_| unchanged(&digest, *epoch))
+                    .map(|size| (digest, ExistenceItem(size), *epoch))
+            })
+            .collect::<Vec<_>>();
+        let inserted: Vec<(DigestInfo, u64)> = inserts
+            .iter()
+            .map(|(digest, _, epoch)| (*digest, *epoch))
+            .collect();
+        drop(
+            self.existence_cache
+                .insert_many(inserts.into_iter().map(|(digest, item, _)| (digest, item)))
+                .await,
+        );
+        // A removal after the check above and before the insert moved the
+        // epoch too late to stop it, so take back what this answer put in,
+        // as `remove` does with its second removal. A removal after this
+        // check removes the entry itself.
+        for (digest, epoch) in &inserted {
+            if !unchanged(digest, *epoch) {
+                self.existence_cache.remove(digest).await;
+            }
         }
 
         // Merge the results from the cache and the query.
@@ -271,6 +317,9 @@ impl<I: InstantWrapper> StoreDriver for ExistenceCacheStore<I> {
         trace!(?digest, "Inserting into inner cache");
         let result = self.inner_store.update(digest, reader, size_info).await;
         if let Ok(size) = &result {
+            // A lookup that read the store before this write landed may hold
+            // the copy it replaced; moving the epoch keeps that answer out.
+            self.removal_epoch(&digest).fetch_add(1, Ordering::SeqCst);
             trace!(?digest, "Inserting into existence cache");
             let _ = self
                 .existence_cache
@@ -338,34 +387,31 @@ impl<I: InstantWrapper> StoreDriver for ExistenceCacheStore<I> {
         length: Option<u64>,
     ) -> Result<(), Error> {
         let digest = key.into_digest();
-        let epoch = self.removal_epoch.load(Ordering::SeqCst);
         let result = self
             .inner_store
             .get_part(digest, writer, offset, length)
             .await;
-        match &result {
-            Ok(()) => {
-                if self.removal_epoch.load(Ordering::SeqCst) == epoch {
-                    let _ = self
-                        .existence_cache
-                        .insert(digest, ExistenceItem(digest.size_bytes()))
-                        .await;
-                }
-            }
-            // The store below no longer holds a blob we may be vouching
-            // for (deleted from the object store, say, which sends no
-            // removal event). Stop vouching now rather than at the TTL:
-            // a client told the blob is present skips uploading it, and
-            // its retry would ask us again and be told the same.
-            Err(err) if err.code == Code::NotFound => {
-                if self.existence_cache.remove(&digest).await {
-                    debug!(
-                        ?digest,
-                        "Read found no blob; dropped it from the existence cache"
-                    );
-                }
-            }
-            Err(_) => {}
+        // A read that succeeds adds nothing: a fast tier beneath may have
+        // served it after the tier of record lost the blob, and caching that
+        // would keep a stale entry alive past its TTL for as long as the
+        // blob is read. Entries come from the tier of record's answer to
+        // `has` or from a write it accepted.
+        //
+        // A read that finds nothing means the store below no longer holds a
+        // blob we may be vouching for (deleted from the object store, say,
+        // which sends no removal event). Stop vouching now rather than at
+        // the TTL: a client told the blob is present skips uploading it, and
+        // its retry would ask us again and be told the same. The epoch moves
+        // too, so a lookup that asked the store before this read cannot put
+        // its stale answer back.
+        if let Err(err) = &result
+            && err.code == Code::NotFound
+            && self.invalidate_presence(&digest).await
+        {
+            debug!(
+                ?digest,
+                "Read found no blob; dropped it from the existence cache"
+            );
         }
         result
     }

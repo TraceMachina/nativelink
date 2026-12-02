@@ -25,17 +25,22 @@ use hyper::body::Frame;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
-use nativelink_config::cas_server::{ByteStreamConfig, HttpListener, WithInstanceName};
-use nativelink_config::stores::{MemorySpec, StoreSpec, VerifySpec};
+use nativelink_config::cas_server::{
+    ByteStreamConfig, CasStoreConfig, HttpListener, WithInstanceName,
+};
+use nativelink_config::stores::{FastSlowSpec, MemorySpec, StoreDirection, StoreSpec, VerifySpec};
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
+use nativelink_proto::build::bazel::remote::execution::v2::FindMissingBlobsRequest;
+use nativelink_proto::build::bazel::remote::execution::v2::content_addressable_storage_server::ContentAddressableStorage;
 use nativelink_proto::google::bytestream::byte_stream_client::ByteStreamClient;
 use nativelink_proto::google::bytestream::byte_stream_server::ByteStream;
 use nativelink_proto::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, WriteRequest, WriteResponse,
 };
 use nativelink_service::bytestream_server::ByteStreamServer;
+use nativelink_service::cas_server::CasServer;
 use nativelink_service::wire_compression::RemoteCacheCompressionInstances;
 use nativelink_store::default_store_factory::store_factory;
 use nativelink_store::store_manager::StoreManager;
@@ -88,11 +93,11 @@ async fn rejects_incomplete_bytestream_without_verification_wrapper()
             let manager = Arc::new(StoreManager::new());
             let memory_spec = StoreSpec::Memory(MemorySpec::default());
             let spec = if streaming {
-                StoreSpec::FastSlow(Box::new(nativelink_config::stores::FastSlowSpec {
+                StoreSpec::FastSlow(Box::new(FastSlowSpec {
                     fast: memory_spec.clone(),
                     slow: memory_spec,
-                    fast_direction: nativelink_config::stores::StoreDirection::default(),
-                    slow_direction: nativelink_config::stores::StoreDirection::default(),
+                    fast_direction: StoreDirection::default(),
+                    slow_direction: StoreDirection::default(),
                     bypass_dedup_threshold_bytes: 0,
                     has_slow_write_wait_timeout_s: 0,
                     leader_inactivity_timeout_s: 0,
@@ -2640,5 +2645,481 @@ async fn unknown_uuid_resume_completes_when_blob_exists() -> Result<(), Box<dyn 
         "An already-stored blob answers the resume as complete"
     );
     drop(tx);
+    Ok(())
+}
+
+/// `main_cas` as the core of every cloud composition: a fast tier in front
+/// of a slow tier of record, both memory here.
+async fn make_fast_slow_store_manager() -> Result<Arc<StoreManager>, Error> {
+    let store_manager = Arc::new(StoreManager::new());
+    let spec = StoreSpec::FastSlow(Box::new(FastSlowSpec {
+        fast: StoreSpec::Memory(MemorySpec::default()),
+        slow: StoreSpec::Memory(MemorySpec::default()),
+        fast_direction: StoreDirection::default(),
+        slow_direction: StoreDirection::default(),
+        bypass_dedup_threshold_bytes: 0,
+        has_slow_write_wait_timeout_s: 0,
+        leader_inactivity_timeout_s: 0,
+    }));
+    store_manager.add_store(
+        "main_cas",
+        store_factory(&spec, &store_manager, None).await?,
+    )?;
+    Ok(store_manager)
+}
+
+fn make_cas_server(store_manager: &StoreManager) -> Result<CasServer, Error> {
+    CasServer::new(
+        &[WithInstanceName {
+            instance_name: INSTANCE_NAME.to_string(),
+            config: CasStoreConfig {
+                cas_store: "main_cas".to_string(),
+                experimental_chunking: None,
+            },
+        }],
+        store_manager,
+        &RemoteCacheCompressionInstances::default(),
+    )
+}
+
+async fn query_write_status(
+    bs_server: &ByteStreamServer,
+    resource_name: &str,
+) -> Result<QueryWriteStatusResponse, tonic::Status> {
+    Ok(bs_server
+        .query_write_status(Request::new(QueryWriteStatusRequest {
+            resource_name: resource_name.to_string(),
+        }))
+        .await?
+        .into_inner())
+}
+
+/// Sends the first `sent` bytes of `data` and leaves the client stream open,
+/// returning once the server has taken them.
+async fn start_upload(
+    bs_server: &Arc<ByteStreamServer>,
+    resource_name: &str,
+    data: &[u8],
+    sent: usize,
+) -> Result<(mpsc::Sender<Frame<Bytes>>, JoinHandle), Error> {
+    let frame = encode_stream_proto(&WriteRequest {
+        resource_name: resource_name.to_string(),
+        write_offset: 0,
+        finish_write: false,
+        data: Bytes::copy_from_slice(&data[..sent]),
+    })
+    .map_err(|err| make_err!(Code::Internal, "{err}"))?;
+    let (tx, join_handle) = make_stream_and_writer_spawn(bs_server.clone(), None);
+    tx.send(Frame::data(frame))
+        .await
+        .map_err(|err| make_err!(Code::Internal, "{err}"))?;
+    let sent = i64::try_from(sent)?;
+    while query_write_status(bs_server, resource_name)
+        .await?
+        .committed_size
+        != sent
+    {
+        yield_now().await;
+    }
+    Ok((tx, join_handle))
+}
+
+/// A CAS wedge: an upload whose client went away is parked with its
+/// store write open, and a `FindMissingBlobs` naming its digest waited for
+/// as long as the parked write lived. It answers at once now: missing,
+/// because the tier of record holds nothing yet. The clock is paused, so an
+/// answer that waited would let the timeout fire instead.
+#[nativelink_test(start_paused = true)]
+async fn a_parked_upload_does_not_stall_find_missing_blobs()
+-> Result<(), Box<dyn core::error::Error>> {
+    const WRITE_DATA: &[u8] = b"12456789abcdefghijk";
+    let store_manager = make_fast_slow_store_manager().await?;
+    let bs_server = Arc::new(make_bytestream_server(store_manager.as_ref(), None)?);
+    let cas_server = make_cas_server(&store_manager)?;
+    let resource_name = make_resource_name(WRITE_DATA.len());
+
+    let (tx, join_handle) = start_upload(&bs_server, &resource_name, WRITE_DATA, 8).await?;
+    drop(tx);
+    drop(join_handle);
+    yield_now().await;
+
+    let digest: nativelink_proto::build::bazel::remote::execution::v2::Digest =
+        DigestInfo::try_new(HASH1, WRITE_DATA.len())?.into();
+    let missing = tokio::time::timeout(
+        core::time::Duration::from_secs(1),
+        cas_server.find_missing_blobs(Request::new(FindMissingBlobsRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digests: vec![digest.clone()],
+            ..Default::default()
+        })),
+    )
+    .await
+    .map_err(|_| "FindMissingBlobs waited on a parked upload")??
+    .into_inner()
+    .missing_blob_digests;
+    assert_eq!(missing, vec![digest]);
+    Ok(())
+}
+
+/// An empty copy under the digest, as a failed upload leaves, is not the
+/// blob: `QueryWriteStatus` does not call the write complete, and a resume
+/// that reaches a pod with no state for its upload is told to restart
+/// instead of being told the blob is stored.
+#[nativelink_test]
+async fn query_write_status_reports_a_copy_of_another_length_incomplete()
+-> Result<(), Box<dyn core::error::Error>> {
+    const DATA: &[u8] = b"0123456789";
+    let resource_name = make_resource_name(DATA.len());
+    let store_manager = make_store_manager().await?;
+    let bs_server = Arc::new(make_bytestream_server(store_manager.as_ref(), None)?);
+    let store = store_manager.get_store("main_cas").unwrap();
+    store
+        .update_oneshot(DigestInfo::try_new(HASH1, DATA.len())?, Bytes::new())
+        .await?;
+
+    assert_eq!(
+        query_write_status(&bs_server, &resource_name).await?,
+        QueryWriteStatusResponse {
+            committed_size: 0,
+            complete: false,
+        }
+    );
+
+    let (tx, join) = make_stream_and_writer_spawn(bs_server, None);
+    tx.send(Frame::data(encode_stream_proto(&WriteRequest {
+        resource_name,
+        write_offset: 5,
+        finish_write: true,
+        data: DATA[5..].into(),
+    })?))
+    .await?;
+    let status = join
+        .await
+        .expect("task panicked")
+        .expect_err("the resume must restart");
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    Ok(())
+}
+
+/// An upload whose client went away is kept for a resume for seconds,
+/// whether the timeout is unset or set to 60 (the chart's default): within
+/// them the stream is still there, after them it is gone. The client then
+/// restarts the blob from zero, as it would on another pod, and it lands.
+#[nativelink_test(start_paused = true)]
+async fn a_parked_stream_is_dropped_after_ten_seconds() -> Result<(), Box<dyn core::error::Error>> {
+    for configured in [0, 60] {
+        a_parked_stream_is_dropped_after_ten_seconds_when_configured(configured).await?;
+    }
+    Ok(())
+}
+
+async fn a_parked_stream_is_dropped_after_ten_seconds_when_configured(
+    configured: usize,
+) -> Result<(), Error> {
+    const DATA: &[u8] = b"12456789abcdefghijk";
+    let store_manager = make_store_manager().await?;
+    let bs_server = Arc::new(make_bytestream_server(
+        store_manager.as_ref(),
+        Some(vec![WithInstanceName {
+            instance_name: INSTANCE_NAME.to_string(),
+            config: ByteStreamConfig {
+                cas_store: "main_cas".to_string(),
+                persist_stream_on_disconnect_timeout_s: configured,
+                max_bytes_per_stream: 1024,
+                ..Default::default()
+            },
+        }]),
+    )?);
+    let resource_name = make_resource_name(DATA.len());
+    let (tx, join_handle) = start_upload(&bs_server, &resource_name, DATA, 8).await?;
+    drop(tx);
+    drop(join_handle);
+
+    let after = async |seconds: u64| {
+        tokio::time::advance(core::time::Duration::from_secs(seconds)).await;
+        for _ in 0..10 {
+            yield_now().await;
+        }
+        query_write_status(&bs_server, &resource_name).await
+    };
+    assert_eq!(
+        after(9).await?.committed_size,
+        8,
+        "configured {configured}: still kept for a resume"
+    );
+    assert_eq!(
+        after(11).await?.committed_size,
+        0,
+        "configured {configured}: kept past its seconds"
+    );
+
+    let frame = encode_stream_proto(&WriteRequest {
+        resource_name: resource_name.clone(),
+        write_offset: 0,
+        finish_write: true,
+        data: DATA.into(),
+    })
+    .map_err(|err| make_err!(Code::Internal, "{err}"))?;
+    let (tx, join_handle) = make_stream_and_writer_spawn(bs_server.clone(), None);
+    tx.send(Frame::data(frame))
+        .await
+        .map_err(|err| make_err!(Code::Internal, "{err}"))?;
+    join_handle.await.expect("task panicked")?;
+    let store = store_manager.get_store("main_cas").unwrap();
+    assert_eq!(
+        store.has(DigestInfo::try_new(HASH1, DATA.len())?).await?,
+        Some(DATA.len() as u64)
+    );
+    Ok(())
+}
+
+/// A client that sent every byte and went away while the store committed
+/// asks for the status: while the commit runs it has every byte and is not
+/// complete, and once the store holds the blob the write is complete, even
+/// though its stream is still parked for a resume.
+#[nativelink_test(start_paused = true)]
+async fn query_write_status_reports_a_parked_commit_complete()
+-> Result<(), Box<dyn core::error::Error>> {
+    const DATA: &[u8] = b"12456789abcdefghijk";
+    let (bs_server, inner, gate, eof_received) = make_gated_server(false).await?;
+    let resource_name = make_resource_name(DATA.len());
+    let (tx, join_handle) = make_stream_and_writer_spawn(bs_server.clone(), None);
+    tx.send(Frame::data(encode_stream_proto(&WriteRequest {
+        resource_name: resource_name.clone(),
+        write_offset: 0,
+        finish_write: true,
+        data: DATA.into(),
+    })?))
+    .await?;
+    while !eof_received.load(Ordering::Acquire) {
+        yield_now().await;
+    }
+    drop(join_handle);
+    drop(tx);
+    yield_now().await;
+    assert_eq!(
+        query_write_status(&bs_server, &resource_name).await?,
+        QueryWriteStatusResponse {
+            committed_size: i64::try_from(DATA.len())?,
+            complete: false,
+        }
+    );
+
+    gate.notify_one();
+    let digest = DigestInfo::try_new(HASH1, DATA.len())?;
+    while inner.has(digest).await?.is_none() {
+        yield_now().await;
+    }
+    assert_eq!(
+        query_write_status(&bs_server, &resource_name).await?,
+        QueryWriteStatusResponse {
+            committed_size: i64::try_from(DATA.len())?,
+            complete: true,
+        }
+    );
+    Ok(())
+}
+
+/// Two CAS pods behind one Service, each with its own fast tier over the
+/// one tier of record. A client loses its pod in the middle of an upload,
+/// and its retry reaches the other pod, which knows nothing of the upload:
+/// it says so (offset 0), the client restarts the blob there, and from then
+/// on both pods report it present and the upload complete, including the
+/// first pod, which still holds the abandoned stream.
+#[nativelink_test]
+async fn an_upload_resumed_on_another_pod_restarts_and_completes()
+-> Result<(), Box<dyn core::error::Error>> {
+    const DATA: &[u8] = b"12456789abcdefghijk";
+    let tier_of_record = store_factory(
+        &StoreSpec::Memory(MemorySpec::default()),
+        &Arc::new(StoreManager::new()),
+        None,
+    )
+    .await?;
+    let pod = async || -> Result<(Arc<StoreManager>, Arc<ByteStreamServer>), Error> {
+        let store_manager = Arc::new(StoreManager::new());
+        store_manager.add_store("tier_of_record", tier_of_record.clone())?;
+        let spec = StoreSpec::FastSlow(Box::new(FastSlowSpec {
+            fast: StoreSpec::Memory(MemorySpec::default()),
+            slow: StoreSpec::RefStore(nativelink_config::stores::RefSpec {
+                name: "tier_of_record".to_string(),
+            }),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        }));
+        store_manager.add_store(
+            "main_cas",
+            store_factory(&spec, &store_manager, None).await?,
+        )?;
+        store_manager.run_post_init().await?;
+        let bs_server = Arc::new(make_bytestream_server(store_manager.as_ref(), None)?);
+        Ok((store_manager, bs_server))
+    };
+    let (manager_a, pod_a) = pod().await?;
+    let (manager_b, pod_b) = pod().await?;
+    let resource_name = make_resource_name(DATA.len());
+
+    let (tx, join_handle) = start_upload(&pod_a, &resource_name, DATA, 8).await?;
+    drop(tx);
+    drop(join_handle);
+    yield_now().await;
+
+    assert_eq!(
+        query_write_status(&pod_b, &resource_name).await?,
+        QueryWriteStatusResponse {
+            committed_size: 0,
+            complete: false,
+        },
+        "the other pod has nothing to resume from"
+    );
+    let (tx, join_handle) = make_stream_and_writer_spawn(pod_b.clone(), None);
+    tx.send(Frame::data(encode_stream_proto(&WriteRequest {
+        resource_name: resource_name.clone(),
+        write_offset: 0,
+        finish_write: true,
+        data: DATA.into(),
+    })?))
+    .await?;
+    join_handle.await.expect("task panicked")?;
+
+    let digest = DigestInfo::try_new(HASH1, DATA.len())?;
+    let complete = QueryWriteStatusResponse {
+        committed_size: i64::try_from(DATA.len())?,
+        complete: true,
+    };
+    for (name, manager, pod) in [("a", &manager_a, &pod_a), ("b", &manager_b, &pod_b)] {
+        let missing = make_cas_server(manager)?
+            .find_missing_blobs(Request::new(FindMissingBlobsRequest {
+                instance_name: INSTANCE_NAME.to_string(),
+                blob_digests: vec![digest.into()],
+                ..Default::default()
+            }))
+            .await?
+            .into_inner()
+            .missing_blob_digests;
+        assert!(missing.is_empty(), "pod {name}");
+        assert_eq!(
+            query_write_status(pod, &resource_name).await?,
+            complete,
+            "pod {name}"
+        );
+    }
+    Ok(())
+}
+
+/// A store whose existence check fails, as a throttled object store's does,
+/// and that otherwise behaves as the memory store it wraps.
+#[derive(MetricsComponent)]
+struct FailingHasStore {
+    inner: Store,
+}
+
+#[async_trait]
+impl StoreDriver for FailingHasStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        _keys: &[StoreKey<'_>],
+        _results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        Err(make_err!(Code::Unavailable, "throttled"))
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        self.inner.update(key, reader, size_info).await
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.inner.get_part(key, writer, offset, length).await
+    }
+
+    async fn remove_cached(self: Pin<&Self>, _key: StoreKey<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(FailingHasStore);
+
+/// With the store's existence check failing, `QueryWriteStatus` for an
+/// upload this instance holds still answers its offset, so a client does not
+/// spend a retry on a store it did not need to ask. With no stream here the
+/// store's answer is the only one and its error reaches the client.
+#[nativelink_test]
+async fn query_write_status_answers_from_a_live_stream_when_the_store_check_fails()
+-> Result<(), Box<dyn core::error::Error>> {
+    const DATA: &[u8] = b"12456789abcdefghijk";
+    let inner = store_factory(
+        &StoreSpec::Memory(MemorySpec::default()),
+        &Arc::new(StoreManager::new()),
+        None,
+    )
+    .await?;
+    let store_manager = Arc::new(StoreManager::new());
+    store_manager.add_store("main_cas", Store::new(Arc::new(FailingHasStore { inner })))?;
+    let bs_server = Arc::new(make_bytestream_server(store_manager.as_ref(), None)?);
+    let resource_name = make_resource_name(DATA.len());
+
+    let (tx, _join_handle) = make_stream_and_writer_spawn(bs_server.clone(), None);
+    tx.send(Frame::data(encode_stream_proto(&WriteRequest {
+        resource_name: resource_name.clone(),
+        write_offset: 0,
+        finish_write: false,
+        data: DATA[..8].into(),
+    })?))
+    .await?;
+    let mut answer = query_write_status(&bs_server, &resource_name).await;
+    for _ in 0..100 {
+        if matches!(&answer, Ok(status) if status.committed_size == 8) {
+            break;
+        }
+        yield_now().await;
+        answer = query_write_status(&bs_server, &resource_name).await;
+    }
+    assert_eq!(
+        answer?,
+        QueryWriteStatusResponse {
+            committed_size: 8,
+            complete: false,
+        }
+    );
+
+    let elsewhere = resource_name.replace("4dcec57e", "5dcec57e");
+    let status = query_write_status(&bs_server, &elsewhere)
+        .await
+        .expect_err("no stream here, so the store's error is the answer");
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
     Ok(())
 }

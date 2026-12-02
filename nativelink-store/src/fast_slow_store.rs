@@ -23,7 +23,6 @@ use std::ffi::OsString;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use futures::stream::{FuturesUnordered, StreamExt};
 use futures::{FutureExt, join, try_join};
 use nativelink_config::stores::{FastSlowSpec, StoreDirection};
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err};
@@ -49,7 +48,6 @@ use crate::filesystem_store::FilesystemStore;
 // there are many copies happening internally.
 
 type Loader = Arc<OnceCell<()>>;
-type MaybeSize = Option<u64>;
 
 // TODO(palfrey) We should consider copying the data in the background to allow the
 // client to hang up while the data is buffered. An alternative is to possibly make a
@@ -73,18 +71,9 @@ pub struct FastSlowStore {
     // actually it's faster because we're not downloading the file multiple
     // times are doing loads of duplicate IO.
     populating_digests: Mutex<HashMap<StoreKey<'static>, Loader>>,
-    // Tracks keys whose slow-store write is currently in flight, along with
-    // the best-known size. Consulted by `has_with_results` so that a
-    // concurrent writer that has not yet finished pushing to the slow store
-    // is still visible to a concurrent existence check, preventing redundant
-    // duplicate uploads of the same blob. One slot per key: a second writer
-    // of the same key replaces the entry, and the earlier write, though
-    // still running, is no longer visible here — at worst a duplicate
-    // upload, never a wrong answer.
-    in_flight_slow_writes: Mutex<HashMap<StoreKey<'static>, Arc<InFlightSlowWrite>>>,
-    /// See [`FastSlowSpec::has_slow_write_wait_timeout_s`]. `None` (the `0`
-    /// default) waits indefinitely: the deadline is opt-in.
-    has_slow_write_wait_timeout: Option<Duration>,
+    // How many slow-store writes of each key are open, to count the ones
+    // that start while another is open. Nothing waits on it.
+    open_slow_writes: Mutex<HashMap<StoreKey<'static>, usize>>,
     /// See [`FastSlowSpec::leader_inactivity_timeout_s`]. `None` never
     /// times a fill out.
     leader_inactivity_timeout: Option<Duration>,
@@ -93,36 +82,22 @@ pub struct FastSlowStore {
     verify_fills: bool,
 }
 
-/// One slow-store write in flight. `has()` waiters wait on `size` for as
-/// long as the WRITE has been in flight (not per call), so a wedged writer
-/// delays existence checks of its key at most once; afterwards they report
-/// the key missing immediately.
-#[derive(Debug)]
-struct InFlightSlowWrite {
-    registered_at: tokio::time::Instant,
-    /// Set by whichever waiter first gives up on this write, so a wedged
-    /// writer is logged and counted once rather than per existence check.
-    gave_up_reported: AtomicBool,
-    size: Arc<tokio::sync::Mutex<MaybeSize>>,
+/// A slow-store write counted in `open_slow_writes`; dropping it, finished
+/// or cancelled, takes it out again.
+struct OpenSlowWrite<'a> {
+    store: &'a FastSlowStore,
+    key: StoreKey<'static>,
 }
 
-impl InFlightSlowWrite {
-    /// Records that a waiter gave up on this write, once per write.
-    fn report_gave_up(
-        &self,
-        metrics: &FastSlowStoreMetrics,
-        key: &StoreKey<'_>,
-        wait_timeout: Duration,
-    ) {
-        if !self.gave_up_reported.swap(true, Ordering::Relaxed) {
-            metrics
-                .has_in_flight_wait_timeouts
-                .fetch_add(1, Ordering::Relaxed);
-            warn!(
-                %key,
-                timeout_secs = wait_timeout.as_secs(),
-                "has() gave up waiting on an in-flight slow write; reporting the key missing until the write resolves"
-            );
+impl Drop for OpenSlowWrite<'_> {
+    fn drop(&mut self) {
+        let mut open = self.store.open_slow_writes.lock();
+        let closed_last = open.get_mut(&self.key).is_some_and(|count| {
+            *count -= 1;
+            *count == 0
+        });
+        if closed_last {
+            open.remove(&self.key);
         }
     }
 }
@@ -168,10 +143,10 @@ impl LoaderGuard<'_> {
 }
 
 /// Removes `key`'s entry from `map` only when it still holds `own` (by Arc
-/// identity) and `should_remove` agrees, all under one lock. The dedup
-/// guards share it so that no drop ever removes a successor's live entry: a
-/// later writer or loader of the same key replaces the map slot, and the
-/// earlier guard's drop must leave that replacement alone.
+/// identity) and `should_remove` agrees, all under one lock, so that no drop
+/// ever removes a successor's live entry: a later loader of the same key
+/// replaces the map slot, and the earlier guard's drop must leave that
+/// replacement alone.
 ///
 /// `own` is consumed and dropped INSIDE the locked section, before
 /// `should_remove` runs, so a predicate reading `Arc::strong_count` sees a
@@ -191,45 +166,6 @@ fn remove_map_entry_if_own<K: Eq + core::hash::Hash, V>(
         if is_own && should_remove(occupied_entry.get()) {
             occupied_entry.remove();
         }
-    }
-}
-
-/// Cancel-safe RAII guard that removes an entry from
-/// `FastSlowStore::in_flight_slow_writes` when dropped. This ensures the
-/// map does not leak entries if the surrounding `update()` future is
-/// cancelled before the slow-store write completes.
-struct InFlightSlowWriteGuard {
-    weak_store: Weak<FastSlowStore>,
-    key: Option<StoreKey<'static>>,
-    entry: Arc<InFlightSlowWrite>,
-    write_complete_guard: tokio::sync::OwnedMutexGuard<MaybeSize>,
-}
-
-impl InFlightSlowWriteGuard {
-    fn complete(mut self, size: MaybeSize) {
-        *self.write_complete_guard = size;
-    }
-}
-
-impl Drop for InFlightSlowWriteGuard {
-    fn drop(&mut self) {
-        let Some(store) = self.weak_store.upgrade() else {
-            return;
-        };
-        let Some(key) = self.key.take() else {
-            return;
-        };
-        // A re-upload after `has` reported the key missing at the wait
-        // timeout replaces this writer's entry; unconditional removal once
-        // the entry is confirmed ours, since waiters hold their own clones
-        // (which is also why the count-blind predicate ignores the extra
-        // clone this guard still holds in its field).
-        remove_map_entry_if_own(
-            &store.in_flight_slow_writes,
-            key,
-            self.entry.clone(),
-            |_| true,
-        );
     }
 }
 
@@ -283,6 +219,11 @@ impl FastSlowStore {
         slow_store: Store,
         verify_fills: bool,
     ) -> Arc<Self> {
+        if spec.has_slow_write_wait_timeout_s > 0 {
+            warn!(
+                "fast_slow has_slow_write_wait_timeout_s is ignored: an existence check answers from the slow store at once and never waits on a write"
+            );
+        }
         Arc::new_cyclic(|weak_self| Self {
             fast_store,
             fast_direction: spec.fast_direction,
@@ -293,9 +234,7 @@ impl FastSlowStore {
             weak_self: weak_self.clone(),
             metrics: FastSlowStoreMetrics::default(),
             populating_digests: Mutex::new(HashMap::new()),
-            in_flight_slow_writes: Mutex::new(HashMap::new()),
-            has_slow_write_wait_timeout: (spec.has_slow_write_wait_timeout_s > 0)
-                .then(|| Duration::from_secs(spec.has_slow_write_wait_timeout_s as u64)),
+            open_slow_writes: Mutex::new(HashMap::new()),
             leader_inactivity_timeout: (spec.leader_inactivity_timeout_s > 0)
                 .then(|| Duration::from_secs(spec.leader_inactivity_timeout_s as u64)),
             verify_fills,
@@ -314,29 +253,6 @@ impl FastSlowStore {
             .slow_store
             .inner_store(Some(key))
             .optimized_for(StoreOptimizations::NoopUpdates)
-    }
-
-    fn register_in_flight_slow_write(&self, key: StoreKey<'_>) -> InFlightSlowWriteGuard {
-        let owned = key.into_owned();
-        let size = Arc::new(tokio::sync::Mutex::new(None));
-        let write_complete_guard = size
-            .clone()
-            .try_lock_owned()
-            .expect("Newly created mutex is locked");
-        let entry = Arc::new(InFlightSlowWrite {
-            registered_at: tokio::time::Instant::now(),
-            gave_up_reported: AtomicBool::new(false),
-            size,
-        });
-        self.in_flight_slow_writes
-            .lock()
-            .insert(owned.borrow().into_owned(), entry.clone());
-        InFlightSlowWriteGuard {
-            weak_store: self.weak_self.clone(),
-            key: Some(owned),
-            entry,
-            write_complete_guard,
-        }
     }
 
     /// Digest size in bytes, or `None` for non-digest keys.
@@ -387,6 +303,30 @@ impl FastSlowStore {
             }
         }
         stores
+    }
+
+    /// Slow-store writes that started while another write of the same key
+    /// was open on this store: uploads of one blob that arrived together and
+    /// were all sent, since a write in flight is not yet present.
+    pub fn slow_store_concurrent_duplicate_writes(&self) -> u64 {
+        self.metrics
+            .slow_store_concurrent_duplicate_writes
+            .load(Ordering::Relaxed)
+    }
+
+    /// Marks a slow-store write of `key` open until the guard drops,
+    /// counting it when another write of `key` is already open.
+    fn open_slow_write(&self, key: StoreKey<'_>) -> OpenSlowWrite<'_> {
+        let key = key.into_owned();
+        let mut open = self.open_slow_writes.lock();
+        let count = open.entry(key.clone()).or_insert(0);
+        if *count > 0 {
+            self.metrics
+                .slow_store_concurrent_duplicate_writes
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        *count += 1;
+        OpenSlowWrite { store: self, key }
     }
 
     pub fn get_arc(&self) -> Option<Arc<Self>> {
@@ -850,58 +790,13 @@ impl StoreDriver for FastSlowStore {
             return Ok(());
         }
 
-        // Check with the slow store first.
+        // The slow store is the tier of record and its answer is final. A
+        // write still in flight is missing until it lands there: reporting
+        // it present would vouch for bytes that may never arrive, and
+        // waiting on it hands every existence check the writer's fate (a
+        // parked upload, a wedged backend). The cost is a client uploading
+        // a blob that was landing anyway.
         self.slow_store.has_with_results(key, results).await?;
-
-        // Check for any in-flight requests to the slow store next. A writer
-        // holds its entry's lock for as long as its slow write runs, so a
-        // wedged writer holds it indefinitely, and every `has` of that key
-        // (FindMissingBlobs, a worker's upload check, a just-uploaded blob's
-        // first read) would inherit the hang. Each wait is therefore bounded
-        // by how long the WRITE has been in flight, not per call: a wedged
-        // write delays existence checks at most once, and once it is older
-        // than the deadline every later check reports the key missing
-        // immediately. The worst case is a client re-uploading a blob that
-        // was landing anyway.
-        let wait_timeout = self.has_slow_write_wait_timeout;
-        let mut in_flight_futs = FuturesUnordered::new();
-        {
-            let in_flight = self.in_flight_slow_writes.lock();
-            if !in_flight.is_empty() {
-                for (i, (k, result)) in key.iter().zip(results.iter_mut()).enumerate() {
-                    if result.is_none() {
-                        let owned = k.borrow().into_owned();
-                        if let Some(entry) = in_flight.get(&owned) {
-                            let entry = entry.clone();
-                            let metrics = &self.metrics;
-                            in_flight_futs.push(async move {
-                                let Some(wait_timeout) = wait_timeout else {
-                                    return (i, *entry.size.lock().await);
-                                };
-                                let remaining =
-                                    wait_timeout.saturating_sub(entry.registered_at.elapsed());
-                                // A write already past the deadline is
-                                // answered without arming a timer.
-                                if remaining.is_zero() {
-                                    entry.report_gave_up(metrics, &owned, wait_timeout);
-                                    return (i, None);
-                                }
-                                match tokio::time::timeout(remaining, entry.size.lock()).await {
-                                    Ok(size_guard) => (i, *size_guard),
-                                    Err(_elapsed) => {
-                                        entry.report_gave_up(metrics, &owned, wait_timeout);
-                                        (i, None)
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        while let Some((i, size)) = in_flight_futs.next().await {
-            results[i] = size;
-        }
 
         // NOTE: With a writable slow store we intentionally *NEVER* check
         // the fast store, this is to ensure that we re-upload data to the
@@ -941,16 +836,9 @@ impl StoreDriver for FastSlowStore {
         if ignore_slow {
             return self.fast_store.update(key, reader, size_info).await;
         }
-        let slow_in_flight_guard = self.register_in_flight_slow_write(key.borrow());
+        let _open_slow_write = self.open_slow_write(key.borrow());
         if ignore_fast {
-            let result = self
-                .slow_store
-                .update(key.borrow(), reader, size_info)
-                .await;
-            if let Ok(size) = &result {
-                slow_in_flight_guard.complete(Some(*size));
-            }
-            return result;
+            return self.slow_store.update(key, reader, size_info).await;
         }
 
         let (mut fast_tx, fast_rx) = make_buf_channel_pair();
@@ -1022,12 +910,6 @@ impl StoreDriver for FastSlowStore {
 
         let (data_stream_res, fast_res, slow_res) =
             join!(data_stream_fut, fast_store_fut, slow_store_fut);
-
-        if let Ok(size) = slow_res {
-            slow_in_flight_guard.complete(Some(size));
-        } else {
-            drop(slow_in_flight_guard);
-        }
 
         let total_elapsed = update_start.elapsed();
         if data_stream_res.is_err() || fast_res.is_err() || slow_res.is_err() {
@@ -1119,8 +1001,8 @@ impl StoreDriver for FastSlowStore {
             {
                 trace!("FastSlowStore::update_with_whole_file: uploading to slow_store");
                 let slow_start = std::time::Instant::now();
-                let slow_in_flight_guard = self.register_in_flight_slow_write(key.borrow());
-                let size = slow_update_store_with_file(
+                let _open_slow_write = self.open_slow_write(key.borrow());
+                slow_update_store_with_file(
                     self.slow_store.as_store_driver_pin(),
                     key.borrow(),
                     &mut file,
@@ -1128,7 +1010,6 @@ impl StoreDriver for FastSlowStore {
                 )
                 .await
                 .err_tip(|| "In FastSlowStore::update_with_whole_file slow_store")?;
-                slow_in_flight_guard.complete(Some(size));
                 trace!(
                     elapsed_ms = slow_start.elapsed().as_millis(),
                     "FastSlowStore::update_with_whole_file: slow_store upload completed",
@@ -1195,14 +1076,11 @@ impl StoreDriver for FastSlowStore {
                 };
                 return Ok((size, Some(file)));
             }
-            let slow_in_flight_guard: InFlightSlowWriteGuard =
-                self.register_in_flight_slow_write(key.borrow());
-            let (size, maybe_file_slot) = self
+            let _open_slow_write = self.open_slow_write(key.borrow());
+            return self
                 .slow_store
-                .update_with_whole_file(key.borrow(), path, file, upload_size)
-                .await?;
-            slow_in_flight_guard.complete(Some(size));
-            return Ok((size, maybe_file_slot));
+                .update_with_whole_file(key, path, file, upload_size)
+                .await;
         }
 
         let size = slow_update_store_with_file(self, key, &mut file, upload_size)
@@ -1457,10 +1335,6 @@ struct FastSlowStoreMetrics {
     #[metric(help = "get_part calls that bypassed dedup for huge blobs")]
     huge_blob_dedup_bypasses: AtomicU64,
     #[metric(
-        help = "In-flight slow writes that has() gave up waiting on at the configured deadline, counted once per write; their keys are reported missing until the write resolves"
-    )]
-    has_in_flight_wait_timeouts: AtomicU64,
-    #[metric(
         help = "Cache fills failed because they made no progress for leader_inactivity_timeout_s (the sizing has(), the transfer, and the post-transfer commit alike; the WARN names the phase); the next reader of the key leads a fresh fill"
     )]
     leader_inactivity_timeouts: AtomicU64,
@@ -1470,6 +1344,10 @@ struct FastSlowStoreMetrics {
         help = "Reads of a digest the fast store ended short, resumed from the slow store at the byte it stopped"
     )]
     fast_store_short_reads_resumed: AtomicU64,
+    #[metric(
+        help = "Slow-store writes that started while another write of the same key was open on this store; each was sent in full, since a write in flight is not yet present"
+    )]
+    slow_store_concurrent_duplicate_writes: AtomicU64,
 }
 
 /// Maximum time a follower will wait on the leader-populator before
