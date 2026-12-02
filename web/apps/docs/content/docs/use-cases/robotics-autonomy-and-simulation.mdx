@@ -113,10 +113,11 @@ What makes this cache honestly:
   that simulation output is often not bit-identical run to run. A hit means nothing
   declared changed; if a run must be fresh, its seed belongs in the inputs.
 
-On the NativeLink side, the repository's `examples/nativelink/gpu` configuration
-declares `gpu_count` as `minimum`, `gpu_model` as `exact` and `worker_runtime` as
-`exact`. The ruleset's README reports the Isaac Sim rules tested on an L40S with
-Isaac Sim 6.2.0.1 and NativeLink 1.8.3.
+On the NativeLink side, the
+[`examples/nativelink/gpu`](https://github.com/TraceMachina/rules_omniverse/tree/main/examples/nativelink/gpu)
+configuration in the `rules_omniverse` repository declares `gpu_count` as `minimum`,
+`gpu_model` as `exact` and `worker_runtime` as `exact`. The ruleset's README reports
+the Isaac Sim rules tested on an L40S with Isaac Sim 6.2.0.1 and NativeLink 1.8.3.
 
 <Callout type="info" title="Known limits, from the ruleset">
   Online content and the worker's cache mounts are not in the cache key, and local
@@ -157,10 +158,9 @@ each worker and match `ISA` as `exact`, as described in
 You deploy NativeLink yourself, in your own cloud account or datacentre, on AWS,
 GCP, Azure or your own hardware. Your source, build artifacts and cache stay on the
 storage you configure. NativeLink does not phone home: it exports telemetry only to
-an OpenTelemetry collector you point it at with `NL_OTEL_ENDPOINT`, and sends none
-when that variable is unset.
-
-<SourceLink file="nativelink-util/src/telemetry.rs" symbol="NL_OTEL_ENDPOINT" />
+an OpenTelemetry collector you point it at with `NL_OTEL_ENDPOINT`
+<SourceLink file="nativelink-util/src/telemetry.rs" symbol="NL_OTEL_ENDPOINT" />,
+and sends none when that variable is unset.
 
 ## Common questions [#common-questions]
 
@@ -197,7 +197,8 @@ your driver key.
 
 Cross-compiling is a Bazel toolchain concern, and NativeLink runs whatever actions
 those toolchains produce on workers that match their platform properties.
-Release binaries are published for x86-64 Linux, ARM64 Linux and ARM64 macOS.
+Release binaries are published for x86-64 Linux, ARM64 Linux, ARM64 macOS and
+x86-64 Windows.
 NativeLink has no toolchain support specific to embedded RTOS targets; that is
 work in your Bazel toolchain.
 
