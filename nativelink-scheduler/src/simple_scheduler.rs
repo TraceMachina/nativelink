@@ -53,7 +53,7 @@ use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::{Context, FutureExt as OtelFutureExt};
 use opentelemetry_semantic_conventions::attribute::ENDUSER_ID;
 use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Duration;
 use tracing::{debug, error, info, info_span, warn};
 use uuid::Uuid;
@@ -1757,6 +1757,10 @@ impl SimpleScheduler {
             })
         };
 
+        // The matching task starts before `new_cyclic` returns, while its weak
+        // handle cannot upgrade yet; woken then (a change notice is often
+        // waiting), it would read that as shutdown and never run again.
+        let (built_tx, built_rx) = oneshot::channel::<()>();
         let action_scheduler = Arc::new_cyclic(move |weak_self| -> Self {
             let weak_inner = weak_self.clone();
             let task_worker_matching_spawn =
@@ -1770,6 +1774,9 @@ impl SimpleScheduler {
                     /// listings during submission bursts for zero dispatches.
                     const FULL_FLEET_TASK_COALESCE: Duration = Duration::from_millis(250);
 
+                    if built_rx.await.is_err() {
+                        return;
+                    }
                     let mut last_match_successful = true;
                     let mut last_full_fleet_pass: Option<SystemTime> = None;
                     let mut worker_match_logging_last: Option<Instant> = None;
@@ -1917,6 +1924,7 @@ impl SimpleScheduler {
                 now_fn: scheduler_now_fn,
             }
         });
+        let _ = built_tx.send(());
         (action_scheduler, worker_scheduler_clone)
     }
 }
