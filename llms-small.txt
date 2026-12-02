@@ -1575,10 +1575,9 @@ you where to look.
 
 Schedulers sharing an awaited-action database can list the same queued
 operation. Only one assignment can succeed. Starting with the next
-release, a scheduler that loses this race skips actions with the same
-typed platform properties for the rest of its current matching pass,
-including actions waiting for capacity earlier in that pass. Other
-property combinations remain eligible.
+release, a scheduler that loses this race skips only that operation.
+Other actions remain eligible in the same pass, including actions with
+identical platform properties. Losing the race does not consume a job retry.
 
 ## Reading the scheduler's own diagnostics
 
