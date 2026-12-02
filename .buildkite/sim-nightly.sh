@@ -49,6 +49,6 @@ fi
     if [ -f "$known" ]; then
         sort -u "$known" | awk -F'\t' '{ printf "| %s | %s | %s | %s |\n", $1, $2, $3, $4 }'
     fi
-} | buildkite-agent annotate --style info --context sim-nightly
+} | buildkite-agent annotate --style "$([ "$status" = 0 ] && echo info || echo error)" --context sim-nightly
 
 exit "$status"

@@ -43,6 +43,12 @@ steps:
     timeout_in_minutes: 45
     retry: *retry
 
+  - label: ":bazel: Bazel 8"
+    key: bazel8
+    command: .buildkite/bazel8.sh
+    timeout_in_minutes: 60
+    retry: *retry
+
   - label: ":bazel: LRE {{matrix}}"
     key: lre
     command: .buildkite/lre.sh "{{matrix}}"

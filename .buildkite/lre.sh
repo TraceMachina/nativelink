@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
-# CI / LRE: builds the example with the given toolchain (lre-cc or lre-rs).
+# CI / LRE: builds and runs the example with the given toolchain (lre-cc or
+# lre-rs), with NativeLink's remote cache and execution, as on GitHub.
 set -euo pipefail
 
-toolchain=$1
-
-# Host Bazel must not load the dev shell's C++ libraries.
-nix develop --impure --command env -u LD_LIBRARY_PATH ./tools/bazel-retry.sh run \
-    --config=nl-quiet \
-    --lockfile_mode=error \
-    --verbose_failures \
-    "@local-remote-execution//examples:$toolchain"
+exec .buildkite/test-bazel.sh run "@local-remote-execution//examples:$1"
