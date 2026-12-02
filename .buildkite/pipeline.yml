@@ -98,10 +98,13 @@ steps:
     timeout_in_minutes: 30
     retry: *retry
 
-  # GitHub's Vale check never fails either.
+  # Vale, Web and Release references check pull requests, as on GitHub. A pull
+  # request from a branch of the repository builds as that branch (Buildkite
+  # skips the duplicate pull request build), so they run on every build but
+  # main and the merge queue. GitHub's Vale check never fails either.
   - label: ":memo: Vale"
     key: vale
-    if: build.pull_request.id != null
+    if: build.branch != "main" && build.branch !~ /^gh-readonly-queue\//
     command: .buildkite/vale.sh
     soft_fail: true
     timeout_in_minutes: 10
@@ -116,7 +119,7 @@ steps:
 
   - label: ":globe_with_meridians: Web"
     key: web
-    if: build.pull_request.id != null
+    if: build.branch != "main" && build.branch !~ /^gh-readonly-queue\//
     command: .buildkite/web.sh
     timeout_in_minutes: 45
     if_changed:
@@ -130,7 +133,7 @@ steps:
 
   - label: ":link: Release references"
     key: release-refs
-    if: build.pull_request.id != null
+    if: build.branch != "main" && build.branch !~ /^gh-readonly-queue\//
     command: >-
       nix shell --no-write-lock-file --inputs-from . nixpkgs#nodejs_22 --command
       node web/apps/docs/scripts/check-release-refs.mjs
