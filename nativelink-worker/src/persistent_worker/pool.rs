@@ -277,6 +277,9 @@ impl KeyState {
 #[derive(Debug)]
 struct PoolInner {
     config: PoolConfig,
+    /// Where each pooled process gets a cgroup leaf of its own, when actions
+    /// run in leaves.
+    leaves: Option<Arc<crate::cgroup_leaf::LeafPool>>,
     state: Mutex<HashMap<WorkerKey, KeyState>>,
     /// Woken whenever a worker is returned or a slot is freed, for an
     /// `acquire` waiting on a key at its cap.
@@ -337,9 +340,17 @@ impl PersistentWorkerPool {
     }
 
     pub fn new(config: PoolConfig) -> Self {
+        Self::new_with_leaves(config, None)
+    }
+
+    pub fn new_with_leaves(
+        config: PoolConfig,
+        leaves: Option<Arc<crate::cgroup_leaf::LeafPool>>,
+    ) -> Self {
         Self {
             inner: Arc::new(PoolInner {
                 config,
+                leaves,
                 state: Mutex::new(HashMap::new()),
                 returned: Notify::new(),
             }),
@@ -415,6 +426,7 @@ impl PersistentWorkerPool {
             working_dir,
             &key.env,
             self.inner.config.namespaced,
+            self.inner.leaves.as_ref(),
         );
         let worker = match spawn_result {
             Ok(w) => w,

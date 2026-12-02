@@ -58,6 +58,7 @@ fn enforcement(memory: MemoryEnforcement, headroom: u64) -> ResourceEnforcementC
         disk_headroom_percent: 20,
         memory_pressure_kill_percent: 0,
         memory_pressure_kill_after_s: 30,
+        ..Default::default()
     }
 }
 

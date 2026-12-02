@@ -19,7 +19,7 @@ use std::time::UNIX_EPOCH;
 
 use mock_instant::thread_local::MockClock;
 use nativelink_config::schedulers::{PropertyType, ReservationHoldSpec, SimpleSpec};
-use nativelink_error::{Code, Error, ResultExt};
+use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     UpdateForWorker, WorkerLoad, update_for_worker,
@@ -217,6 +217,36 @@ fn dispatches(rx: &mut mpsc::Receiver<UpdateForWorker>) -> Vec<(String, u64)> {
     seen
 }
 
+/// Waits for `count` dispatches to reach the worker: on the fake Redis one
+/// can land a moment after the pass that made it.
+async fn dispatched(
+    rx: &mut mpsc::Receiver<UpdateForWorker>,
+    count: usize,
+) -> Result<Vec<(String, u64)>, Error> {
+    let mut seen = Vec::new();
+    while seen.len() < count {
+        let msg = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .map_err(|_| make_err!(Code::DeadlineExceeded, "expected {count} dispatches"))?
+            .err_tip(|| "the worker's channel closed")?;
+        if let Some(update_for_worker::Update::StartAction(start)) = msg.update {
+            let memory_kb = start
+                .platform
+                .as_ref()
+                .and_then(|platform| {
+                    platform
+                        .properties
+                        .iter()
+                        .find(|p| p.name == "memory_kb")
+                        .and_then(|p| p.value.parse().ok())
+                })
+                .expect("the dispatch carries memory_kb");
+            seen.push((start.operation_id, memory_kb));
+        }
+    }
+    Ok(seen)
+}
+
 fn memory_of(dispatched: &[(String, u64)]) -> Vec<u64> {
     dispatched.iter().map(|(_, kb)| *kb).collect()
 }
@@ -260,6 +290,8 @@ async fn report_free(scheduler: &SimpleScheduler, worker: &str, free_kb: u64) ->
             MockClock::time().as_secs(),
             Some(WorkerLoad {
                 free_memory_kb: free_kb,
+                free_disk_kb: None,
+                upload_backlog_bytes: None,
             }),
         )
         .await?;
@@ -709,6 +741,55 @@ async fn the_worker_fewest_completions_from_fitting_is_held() -> Result<(), Erro
     assert_eq!(dispatches(&mut a).len(), 1);
     pass_after(&scheduler, HOLD_AFTER_S).await?;
     assert_eq!(held(&scheduler).await, vec!["a".to_string()]);
+    Ok(())
+}
+
+/// A busy worker makes room for a waiting action only by what its running
+/// actions still hold. One whose processes ended gave its memory back
+/// already, so its result frees no more: here the large action needs both
+/// other actions on the worker to finish, no completion soon makes room for
+/// it, and the worker is held for it.
+#[nativelink_test]
+async fn an_action_whose_processes_ended_makes_no_more_room() -> Result<(), Error> {
+    for backend in Backend::ALL {
+        let on = make_scheduler_on(
+            backend,
+            Options {
+                live_memory_veto: true,
+                ..Options::default()
+            },
+        )
+        .await?;
+        let scheduler = on.scheduler.as_ref();
+        let mut listeners = Listeners::new();
+        let mut a = add_worker(scheduler, "a").await?;
+        add_action(scheduler, &mut listeners, 1, 60_000).await?;
+        scheduler.do_try_match_for_test().await?;
+        let uploading = dispatched(&mut a, 1).await?;
+        assert_eq!(memory_of(&uploading), vec![60_000], "{backend:?}");
+        acknowledge(scheduler, "a", &uploading[0].0).await?;
+        scheduler
+            .update_action(
+                &worker_id("a"),
+                &OperationId::from(uploading[0].0.as_str()),
+                UpdateOperationType::ExecutionComplete {
+                    processes_ended: true,
+                },
+            )
+            .await?;
+        add_action(scheduler, &mut listeners, 2, 30_000).await?;
+        add_action(scheduler, &mut listeners, 3, 30_000).await?;
+        scheduler.do_try_match_for_test().await?;
+        assert_eq!(
+            memory_of(&dispatched(&mut a, 2).await?),
+            vec![30_000, 30_000],
+            "{backend:?}"
+        );
+        add_action(scheduler, &mut listeners, 9, LARGE_KB).await?;
+        pass_after(scheduler, 1).await?;
+        pass_after(scheduler, HOLD_AFTER_S).await?;
+        assert_eq!(held(scheduler).await, vec!["a".to_string()], "{backend:?}");
+    }
     Ok(())
 }
 

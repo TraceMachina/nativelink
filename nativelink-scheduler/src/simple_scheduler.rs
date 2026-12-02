@@ -1600,6 +1600,7 @@ impl SimpleScheduler {
             platform_property_manager.clone(),
             spec.allocation_strategy,
             spec.live_memory_veto.clone(),
+            spec.live_disk_veto.clone(),
             spec.memory_escalation.clone(),
             spec.reservation_hold,
             spec.worker_outcome_tripwire,

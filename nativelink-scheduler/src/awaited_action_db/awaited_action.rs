@@ -107,6 +107,14 @@ pub struct AwaitedAction {
     #[metric(help = "How many times the AwaitedAction was escalated")]
     pub escalations: usize,
 
+    /// Requeues reserving what it wrote after its worker's disk ran short.
+    /// Not an attempt, and not counted against `escalations`. Absent in older
+    /// records, and left out of a record while it is 0, so a record that
+    /// never had one reads the same to an older scheduler.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[metric(help = "How many times the AwaitedAction was requeued for disk pressure")]
+    pub disk_escalations: usize,
+
     /// Requeues after the worker reported it could not reach its store
     /// (`Unavailable`): a CAS pod being replaced, not the action's doing,
     /// so not an attempt. Bounded like a lost worker. Absent in older
@@ -188,6 +196,7 @@ impl AwaitedAction {
             attempts: 0,
             worker_losses: 0,
             escalations: 0,
+            disk_escalations: 0,
             store_losses: 0,
             timeouts: 0,
             avoid_worker_ids: Vec::new(),

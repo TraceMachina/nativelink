@@ -130,6 +130,7 @@ async fn first_workers_result_refused() -> Result<Fixture, Error> {
         None,
         None,
         None,
+        None,
         None, // worker_outcome_tripwire
         Arc::new(Notify::new()),
         10,

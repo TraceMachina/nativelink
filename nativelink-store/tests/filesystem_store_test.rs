@@ -3433,3 +3433,79 @@ async fn the_volume_floor_evicts_the_store_share_and_stops_when_that_frees_littl
     assert_eq!(store.get_eviction_snapshot().current_bytes(), 440);
     Ok(())
 }
+
+/// An evicted blob a reader still holds waits in the temp path, and its
+/// bytes are counted there until its last reader lets go and it is
+/// unlinked. A finished write leaves nothing counted.
+#[nativelink_test]
+async fn temp_bytes_count_a_blob_waiting_for_its_last_reader() -> Result<(), Error> {
+    let digest1 = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let digest2 = DigestInfo::try_new(HASH2, VALUE2.len())?;
+    let store = Arc::new(
+        FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: make_temp_path("temp_path"),
+            eviction_policy: Some(EvictionPolicy {
+                max_count: 1,
+                ..Default::default()
+            }),
+            block_size: 1,
+            read_buffer_size: 1,
+            ..Default::default()
+        })
+        .await?,
+    );
+    store.update_oneshot(digest1, VALUE1.into()).await?;
+    assert_eq!(store.temp_bytes(), 0, "a published write is not in temp");
+
+    let mut reader = {
+        let (writer, reader) = make_buf_channel_pair();
+        let store = store.clone();
+        background_spawn!("temp_bytes_reader", async move {
+            store.get(digest1, writer).await.unwrap();
+        });
+        reader
+    };
+    assert!(reader.peek().await.is_ok(), "the reader holds the file");
+    // Evicts the first blob while the reader holds it; the evictor renames it.
+    store.update_oneshot(digest2, VALUE2.into()).await?;
+    store.get_evicting_map().settled().await;
+    assert_eq!(store.temp_bytes(), VALUE1.len() as u64);
+
+    reader.consume(Some(1024)).await?;
+    drop(reader);
+    while store.temp_bytes() != 0 || store.unlinks_in_flight() != 0 {
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
+/// Executable variants are copies `max_bytes` does not see; the store
+/// counts them from their creation until their digest is evicted.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn executable_variants_are_counted_until_their_digest_is_evicted() -> Result<(), Error> {
+    let digest1 = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let digest2 = DigestInfo::try_new(HASH2, VALUE2.len())?;
+    let store = Box::pin(
+        FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: make_temp_path("temp_path"),
+            eviction_policy: Some(EvictionPolicy {
+                max_count: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await?,
+    );
+    store.update_oneshot(digest1, VALUE1.into()).await?;
+    store.get_executable_hardlink_source(&digest1).await?;
+    // The second request finds the variant and adds nothing.
+    store.get_executable_hardlink_source(&digest1).await?;
+    assert_eq!(store.executable_variant_bytes(), digest1.size_bytes());
+    store.update_oneshot(digest2, VALUE2.into()).await?;
+    store.get_evicting_map().settled().await;
+    assert_eq!(store.executable_variant_bytes(), 0);
+    Ok(())
+}

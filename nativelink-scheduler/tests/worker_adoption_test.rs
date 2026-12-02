@@ -1012,6 +1012,9 @@ async fn detached_holding_400(
             MEMORY.to_string(),
             PropertyType::Minimum,
         )])),
+        // Never vetoes here, since no keepalive reports a load; it lets an
+        // uploading operation be adopted without its memory.
+        live_memory_veto: Some(MEMORY.to_string()),
         ..spec()
     };
     let BackendScheduler { scheduler, .. } = scheduler_on(backend, &spec).await?;
@@ -1077,6 +1080,34 @@ async fn an_adopted_operation_is_charged_to_the_worker() -> Result<(), Error> {
             sent_after_a_pass(&scheduler, &mut rx).await?,
             None,
             "{backend:?}: the adopted operation was not charged"
+        );
+    }
+    Ok(())
+}
+
+/// An operation the worker reports uploading, its processes ended, is
+/// adopted without its memory: beside its 400 KiB an action of 700 fits the
+/// worker's 1,000. Its result then gives back only what it held, so an
+/// action of 400 still does not fit beside the 700.
+#[nativelink_test]
+async fn an_uploading_operation_is_adopted_without_its_memory() -> Result<(), Error> {
+    for backend in Backend::ALL {
+        let (scheduler, operations, _client) = detached_holding_400(backend).await?;
+        let (mut worker, mut rx) = keeper_with_memory(2, &operations, NOW_TIME + 1, 1_000);
+        worker.uploading_on_connect.clone_from(&operations);
+        connect(&scheduler, worker, &mut rx).await?;
+        let _fits = submit_needing(&scheduler, 10, 700).await?;
+        assert_eq!(
+            dispatched(&scheduler, &mut rx, 1).await?.len(),
+            1,
+            "{backend:?}: the uploading operation was charged its memory"
+        );
+        send_result(&scheduler, &operations[0]).await?;
+        let _too_big = submit_needing(&scheduler, 11, 400).await?;
+        assert_eq!(
+            sent_after_a_pass(&scheduler, &mut rx).await?,
+            None,
+            "{backend:?}: the result gave back memory it no longer held"
         );
     }
     Ok(())
@@ -1336,6 +1367,7 @@ fn api_scheduler_with(
         store,
         Arc::new(PlatformPropertyManager::new(HashMap::new())),
         WorkerAllocationStrategy::default(),
+        None,
         None,
         None,
         None,

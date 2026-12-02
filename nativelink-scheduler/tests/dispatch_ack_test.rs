@@ -167,7 +167,11 @@ async fn keepalive(
         .worker_keep_alive_received(
             &worker_id(),
             at,
-            free_memory_kb.map(|free_memory_kb| WorkerLoad { free_memory_kb }),
+            free_memory_kb.map(|free_memory_kb| WorkerLoad {
+                free_memory_kb,
+                free_disk_kb: None,
+                upload_backlog_bytes: None,
+            }),
         )
         .await?;
     tokio::task::yield_now().await;

@@ -68,6 +68,9 @@ pub struct LiveWorker {
     /// across requests for the same `WorkerKey` until per-request sandboxing
     /// arrives in v2.
     working_dir: PathBuf,
+    /// The process's own cgroup leaf, when actions run in leaves; dropping
+    /// it ends whatever the process left running.
+    _leaf: Option<crate::cgroup_leaf::PrivateLeaf>,
 }
 
 impl LiveWorker {
@@ -84,6 +87,7 @@ impl LiveWorker {
         working_dir: &Path,
         env: &[(String, String)],
         namespaced: bool,
+        leaves: Option<&std::sync::Arc<crate::cgroup_leaf::LeafPool>>,
     ) -> Result<Self, Error> {
         let mut cmd = Command::new(executable);
         cmd.args(startup_args)
@@ -104,6 +108,33 @@ impl LiveWorker {
         // process and its children to the request being served.
         #[cfg(unix)]
         cmd.process_group(0);
+        // Joined before the namespace hook below, as an action is.
+        #[cfg(target_os = "linux")]
+        let leaf_join = leaves.and_then(|leaves| {
+            match leaves
+                .take_private()
+                .and_then(|leaf| crate::cgroup_leaf::open_join(leaf.path()).map(|fd| (leaf, fd)))
+            {
+                Ok((leaf, fd)) => {
+                    let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
+                    // SAFETY: the hook is two writes and an open, each
+                    // async-signal-safe; `fd` outlives the spawn below.
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            crate::cgroup_leaf::join_in_child(raw);
+                            Ok(())
+                        });
+                    }
+                    Some((leaf, fd))
+                }
+                Err(err) => {
+                    warn!(?err, "No cgroup leaf for this persistent worker");
+                    None
+                }
+            }
+        });
+        #[cfg(not(target_os = "linux"))]
+        let leaf_join: Option<(crate::cgroup_leaf::PrivateLeaf, ())> = leaves.and(None);
         #[cfg(target_os = "linux")]
         if namespaced {
             use std::os::unix::ffi::OsStrExt;
@@ -138,6 +169,7 @@ impl LiveWorker {
                 executable.display()
             )
         })?;
+        let leaf = leaf_join.map(|(leaf, _fd)| leaf);
         // Ours until shutdown waits on it, however long it idles; the
         // reaper leaves it alone.
         let owned = crate::reaper::OwnedChild::new(child.id());
@@ -159,6 +191,7 @@ impl LiveWorker {
             request_count: 0,
             last_used: Instant::now(),
             working_dir: working_dir.to_path_buf(),
+            _leaf: leaf,
         })
     }
 
@@ -444,6 +477,7 @@ mod tests {
             dir.path(),
             &path_env(),
             false,
+            None,
         )
         .unwrap();
         let start = Instant::now();
@@ -469,6 +503,7 @@ mod tests {
             dir.path(),
             &path_env(),
             false,
+            None,
         )
         .unwrap();
 
@@ -500,6 +535,7 @@ mod tests {
             dir.path(),
             &path_env(),
             false,
+            None,
         )
         .unwrap();
 
@@ -530,6 +566,7 @@ mod tests {
             dir.path(),
             &path_env(),
             false,
+            None,
         )
         .unwrap();
         let req = WorkRequest {

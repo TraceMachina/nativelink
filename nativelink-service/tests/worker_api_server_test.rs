@@ -215,7 +215,8 @@ async fn setup_api_server_with(
 }
 
 /// With `memory`, the scheduler escalates memory (`memory_kb`, doubling)
-/// and the worker advertises that many KiB of `memory_kb`.
+/// and vetoes on it, and the worker advertises that many KiB of
+/// `memory_kb`.
 async fn setup_api_server_full(
     worker_timeout: u64,
     now_fn: NowFn,
@@ -248,6 +249,7 @@ async fn setup_api_server_full(
         state_manager.clone(),
         platform_property_manager,
         WorkerAllocationStrategy::default(),
+        memory.map(|_| "memory_kb".to_string()),
         None,
         memory_escalation,
         None,
@@ -386,6 +388,104 @@ pub async fn server_times_out_workers_test() -> Result<(), Box<dyn core::error::
     Ok(())
 }
 
+/// The worker's word that an action's processes all ended reaches the
+/// scheduler: an `ExecuteComplete` that says so gives the action's memory
+/// back while its outputs upload, and one that does not, as an older
+/// worker sends, gives nothing back.
+#[nativelink_test]
+pub async fn execute_complete_passes_processes_ended_test()
+-> Result<(), Box<dyn core::error::Error>> {
+    let test_context = setup_api_server_full(
+        BASE_WORKER_TIMEOUT_S,
+        Box::new(static_now_fn),
+        0,
+        0,
+        Some(10_000),
+    )
+    .await?;
+    let action_info = Arc::new(ActionInfo {
+        platform_properties: HashMap::from([("memory_kb".to_string(), "1000".to_string())]),
+        ..(*uncacheable_action(7)).clone()
+    });
+    let platform_properties = test_context
+        .scheduler
+        .get_platform_property_manager()
+        .make_platform_properties(action_info.platform_properties.clone())?;
+    let operation_id = OperationId::default();
+    test_context
+        .scheduler
+        .worker_notify_run_action(
+            test_context.worker_id.clone(),
+            operation_id.clone(),
+            ActionInfoWithProps {
+                inner: action_info,
+                platform_properties,
+                origin_metadata: OriginMetadata::default(),
+                scheduler_start_execute_event_id: None,
+            },
+            BASE_NOW_S,
+        )
+        .await?;
+    let send = |update| {
+        let worker_stream = test_context.worker_stream.clone();
+        async move {
+            worker_stream
+                .send(update)
+                .await
+                .map_err(|e| make_err!(tonic::Code::Internal, "Error sending update {e}"))
+        }
+    };
+    send(Update::ExecuteAccepted(ExecuteAccepted {
+        operation_id: operation_id.to_string(),
+    }))
+    .await?;
+    send(Update::ExecuteComplete(ExecuteComplete {
+        operation_id: operation_id.to_string(),
+        processes_ended: None,
+    }))
+    .await?;
+    // Updates are taken in order; the keepalive's report shows the
+    // completion before it was taken in.
+    send(Update::KeepAliveRequest(KeepAliveRequest {
+        load: Some(WorkerLoad {
+            free_memory_kb: 4_321,
+            free_disk_kb: None,
+            upload_backlog_bytes: Some(1 << 30),
+        }),
+        running_operations: None,
+    }))
+    .await?;
+    let summary = summary_after_report(&test_context, 4_321).await;
+    assert_eq!(summary.available_platform_properties["memory_kb"], "9000");
+
+    send(Update::ExecuteComplete(ExecuteComplete {
+        operation_id: operation_id.to_string(),
+        processes_ended: Some(()),
+    }))
+    .await?;
+    let worker_id = test_context.worker_id.to_string();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let released = test_context
+                .scheduler
+                .worker_snapshot()
+                .await
+                .into_iter()
+                .any(|summary| {
+                    summary.id == worker_id
+                        && summary.available_platform_properties["memory_kb"] == "10000"
+                });
+            if released {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| make_err!(tonic::Code::Internal, "the memory never came back"))?;
+    Ok(())
+}
+
 /// A result from the worker is proof of life. Before this, only a keepalive
 /// refreshed the liveness timestamp, so a worker that spent the window
 /// finishing actions was evicted with all of them requeued.
@@ -452,6 +552,7 @@ pub async fn server_does_not_timeout_if_execute_complete_test()
         .worker_stream
         .send(Update::ExecuteComplete(ExecuteComplete {
             operation_id: operation_id.to_string(),
+            processes_ended: None,
         }))
         .await
         .map_err(|e| make_err!(tonic::Code::Internal, "Error sending completion {e}"))?;
@@ -614,6 +715,8 @@ pub async fn keepalive_peak_turns_a_lost_worker_into_an_escalation_test()
         .send(Update::KeepAliveRequest(KeepAliveRequest {
             load: Some(WorkerLoad {
                 free_memory_kb: 4_321,
+                free_disk_kb: None,
+                upload_backlog_bytes: None,
             }),
             running_operations: Some(RunningOperations {
                 operation_ids: vec![operation_id.to_string()],
@@ -621,6 +724,7 @@ pub async fn keepalive_peak_turns_a_lost_worker_into_an_escalation_test()
                     operation_id: operation_id.to_string(),
                     peak_memory_kb: 1_500,
                 }],
+                uploading: Vec::new(),
             }),
         }))
         .await
@@ -1361,6 +1465,8 @@ pub async fn a_decline_keeps_the_worker_paused_until_a_keepalive_test()
         .send(Update::KeepAliveRequest(KeepAliveRequest {
             load: Some(WorkerLoad {
                 free_memory_kb: 1_000,
+                free_disk_kb: None,
+                upload_backlog_bytes: None,
             }),
             running_operations: None,
         }))
@@ -1378,6 +1484,8 @@ pub async fn a_decline_keeps_the_worker_paused_until_a_keepalive_test()
         .send(Update::KeepAliveRequest(KeepAliveRequest {
             load: Some(WorkerLoad {
                 free_memory_kb: 5_000,
+                free_disk_kb: None,
+                upload_backlog_bytes: None,
             }),
             running_operations: None,
         }))
@@ -1495,7 +1603,11 @@ pub async fn a_slow_result_does_not_stop_the_stream_reads_test()
             test_context
                 .worker_stream
                 .send(Update::KeepAliveRequest(KeepAliveRequest {
-                    load: Some(WorkerLoad { free_memory_kb }),
+                    load: Some(WorkerLoad {
+                        free_memory_kb,
+                        free_disk_kb: None,
+                        upload_backlog_bytes: None,
+                    }),
                     running_operations: None,
                 })),
         )
@@ -1531,6 +1643,7 @@ fn plain_scheduler(
         Arc::new(MockWorkerStateManager::new()),
         Arc::new(PlatformPropertyManager::new(HashMap::new())),
         WorkerAllocationStrategy::default(),
+        None,
         None,
         None,
         None,
@@ -1825,6 +1938,7 @@ fn answered_server() -> Result<
         state_manager.clone(),
         Arc::new(PlatformPropertyManager::new(HashMap::new())),
         WorkerAllocationStrategy::default(),
+        None,
         None,
         None,
         None,
@@ -2123,6 +2237,7 @@ fn keeper_request(running: &[&OperationId]) -> ConnectWorkerRequest {
         running_operations: Some(RunningOperations {
             operation_ids: running.iter().map(ToString::to_string).collect(),
             memory: Vec::new(),
+            uploading: Vec::new(),
         }),
         ..Default::default()
     }

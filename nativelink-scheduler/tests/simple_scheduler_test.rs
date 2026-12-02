@@ -2325,7 +2325,9 @@ async fn execution_complete_keeps_platform_properties_reserved() -> Result<(), E
         .update_action(
             &worker_id,
             &operation_id1,
-            UpdateOperationType::ExecutionComplete,
+            UpdateOperationType::ExecutionComplete {
+                processes_ended: false,
+            },
         )
         .await
         .unwrap();
@@ -5037,6 +5039,8 @@ async fn a_higher_memory_report_mid_pass_goes_to_the_oldest_waiting_action() -> 
             NOW_TIME + 1,
             Some(WorkerLoad {
                 free_memory_kb: 1_000,
+                free_disk_kb: None,
+                upload_backlog_bytes: None,
             }),
         )
         .await?;
@@ -5066,6 +5070,8 @@ async fn a_higher_memory_report_mid_pass_goes_to_the_oldest_waiting_action() -> 
             NOW_TIME + 2,
             Some(WorkerLoad {
                 free_memory_kb: 50_000,
+                free_disk_kb: None,
+                upload_backlog_bytes: None,
             }),
         )
         .await?;
@@ -5219,6 +5225,8 @@ async fn check_room_opening_mid_pass(
                 NOW_TIME + 1,
                 Some(WorkerLoad {
                     free_memory_kb: 1_000,
+                    free_disk_kb: None,
+                    upload_backlog_bytes: None,
                 }),
             )
             .await?;
@@ -5304,6 +5312,8 @@ async fn check_room_opening_mid_pass(
                     NOW_TIME + 2,
                     Some(WorkerLoad {
                         free_memory_kb: 50_000,
+                        free_disk_kb: None,
+                        upload_backlog_bytes: None,
                     }),
                 )
                 .await?;
@@ -5493,6 +5503,8 @@ async fn one_keepalive(in_flight: usize, report: bool) -> Result<(u64, usize), E
     fake_redis.reset_command_counts();
     let load = report.then_some(WorkerLoad {
         free_memory_kb: 1_000_000,
+        free_disk_kb: None,
+        upload_backlog_bytes: None,
     });
     scheduler
         .worker_keep_alive_received(&worker_id, NOW_TIME + 1, load)

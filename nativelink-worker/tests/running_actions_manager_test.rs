@@ -98,8 +98,6 @@ mod tests {
     use nativelink_worker::running_actions_manager::MemoryLimit;
     #[cfg(target_family = "unix")]
     use nativelink_worker::running_actions_manager::download_to_directory_bounded;
-    #[cfg(target_family = "unix")]
-    use nativelink_worker::running_actions_manager::free_disk_kb;
     use nativelink_worker::running_actions_manager::{
         Callbacks, ExecutionConfiguration, KillReason, PersistentWorkersSettings,
         ResourceEnforcement, RunningAction, RunningActionImpl, RunningActionsManager,
@@ -3866,6 +3864,7 @@ exit 0
             Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
                 root_action_directory: root_action_directory.clone(),
                 execution_configuration: ExecutionConfiguration {
+                    cgroup_leaves: None,
                     max_concurrent_input_downloads: 0,
                     persistent_workers: PersistentWorkersSettings::default(),
                     max_captured_output_bytes: 0,
@@ -3875,6 +3874,7 @@ exit 0
                     buck2_file_capture: None,
                     entrypoint: Some(test_wrapper_script.into_string().unwrap()),
                     additional_environment: None,
+                    disk: nativelink_worker::disk::DiskSettings::default(),
                 },
                 cas_store: cas_store.clone(),
                 ac_store: Some(Store::new(ac_store.clone())),
@@ -4041,6 +4041,7 @@ exit 0
             Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
                 root_action_directory: root_action_directory.clone(),
                 execution_configuration: ExecutionConfiguration {
+                    cgroup_leaves: None,
                     max_concurrent_input_downloads: 0,
                     persistent_workers: PersistentWorkersSettings::default(),
                     max_captured_output_bytes: 0,
@@ -4067,6 +4068,7 @@ exit 0
                             EnvironmentSource::Value(env::var("PATH").unwrap()),
                         ),
                     ])),
+                    disk: nativelink_worker::disk::DiskSettings::default(),
                 },
                 cas_store: cas_store.clone(),
                 ac_store: Some(Store::new(ac_store.clone())),
@@ -4199,6 +4201,7 @@ exit 0
             disk_headroom_percent: 20,
             memory_pressure_kill_percent: 0,
             memory_pressure_kill_after_s: 30,
+            ..Default::default()
         };
         assert!(
             ResourceEnforcement::from_config(&config(
@@ -4366,7 +4369,12 @@ exit 0
             },
         )
         .await?;
-        let free_kb = free_disk_kb(&root_action_directory).expect("statvfs on unix");
+        let free_kb = nativelink_worker::disk::VolumeProbe::stat(
+            &nativelink_worker::disk::SystemProbe,
+            &root_action_directory,
+        )
+        .expect("statvfs on unix")
+        .free_kb;
         assert!(free_kb > 4096, "the test needs a few MiB free");
         let dispatch = |reserved_kb: u64| {
             dispatch_with_properties(action_digest, &[("disk_kb", reserved_kb.to_string())])
@@ -4614,6 +4622,451 @@ exit 0
         );
         let reserved = peak_disk_kb(&[("disk_kb", "1048576".to_string())]).await?;
         assert!(reserved >= 256, "the reserved action's 256 KiB: {reserved}");
+        Ok(())
+    }
+
+    /// Every directory reads as one filesystem type.
+    #[derive(Debug)]
+    struct EveryPathIs(i64);
+
+    impl nativelink_worker::disk::VolumeProbe for EveryPathIs {
+        fn filesystem_type(&self, _path: &str) -> Option<i64> {
+            Some(self.0)
+        }
+    }
+
+    /// A volume with fixed figures.
+    #[derive(Debug)]
+    struct ScriptedVolume(nativelink_worker::disk::VolumeStat);
+
+    impl nativelink_worker::disk::VolumeProbe for ScriptedVolume {
+        fn filesystem_type(&self, _path: &str) -> Option<i64> {
+            None
+        }
+        fn stat(&self, _path: &str) -> Option<nativelink_worker::disk::VolumeStat> {
+            Some(self.0)
+        }
+    }
+
+    /// With a scheduler that vetoes on disk, the guard reads reservations
+    /// from the scheduler's property and refuses any action below the floor
+    /// while another runs; with one that does not, an unreserved action is
+    /// never refused, so an older scheduler is not offered it for ever.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn the_guard_reads_the_schedulers_property_and_its_floor()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+        const GIB: u64 = 1 << 20;
+        let (_, _, cas_store, _ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        // 100 GiB, 5 kept in reserve, 5.5 free: half a GiB of room.
+        let running_actions_manager = enforcing_manager(
+            &root_action_directory,
+            &cas_store,
+            ExecutionConfiguration {
+                resource_enforcement: Some(ResourceEnforcement {
+                    memory: None,
+                    disk_property_name: Some("disk_kb".to_string()),
+                    disk_soft: false,
+                    disk_headroom_percent: 20,
+                    pressure_kill: None,
+                }),
+                disk: nativelink_worker::disk::DiskSettings {
+                    probe: Some(Arc::new(ScriptedVolume(
+                        nativelink_worker::disk::VolumeStat {
+                            size_kb: 100 * GIB,
+                            free_kb: 5 * GIB + GIB / 2,
+                        },
+                    ))),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await?;
+        let action_digest = upload_action(
+            &cas_store,
+            &Command {
+                arguments: vec!["true".to_string()],
+                working_directory: ".".to_string(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let prepare = async |properties: &[(&str, String)]| {
+            let action = running_actions_manager
+                .create_and_add_action(
+                    WORKER_ID.to_string(),
+                    dispatch_with_properties(action_digest, properties),
+                )
+                .await?;
+            let prepared = action.clone().prepare_action().await;
+            Ok::<_, Error>((action, prepared))
+        };
+        let (other, prepared) = prepare(&[]).await?;
+        prepared?;
+
+        // An older scheduler: an unreserved action runs whatever the room.
+        let (action, prepared) = prepare(&[]).await?;
+        prepared?;
+        action.cleanup().await?;
+
+        running_actions_manager.registered_disk(None, Some("scheduler_disk"));
+        let (action, prepared) = prepare(&[]).await?;
+        let err = prepared.expect_err("below the floor with a disk-vetoing scheduler");
+        assert_eq!(err.code, Code::ResourceExhausted, "{err}");
+        assert!(err.to_string().contains("floor"), "{err}");
+        action.cleanup().await?;
+        // A reservation under the worker's own property name is not read.
+        let (action, prepared) = prepare(&[("disk_kb", (100 * GIB).to_string())]).await?;
+        let err = prepared.expect_err("still below the floor");
+        assert!(err.to_string().contains("floor"), "{err}");
+        action.cleanup().await?;
+        let (action, prepared) = prepare(&[("scheduler_disk", (2 * GIB).to_string())]).await?;
+        let err = prepared.expect_err("the scheduler's property is the reservation");
+        assert!(err.to_string().contains("reserved 2097152 KiB"), "{err}");
+        action.cleanup().await?;
+        other.cleanup().await?;
+        // Alone, it runs.
+        let (action, prepared) = prepare(&[("scheduler_disk", (2 * GIB).to_string())]).await?;
+        prepared?;
+        action.cleanup().await?;
+        Ok(())
+    }
+
+    /// A disk pressure kill is not a client failure. With a scheduler that
+    /// vetoes on disk the result says so (`KILLED_DISK_PRESSURE`, with what
+    /// the action wrote), and the scheduler requeues it reserving that; with
+    /// one that does not (the worker never kills for one, but a scheduler can
+    /// change under a kill already asked), it is an attempt that spends
+    /// `max_job_retries`.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn a_disk_pressure_kill_ends_in_a_requeue_not_a_failure()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+        let (_, _, cas_store, _ac_store) = setup_stores().await?;
+        let action_digest = upload_action(
+            &cas_store,
+            &Command {
+                arguments: vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "dd if=/dev/zero of=written.bin bs=1024 count=64 2>/dev/null; sleep 60"
+                        .to_string(),
+                ],
+                working_directory: ".".to_string(),
+                environment_variables: vec![EnvironmentVariable {
+                    name: "PATH".to_string(),
+                    value: env::var("PATH").unwrap(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+        for scheduler_vetoes in [true, false] {
+            let root_action_directory = make_temp_path("root_action_directory");
+            fs::create_dir_all(&root_action_directory).await?;
+            let running_actions_manager = enforcing_manager(
+                &root_action_directory,
+                &cas_store,
+                ExecutionConfiguration {
+                    resource_enforcement: Some(ResourceEnforcement {
+                        memory: None,
+                        disk_property_name: Some("disk_kb".to_string()),
+                        disk_soft: false,
+                        disk_headroom_percent: 20,
+                        pressure_kill: None,
+                    }),
+                    // A limit, so every action is walked and may be chosen.
+                    disk: nativelink_worker::disk::DiskSettings {
+                        limit_kb: Some(1 << 30),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await?;
+            if scheduler_vetoes {
+                running_actions_manager.registered_disk(None, Some("disk_kb"));
+            }
+            let action = running_actions_manager
+                .create_and_add_action(
+                    WORKER_ID.to_string(),
+                    dispatch_with_properties(action_digest, &[]),
+                )
+                .await?;
+            // As the disk account would on its next turn.
+            action.request_disk_pressure_kill();
+            let result = run_action(action.clone()).await;
+            if scheduler_vetoes {
+                let result = result?;
+                assert_eq!(
+                    result.error.as_ref().map(|err| err.code),
+                    Some(Code::ResourceExhausted),
+                    "{result:?}"
+                );
+                let usage = action.resource_usage().expect("usage is reported");
+                assert_eq!(usage.outcome, ResourceOutcome::KilledDiskPressure as i32);
+            } else {
+                // An attempt, not backpressure: as backpressure it would be
+                // rerun at the same size for ever.
+                let err = result.expect_err("handed back as an attempt");
+                assert_eq!(err.code, Code::Aborted, "{err}");
+            }
+        }
+        Ok(())
+    }
+
+    /// An action's last walk, which its result waits on, does not queue
+    /// behind the other actions' periodic walks: with every walk permit held
+    /// the action still finishes.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn the_last_walk_does_not_wait_for_a_walk_permit()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+        let (_, _, cas_store, _ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        let running_actions_manager = enforcing_manager(
+            &root_action_directory,
+            &cas_store,
+            ExecutionConfiguration {
+                resource_enforcement: Some(ResourceEnforcement {
+                    memory: None,
+                    disk_property_name: Some("disk_kb".to_string()),
+                    disk_soft: false,
+                    disk_headroom_percent: 20,
+                    pressure_kill: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        // A walk that holds the pool's only permit until told to let go.
+        assert_eq!(running_actions_manager.walk_pool().permits(), 1);
+        let walker = running_actions_manager.walk_pool().walker();
+        let (held_tx, held_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = nativelink_util::spawn!("hold_the_walk_permit", async move {
+            walker
+                .walk(move || {
+                    let _sent = held_tx.send(());
+                    let _released = release_rx.recv();
+                })
+                .await
+        });
+        held_rx.await?;
+
+        let action_digest = upload_action(
+            &cas_store,
+            &Command {
+                arguments: vec!["true".to_string()],
+                working_directory: ".".to_string(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let action = running_actions_manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                dispatch_with_properties(action_digest, &[("disk_kb", "1024".to_string())]),
+            )
+            .await?;
+        let mut run = nativelink_util::spawn!("walked_action", run_action(action));
+        let give_up = std::time::Instant::now() + Duration::from_secs(20);
+        let finished = loop {
+            if let Poll::Ready(result) = futures::poll!(&mut run) {
+                break result;
+            }
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the result waited on the held walk permit"
+            );
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(finished??.exit_code, 0);
+        release_tx.send(())?;
+        holder.await?;
+        Ok(())
+    }
+
+    /// A typed disk figure above what the volume leaves after its reserve
+    /// and its caches is not what the guard holds actions to: held to it,
+    /// the cache controller would give the actions the caches' space for
+    /// good.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn a_typed_disk_above_the_volume_is_held_to_what_the_volume_leaves()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const GIB: u64 = 1 << 20;
+        let (_, _, cas_store, _ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        let running_actions_manager = enforcing_manager(
+            &root_action_directory,
+            &cas_store,
+            ExecutionConfiguration {
+                resource_enforcement: Some(ResourceEnforcement {
+                    memory: None,
+                    disk_property_name: Some("disk_kb".to_string()),
+                    disk_soft: false,
+                    disk_headroom_percent: 20,
+                    pressure_kill: None,
+                }),
+                disk: nativelink_worker::disk::DiskSettings {
+                    dedicated: true,
+                    probe: Some(Arc::new(ScriptedVolume(
+                        nativelink_worker::disk::VolumeStat {
+                            size_kb: 100 * GIB,
+                            free_kb: 100 * GIB,
+                        },
+                    ))),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await?;
+        running_actions_manager.check_volumes().await;
+        // The store has no budget, so it counts as half of the 95 GiB the
+        // reserve leaves: 47.5 GiB for actions.
+        let derived_kb = running_actions_manager
+            .derived_disk_kb()
+            .expect("a dedicated disk has a capacity");
+        assert_eq!(derived_kb, 95 * GIB / 2);
+        running_actions_manager.registered_disk(Some(90 * GIB), Some("disk_kb"));
+        assert_eq!(
+            running_actions_manager.disk().action_room_kb(),
+            Some(derived_kb)
+        );
+        // A figure within it is kept.
+        running_actions_manager.registered_disk(Some(20 * GIB), Some("disk_kb"));
+        assert_eq!(
+            running_actions_manager.disk().action_room_kb(),
+            Some(20 * GIB)
+        );
+        Ok(())
+    }
+
+    /// What an action wrote is first walked ten seconds into its command,
+    /// not at the first sample, and then while it still runs. On a paused
+    /// clock, which runs ahead while the command does.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test(start_paused = true)]
+    async fn an_action_is_first_walked_ten_seconds_into_its_command()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+        let (_, _, cas_store, _ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        let running_actions_manager = enforcing_manager(
+            &root_action_directory,
+            &cas_store,
+            ExecutionConfiguration {
+                resource_enforcement: Some(ResourceEnforcement {
+                    memory: None,
+                    disk_property_name: Some("disk_kb".to_string()),
+                    disk_soft: false,
+                    disk_headroom_percent: 20,
+                    pressure_kill: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let action_digest = upload_action(
+            &cas_store,
+            &Command {
+                arguments: vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "dd if=/dev/zero of=written.bin bs=1024 count=64 2>/dev/null; sleep 3"
+                        .to_string(),
+                ],
+                working_directory: ".".to_string(),
+                environment_variables: vec![EnvironmentVariable {
+                    name: "PATH".to_string(),
+                    value: env::var("PATH").unwrap(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+        let action = running_actions_manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                dispatch_with_properties(action_digest, &[("disk_kb", "1048576".to_string())]),
+            )
+            .await?;
+        let started = tokio::time::Instant::now();
+        let mut run = nativelink_util::spawn!("walked_action", run_action(action.clone()));
+        let seen_after = loop {
+            if action.disk_walks() > 0 {
+                break started.elapsed();
+            }
+            assert!(
+                futures::poll!(&mut run).is_pending(),
+                "the action ended before any walk while it ran"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(
+            seen_after >= Duration::from_secs(10),
+            "first walked {seen_after:?} in"
+        );
+        assert!(action.disk_written_peak_kb() >= 64, "and saw what it wrote");
+        run.await??;
+        Ok(())
+    }
+
+    /// A worker on an overlay filesystem says so and still runs actions.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn overlay_is_detected_and_the_worker_starts() -> Result<(), Box<dyn core::error::Error>>
+    {
+        const WORKER_ID: &str = "foo_worker_id";
+        let (_, _, cas_store, _ac_store) = setup_stores().await?;
+        let action_digest = upload_action(
+            &cas_store,
+            &Command {
+                arguments: vec!["true".to_string()],
+                working_directory: ".".to_string(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        for (filesystem_type, overlay) in [
+            (nativelink_worker::disk::OVERLAYFS_SUPER_MAGIC, true),
+            (0xef53, false),
+        ] {
+            let root_action_directory = make_temp_path("root_action_directory");
+            fs::create_dir_all(&root_action_directory).await?;
+            let running_actions_manager = enforcing_manager(
+                &root_action_directory,
+                &cas_store,
+                ExecutionConfiguration {
+                    disk: nativelink_worker::disk::DiskSettings {
+                        probe: Some(Arc::new(EveryPathIs(filesystem_type))),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await?;
+            running_actions_manager.check_volumes().await;
+            assert_eq!(running_actions_manager.on_overlay(), overlay);
+            let action = running_actions_manager
+                .create_and_add_action(
+                    WORKER_ID.to_string(),
+                    dispatch_with_properties(action_digest, &[]),
+                )
+                .await?;
+            assert_eq!(run_action(action).await?.exit_code, 0);
+        }
         Ok(())
     }
 
@@ -6263,20 +6716,18 @@ exit 0
         Ok(())
     }
 
-    /// The bound on open output files holds across the whole tree, not per
-    /// directory: eight directories of thirty-two files each are uploaded
-    /// through one gate, and never more than the bound (plus stdout and
-    /// stderr, which hold no file) are in flight at once. Per-directory
-    /// bounds would have all 256 open together.
+    /// A manager whose uploads to the slow store wait at a gate, with its
+    /// CAS. The gate is the slow store: the manager insists on a filesystem
+    /// fast store, and an upload is not done until both sides have it.
     #[cfg(target_family = "unix")]
-    #[nativelink_test]
-    async fn output_uploads_share_one_open_file_bound() -> Result<(), Box<dyn core::error::Error>> {
-        const WORKER_ID: &str = "foo_worker_id";
-        const DIRS: u64 = 8;
-        const FILES_PER_DIR: u64 = 32;
-        const BOUND: u64 = 64;
-        // The gate is the slow store: the manager insists on a filesystem
-        // fast store, and an upload is not done until both sides have it.
+    async fn gated_manager() -> Result<
+        (
+            Arc<RunningActionsManagerImpl>,
+            Arc<GatedStore>,
+            Arc<FastSlowStore>,
+        ),
+        Error,
+    > {
         let fast_config = FilesystemSpec {
             content_path: make_temp_path("content_path"),
             temp_path: make_temp_path("temp_path"),
@@ -6324,21 +6775,27 @@ exit 0
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
             })?);
-        // Every file's content is unique, so none is skipped as a duplicate.
+        Ok((running_actions_manager, gated, cas_store))
+    }
+
+    /// Runs `script` under `sh` as an action declaring `outputs`, through
+    /// `execute`, leaving its upload to the caller.
+    #[cfg(target_family = "unix")]
+    async fn executed_action(
+        running_actions_manager: &Arc<RunningActionsManagerImpl>,
+        cas_store: &Arc<FastSlowStore>,
+        script: String,
+        outputs: &[&str],
+    ) -> Result<Arc<RunningActionImpl>, Error> {
+        const WORKER_ID: &str = "foo_worker_id";
         let command = Command {
-            arguments: vec![
-                "sh".to_string(),
-                "-c".to_string(),
-                format!(
-                    "for d in $(seq {DIRS}); do mkdir -p out/d$d; for f in $(seq {FILES_PER_DIR}); do echo $d-$f > out/d$d/f$f; done; done"
-                ),
-            ],
+            arguments: vec!["sh".to_string(), "-c".to_string(), script],
             working_directory: ".".to_string(),
             environment_variables: vec![EnvironmentVariable {
                 name: "PATH".to_string(),
                 value: env::var("PATH").unwrap(),
             }],
-            output_paths: vec!["out".to_string()],
+            output_paths: outputs.iter().map(ToString::to_string).collect(),
             ..Default::default()
         };
         let command_digest = serialize_and_upload_message(
@@ -6364,7 +6821,7 @@ exit 0
             &mut DigestHasherFunc::Sha256.hasher(),
         )
         .await?;
-        let running_action_impl = running_actions_manager
+        running_actions_manager
             .create_and_add_action(
                 WORKER_ID.to_string(),
                 StartExecute {
@@ -6380,19 +6837,45 @@ exit 0
                     worker_id: WORKER_ID.to_string(),
                 },
             )
-            .await?;
-
-        // Inputs are fetched and the command runs with the gate open; the
-        // uploads then pile up against it.
-        let running_action_impl = running_action_impl
-            .clone()
+            .await?
             .prepare_action()
             .and_then(RunningAction::execute)
-            .await?;
+            .await
+    }
+
+    /// Runs `actions` actions that each write eight directories of
+    /// thirty-two files, then uploads them all through one gate on one
+    /// manager. Returns the most uploads seen at the gate at once, after
+    /// waiting for at least `reach` there.
+    #[cfg(target_family = "unix")]
+    async fn peak_uploads_at_the_gate(actions: u64, reach: u64) -> Result<u64, Error> {
+        const DIRS: u64 = 8;
+        const FILES_PER_DIR: u64 = 32;
+        let (running_actions_manager, gated, cas_store) = gated_manager().await?;
+        let mut executed = Vec::new();
+        for tag in 0..actions {
+            // Every file's content is unique, so none is skipped as a
+            // duplicate. Inputs are fetched and the command runs with the
+            // gate open; the uploads then pile up against it.
+            executed.push(
+                executed_action(
+                    &running_actions_manager,
+                    &cas_store,
+                    format!(
+                        "for d in $(seq {DIRS}); do mkdir -p out/d$d; for f in $(seq {FILES_PER_DIR}); do echo {tag}-$d-$f > out/d$d/f$f; done; done"
+                    ),
+                    &["out"],
+                )
+                .await?,
+            );
+        }
         gated.set_open(false);
-        let upload = tokio::spawn(running_action_impl.upload_results());
+        let uploads: Vec<_> = executed
+            .into_iter()
+            .map(|action| nativelink_util::spawn!("gated_upload", action.upload_results()))
+            .collect();
         let filled = async {
-            while gated.in_flight() < BOUND {
+            while gated.in_flight() < reach {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
@@ -6403,26 +6886,195 @@ exit 0
         tokio::time::sleep(Duration::from_millis(200)).await;
         let peak_at_gate = gated.in_flight();
         gated.set_open(true);
-        let running_action_impl = upload.await??;
-        let result = running_action_impl.clone().get_finished_result().await?;
-        running_action_impl.cleanup().await?;
-        assert_eq!(result.exit_code, 0);
-        assert_eq!(result.output_folders.len(), 1);
+        for upload in uploads {
+            let running_action_impl = upload.await.map_err(|e| make_input_err!("{e}"))??;
+            let result = running_action_impl.clone().get_finished_result().await?;
+            running_action_impl.cleanup().await?;
+            assert_eq!(result.exit_code, 0);
+            assert_eq!(result.output_folders.len(), 1);
+        }
+        assert_eq!(running_actions_manager.free_uploads(), 64);
+        Ok(peak_at_gate.max(gated.max_in_flight()))
+    }
 
-        // stdout and stderr are the two uploads that hold no file.
+    /// The upload pool holds each registered slot's share, 64 at the least,
+    /// and does not shrink while uploads may hold its permits.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn the_upload_pool_grows_with_the_slots() -> Result<(), Box<dyn core::error::Error>> {
+        let (running_actions_manager, _gated, _cas_store) = gated_manager().await?;
+        assert_eq!(running_actions_manager.free_uploads(), 64);
+        running_actions_manager.registered_slots(2);
+        assert_eq!(running_actions_manager.free_uploads(), 64);
+        running_actions_manager.registered_slots(32);
+        assert_eq!(running_actions_manager.free_uploads(), 512);
+        running_actions_manager.registered_slots(8);
+        assert_eq!(running_actions_manager.free_uploads(), 512);
+        Ok(())
+    }
+
+    /// One action's output tree has at most its own share of the worker's
+    /// upload permits open, across the whole tree rather than per
+    /// directory: eight directories of thirty-two files never have more
+    /// than sixteen files (plus stdout and stderr, which hold none) at the
+    /// gate. Per-directory bounds would have all 256 open together.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn output_uploads_share_one_open_file_bound() -> Result<(), Box<dyn core::error::Error>> {
+        const BOUND: u64 = 16;
+        let peak = peak_uploads_at_the_gate(1, BOUND).await?;
         assert!(
-            peak_at_gate <= BOUND + 2 && gated.max_in_flight() <= BOUND + 2,
-            "{} at the gate, {} at most: more files open than the bound",
-            peak_at_gate,
-            gated.max_in_flight()
-        );
-        assert!(
-            gated.max_in_flight() >= BOUND,
-            "{} in flight at most: the bound was never reached",
-            gated.max_in_flight()
+            (BOUND..=BOUND + 2).contains(&peak),
+            "{peak} at the gate at most, for one action bounded at {BOUND}"
         );
         Ok(())
     }
+
+    /// Actions uploading together share the worker's one pool: five
+    /// actions, each allowed sixteen files, never have more than the
+    /// pool's sixty-four open between them (plus each one's stdout and
+    /// stderr).
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn uploads_share_one_worker_wide_pool() -> Result<(), Box<dyn core::error::Error>> {
+        const ACTIONS: u64 = 5;
+        const POOL: u64 = 64;
+        let peak = peak_uploads_at_the_gate(ACTIONS, POOL).await?;
+        assert!(
+            (POOL..=POOL + 2 * ACTIONS).contains(&peak),
+            "{peak} at the gate at most, for {ACTIONS} actions sharing a pool of {POOL}"
+        );
+        Ok(())
+    }
+
+    /// The backlog counts what the upload has reached, with no pass over
+    /// the outputs first: while uploads wait at the gate, a directory of a
+    /// hundred files counts no more than the fan-out of 64 has reached.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn the_backlog_counts_only_files_the_upload_has_reached()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (running_actions_manager, gated, cas_store) = gated_manager().await?;
+        let action = executed_action(
+            &running_actions_manager,
+            &cas_store,
+            "mkdir out && for i in $(seq 100); do printf '%01000d' $i > out/f$i; done".to_string(),
+            &["out"],
+        )
+        .await?;
+        gated.set_open(false);
+        let upload = nativelink_util::spawn!("held_upload", action.upload_results());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while gated.in_flight() < 16 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| make_input_err!("the uploads never reached the gate"))?;
+        let counted = running_actions_manager.upload_backlog_bytes().unwrap_or(0);
+        assert!(
+            counted > 0 && counted <= 64 * 1_000,
+            "{counted} bytes counted of 100,000, while at most 64 files were reached"
+        );
+        gated.set_open(true);
+        let action = upload.await.map_err(|e| make_input_err!("{e}"))??;
+        action.cleanup().await?;
+        assert_eq!(running_actions_manager.upload_backlog_bytes(), Some(0));
+        Ok(())
+    }
+
+    /// Without a cgroup leaf nothing shows that every process ended, so the
+    /// action does not say so.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn an_action_without_a_leaf_does_not_say_its_processes_ended()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (running_actions_manager, _gated, cas_store) = gated_manager().await?;
+        let action = executed_action(
+            &running_actions_manager,
+            &cas_store,
+            "true".to_string(),
+            &[],
+        )
+        .await?;
+        assert!(!action.processes_ended());
+        action.upload_results().await?.cleanup().await?;
+        Ok(())
+    }
+
+    /// The upload backlog counts each output file the upload reaches: one
+    /// the CAS already holds comes off at once, the rest as each uploads,
+    /// and whatever is left when the upload ends, finished or killed, leaves
+    /// the worker's total. A relative symlink holds no bytes.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn the_upload_backlog_counts_outputs_and_drains()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (running_actions_manager, gated, cas_store) = gated_manager().await?;
+        // The 500 bytes of `top` are in the CAS already.
+        cas_store
+            .update_oneshot(
+                DigestInfo::try_new(
+                    "7c6f8c01dedcb774f794755b54de21d9f6cfe53ee742a4f0d43edc339831acbb",
+                    500,
+                )?,
+                Bytes::from(vec![b'c'; 500]),
+            )
+            .await?;
+        let finishing = executed_action(
+            &running_actions_manager,
+            &cas_store,
+            "mkdir out && head -c 1000 /dev/zero | tr '\\0' a > out/a && \
+             head -c 3000 /dev/zero | tr '\\0' b > out/b && \
+             head -c 500 /dev/zero | tr '\\0' c > top && ln -s top link"
+                .to_string(),
+            &["out", "top", "link"],
+        )
+        .await?;
+        let killed = executed_action(
+            &running_actions_manager,
+            &cas_store,
+            "head -c 2000 /dev/zero | tr '\\0' d > big".to_string(),
+            &["big"],
+        )
+        .await?;
+        let killed_operation_id = killed.get_operation_id().clone();
+        assert_eq!(running_actions_manager.upload_backlog_bytes(), Some(0));
+
+        gated.set_open(false);
+        let finishing = nativelink_util::spawn!("finishing_upload", finishing.upload_results());
+        let killed = nativelink_util::spawn!("killed_upload", killed.upload_results());
+        let counted = async {
+            while running_actions_manager.upload_backlog_bytes() != Some(4_000 + 2_000) {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), counted)
+            .await
+            .map_err(|_| {
+                make_input_err!(
+                    "backlog {:?}, expected the outputs less what the CAS held",
+                    running_actions_manager.upload_backlog_bytes()
+                )
+            })?;
+
+        running_actions_manager
+            .kill_operation(&killed_operation_id)
+            .await?;
+        let err = killed
+            .await
+            .map_err(|e| make_input_err!("{e}"))?
+            .expect_err("a killed upload must not complete");
+        assert_eq!(err.code, Code::Aborted, "{err:?}");
+        assert_eq!(running_actions_manager.upload_backlog_bytes(), Some(4_000));
+
+        gated.set_open(true);
+        let finished = finishing.await.map_err(|e| make_input_err!("{e}"))??;
+        assert_eq!(running_actions_manager.upload_backlog_bytes(), Some(0));
+        finished.cleanup().await?;
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[nativelink_test]
     async fn action_writing_past_its_disk_reservation_is_killed()
@@ -6573,7 +7225,7 @@ exit 0
     /// counted; nor are a symlink or the directories' own blocks.
     #[cfg(target_family = "unix")]
     #[test]
-    fn directory_private_kb_counts_only_files_newer_than_the_start() {
+    fn directory_disk_kb_counts_written_files_by_time_and_private_ones_by_links() {
         let dir = tempfile::tempdir().unwrap();
         let before = SystemTime::now() - Duration::from_secs(90);
         // An input with one link, as after the store evicted its blob, and
@@ -6602,11 +7254,18 @@ exit 0
         )
         .unwrap();
         std::os::unix::fs::symlink(&own, dir.path().join("own-symlink")).unwrap();
-        let kb =
-            nativelink_worker::running_actions_manager::directory_private_kb(dir.path(), since);
+        let sample =
+            nativelink_worker::running_actions_manager::directory_disk_kb(dir.path(), since);
+        let kb = sample.written_kb;
         assert!(
             (90..=100).contains(&kb),
             "own 64 KiB plus deep 32 KiB, not the inputs: {kb} KiB"
+        );
+        // Held beyond the store: the one-link input as well, not the linked one.
+        assert!(
+            (150..=170).contains(&sample.private_kb),
+            "written plus the 64 KiB single-link input: {} KiB",
+            sample.private_kb
         );
     }
 
@@ -7935,6 +8594,7 @@ exit 1
             Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
                 root_action_directory: root_action_directory.clone(),
                 execution_configuration: ExecutionConfiguration {
+                    cgroup_leaves: None,
                     max_concurrent_input_downloads: 0,
                     persistent_workers: PersistentWorkersSettings::default(),
                     max_captured_output_bytes: 0,
@@ -7947,6 +8607,7 @@ exit 1
                         "SIDE_CHANNEL_FILE".to_string(),
                         EnvironmentSource::SideChannelFile,
                     )])),
+                    disk: nativelink_worker::disk::DiskSettings::default(),
                 },
                 cas_store: cas_store.clone(),
                 ac_store: Some(Store::new(ac_store.clone())),
@@ -8083,6 +8744,7 @@ exec \"$@\"
             Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
                 root_action_directory: root_action_directory.clone(),
                 execution_configuration: ExecutionConfiguration {
+                    cgroup_leaves: None,
                     max_concurrent_input_downloads: 0,
                     persistent_workers: PersistentWorkersSettings::default(),
                     max_captured_output_bytes: 0,
@@ -8095,6 +8757,7 @@ exec \"$@\"
                         "SIDE_CHANNEL_FILE".to_string(),
                         EnvironmentSource::SideChannelFile,
                     )])),
+                    disk: nativelink_worker::disk::DiskSettings::default(),
                 },
                 cas_store: cas_store.clone(),
                 ac_store: Some(Store::new(ac_store.clone())),
@@ -10943,6 +11606,7 @@ done
             Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
                 root_action_directory: root_action_directory.clone(),
                 execution_configuration: ExecutionConfiguration {
+                    cgroup_leaves: None,
                     max_concurrent_input_downloads: 0,
                     persistent_workers: PersistentWorkersSettings::default(),
                     max_captured_output_bytes: 0,
@@ -10952,6 +11616,7 @@ done
                     buck2_file_capture: None,
                     entrypoint: None,
                     additional_environment: None,
+                    disk: nativelink_worker::disk::DiskSettings::default(),
                 },
                 cas_store: cas_store.clone(),
                 ac_store: Some(Store::new(ac_store.clone())),
@@ -11100,6 +11765,7 @@ done
             Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
                 root_action_directory: root_action_directory.clone(),
                 execution_configuration: ExecutionConfiguration {
+                    cgroup_leaves: None,
                     max_concurrent_input_downloads: 0,
                     persistent_workers: PersistentWorkersSettings::default(),
                     max_captured_output_bytes: 0,
@@ -11109,6 +11775,7 @@ done
                     buck2_file_capture: None,
                     entrypoint: None,
                     additional_environment: None,
+                    disk: nativelink_worker::disk::DiskSettings::default(),
                 },
                 cas_store: cas_store.clone(),
                 ac_store: Some(Store::new(ac_store.clone())),
@@ -12873,6 +13540,582 @@ done
             nativelink_worker::blocking::calls_on_this_thread(),
             0,
             "blocking calls ran on the thread that polls the worker's tasks"
+        );
+        Ok(())
+    }
+
+    /// Grows a 256 MiB string in user space. A `read` into a large buffer
+    /// can have its allocation refused without a kill; a user-space
+    /// allocation always meets the OOM killer.
+    #[cfg(target_os = "linux")]
+    const HOG: &str =
+        "exec awk 'BEGIN { s = \"x\"; while (length(s) < 268435456) s = s s; print length(s) }'";
+
+    /// A cgroup of its own under the root the Linux gate took over, for
+    /// actions to take leaves from; `None` unless the gate says
+    /// `NL_TEST_CGROUP=delegated`.
+    #[cfg(target_os = "linux")]
+    fn leaf_pool(
+        name: &str,
+        bound_bytes: Option<u64>,
+    ) -> Option<Arc<nativelink_worker::cgroup_leaf::LeafPool>> {
+        use std::collections::HashSet;
+
+        use nativelink_worker::cgroup_leaf::{LeafPool, RealFs, Takeover, delegate};
+        if env::var("NL_TEST_CGROUP").as_deref() != Ok("delegated") {
+            eprintln!("SKIP: NL_TEST_CGROUP is not delegated");
+            return None;
+        }
+        let root =
+            PathBuf::from("/sys/fs/cgroup").join(format!("rt-{name}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        if let Some(bound_bytes) = bound_bytes {
+            std::fs::write(root.join("memory.max"), bound_bytes.to_string()).unwrap();
+            // A node without swap, as nodes are by default: with swap, the
+            // bound holds memory and an unreserved action swaps past it.
+            if root.join("memory.swap.max").exists() {
+                std::fs::write(root.join("memory.swap.max"), "0").unwrap();
+            }
+        }
+        let delegated = delegate(
+            &RealFs,
+            &Takeover {
+                mount_root: Path::new("/sys/fs/cgroup"),
+                own: &root,
+                ours: &HashSet::new(),
+                overhead_kb: 0,
+            },
+        )
+        .unwrap();
+        Some(Arc::new(LeafPool::new(RealFs, delegated.actions)))
+    }
+
+    /// Runs `script` under `sh -c` as an action with leaves from `pool`,
+    /// reserving `memory_kb` when given, with memory enforced, in the
+    /// action namespaces when `namespaced` (a cgroup namespace hides the
+    /// leaf's path from the action).
+    #[cfg(target_os = "linux")]
+    async fn run_in_leaves(
+        pool: Arc<nativelink_worker::cgroup_leaf::LeafPool>,
+        script: &str,
+        memory_kb: Option<&str>,
+        namespaced: bool,
+    ) -> Result<(ActionResult, ActionResourceUsage), Box<dyn core::error::Error>> {
+        let running_action_impl = leaf_action(pool, script, memory_kb, namespaced).await?;
+        let result = run_action(running_action_impl.clone()).await?;
+        let usage = running_action_impl
+            .resource_usage()
+            .expect("usage is reported for every executed action");
+        Ok((result, usage))
+    }
+
+    /// The action [`run_in_leaves`] runs, created and not yet started.
+    #[cfg(target_os = "linux")]
+    async fn leaf_action(
+        pool: Arc<nativelink_worker::cgroup_leaf::LeafPool>,
+        script: &str,
+        memory_kb: Option<&str>,
+        namespaced: bool,
+    ) -> Result<Arc<RunningActionImpl>, Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "leaf_worker";
+        let (_, _, cas_store, _ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("leaf_actions");
+        fs::create_dir_all(&root_action_directory).await?;
+        let manager = Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+            root_action_directory,
+            execution_configuration: ExecutionConfiguration {
+                cgroup_leaves: Some(pool),
+                resource_enforcement: Some(ResourceEnforcement {
+                    memory: Some(MemoryLimit {
+                        property_name: "memory_kb".to_string(),
+                        headroom_percent: 20,
+                    }),
+                    disk_property_name: None,
+                    disk_soft: false,
+                    disk_headroom_percent: 20,
+                    pressure_kill: None,
+                }),
+                ..Default::default()
+            },
+            cas_store: cas_store.clone(),
+            ac_store: None,
+            historical_store: Store::new(cas_store.clone()),
+            upload_action_result_config: &UploadActionResultConfig {
+                upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                ..Default::default()
+            },
+            max_action_timeout: Duration::MAX,
+            max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+            max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+            max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+            max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+            timeout_handled_externally: false,
+            active_input_leases: false,
+            readonly_input_mounts: Vec::new(),
+            directory_cache: None,
+            use_namespaces: if namespaced {
+                use_namespaces()
+            } else {
+                nativelink_worker::running_actions_manager::UseNamespaces::No
+            },
+        })?);
+        let command = Command {
+            arguments: vec!["sh".to_string(), "-c".to_string(), script.to_string()],
+            working_directory: ".".to_string(),
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".to_string(),
+                value: env::var("PATH").unwrap(),
+            }],
+            ..Default::default()
+        };
+        let command_digest = serialize_and_upload_message(
+            &command,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_root_digest = serialize_and_upload_message(
+            &Directory::default(),
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action = Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(input_root_digest.into()),
+            ..Default::default()
+        };
+        let action_digest = serialize_and_upload_message(
+            &action,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let properties = memory_kb
+            .map(|memory_kb| Property {
+                name: "memory_kb".into(),
+                value: memory_kb.into(),
+            })
+            .into_iter()
+            .collect();
+        let running_action_impl = manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                StartExecute {
+                    request_metadata: None,
+                    execute_request: Some(ExecuteRequest {
+                        action_digest: Some(action_digest.into()),
+                        digest_function: ProtoDigestFunction::Sha256.into(),
+                        ..Default::default()
+                    }),
+                    operation_id: OperationId::default().to_string(),
+                    queued_timestamp: None,
+                    platform: Some(Platform { properties }),
+                    worker_id: WORKER_ID.to_string(),
+                },
+            )
+            .await?;
+        Ok(running_action_impl)
+    }
+
+    /// Shared memory an action's processes leave behind stays charged to
+    /// its leaf after they end: an action that staged its outputs in
+    /// `/dev/shm` does not say its memory is free.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn shared_memory_left_in_the_leaf_is_not_freed_memory()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let Some(pool) = leaf_pool("shm", None) else {
+            return Ok(());
+        };
+        let shm = format!("/dev/shm/leaf-staged-{}", std::process::id());
+        let action =
+            leaf_action(pool, &format!("head -c 96M /dev/zero > {shm}"), None, false).await?;
+        let action = action
+            .prepare_action()
+            .and_then(RunningAction::execute)
+            .await?;
+        let ended = action.processes_ended();
+        std::fs::remove_file(&shm)?;
+        action.upload_results().await?.cleanup().await?;
+        assert!(!ended, "96 MiB left in /dev/shm counted as freed memory");
+        Ok(())
+    }
+
+    /// An action's leaf is given back emptied before `execute` returns, so
+    /// the action can say every process it started has ended, a straggler
+    /// left in the background included.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn an_emptied_leaf_says_the_processes_ended() -> Result<(), Box<dyn core::error::Error>> {
+        let Some(pool) = leaf_pool("ended", None) else {
+            return Ok(());
+        };
+        let action = leaf_action(pool.clone(), "sleep 600 & exit 0", None, false).await?;
+        let action = action
+            .prepare_action()
+            .and_then(RunningAction::execute)
+            .await?;
+        assert!(action.processes_ended());
+        assert_eq!(pool.free_len(), 1, "the leaf is back in the pool, empty");
+        action.upload_results().await?.cleanup().await?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn an_action_runs_in_a_leaf_of_its_own() -> Result<(), Box<dyn core::error::Error>> {
+        let Some(pool) = leaf_pool("runs", None) else {
+            return Ok(());
+        };
+        let (result, _) = run_in_leaves(
+            pool.clone(),
+            "grep -q '/actions/s0$' /proc/self/cgroup && test \"$(cat /proc/self/oom_score_adj)\" = 1000",
+            None,
+            false,
+        )
+        .await?;
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        assert_eq!(pool.free_len(), 1, "the leaf is back in the pool");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn the_kernel_limit_is_twice_the_soft_line() -> Result<(), Box<dyn core::error::Error>> {
+        let Some(pool) = leaf_pool("limit", None) else {
+            return Ok(());
+        };
+        // 100000 KiB reserved: the soft line is 120000 KiB, the kernel's
+        // twice that.
+        let (result, _) = run_in_leaves(
+            pool,
+            "test \"$(cat /sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.max)\" = 245760000",
+            Some("100000"),
+            false,
+        )
+        .await?;
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn a_namespaced_action_sees_its_leaf_as_root() -> Result<(), Box<dyn core::error::Error>>
+    {
+        let Some(pool) = leaf_pool("cgns", None) else {
+            return Ok(());
+        };
+        assert!(
+            !matches!(
+                use_namespaces(),
+                nativelink_worker::running_actions_manager::UseNamespaces::No
+            ),
+            "a delegated cgroup comes with namespaces in the Linux gate"
+        );
+        let (result, _) = run_in_leaves(
+            pool,
+            "test \"$(sed -n 's/^0:://p' /proc/self/cgroup)\" = /",
+            None,
+            true,
+        )
+        .await?;
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn a_reused_leaf_reports_deltas() -> Result<(), Box<dyn core::error::Error>> {
+        let Some(pool) = leaf_pool("deltas", None) else {
+            return Ok(());
+        };
+        let shm = format!("/dev/shm/leaf-delta-{}", std::process::id());
+        let (_, first) = run_in_leaves(
+            pool.clone(),
+            &format!("head -c 8M /dev/zero > {shm}"),
+            None,
+            false,
+        )
+        .await?;
+        let (_, second) = run_in_leaves(pool.clone(), "true", None, false).await?;
+        std::fs::remove_file(&shm)?;
+        assert_eq!(pool.free_len(), 1, "both ran in the one leaf");
+        assert!(first.peak_memory_kb >= 8 * 1024, "{first:?}");
+        assert!(
+            second.peak_memory_kb < 4 * 1024,
+            "the leftover is not the second action's: {second:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn cpu_is_counted_for_processes_that_already_exited()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let Some(pool) = leaf_pool("cpu", None) else {
+            return Ok(());
+        };
+        // Short busy processes one after another: most start and end between
+        // two samples of the process table.
+        let (_, usage) = run_in_leaves(
+            pool,
+            "for n in $(seq 20); do sh -c 'i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done'; done",
+            None,
+            false,
+        )
+        .await?;
+        assert!(
+            usage.cpu_time_ms * 2 >= usage.wall_time_ms,
+            "a busy action's CPU time is most of its wall time: {usage:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn the_kernel_kills_at_twice_the_soft_line() -> Result<(), Box<dyn core::error::Error>> {
+        let Some(pool) = leaf_pool("ownkill", None) else {
+            return Ok(());
+        };
+        // 50000 KiB reserved: the kernel's line is 120000 KiB, and a string
+        // doubling to 256 MiB is past it before two samples.
+        let (result, usage) = run_in_leaves(pool, HOG, Some("50000"), false).await?;
+        assert_eq!(
+            usage.outcome,
+            ResourceOutcome::KilledMemory as i32,
+            "{usage:?}"
+        );
+        let err = result.error.expect("a kernel kill is the action's error");
+        assert!(
+            err.to_string().contains("memory limit of 120000 KiB"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn the_soft_line_tolerates_one_sample() -> Result<(), Box<dyn core::error::Error>> {
+        let Some(pool) = leaf_pool("spike", None) else {
+            return Ok(());
+        };
+        // 80 MiB for a moment: over the 60000 KiB soft line, under the
+        // kernel's 120000 KiB.
+        let (result, usage) = run_in_leaves(
+            pool,
+            "dd if=/dev/zero of=/dev/null bs=80M count=1 2>/dev/null",
+            Some("50000"),
+            false,
+        )
+        .await?;
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        assert_eq!(
+            usage.outcome,
+            ResourceOutcome::Completed as i32,
+            "{usage:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn an_unreserved_action_killed_by_the_bound_is_escalated()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let Some(pool) = leaf_pool("bound-free", Some(100 * 1024 * 1024)) else {
+            return Ok(());
+        };
+        let (_, usage) = run_in_leaves(pool, HOG, None, false).await?;
+        assert_eq!(
+            usage.outcome,
+            ResourceOutcome::KilledMemory as i32,
+            "{usage:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn an_action_within_its_reservation_killed_by_the_bound_is_aborted()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use nativelink_util::action_messages::BOUND_KILL_ERROR_TIP;
+        let Some(pool) = leaf_pool("bound-held", Some(100 * 1024 * 1024)) else {
+            return Ok(());
+        };
+        // 200000 KiB reserved: its own lines are far above the 100 MiB bound.
+        let err = run_in_leaves(pool, HOG, Some("200000"), false)
+            .await
+            .expect_err("a bound kill within the reservation ends the attempt");
+        assert!(err.to_string().contains(BOUND_KILL_ERROR_TIP), "{err}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn a_reserved_action_over_its_line_killed_by_the_bound_is_escalated()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let Some(pool) = leaf_pool("bound-over", Some(100 * 1024 * 1024)) else {
+            return Ok(());
+        };
+        // 48000 KiB reserved: the soft line is 57600 KiB and the kernel's
+        // 115200 KiB, above the 100 MiB bound. A dd holds 64 MiB, blocked
+        // on a pipe, for one or two samples (two are the soft line's kill),
+        // then a string grows past the bound.
+        let (result, usage) = run_in_leaves(
+            pool,
+            &format!(
+                "dd if=/dev/zero bs=64M count=1 2>/dev/null | {{ head -c 1 >/dev/null; sleep 0.33; {HOG}; }}"
+            ),
+            Some("48000"),
+            false,
+        )
+        .await?;
+        assert_eq!(
+            usage.outcome,
+            ResourceOutcome::KilledMemory as i32,
+            "{result:?} {usage:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn a_reused_leafs_leftover_is_not_the_next_actions_to_fit()
+    -> Result<(), Box<dyn core::error::Error>> {
+        // A bound far above both actions, for a node without swap: with
+        // swap, the kernel swaps the leftover out to meet a lower limit.
+        let Some(pool) = leaf_pool("carry", Some(1 << 30)) else {
+            return Ok(());
+        };
+        let shm = format!("/dev/shm/leaf-carry-{}", std::process::id());
+        run_in_leaves(
+            pool.clone(),
+            &format!("head -c 40M /dev/zero > {shm}"),
+            None,
+            false,
+        )
+        .await?;
+        // 16384 KiB reserved: the kernel's line is 39320 KiB, less than the
+        // 40 MiB the first action left in the leaf.
+        let second = run_in_leaves(
+            pool,
+            "grep -q '/actions/s0$' /proc/self/cgroup && head -c 1M /dev/zero | wc -c",
+            Some("16384"),
+            false,
+        )
+        .await;
+        std::fs::remove_file(&shm)?;
+        let (result, usage) = second?;
+        assert_eq!(result.exit_code, 0, "{result:?} {usage:?}");
+        assert_eq!(
+            usage.outcome,
+            ResourceOutcome::Completed as i32,
+            "{usage:?}"
+        );
+        Ok(())
+    }
+
+    /// Makes the action's processes ones the kernel never kills for memory,
+    /// so an allocation past a limit is refused instead.
+    #[cfg(target_os = "linux")]
+    const UNKILLABLE: &str = "echo -1000 > /proc/self/oom_score_adj";
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn an_action_that_fails_after_its_own_limit_refused_it_memory_is_a_memory_kill()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let Some(pool) = leaf_pool("refused", None) else {
+            return Ok(());
+        };
+        // 50000 KiB reserved: the kernel's line is 120000 KiB, so the read
+        // of 256 MiB comes back short. The check runs once dd is gone: at
+        // the line, any process in the leaf can be refused.
+        let (result, usage) = run_in_leaves(
+            pool,
+            &format!(
+                "{UNKILLABLE}; dd if=/dev/zero of=/dev/null bs=256M count=1 2>dd.err; grep -q '^268435456 bytes' dd.err"
+            ),
+            Some("50000"),
+            false,
+        )
+        .await?;
+        assert_eq!(
+            usage.outcome,
+            ResourceOutcome::KilledMemory as i32,
+            "{result:?} {usage:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn an_action_that_succeeds_after_its_own_limit_refused_it_memory_succeeds()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let Some(pool) = leaf_pool("refused-ok", None) else {
+            return Ok(());
+        };
+        let (result, usage) = run_in_leaves(
+            pool,
+            // Its report to a pipe could be refused too.
+            &format!("{UNKILLABLE}; exec dd if=/dev/zero of=/dev/null bs=256M count=1 2>/dev/null"),
+            Some("50000"),
+            false,
+        )
+        .await?;
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        assert_eq!(
+            usage.outcome,
+            ResourceOutcome::Completed as i32,
+            "{usage:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn an_action_the_leaf_check_misreads_keeps_running()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use nativelink_worker::cgroup_leaf::{LeafPool, RealFs};
+        let Some(pool) = leaf_pool("misread", None) else {
+            return Ok(());
+        };
+        // The same cgroup under another name: the check after spawn does
+        // not find that name in the action's cgroup path.
+        let elsewhere = PathBuf::from(make_temp_path("misread"));
+        std::fs::create_dir_all(elsewhere.parent().unwrap())?;
+        std::os::unix::fs::symlink(pool.actions(), &elsewhere)?;
+        let (result, _) = run_in_leaves(
+            Arc::new(LeafPool::new(RealFs, elsewhere)),
+            "sleep 0.5",
+            None,
+            false,
+        )
+        .await?;
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn a_bound_kill_of_a_straggler_leaves_a_success_a_success()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let Some(pool) = leaf_pool("bound-straggler", Some(100 * 1024 * 1024)) else {
+            return Ok(());
+        };
+        // The shell outlives the kill and exits 0; its child is killed at
+        // the bound.
+        let (result, usage) = run_in_leaves(
+            pool,
+            &format!("{UNKILLABLE}; (echo 1000 > /proc/self/oom_score_adj; {HOG}); exit 0"),
+            None,
+            false,
+        )
+        .await?;
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        assert_eq!(
+            usage.outcome,
+            ResourceOutcome::Completed as i32,
+            "{usage:?}"
         );
         Ok(())
     }

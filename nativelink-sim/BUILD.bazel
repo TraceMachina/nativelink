@@ -75,6 +75,7 @@ rust_test_suite(
         "tests/sim_adoption_test.rs",
         "tests/sim_catalogue_test.rs",
         "tests/sim_executing_ceiling_test.rs",
+        "tests/sim_disk_test.rs",
         "tests/sim_harness_test.rs",
         "tests/sim_lease_test.rs",
         "tests/sim_property_test.rs",
@@ -82,6 +83,7 @@ rust_test_suite(
         "tests/sim_retention_test.rs",
         "tests/sim_scale_test.rs",
         "tests/sim_smoke_test.rs",
+        "tests/sim_upload_release_test.rs",
         "tests/sim_worker_lock_test.rs",
     ],
     proc_macro_deps = [

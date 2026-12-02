@@ -304,6 +304,11 @@ pub struct DirectoryCache {
     map_entries: AtomicU64,
     /// Mirror of the map's total recorded size in bytes (see `map_entries`).
     map_size_bytes: AtomicU64,
+    /// The size budget insertions evict against: `max_size_bytes`, or less
+    /// while the work volume is short of space.
+    budget_bytes: AtomicU64,
+    /// Trees `evict_to` has queued for deletion and not yet removed.
+    deletes_in_flight: Arc<AtomicU64>,
     /// Timestamp (unix nanos) of the last summary log line, for rate
     /// limiting.
     last_summary_log: AtomicU64,
@@ -329,6 +334,7 @@ impl DirectoryCache {
         let max_concurrent_fetches = config.max_concurrent_fetches;
 
         // Ensure cache root exists
+        let max_size_bytes = config.max_size_bytes;
         fs::create_dir_all(&config.cache_root).await.err_tip(|| {
             format!(
                 "Failed to create cache root: {}",
@@ -390,6 +396,8 @@ impl DirectoryCache {
             nonce: uuid::Uuid::new_v4().as_u64_pair().0,
             map_entries: AtomicU64::new(0),
             map_size_bytes: AtomicU64::new(0),
+            budget_bytes: AtomicU64::new(max_size_bytes),
+            deletes_in_flight: Arc::new(AtomicU64::new(0)),
             last_summary_log: AtomicU64::new(0),
         };
         cache.sweep_cache_root().await;
@@ -530,6 +538,77 @@ impl DirectoryCache {
             CloneMethod::Hardlink => &self.hardlink_hits,
         };
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Where the cache keeps its entries.
+    pub fn cache_root(&self) -> &Path {
+        &self.config.cache_root
+    }
+
+    /// What the entries add up to, by their files' sizes.
+    pub fn size_bytes(&self) -> u64 {
+        self.map_size_bytes.load(Ordering::Relaxed)
+    }
+
+    /// The configured budget; 0 for none.
+    pub const fn max_size_bytes(&self) -> u64 {
+        self.config.max_size_bytes
+    }
+
+    /// Changes the size budget the next insertion evicts against.
+    pub fn set_budget_bytes(&self, budget_bytes: u64) {
+        self.budget_bytes.store(budget_bytes, Ordering::Relaxed);
+    }
+
+    /// What eviction could free now: every entry no one has pinned.
+    pub async fn evictable_bytes(&self) -> u64 {
+        self.cache
+            .read()
+            .await
+            .values()
+            .filter(|metadata| metadata.ref_count.load(Ordering::SeqCst) == 0)
+            .map(|metadata| metadata.size)
+            .sum()
+    }
+
+    /// Evicts least recently used unpinned entries until the cache holds at
+    /// most `target_bytes`, or every entry left is pinned; returns the bytes
+    /// evicted. Their trees are deleted in the background, counted in
+    /// `deletes_in_flight` until removed.
+    pub async fn evict_to(&self, target_bytes: u64) -> u64 {
+        let (evicted_bytes, paths) = {
+            let mut cache = self.cache.write().await;
+            let mut held: u64 = cache.values().map(|metadata| metadata.size).sum();
+            let mut evicted_bytes = 0;
+            let mut paths = Vec::new();
+            while held > target_bytes {
+                let Some((size, path)) = Self::evict_lru(&mut cache) else {
+                    break;
+                };
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+                self.map_entries.fetch_sub(1, Ordering::Relaxed);
+                self.map_size_bytes.fetch_sub(size, Ordering::Relaxed);
+                held -= size;
+                evicted_bytes += size;
+                paths.push(path);
+            }
+            (evicted_bytes, paths)
+        };
+        if !paths.is_empty() {
+            let deletes_in_flight = self.deletes_in_flight.clone();
+            deletes_in_flight.fetch_add(paths.len() as u64, Ordering::Relaxed);
+            background_spawn!("directory_cache_evict_to", async move {
+                let count = paths.len() as u64;
+                Self::delete_trees(paths).await;
+                deletes_in_flight.fetch_sub(count, Ordering::Relaxed);
+            });
+        }
+        evicted_bytes
+    }
+
+    /// Trees `evict_to` queued and has not yet removed.
+    pub fn deletes_in_flight(&self) -> u64 {
+        self.deletes_in_flight.load(Ordering::Relaxed)
     }
 
     /// Gets or creates a directory in the cache, then hardlinks it to the destination
@@ -1581,16 +1660,17 @@ impl DirectoryCache {
         }
 
         // Check total size
-        if self.config.max_size_bytes > 0 {
+        let budget_bytes = self.budget_bytes.load(Ordering::Relaxed);
+        if budget_bytes > 0 {
             let current_size: u64 = cache.values().map(|m| m.size).sum();
             let mut size_after = current_size + incoming_size;
 
-            while size_after > self.config.max_size_bytes {
+            while size_after > budget_bytes {
                 let Some((e_size, path)) = Self::evict_lru(cache) else {
                     // nothing evictable (all entries pinned) — have to exit
                     warn!(
                         size_after,
-                        max_size_bytes = self.config.max_size_bytes,
+                        budget_bytes,
                         "Unable to evict anything from directory_cache, will exceed max size"
                     );
                     break;
@@ -1642,7 +1722,12 @@ impl DirectoryCache {
         if paths.is_empty() {
             return;
         }
-        background_spawn!("directory_cache_evict", async move {
+        background_spawn!("directory_cache_evict", Self::delete_trees(paths));
+    }
+
+    /// Deletes evicted trees; see `dispatch_evictions`.
+    async fn delete_trees(paths: Vec<PathBuf>) {
+        {
             for path in paths {
                 match fs::metadata(&path).await {
                     Err(_) => {
@@ -1675,7 +1760,7 @@ impl DirectoryCache {
                     );
                 }
             }
-        });
+        }
     }
 
     /// Where the cached tree of `digest` is on disk.
@@ -1903,6 +1988,45 @@ mod tests {
         let dir_digest = upload_blob(&slow_store, 2, &dir_data).await;
 
         (cas_store, dir_digest)
+    }
+
+    /// Asked to hold at most a target, the cache keeps a pinned entry and
+    /// evicts the rest, deleting their trees in the background and counting
+    /// those deletes until they finish.
+    #[nativelink_test]
+    async fn evict_to_keeps_pinned_entries_and_counts_its_deletes() -> Result<(), Error> {
+        let temp_dir = TempDir::new().unwrap();
+        let (store, dir_digest) = setup_test_store(&temp_dir).await;
+        let cache = DirectoryCache::new(
+            DirectoryCacheConfig {
+                max_entries: 10,
+                max_size_bytes: 1024 * 1024,
+                cache_root: temp_dir.path().join("cache"),
+                ..Default::default()
+            },
+            store,
+        )
+        .await?;
+        cache
+            .get_or_create(dir_digest, &temp_dir.path().join("dest"))
+            .await?;
+        let size = cache.size_bytes();
+        assert!(size > 0);
+        assert_eq!(cache.evictable_bytes().await, size);
+
+        let pinned = cache.prepare_for_mount(dir_digest, None).await?;
+        assert_eq!(cache.evictable_bytes().await, 0);
+        assert_eq!(cache.evict_to(0).await, 0, "a pinned entry stays");
+        let tree = pinned.path().to_path_buf();
+        drop(pinned);
+
+        assert_eq!(cache.evict_to(0).await, size);
+        assert_eq!(cache.size_bytes(), 0);
+        while cache.deletes_in_flight() > 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!tree.exists(), "the evicted tree is deleted");
+        Ok(())
     }
 
     #[nativelink_test]

@@ -34,6 +34,9 @@ struct Book {
     /// From the dispatch until the action produced its result (or was
     /// given up). Each holds one of the worker's slots.
     running: BTreeSet<String>,
+    /// Of `running`, those whose processes have all ended while their
+    /// outputs upload.
+    uploading: BTreeSet<String>,
     /// Produced and not yet settled: sent and acknowledged, or sent to a
     /// scheduler that does not acknowledge.
     outbox: BTreeMap<String, ExecuteResult>,
@@ -98,6 +101,7 @@ impl Held {
         let held = {
             let mut book = self.book.lock();
             let held = book.running.remove(operation_id);
+            book.uploading.remove(operation_id);
             if held && let Some(result) = result {
                 book.outbox.insert(operation_id.to_string(), result);
             }
@@ -139,6 +143,20 @@ impl Held {
     /// When `operation_id`'s held result first went out.
     pub fn first_sent(&self, operation_id: &str) -> Option<Instant> {
         self.book.lock().first_sent.get(operation_id).copied()
+    }
+
+    /// Every process of `operation_id` has ended and its outputs upload;
+    /// nothing for an operation no longer running here.
+    pub fn mark_uploading(&self, operation_id: &str) {
+        let mut book = self.book.lock();
+        if book.running.contains(operation_id) {
+            book.uploading.insert(operation_id.to_string());
+        }
+    }
+
+    /// The operations whose outputs upload after their processes ended.
+    pub fn uploading(&self) -> Vec<String> {
+        self.book.lock().uploading.iter().cloned().collect()
     }
 
     /// Whether `operation_id` was dispatched here and has not finished.
@@ -184,6 +202,7 @@ impl Held {
             let mut book = self.book.lock();
             let given_up = (book.running.len(), book.outbox.len());
             book.running.clear();
+            book.uploading.clear();
             book.outbox.clear();
             book.first_sent.clear();
             given_up
@@ -264,6 +283,21 @@ mod tests {
         assert!(held.settled("a"));
         assert!(!held.settled("a"));
         assert_eq!(held.report(), vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn an_operation_uploads_from_its_processes_ending_until_it_finishes() {
+        let held = Held::default();
+        held.dispatched("a");
+        held.dispatched("b");
+        held.mark_uploading("a");
+        held.mark_uploading("gone");
+        assert_eq!(held.uploading(), vec!["a".to_string()]);
+        assert!(held.finished("a", Some(result("a"))));
+        assert!(held.uploading().is_empty());
+        held.mark_uploading("b");
+        held.forget();
+        assert!(held.uploading().is_empty());
     }
 
     #[test]

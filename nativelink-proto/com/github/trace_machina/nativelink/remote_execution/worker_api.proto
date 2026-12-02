@@ -50,7 +50,18 @@ message WorkerLoad {
     /// kernel can drop at once), or MemAvailable without a limit.
     uint64 free_memory_kb = 1;
 
-    reserved 2; // NextId.
+    /// Disk the worker could give its next action, in KiB: the figure its
+    /// own disk guard admits by, never below zero. Absent from older
+    /// workers and where the work volume cannot be read; such a worker is
+    /// never vetoed on disk.
+    optional uint64 free_disk_kb = 2;
+
+    /// Bytes of output files the worker's uploads have reached and not yet
+    /// sent, across all its actions. A gauge: the scheduler does not place
+    /// by it. Absent from older workers.
+    optional uint64 upload_backlog_bytes = 3;
+
+    reserved 4; // NextId.
 }
 
 /// Request object for keep alive requests.
@@ -81,7 +92,13 @@ message RunningOperations {
     /// operations appear.
     repeated OperationMemory memory = 2;
 
-    reserved 3; // NextId.
+    /// Of `operation_ids`, those whose `ExecuteComplete` carried
+    /// `processes_ended` and whose outputs are still uploading. A scheduler
+    /// adopting them holds their disk, not their memory and CPU. Absent from
+    /// older workers, whose operations are held whole.
+    repeated string uploading = 3;
+
+    reserved 4; // NextId.
 }
 
 /// One running operation's sampled memory.
@@ -186,6 +203,16 @@ message ExecuteResult {
 message ExecuteComplete {
     /// The operation ID that was executed.
     string operation_id = 1;
+
+    /// Present when the action ran in a cgroup leaf of its own and the
+    /// worker saw the leaf empty: every process it started has ended, so
+    /// its memory and CPU are free while its outputs upload. A scheduler
+    /// gives those back now, and the disk and the slot with the result.
+    /// Absent from older workers and for an action without a leaf, whose
+    /// reservation is held whole until the result.
+    google.protobuf.Empty processes_ended = 2;
+
+    reserved 3; // NextId.
 }
 
 /// How an action ended, as the worker saw it. Separate from the exit code:
@@ -203,6 +230,12 @@ enum ResourceOutcome {
     KILLED_TIMEOUT = 4;
     /// Killed from outside: a scheduler cancel, or a signal nobody here sent.
     KILLED_EXTERNAL = 5;
+    /// Killed because the worker's disk ran short under its limit, with
+    /// nothing left to evict, while the action held more than it reserved.
+    /// Not a failure of the action: the scheduler requeues it reserving what
+    /// it wrote (`peak_disk_kb`). Sent only to a scheduler that names a disk
+    /// property.
+    KILLED_DISK_PRESSURE = 6;
 }
 
 /// The reservation an action was admitted under, echoed by the worker so
@@ -315,6 +348,9 @@ enum AttemptEndReason {
     /// The worker finished it but the scheduler could not store the result,
     /// so the executing sweep requeued it.
     LOST_RESULT = 9;
+    /// Ended because its worker's disk ran short while it held more than it
+    /// reserved, and requeued reserving what it wrote.
+    OUT_OF_DISK = 10;
 }
 
 /// One attempt at an action ended without the result it was run for.
@@ -379,7 +415,16 @@ message ConnectionResult {
     /// a dead connection to HTTP/2 keepalive alone.
     uint64 silence_timeout_s = 6;
 
-    reserved 7; // NextId.
+    /// The platform property the scheduler reads an action's disk
+    /// reservation from when it vetoes placement on the worker's reported
+    /// free disk (`live_disk_veto`). The worker's disk guard reads the same
+    /// property, and refuses any action below the disk floor only when this
+    /// is set: an older scheduler, which sends nothing here, would offer the
+    /// action again and again. Empty when the scheduler does not veto on
+    /// disk.
+    string disk_property = 7;
+
+    reserved 8; // NextId.
 }
 
 /// The worker took the action it was sent and is about to run it. Until

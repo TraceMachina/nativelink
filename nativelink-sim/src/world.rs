@@ -112,6 +112,10 @@ pub struct WorkerSpec {
     /// Set for a stand-in that keeps its actions running across a lost
     /// connection, in place of the production worker, which stops them.
     pub(crate) keeps: Option<Keeps>,
+    /// The free disk the worker reports at first; `None` reports none.
+    pub(crate) free_disk_kb: Option<u64>,
+    /// Its actions run in cgroup leaves of their own.
+    pub(crate) cgroup_leaves: bool,
 }
 
 impl Default for WorkerSpec {
@@ -121,6 +125,8 @@ impl Default for WorkerSpec {
             properties: Vec::new(),
             keepalive_timeout_s: 5.0,
             keeps: None,
+            free_disk_kb: None,
+            cgroup_leaves: false,
         }
     }
 }
@@ -141,6 +147,21 @@ impl WorkerSpec {
     #[must_use]
     pub const fn keepalive_timeout_s(mut self, seconds: f32) -> Self {
         self.keepalive_timeout_s = seconds;
+        self
+    }
+
+    /// The free disk the worker reports on its keepalives, in KiB.
+    #[must_use]
+    pub const fn free_disk_kb(mut self, free_kb: u64) -> Self {
+        self.free_disk_kb = Some(free_kb);
+        self
+    }
+
+    /// Each action runs in a cgroup leaf of its own, so the worker says on
+    /// its `ExecuteComplete` that the action's processes have all ended.
+    #[must_use]
+    pub const fn cgroup_leaves(mut self) -> Self {
+        self.cgroup_leaves = true;
         self
     }
 }
@@ -745,7 +766,11 @@ impl World {
                 },
                 ..Default::default()
             };
-            let manager = Arc::new(SimActionsManager::new(&name, self.net.clone()));
+            let manager = Arc::new(
+                SimActionsManager::new(&name, self.net.clone())
+                    .with_cgroup_leaves(spec.cgroup_leaves),
+            );
+            manager.disk().set_free_kb(spec.free_disk_kb);
             let home = Arc::new(AtomicUsize::new(replica));
             if let Some(keeps) = spec.keeps {
                 let task =
@@ -784,7 +809,10 @@ impl World {
             // runtime: the run depends on its seed alone.
             .with_observed_capacity(None)
             .with_memory_limited(false)
-            .with_fixed_free_memory(None);
+            // The keepalive carries a load only with a memory figure, as a
+            // Linux worker always has; a worker scripted with a disk figure
+            // gets a memory figure nothing vetoes on, so its disk is seen.
+            .with_fixed_free_memory(spec.free_disk_kb.map(|_| u64::MAX / 2));
             let worker = match worker_id {
                 Some(worker_id) => worker.with_worker_id(worker_id),
                 None => worker,
@@ -830,6 +858,13 @@ impl World {
             client.home.send_replace(replica);
         }
         Ok(())
+    }
+
+    /// The free disk worker `index` reports from now on.
+    pub(crate) fn set_disk(&self, index: usize, free_kb: u64) {
+        if let Some(worker) = self.workers.get(index) {
+            worker.manager.disk().set_free_kb(Some(free_kb));
+        }
     }
 
     /// The worker process dies: its task is aborted and its connection

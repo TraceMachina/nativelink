@@ -1007,6 +1007,12 @@ pub static WORKER_METRICS: LazyLock<WorkerMetrics> = LazyLock::new(|| {
             .with_unit("{worker}")
             .build(),
 
+        disk_floor_vetoes: meter
+            .u64_counter("scheduler.worker.disk_floor_vetoes")
+            .with_description("Times a worker was passed over for an action because it reported less free disk than the floor")
+            .with_unit("{veto}")
+            .build(),
+
         worker_tripwire: meter
             .u64_counter("scheduler.worker.tripwire")
             .with_description("Workers the outcome tripwire acted on, by outcome: drained, or held when as many workers were already drained as it may drain")
@@ -1046,6 +1052,8 @@ pub struct WorkerMetrics {
     pub worker_state_count: metrics::UpDownCounter<i64>,
     /// Workers the outcome tripwire drained, or held back from draining.
     pub worker_tripwire: metrics::Counter<u64>,
+    /// Workers passed over for reporting less free disk than the floor.
+    pub disk_floor_vetoes: metrics::Counter<u64>,
 }
 
 /// Records a worker joining the pool.
@@ -1090,6 +1098,12 @@ pub fn record_worker_tripwire(outcome: &'static str) {
     WORKER_METRICS
         .worker_tripwire
         .add(1, &[KeyValue::new("outcome", outcome)]);
+}
+
+/// Records a worker passed over because it reported less free disk than
+/// the floor.
+pub fn record_disk_floor_veto() {
+    WORKER_METRICS.disk_floor_vetoes.add(1, &[]);
 }
 
 /// Records a dispatch going back to the queue untried: the worker declined

@@ -113,6 +113,12 @@ pub struct SharedContext {
     // deleted (similar to how it is done in tests).
     #[metric(help = "Number of active drop spawns")]
     pub active_drop_spawns: AtomicU64,
+    #[metric(
+        help = "Bytes in the temp path: writes not yet published, and evicted blobs waiting for their last reader"
+    )]
+    pub temp_bytes: AtomicU64,
+    #[metric(help = "Bytes of executable variants kept beside the content path")]
+    pub executable_variant_bytes: AtomicU64,
     #[metric(help = "Path to the configured temp path")]
     temp_path: String,
     #[metric(help = "Path to the configured content path")]
@@ -160,6 +166,29 @@ pub struct EncodedFilePath {
     key: StoreKey<'static>,
     generation: Generation,
     version: Version,
+    /// What this path has added to `temp_bytes` while it is in the temp path.
+    temp_counted: u64,
+}
+
+impl EncodedFilePath {
+    fn count_temp(&mut self, bytes: u64) {
+        self.temp_counted += bytes;
+        self.shared_context
+            .temp_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn uncount_temp(&mut self) {
+        let counted = core::mem::take(&mut self.temp_counted);
+        saturating_sub(&self.shared_context.temp_bytes, counted);
+    }
+}
+
+fn saturating_sub(counter: &AtomicU64, bytes: u64) {
+    // The closure always returns Some.
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        Some(value.saturating_sub(bytes))
+    });
 }
 
 impl EncodedFilePath {
@@ -201,6 +230,7 @@ impl Drop for EncodedFilePath {
 
         let file_path = self.get_file_path().to_os_string();
         let shared_context = self.shared_context.clone();
+        let temp_counted = core::mem::take(&mut self.temp_counted);
         // .fetch_add returns previous value, so we add one to get approximate current value
         let current_active_drop_spawns = shared_context
             .active_drop_spawns
@@ -222,6 +252,7 @@ impl Drop for EncodedFilePath {
                 }
                 Err(err) => error!(?file_path, ?err, "Failed to delete file"),
             }
+            saturating_sub(&shared_context.temp_bytes, temp_counted);
             // .fetch_sub returns previous value, so we subtract one to get approximate current value
             let current_active_drop_spawns = shared_context
                 .active_drop_spawns
@@ -773,11 +804,15 @@ impl LenEntry for FileEntryImpl {
         }
         // The variant goes with the entry, on whatever runs this `unref`.
         #[cfg(unix)]
-        let variant_path = match &encoded_file_path.key {
+        let variant = match &encoded_file_path.key {
             StoreKey::Digest(digest) if encoded_file_path.shared_context.executable_variants => {
-                Some(format!(
-                    "{}{EXECUTABLE_DIR_SUFFIX}/{DIGEST_FOLDER_V2}/{digest}",
-                    encoded_file_path.shared_context.content_path
+                Some((
+                    format!(
+                        "{}{EXECUTABLE_DIR_SUFFIX}/{DIGEST_FOLDER_V2}/{digest}",
+                        encoded_file_path.shared_context.content_path
+                    ),
+                    digest.size_bytes(),
+                    encoded_file_path.shared_context.clone(),
                 ))
             }
             _ => None,
@@ -842,12 +877,17 @@ impl LenEntry for FileEntryImpl {
             encoded_file_path.path_type = PathType::Temp;
             encoded_file_path.key = new_key;
             encoded_file_path.version = Version::V2;
+            // It waits here for its last reader.
+            encoded_file_path.count_temp(self.size_on_disk());
         }
         drop(encoded_file_path);
         #[cfg(unix)]
-        if let Some(variant_path) = variant_path {
+        if let Some((variant_path, variant_bytes, shared_context)) = variant {
             match fs::remove_file(&variant_path).await {
-                Ok(()) => debug!(?variant_path, "Deleted executable variant of removed entry"),
+                Ok(()) => {
+                    saturating_sub(&shared_context.executable_variant_bytes, variant_bytes);
+                    debug!(?variant_path, "Deleted executable variant of removed entry");
+                }
                 // Common case: no variant was ever materialized for this digest.
                 Err(err) if err.code == Code::NotFound => {}
                 Err(err) => warn!(
@@ -933,6 +973,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
                 key: key.borrow().into_owned(),
                 generation,
                 version,
+                temp_counted: 0,
             }),
         ));
         let time_since_anchor = if let Ok(d) = anchor_time.duration_since(atime) {
@@ -1433,6 +1474,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
 
         let shared_context = Arc::new(SharedContext {
             active_drop_spawns: AtomicU64::new(0),
+            temp_bytes: AtomicU64::new(0),
+            executable_variant_bytes: AtomicU64::new(0),
             temp_path: spec.temp_path.clone(),
             content_path: spec.content_path.clone(),
             // Only when enabled: otherwise surviving variants are deliberately
@@ -1784,6 +1827,11 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         }
 
         let result = self.create_executable_variant(digest, &variant_path).await;
+        if result.is_ok() {
+            self.shared_context
+                .executable_variant_bytes
+                .fetch_add(digest.size_bytes(), Ordering::Relaxed);
+        }
 
         // The digest may have been evicted mid-copy: its eviction callback ran
         // before the rename published the variant, so nothing owns the file
@@ -1953,6 +2001,11 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 .await
                 .err_tip(|| "Failed to write data into filesystem store")?;
             data_size += data_len as u64;
+            entry
+                .get_encoded_file_path()
+                .write()
+                .await
+                .count_temp(data_len as u64);
         }
 
         upload_size.validate_size(data_size)?;
@@ -2057,6 +2110,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             trace!(?key, "Finished emplace file");
             encoded_file_path.path_type = PathType::Content;
             encoded_file_path.key = key.clone();
+            encoded_file_path.uncount_temp();
             // Insertion can unref this entry immediately under cache pressure.
             drop(encoded_file_path);
             let (inserted, _) = evicting_map
@@ -2131,6 +2185,53 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         }
     }
 
+    /// Where the store keeps its blobs.
+    pub fn content_path(&self) -> &str {
+        &self.shared_context.content_path
+    }
+
+    /// Bytes in the temp path: writes not yet published, and evicted blobs
+    /// waiting for their last reader to let go.
+    pub fn temp_bytes(&self) -> u64 {
+        self.shared_context.temp_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of executable variants, which `max_bytes` does not count.
+    pub fn executable_variant_bytes(&self) -> u64 {
+        self.shared_context
+            .executable_variant_bytes
+            .load(Ordering::Relaxed)
+    }
+
+    /// Unlinks of temp files queued or under way.
+    pub fn unlinks_in_flight(&self) -> u64 {
+        self.shared_context
+            .active_drop_spawns
+            .load(Ordering::Relaxed)
+    }
+
+    /// The byte budget as configured; 0 for none.
+    pub fn configured_max_bytes(&self) -> u64 {
+        self.evicting_map.configured_max_bytes()
+    }
+
+    /// Changes the byte budget the store's inserts evict against.
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        self.evicting_map.set_max_bytes(max_bytes);
+    }
+
+    /// What eviction could free now: every blob not leased.
+    pub fn evictable_bytes(&self) -> u64 {
+        self.evicting_map.evictable_bytes()
+    }
+
+    /// Evicts until the store holds at most `target_bytes`, or every blob
+    /// left is leased; returns the bytes evicted. A blob a reader still
+    /// holds waits in the temp path and is unlinked when it lets go.
+    pub async fn evict_to(&self, target_bytes: u64) -> u64 {
+        self.evicting_map.evict_to(target_bytes).await
+    }
+
     pub fn get_eviction_snapshot(&self) -> EvictionSnapshot {
         self.evicting_map.get_snapshot()
     }
@@ -2166,6 +2267,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 key: temp_key,
                 generation,
                 version: Version::V2,
+                temp_counted: 0,
             },
         )
         .await
@@ -2272,6 +2374,11 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
 
         // Write directly without channel overhead
         if !data.is_empty() {
+            entry
+                .get_encoded_file_path()
+                .write()
+                .await
+                .count_temp(data.len() as u64);
             temp_file
                 .write_all(&data)
                 .await
@@ -2339,6 +2446,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                 key: key.borrow().into_owned(),
                 generation,
                 version: Version::V2,
+                temp_counted: 0,
             }),
         );
         // We are done with the file, if we hold a reference to the file here, it could

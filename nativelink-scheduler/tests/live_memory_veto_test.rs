@@ -142,6 +142,8 @@ async fn live_memory_veto_skips_a_worker_that_reports_no_room() -> Result<(), Er
             NOW_TIME + 1,
             Some(WorkerLoad {
                 free_memory_kb: 1_000,
+                free_disk_kb: None,
+                upload_backlog_bytes: None,
             }),
         )
         .await?;
@@ -151,6 +153,8 @@ async fn live_memory_veto_skips_a_worker_that_reports_no_room() -> Result<(), Er
             NOW_TIME + 1,
             Some(WorkerLoad {
                 free_memory_kb: 50_000,
+                free_disk_kb: None,
+                upload_backlog_bytes: None,
             }),
         )
         .await?;
@@ -237,6 +241,8 @@ async fn a_load_report_with_room_again_wakes_the_matcher() -> Result<(), Error> 
             NOW_TIME + 1,
             Some(WorkerLoad {
                 free_memory_kb: 1_000,
+                free_disk_kb: None,
+                upload_backlog_bytes: None,
             }),
         )
         .await?;
@@ -254,6 +260,8 @@ async fn a_load_report_with_room_again_wakes_the_matcher() -> Result<(), Error> 
             NOW_TIME + 2,
             Some(WorkerLoad {
                 free_memory_kb: 50_000,
+                free_disk_kb: None,
+                upload_backlog_bytes: None,
             }),
         )
         .await?;
@@ -286,6 +294,8 @@ async fn without_the_veto_a_worker_reporting_no_room_still_gets_actions() -> Res
             NOW_TIME + 1,
             Some(WorkerLoad {
                 free_memory_kb: 1_000,
+                free_disk_kb: None,
+                upload_backlog_bytes: None,
             }),
         )
         .await?;

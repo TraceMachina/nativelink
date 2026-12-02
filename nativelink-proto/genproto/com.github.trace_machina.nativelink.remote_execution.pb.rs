@@ -23,6 +23,17 @@ pub struct WorkerLoad {
     /// / kernel can drop at once), or MemAvailable without a limit.
     #[prost(uint64, tag = "1")]
     pub free_memory_kb: u64,
+    /// / Disk the worker could give its next action, in KiB: the figure its
+    /// / own disk guard admits by, never below zero. Absent from older
+    /// / workers and where the work volume cannot be read; such a worker is
+    /// / never vetoed on disk.
+    #[prost(uint64, optional, tag = "2")]
+    pub free_disk_kb: ::core::option::Option<u64>,
+    /// / Bytes of output files the worker's uploads have reached and not yet
+    /// / sent, across all its actions. A gauge: the scheduler does not place
+    /// / by it. Absent from older workers.
+    #[prost(uint64, optional, tag = "3")]
+    pub upload_backlog_bytes: ::core::option::Option<u64>,
 }
 /// / Request object for keep alive requests.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -52,6 +63,12 @@ pub struct RunningOperations {
     /// / operations appear.
     #[prost(message, repeated, tag = "2")]
     pub memory: ::prost::alloc::vec::Vec<OperationMemory>,
+    /// / Of `operation_ids`, those whose `ExecuteComplete` carried
+    /// / `processes_ended` and whose outputs are still uploading. A scheduler
+    /// / adopting them holds their disk, not their memory and CPU. Absent from
+    /// / older workers, whose operations are held whole.
+    #[prost(string, repeated, tag = "3")]
+    pub uploading: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// / One running operation's sampled memory.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -167,6 +184,14 @@ pub struct ExecuteComplete {
     /// / The operation ID that was executed.
     #[prost(string, tag = "1")]
     pub operation_id: ::prost::alloc::string::String,
+    /// / Present when the action ran in a cgroup leaf of its own and the
+    /// / worker saw the leaf empty: every process it started has ended, so
+    /// / its memory and CPU are free while its outputs upload. A scheduler
+    /// / gives those back now, and the disk and the slot with the result.
+    /// / Absent from older workers and for an action without a leaf, whose
+    /// / reservation is held whole until the result.
+    #[prost(message, optional, tag = "2")]
+    pub processes_ended: ::core::option::Option<()>,
 }
 /// / The reservation an action was admitted under, echoed by the worker so
 /// / the measurement and the number it was measured against travel together.
@@ -310,6 +335,15 @@ pub struct ConnectionResult {
     /// / a dead connection to HTTP/2 keepalive alone.
     #[prost(uint64, tag = "6")]
     pub silence_timeout_s: u64,
+    /// / The platform property the scheduler reads an action's disk
+    /// / reservation from when it vetoes placement on the worker's reported
+    /// / free disk (`live_disk_veto`). The worker's disk guard reads the same
+    /// / property, and refuses any action below the disk floor only when this
+    /// / is set: an older scheduler, which sends nothing here, would offer the
+    /// / action again and again. Empty when the scheduler does not veto on
+    /// / disk.
+    #[prost(string, tag = "7")]
+    pub disk_property: ::prost::alloc::string::String,
 }
 /// / The worker took the action it was sent and is about to run it. Until
 /// / this arrives the scheduler has only charged its ledger on the send.
@@ -338,17 +372,7 @@ pub struct ExecuteDeclined {
 }
 /// Nested message and enum types in `ExecuteDeclined`.
 pub mod execute_declined {
-    #[derive(
-        Clone,
-        Copy,
-        Debug,
-        PartialEq,
-        Eq,
-        Hash,
-        PartialOrd,
-        Ord,
-        ::prost::Enumeration
-    )]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
     #[repr(i32)]
     pub enum Reason {
         Unspecified = 0,
@@ -548,6 +572,12 @@ pub enum ResourceOutcome {
     KilledTimeout = 4,
     /// / Killed from outside: a scheduler cancel, or a signal nobody here sent.
     KilledExternal = 5,
+    /// / Killed because the worker's disk ran short under its limit, with
+    /// / nothing left to evict, while the action held more than it reserved.
+    /// / Not a failure of the action: the scheduler requeues it reserving what
+    /// / it wrote (`peak_disk_kb`). Sent only to a scheduler that names a disk
+    /// / property.
+    KilledDiskPressure = 6,
 }
 impl ResourceOutcome {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -562,6 +592,7 @@ impl ResourceOutcome {
             Self::KilledDisk => "KILLED_DISK",
             Self::KilledTimeout => "KILLED_TIMEOUT",
             Self::KilledExternal => "KILLED_EXTERNAL",
+            Self::KilledDiskPressure => "KILLED_DISK_PRESSURE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -573,6 +604,7 @@ impl ResourceOutcome {
             "KILLED_DISK" => Some(Self::KilledDisk),
             "KILLED_TIMEOUT" => Some(Self::KilledTimeout),
             "KILLED_EXTERNAL" => Some(Self::KilledExternal),
+            "KILLED_DISK_PRESSURE" => Some(Self::KilledDiskPressure),
             _ => None,
         }
     }
@@ -610,6 +642,9 @@ pub enum AttemptEndReason {
     /// / The worker finished it but the scheduler could not store the result,
     /// / so the executing sweep requeued it.
     LostResult = 9,
+    /// / Ended because its worker's disk ran short while it held more than it
+    /// / reserved, and requeued reserving what it wrote.
+    OutOfDisk = 10,
 }
 impl AttemptEndReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -628,6 +663,7 @@ impl AttemptEndReason {
             Self::WorkerError => "WORKER_ERROR",
             Self::InputFetchTimeout => "INPUT_FETCH_TIMEOUT",
             Self::LostResult => "LOST_RESULT",
+            Self::OutOfDisk => "OUT_OF_DISK",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -643,6 +679,7 @@ impl AttemptEndReason {
             "WORKER_ERROR" => Some(Self::WorkerError),
             "INPUT_FETCH_TIMEOUT" => Some(Self::InputFetchTimeout),
             "LOST_RESULT" => Some(Self::LostResult),
+            "OUT_OF_DISK" => Some(Self::OutOfDisk),
             _ => None,
         }
     }
@@ -654,10 +691,10 @@ pub mod worker_api_client {
         dead_code,
         missing_docs,
         clippy::wildcard_imports,
-        clippy::let_unit_value,
+        clippy::let_unit_value
     )]
-    use tonic::codegen::*;
     use tonic::codegen::http::Uri;
+    use tonic::codegen::*;
     /// / This API describes how schedulers communicate with Worker nodes.
     /// /
     /// / When a worker node comes online it must be pre-configured with the
@@ -692,14 +729,13 @@ pub mod worker_api_client {
             F: tonic::service::Interceptor,
             T::ResponseBody: Default,
             T: tonic::codegen::Service<
-                http::Request<tonic::body::Body>,
-                Response = http::Response<
-                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                    http::Request<tonic::body::Body>,
+                    Response = http::Response<
+                        <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                    >,
                 >,
-            >,
-            <T as tonic::codegen::Service<
-                http::Request<tonic::body::Body>,
-            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+            <T as tonic::codegen::Service<http::Request<tonic::body::Body>>>::Error:
+                Into<StdError> + std::marker::Send + std::marker::Sync,
         {
             WorkerApiClient::new(InterceptedService::new(inner, interceptor))
         }
@@ -745,33 +781,23 @@ pub mod worker_api_client {
         /// / the worker what worker ID to place in action results.
         pub async fn connect_worker(
             &mut self,
-            request: impl tonic::IntoStreamingRequest<
-                Message = super::UpdateForScheduler,
-            >,
+            request: impl tonic::IntoStreamingRequest<Message = super::UpdateForScheduler>,
         ) -> std::result::Result<
             tonic::Response<tonic::codec::Streaming<super::UpdateForWorker>>,
             tonic::Status,
         > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
+            self.inner.ready().await.map_err(|e| {
+                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
+            })?;
             let codec = tonic_prost::ProstCodec::default();
             let path = http::uri::PathAndQuery::from_static(
                 "/com.github.trace_machina.nativelink.remote_execution.WorkerApi/ConnectWorker",
             );
             let mut req = request.into_streaming_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "com.github.trace_machina.nativelink.remote_execution.WorkerApi",
-                        "ConnectWorker",
-                    ),
-                );
+            req.extensions_mut().insert(GrpcMethod::new(
+                "com.github.trace_machina.nativelink.remote_execution.WorkerApi",
+                "ConnectWorker",
+            ));
             self.inner.streaming(req, path, codec).await
         }
     }
@@ -783,7 +809,7 @@ pub mod worker_api_server {
         dead_code,
         missing_docs,
         clippy::wildcard_imports,
-        clippy::let_unit_value,
+        clippy::let_unit_value
     )]
     use tonic::codegen::*;
     /// Generated trait containing gRPC methods that should be implemented for use with WorkerApiServer.
@@ -792,8 +818,7 @@ pub mod worker_api_server {
         /// Server streaming response type for the ConnectWorker method.
         type ConnectWorkerStream: tonic::codegen::tokio_stream::Stream<
                 Item = std::result::Result<super::UpdateForWorker, tonic::Status>,
-            >
-            + std::marker::Send
+            > + std::marker::Send
             + 'static;
         /// / Registers this worker and informs the scheduler what properties
         /// / this worker supports. The response must be listened on the client
@@ -807,10 +832,7 @@ pub mod worker_api_server {
         async fn connect_worker(
             &self,
             request: tonic::Request<tonic::Streaming<super::UpdateForScheduler>>,
-        ) -> std::result::Result<
-            tonic::Response<Self::ConnectWorkerStream>,
-            tonic::Status,
-        >;
+        ) -> std::result::Result<tonic::Response<Self::ConnectWorkerStream>, tonic::Status>;
     }
     /// / This API describes how schedulers communicate with Worker nodes.
     /// /
@@ -840,10 +862,7 @@ pub mod worker_api_server {
                 max_encoding_message_size: None,
             }
         }
-        pub fn with_interceptor<F>(
-            inner: T,
-            interceptor: F,
-        ) -> InterceptedService<Self, F>
+        pub fn with_interceptor<F>(inner: T, interceptor: F) -> InterceptedService<Self, F>
         where
             F: tonic::service::Interceptor,
         {
@@ -898,21 +917,16 @@ pub mod worker_api_server {
                 "/com.github.trace_machina.nativelink.remote_execution.WorkerApi/ConnectWorker" => {
                     #[allow(non_camel_case_types)]
                     struct ConnectWorkerSvc<T: WorkerApi>(pub Arc<T>);
-                    impl<
-                        T: WorkerApi,
-                    > tonic::server::StreamingService<super::UpdateForScheduler>
-                    for ConnectWorkerSvc<T> {
+                    impl<T: WorkerApi> tonic::server::StreamingService<super::UpdateForScheduler>
+                        for ConnectWorkerSvc<T>
+                    {
                         type Response = super::UpdateForWorker;
                         type ResponseStream = T::ConnectWorkerStream;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::ResponseStream>,
-                            tonic::Status,
-                        >;
+                        type Future =
+                            BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
                         fn call(
                             &mut self,
-                            request: tonic::Request<
-                                tonic::Streaming<super::UpdateForScheduler>,
-                            >,
+                            request: tonic::Request<tonic::Streaming<super::UpdateForScheduler>>,
                         ) -> Self::Future {
                             let inner = Arc::clone(&self.0);
                             let fut = async move {
@@ -943,25 +957,19 @@ pub mod worker_api_server {
                     };
                     Box::pin(fut)
                 }
-                _ => {
-                    Box::pin(async move {
-                        let mut response = http::Response::new(
-                            tonic::body::Body::default(),
-                        );
-                        let headers = response.headers_mut();
-                        headers
-                            .insert(
-                                tonic::Status::GRPC_STATUS,
-                                (tonic::Code::Unimplemented as i32).into(),
-                            );
-                        headers
-                            .insert(
-                                http::header::CONTENT_TYPE,
-                                tonic::metadata::GRPC_CONTENT_TYPE,
-                            );
-                        Ok(response)
-                    })
-                }
+                _ => Box::pin(async move {
+                    let mut response = http::Response::new(tonic::body::Body::default());
+                    let headers = response.headers_mut();
+                    headers.insert(
+                        tonic::Status::GRPC_STATUS,
+                        (tonic::Code::Unimplemented as i32).into(),
+                    );
+                    headers.insert(
+                        http::header::CONTENT_TYPE,
+                        tonic::metadata::GRPC_CONTENT_TYPE,
+                    );
+                    Ok(response)
+                }),
             }
         }
     }

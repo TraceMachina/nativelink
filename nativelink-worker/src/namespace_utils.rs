@@ -123,7 +123,14 @@ const fn is_denial(errno: i32) -> bool {
 /// refuses it gets the namespaces an action had before the fresh `/proc`
 /// existed, and the action keeps the host's `/proc`. On failure the error
 /// is the errno. Async-signal-safe.
-fn unshare_action_namespaces(mount: bool) -> Result<bool, i32> {
+fn unshare_action_namespaces(mount: bool, cgroup: bool) -> Result<bool, i32> {
+    // An action in a cgroup leaf gets a cgroup namespace rooted there, so it
+    // cannot move itself out where the hierarchy is mounted with
+    // nsdelegate. A kernel without cgroup namespaces runs it without one.
+    // SAFETY: as below.
+    if cgroup && unsafe { libc::unshare(ACTION_NAMESPACES | libc::CLONE_NEWCGROUP) } == 0 {
+        return Ok(true);
+    }
     // SAFETY: Unshare does not have any unsafe effects and modifies no
     // memory, it is also async-signal-safe.
     if unsafe { libc::unshare(ACTION_NAMESPACES) } == 0 {
@@ -170,7 +177,7 @@ const fn probe_exit_code(step: NamespaceErrorType, errno: i32) -> i32 {
 /// refuses it with EOVERFLOW. On failure the error is the exit code to
 /// report it with. Async-signal-safe.
 fn enter_probe_namespaces(mount: bool, uid_map: &[u8], gid_map: &[u8]) -> Result<(), i32> {
-    let has_mount_namespace = unshare_action_namespaces(mount)
+    let has_mount_namespace = unshare_action_namespaces(mount, false)
         .map_err(|errno| probe_exit_code(NamespaceErrorType::Unshare, errno))?;
     if let Err(err) = write_signal_safe(c"/proc/self/setgroups", b"deny")
         && err != libc::EPERM
@@ -862,6 +869,7 @@ pub fn configure_namespace(
         root_action_directory,
         action_directory,
         &[],
+        false,
     )
 }
 
@@ -876,6 +884,7 @@ pub fn configure_namespace_with_input_mounts(
     root_action_directory: &core::ffi::CStr,
     action_directory: &core::ffi::CStr,
     input_mounts: &[ReadOnlyBindMount],
+    cgroup_namespace: bool,
 ) -> std::io::Result<()> {
     if !mount && !input_mounts.is_empty() {
         return Err(Error::from_raw_os_error(libc::EINVAL));
@@ -885,7 +894,8 @@ pub fn configure_namespace_with_input_mounts(
     // SAFETY: It is always safe to call getegid on Posix.
     let gid = unsafe { libc::getegid() };
 
-    let has_mount_namespace = unshare_action_namespaces(mount).map_err(Error::from_raw_os_error)?;
+    let has_mount_namespace =
+        unshare_action_namespaces(mount, cgroup_namespace).map_err(Error::from_raw_os_error)?;
 
     if let Err(e) = write_signal_safe(c"/proc/self/setgroups", b"deny") {
         // If we fail to write this it will just make gid_map fail later,

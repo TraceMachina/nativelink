@@ -1982,3 +1982,58 @@ async fn a_sharded_map_evicts_the_older_of_two_shards_entries() -> Result<(), Er
     }
     Ok(())
 }
+
+/// Asked to hold at most a target, the map evicts exactly that far, not on
+/// to the insert watermark `evict_bytes` sets, skips leased entries, and
+/// says how much it evicted. A lowered budget is what the next insert
+/// evicts against.
+#[nativelink_test]
+async fn evict_to_stops_at_the_target_and_keeps_leased_entries() -> Result<(), Error> {
+    const DATA: &str = "12345678";
+    let evicting_map = EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::new(
+        &EvictionPolicy {
+            max_count: 0,
+            max_seconds: 0,
+            max_bytes: 100,
+            evict_bytes: 50,
+        },
+        MockInstantWrapped::default(),
+    );
+    let keys: Vec<DigestInfo> = (0..5u8).map(|i| DigestInfo::new([i; 32], 0)).collect();
+    evicting_map.lease_key(keys[0]);
+    for key in &keys {
+        evicting_map.insert(*key, Bytes::from(DATA).into()).await;
+    }
+    assert_eq!(evicting_map.evictable_bytes(), 32);
+
+    // 40 held, down to 30: one entry of 8 goes and then a second, not the
+    // three a 50-byte watermark below the budget would take.
+    assert_eq!(evicting_map.evict_to(30).await, 16);
+    assert_eq!(evicting_map.get_snapshot().current_bytes(), 24);
+    assert_eq!(
+        evicting_map.size_for_key(&keys[1]).await,
+        None,
+        "oldest first"
+    );
+    assert!(evicting_map.size_for_key(&keys[3]).await.is_some());
+
+    // Everything but the lease.
+    assert_eq!(evicting_map.evict_to(0).await, 16);
+    assert_eq!(evicting_map.size_for_key(&keys[0]).await, Some(8));
+    assert_eq!(evicting_map.evictable_bytes(), 0);
+
+    evicting_map.release_key(&keys[0]).await;
+    evicting_map.set_max_bytes(16);
+    for key in &keys[1..4] {
+        evicting_map.insert(*key, Bytes::from(DATA).into()).await;
+    }
+    // 32 bytes without eviction. A 16-byte budget is below the 50-byte
+    // watermark; it keeps the configured proportion rather than reading 0,
+    // which would be no limit at all.
+    assert!(
+        evicting_map.get_snapshot().current_bytes() <= 16,
+        "inserts evict against the lowered budget: {}",
+        evicting_map.get_snapshot().current_bytes()
+    );
+    Ok(())
+}

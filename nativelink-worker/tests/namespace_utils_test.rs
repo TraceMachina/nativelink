@@ -858,7 +858,7 @@ async fn readonly_input_mount_is_private_and_source_survives_masking() -> Result
     unsafe {
         command.pre_exec(move || {
             namespace_utils::configure_namespace_with_input_mounts(
-                true, None, &root_c, &action_c, &mounts,
+                true, None, &root_c, &action_c, &mounts, false,
             )
         });
     }
@@ -888,7 +888,7 @@ async fn readonly_input_mount_is_private_and_source_survives_masking() -> Result
     unsafe {
         command.pre_exec(move || {
             namespace_utils::configure_namespace_with_input_mounts(
-                true, None, &root_c, &action_c, &mounts,
+                true, None, &root_c, &action_c, &mounts, false,
             )
         });
     }
@@ -947,6 +947,7 @@ async fn readonly_input_mount_survives_private_tmp() -> Result<(), Error> {
                 &root_c,
                 &action_c,
                 &mounts,
+                false,
             )
         });
     }

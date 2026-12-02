@@ -59,6 +59,13 @@ pub const MISSING_INPUT_ERROR_TIP: &str = "action input missing from CAS";
 /// trusting a bare `Unavailable`, which the scheduler raises itself.
 pub const STORE_UNREACHABLE_ERROR_TIP: &str = "worker could not reach its store";
 
+/// Appended to the error of an action the kernel killed because the
+/// worker's actions together reached their memory bound while this one
+/// held no more than its reservation: neither the action's failure nor
+/// the worker's.
+pub const BOUND_KILL_ERROR_TIP: &str =
+    "killed when the worker's actions together reached their memory bound";
+
 /// The error the scheduler requeues an executing operation with when its
 /// worker no longer runs it and no result arrived: the worker ran the
 /// action, the result was lost on the way. A retry spends `max_job_retries`

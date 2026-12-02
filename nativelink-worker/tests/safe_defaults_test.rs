@@ -632,6 +632,7 @@ async fn shutdown_always_drains() -> Result<(), Error> {
         adopts: false,
         adoption_window_s: 0,
         silence_timeout_s: 0,
+        disk_property: String::new(),
     }))
     .await?;
 

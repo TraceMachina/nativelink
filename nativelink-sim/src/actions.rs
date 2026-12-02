@@ -15,7 +15,7 @@
 //! Simulated execution. An action is a duration per phase and an outcome
 //! per attempt; the worker around it is the production `LocalWorker`.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -210,6 +210,42 @@ pub trait ActionSource: Send + Sync + core::fmt::Debug + 'static {
     fn killed(&self, _operation_id: &OperationId) {}
 }
 
+/// What a simulated worker says of its disk: a free figure the scenario
+/// sets, reported on the keepalive as the production worker reports its
+/// guard's room, and the property the scheduler said it vetoes on.
+#[derive(Debug)]
+pub struct SimDisk {
+    free_kb: AtomicU64,
+    scheduler_property: Mutex<Option<String>>,
+}
+
+/// Stands for "not reported".
+const NO_DISK: u64 = u64::MAX;
+
+/// The disk floor the production guard and scheduler share, in KiB.
+const DISK_FLOOR_KB: u64 = 1 << 20;
+
+impl Default for SimDisk {
+    fn default() -> Self {
+        Self {
+            free_kb: AtomicU64::new(NO_DISK),
+            scheduler_property: Mutex::new(None),
+        }
+    }
+}
+
+impl SimDisk {
+    pub fn set_free_kb(&self, free_kb: Option<u64>) {
+        self.free_kb
+            .store(free_kb.unwrap_or(NO_DISK), Ordering::Release);
+    }
+
+    fn free_kb(&self) -> Option<u64> {
+        let free_kb = self.free_kb.load(Ordering::Acquire);
+        (free_kb != NO_DISK).then_some(free_kb)
+    }
+}
+
 /// The `RunningActionsManager` of one simulated worker.
 #[derive(Debug)]
 pub struct SimActionsManager {
@@ -217,6 +253,10 @@ pub struct SimActionsManager {
     source: Arc<dyn ActionSource>,
     running: Arc<Mutex<HashMap<OperationId, Arc<KillSwitch>>>>,
     metrics: Arc<Metrics>,
+    disk: Arc<SimDisk>,
+    /// Each action runs in a cgroup leaf of its own, so the worker says
+    /// when its processes have all ended.
+    cgroup_leaves: bool,
 }
 
 impl SimActionsManager {
@@ -226,7 +266,20 @@ impl SimActionsManager {
             source,
             running: Arc::new(Mutex::new(HashMap::new())),
             metrics: Arc::new(Metrics::default()),
+            disk: Arc::new(SimDisk::default()),
+            cgroup_leaves: false,
         }
+    }
+
+    #[must_use]
+    pub const fn with_cgroup_leaves(mut self, cgroup_leaves: bool) -> Self {
+        self.cgroup_leaves = cgroup_leaves;
+        self
+    }
+
+    /// The worker's disk as the scenario scripts it.
+    pub const fn disk(&self) -> &Arc<SimDisk> {
+        &self.disk
     }
 
     /// Executions this worker has not finished.
@@ -267,6 +320,18 @@ impl RunningActionsManager for SimActionsManager {
         start_execute: StartExecute,
     ) -> Result<Arc<SimRunningAction>, Error> {
         let plan = self.source.plan(&start_execute)?;
+        let property = self.disk.scheduler_property.lock().clone();
+        let disk_kb = property
+            .and_then(|property| {
+                start_execute
+                    .platform
+                    .as_ref()?
+                    .properties
+                    .iter()
+                    .find(|p| p.name == property)
+                    .and_then(|p| p.value.parse::<u64>().ok())
+            })
+            .unwrap_or(0);
         let operation_id = OperationId::from(start_execute.operation_id);
         let kill = Arc::new(KillSwitch::default());
         self.running
@@ -287,6 +352,9 @@ impl RunningActionsManager for SimActionsManager {
             work_directory: String::new(),
             started: AtomicBool::new(false),
             ended: AtomicBool::new(false),
+            disk: self.disk.clone(),
+            disk_kb,
+            processes_ended: self.cgroup_leaves,
         }))
     }
 
@@ -322,6 +390,16 @@ impl RunningActionsManager for SimActionsManager {
     fn metrics(&self) -> &Arc<Metrics> {
         &self.metrics
     }
+
+    fn free_disk_kb(&self) -> Option<u64> {
+        self.disk.free_kb()
+    }
+
+    fn registered_disk(&self, _advertised_kb: Option<u64>, scheduler_property: Option<&str>) {
+        *self.disk.scheduler_property.lock() = scheduler_property
+            .filter(|property| !property.is_empty())
+            .map(str::to_string);
+    }
 }
 
 #[derive(Debug)]
@@ -340,6 +418,12 @@ pub struct SimRunningAction {
     work_directory: String,
     started: AtomicBool,
     ended: AtomicBool,
+    disk: Arc<SimDisk>,
+    /// The disk it reserved under the scheduler's property.
+    disk_kb: u64,
+    /// What it says once its execution returned: see
+    /// `SimActionsManager::cgroup_leaves`.
+    processes_ended: bool,
 }
 
 /// An execution whose task was aborted (the worker dropped it on a
@@ -384,6 +468,22 @@ impl RunningAction for SimRunningAction {
     }
 
     async fn prepare_action(self: Arc<Self>) -> Result<Arc<Self>, Error> {
+        // The production guard against the scripted figure: with a
+        // scheduler that vetoes on disk, refused as backpressure when it
+        // does not fit beside what else runs; alone, it runs.
+        let alone = self.running.lock().len() <= 1;
+        if !alone
+            && self.disk.scheduler_property.lock().is_some()
+            && let Some(free_kb) = self.disk.free_kb()
+            && (free_kb < self.disk_kb || free_kb < DISK_FLOOR_KB)
+        {
+            return Err(make_err!(
+                Code::ResourceExhausted,
+                "Not enough free disk for {}: reserved {} KiB, {free_kb} KiB of room",
+                self.action,
+                self.disk_kb
+            ));
+        }
         self.phase(self.prepare).await?;
         Ok(self)
     }
@@ -445,5 +545,9 @@ impl RunningAction for SimRunningAction {
 
     fn get_work_directory(&self) -> &String {
         &self.work_directory
+    }
+
+    fn processes_ended(&self) -> bool {
+        self.processes_ended
     }
 }

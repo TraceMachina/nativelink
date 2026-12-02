@@ -655,9 +655,11 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                 // scheduler with `live_memory_veto` can skip a worker whose
                 // actions declared less than they use. The figure is the
                 // last one read; a keepalive never waits on a file.
-                let load = free_memory
-                    .get()
-                    .map(|free_memory_kb| WorkerLoad { free_memory_kb });
+                let load = free_memory.get().map(|free_memory_kb| WorkerLoad {
+                    free_memory_kb,
+                    free_disk_kb: running_actions_manager.free_disk_kb(),
+                    upload_backlog_bytes: running_actions_manager.upload_backlog_bytes(),
+                });
                 let operation_ids = held.report();
                 // Each running action's sampled peak, so a scheduler that
                 // loses this worker can tell which action outgrew its
@@ -675,6 +677,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                     running_operations: Some(RunningOperations {
                         operation_ids,
                         memory,
+                        uploading: held.uploading(),
                     }),
                 };
                 if let Err(e) = grpc_client.keep_alive(request).await {
@@ -1001,13 +1004,12 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 let worker_id = self.worker_id.clone();
                                 let running_actions_manager = self.running_actions_manager.clone();
                                 let mut grpc_client = self.grpc_client.clone();
-                                let complete = ExecuteComplete {
-                                    operation_id: operation_id.clone(),
-                                };
+                                let complete_id = operation_id.clone();
                                 let single_use = self.config.single_use;
                                 // Weak: the task lives in what the worker holds,
                                 // and a strong count would keep both alive.
                                 let held = Arc::downgrade(&self.held);
+                                let uploading = held.clone();
                                 let held_operation_id = operation_id.clone();
                                 self.metrics.clone().wrap(move |metrics| async move {
                                     metrics.preconditions.wrap(preconditions_met(precondition_script_cfg, &extra_envs, precondition_timeout))
@@ -1034,13 +1036,21 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                             .clone()
                                             .prepare_action()
                                             .and_then(RunningAction::execute)
-                                            .and_then(|result| async move {
+                                            .and_then(|action| async move {
                                                 // Reusable workers release their slot during upload.
                                                 // A single-use worker must never advertise another slot.
                                                 if !single_use {
-                                                    drop(grpc_client.execution_complete(complete).await);
+                                                    let processes_ended = action.processes_ended();
+                                                    // Marked first, so a reconnect from here on reports it.
+                                                    if processes_ended && let Some(held) = uploading.upgrade() {
+                                                        held.mark_uploading(&complete_id);
+                                                    }
+                                                    drop(grpc_client.execution_complete(ExecuteComplete {
+                                                        operation_id: complete_id,
+                                                        processes_ended: processes_ended.then_some(()),
+                                                    }).await);
                                                 }
-                                                Ok(result)
+                                                Ok(action)
                                             })
                                             .and_then(RunningAction::upload_results)
                                             .and_then(|action| async move {
@@ -1264,6 +1274,69 @@ fn enforcement_config(config: &LocalWorkerConfig) -> ResourceEnforcementConfig {
     config.resource_enforcement.clone().unwrap_or_default()
 }
 
+/// The cgroup subtree the worker runs its actions in, when the
+/// configuration asks for one and the worker can take its cgroup over.
+#[cfg(target_os = "linux")]
+async fn take_cgroup_over(
+    config: &LocalWorkerConfig,
+    observed: Option<crate::capacity::ObservedCapacity>,
+) -> Option<crate::cgroup_leaf::Delegated> {
+    if !enforcement_config(config).cgroup_leaves {
+        return None;
+    }
+    let overhead_kb = config.capacity.as_ref().map_or_else(
+        || nativelink_config::cas_server::CapacityConfig::default().overhead_memory_kb,
+        |capacity| capacity.overhead_memory_kb,
+    );
+    match crate::blocking::off_runtime("cgroup_takeover", move || {
+        crate::cgroup_leaf::delegate_live(&crate::cgroup_leaf::RealFs, overhead_kb)
+    })
+    .await
+    {
+        Ok(Ok(tree)) => {
+            info!(
+                cgroup = %tree.root.display(),
+                bound_kb = ?tree.bound_kb,
+                swept = tree.swept,
+                "Running each action in a cgroup leaf of its own"
+            );
+            let headroom = crate::capacity::advertised_memory_headroom_percent(config);
+            let advertised_kb = crate::capacity::advertised_memory_kb(
+                config.capacity.as_ref(),
+                headroom,
+                observed
+                    .filter(|_| config.capacity.is_some() || !config.advertise_above_cgroup_limits),
+                &config.platform_properties,
+                &enforcement_config(config).memory_property_name,
+            );
+            if let (Some(bound_kb), Some(advertised_kb)) = (tree.bound_kb, advertised_kb)
+                && advertised_kb.saturating_mul(100 + headroom) / 100 > bound_kb
+            {
+                warn!(
+                    advertised_kb,
+                    bound_kb,
+                    "The memory advertised, with headroom, is more than the actions' bound: actions that together pass the bound are killed there, and one within its reservation is requeued without a larger one"
+                );
+            }
+            Some(tree)
+        }
+        Ok(Err(refusal)) => {
+            warn!(
+                %refusal,
+                "cgroup leaves off: {refusal}; measuring actions by the process sampler"
+            );
+            None
+        }
+        Err(err) => {
+            warn!(
+                ?err,
+                "cgroup leaves off; measuring actions by the process sampler"
+            );
+            None
+        }
+    }
+}
+
 /// What the worker holds its actions to. `None` only when the
 /// configuration turns both axes off.
 fn resource_enforcement(config: &LocalWorkerConfig) -> Option<ResourceEnforcement> {
@@ -1412,6 +1485,10 @@ pub fn unstated_defaults(
     }
     notes
 }
+
+/// How often the worker reads its work volume, shrinks or regrows its caches
+/// and works out the room it reports.
+const DISK_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 type ConnectionFactory<T> = Box<dyn Fn() -> BoxFuture<'static, Result<T, Error>> + Send + Sync>;
 
@@ -1640,6 +1717,15 @@ pub async fn new_local_worker(
         ));
     }
     let observed = crate::capacity::observe_cgroup();
+    #[cfg(target_os = "linux")]
+    let cgroup_leaves = take_cgroup_over(&config, observed).await.map(|tree| {
+        Arc::new(crate::cgroup_leaf::LeafPool::new(
+            crate::cgroup_leaf::RealFs,
+            tree.actions,
+        ))
+    });
+    #[cfg(not(target_os = "linux"))]
+    let cgroup_leaves = None;
     let notes = unstated_defaults(&config, observed);
     if !notes.is_empty() {
         warn!(
@@ -1845,6 +1931,7 @@ pub async fn new_local_worker(
         Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
             root_action_directory: config.work_directory.clone(),
             execution_configuration: ExecutionConfiguration {
+                cgroup_leaves,
                 max_captured_output_bytes: config.max_captured_output_bytes,
                 kill_grace: if config.kill_grace_ms == 0 {
                     DEFAULT_KILL_GRACE
@@ -1880,6 +1967,15 @@ pub async fn new_local_worker(
                         resource_enforcement
                     },
                 ),
+                disk: {
+                    let enforcement = enforcement_config(&config);
+                    crate::disk::DiskSettings {
+                        limit_kb: enforcement.disk_limit_kb,
+                        ephemeral_limit_kb: enforcement.ephemeral_storage_limit_kb,
+                        dedicated: enforcement.disk_dedicated,
+                        probe: None,
+                    }
+                },
             },
             cas_store: fast_slow_store,
             ac_store,
@@ -1898,6 +1994,21 @@ pub async fn new_local_worker(
             #[cfg(target_os = "linux")]
             use_namespaces,
         })?);
+    running_actions_manager.check_volumes().await;
+    {
+        let manager = Arc::downgrade(&running_actions_manager);
+        // Detached: it runs for the worker's whole life, and ends with the
+        // manager.
+        drop(background_spawn!("disk_refresh", async move {
+            loop {
+                time::sleep(DISK_REFRESH_INTERVAL).await;
+                let Some(manager) = manager.upgrade() else {
+                    return;
+                };
+                manager.refresh_disk().await;
+            }
+        }));
+    }
     // What actions leave behind is reaped here; see `crate::reaper`.
     if let Err(err) = crate::reaper::become_subreaper() {
         warn!(
@@ -2157,7 +2268,25 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
         // Read when the worker was built. `admits_when_idle` is decided
         // once, so what admission does and what the scheduler is told
         // always agree.
-        let platform_properties = self.cgroup.platform_properties.clone()?;
+        let mut platform_properties = self.cgroup.platform_properties.clone()?;
+        // Disk joins CPU and memory when the worker derives its capacity,
+        // unless the pool types it.
+        let disk_property = enforcement_config(&self.config).disk_property_name;
+        if self.config.capacity.is_some()
+            && !platform_properties.contains_key(&disk_property)
+            && let Some(disk_kb) = self.running_actions_manager.derived_disk_kb()
+        {
+            platform_properties.insert(
+                disk_property.clone(),
+                WorkerProperty::Values(vec![disk_kb.to_string()]),
+            );
+        }
+        let advertised_disk_kb = match platform_properties.get(&disk_property) {
+            Some(WorkerProperty::Values(values)) => {
+                values.first().and_then(|value| value.parse::<u64>().ok())
+            }
+            _ => None,
+        };
         let observed = self.cgroup.observed;
         let admits_when_idle = self.cgroup.memory_limited;
         let mut connect_worker_request = make_connect_worker_request(
@@ -2192,6 +2321,7 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
         connect_worker_request.running_operations = Some(RunningOperations {
             operation_ids: self.held.report(),
             memory: Vec::new(),
+            uploading: self.held.uploading(),
         });
         let mut update_for_worker_stream = client
             .connect_worker(connect_worker_request)
@@ -2225,6 +2355,10 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
                 first_msg_update
             ));
         };
+        self.running_actions_manager
+            .registered_disk(advertised_disk_kb, Some(answer.disk_property.as_str()));
+        self.running_actions_manager
+            .registered_slots(max_inflight_tasks);
         Ok((
             Registered {
                 // A scheduler that took the worker's own name acknowledges

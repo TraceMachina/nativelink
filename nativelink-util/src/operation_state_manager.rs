@@ -162,7 +162,10 @@ pub enum UpdateOperationType {
     UpdateWithDisconnect(Option<LossEscalation>),
 
     /// Notification that the execution stage has completed and it's just IO happening now.
-    ExecutionComplete,
+    /// `processes_ended`: the worker saw every process of the action end in
+    /// a cgroup leaf of its own, so its memory and CPU are free while its
+    /// outputs upload.
+    ExecutionComplete { processes_ended: bool },
 
     /// The worker never ran the action: it declined the dispatch, the
     /// dispatch never reached it, or it never acknowledged it. Requeue
@@ -180,9 +183,25 @@ pub struct Decline {
     pub reason: String,
 }
 
+/// What an action was ended for before its reservation was raised.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EscalationKind {
+    /// Killed for memory.
+    #[default]
+    Memory,
+    /// Ended for disk pressure on its worker.
+    Disk,
+    /// Ended for disk pressure where no worker advertises disk: requeued as
+    /// it was, since a reservation would match no worker, but counted
+    /// against the same budget as `Disk`.
+    DiskAsIs,
+}
+
 /// A reservation to raise before an action runs again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Escalation {
+    /// What it was ended for; each has its own budget.
+    pub kind: EscalationKind,
     /// The platform property carrying the reservation.
     pub property: String,
     /// The new value.

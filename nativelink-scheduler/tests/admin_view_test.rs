@@ -793,7 +793,10 @@ async fn free_slots_for_an_unlimited_and_a_vetoed_worker() -> Result<(), Error> 
             .worker_keep_alive_received(
                 &vetoed,
                 MockClock::time().as_secs(),
-                Some(WorkerLoad { free_memory_kb: 1 }),
+                Some(WorkerLoad {
+                    free_memory_kb: 1,
+                    ..Default::default()
+                }),
             )
             .await?;
         let (tx, mut rx) = mpsc::channel(16);
@@ -1227,6 +1230,7 @@ async fn a_view_without_the_executing_listing_fails() -> Result<(), Error> {
             std::collections::HashMap::new(),
         )),
         WorkerAllocationStrategy::default(),
+        None,
         None,
         None,
         None,

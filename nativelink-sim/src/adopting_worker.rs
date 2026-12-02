@@ -144,6 +144,7 @@ impl Held {
                 .cloned()
                 .collect(),
             memory: Vec::new(),
+            uploading: Vec::new(),
         }
     }
 }

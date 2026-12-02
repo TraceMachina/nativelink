@@ -87,6 +87,8 @@ pub(crate) struct MockWorkerApiClient {
     pub going_away_count: Arc<AtomicU64>,
     pub going_away_drain: Arc<std::sync::atomic::AtomicBool>,
     pub execution_complete_count: Arc<AtomicU64>,
+    /// Every `ExecuteComplete` the worker sent, in order.
+    pub execution_completes: Arc<std::sync::Mutex<Vec<ExecuteComplete>>>,
     /// Every keepalive request the worker sent, in order.
     pub keep_alive_requests: Arc<std::sync::Mutex<Vec<KeepAliveRequest>>>,
     /// When each keepalive send started, on tokio's clock.
@@ -115,6 +117,7 @@ impl MockWorkerApiClient {
             going_away_count: Arc::new(AtomicU64::new(0)),
             going_away_drain: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             execution_complete_count: Arc::new(AtomicU64::new(0)),
+            execution_completes: Arc::new(std::sync::Mutex::new(Vec::new())),
             keep_alive_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
             keep_alive_starts: Arc::new(std::sync::Mutex::new(Vec::new())),
             keep_alive_send_times: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -310,9 +313,10 @@ impl WorkerApiClientTrait for MockWorkerApiClient {
         }
     }
 
-    async fn execution_complete(&mut self, _request: ExecuteComplete) -> Result<(), Error> {
+    async fn execution_complete(&mut self, request: ExecuteComplete) -> Result<(), Error> {
         self.execution_complete_count
             .fetch_add(1, Ordering::Relaxed);
+        self.execution_completes.lock().unwrap().push(request);
         Ok(())
     }
 

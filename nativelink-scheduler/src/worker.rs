@@ -123,6 +123,40 @@ pub struct PendingActionInfoData {
     /// how its attempt ends and the error it is queued again with. It
     /// counts only while that kill is outstanding (`kill_requested_at`).
     pub overdue_cause: Option<String>,
+    /// What of its reservation the worker's ledger got back when its
+    /// processes ended, while its outputs upload. `None` until then.
+    pub released: Option<PlatformProperties>,
+}
+
+impl PendingActionInfoData {
+    /// The reservation's `name`, unless it came back when the action's
+    /// processes ended.
+    pub fn holds(&self, name: &str) -> Option<&PlatformPropertyValue> {
+        if self
+            .released
+            .as_ref()
+            .is_some_and(|released| released.properties.contains_key(name))
+        {
+            return None;
+        }
+        self.action_info.platform_properties.properties.get(name)
+    }
+
+    /// What the action holds on its worker's ledger.
+    fn held(&self) -> PlatformProperties {
+        let mut held = self.action_info.platform_properties.clone();
+        held.properties.retain(|name, _| self.holds(name).is_some());
+        held
+    }
+
+    /// The `Minimum` properties among `names` that it reserved.
+    pub(crate) fn releasable(&self, names: &[&str]) -> PlatformProperties {
+        let mut releasable = self.action_info.platform_properties.clone();
+        releasable.properties.retain(|name, value| {
+            names.contains(&name.as_str()) && matches!(value, PlatformPropertyValue::Minimum(_))
+        });
+        releasable
+    }
 }
 
 /// How many keepalive reports in a row may leave an acknowledged operation
@@ -202,6 +236,10 @@ pub struct Worker {
     /// connection, whose loss requeues them at once.
     pub running_on_connect: Option<Vec<OperationId>>,
 
+    /// Of `running_on_connect`, those whose processes had all ended and
+    /// whose outputs were uploading: adopted without their memory and CPU.
+    pub uploading_on_connect: Vec<OperationId>,
+
     /// The smallest reservation this worker declined for load while it held
     /// nothing else, from a worker that does not admit when idle (an older
     /// one, or one with no cgroup limit). It is not offered that much or
@@ -235,6 +273,10 @@ pub struct Worker {
     /// What the worker last reported having to spare, from its keepalive;
     /// `None` until it reports, and for workers that never do.
     pub last_load: Option<WorkerLoad>,
+
+    /// The disk, in KiB, reserved by what was sent to the worker since its
+    /// last report of free disk, which that report cannot have counted.
+    pub disk_since_load_kb: u64,
 
     /// Stats about the worker.
     #[metric]
@@ -348,6 +390,7 @@ impl Worker {
             connection: 0,
             id_chosen_by: WorkerIdChosenBy::Scheduler,
             running_on_connect: None,
+            uploading_on_connect: Vec::new(),
             idle_declined_kb: None,
             is_draining: false,
             drain: None,
@@ -356,6 +399,7 @@ impl Worker {
             tripwire: TripwireState::Clear,
             max_inflight_tasks,
             last_load: None,
+            disk_since_load_kb: 0,
             metrics: Arc::new(Metrics {
                 connected_timestamp: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -382,6 +426,7 @@ impl Worker {
     pub fn send_initial_connection_result(
         &mut self,
         memory_property: Option<&str>,
+        disk_property: Option<&str>,
         silence_timeout_s: u64,
     ) -> Result<(), Error> {
         send_msg_to_worker(
@@ -390,6 +435,7 @@ impl Worker {
                 worker_id: self.id.clone().into(),
                 dispatch_ack: true,
                 memory_property: memory_property.unwrap_or_default().to_string(),
+                disk_property: disk_property.unwrap_or_default().to_string(),
                 adopts: self.keeps_actions(),
                 adoption_window_s: if self.keeps_actions() {
                     ADOPTION_WINDOW.as_secs()
@@ -610,6 +656,7 @@ impl Worker {
                     last_usage: None,
                     reported_peak_memory_kb: 0,
                     overdue_cause: None,
+                    released: None,
                 },
             );
             Ok(())
@@ -638,21 +685,20 @@ impl Worker {
             existing.kill_requested_at = pending.kill_requested_at;
             return Ok(());
         }
-        let properties = &pending.action_info.platform_properties;
+        let properties = pending.held();
         if !properties.is_satisfied_by(&self.platform_properties, false) {
             return Err(Box::new(pending));
         }
-        reduce_platform_properties(&mut self.platform_properties, properties);
+        reduce_platform_properties(&mut self.platform_properties, &properties);
         self.running_action_infos.insert(operation_id, pending);
         Ok(())
     }
 
-    /// Releases everything the action reserved. This is the only place the
-    /// `Minimum` budget comes back: the worker's `ExecuteComplete` used to
-    /// restore it when the process exited, but the action is still resident
-    /// through output upload, which is where its memory peaks (output buffers,
-    /// the upload fan-out), so handing the budget back then admitted new work
-    /// onto a worker at its fullest.
+    /// Releases everything the action still holds, whatever ends it. An
+    /// action's `Minimum` budget otherwise comes back only in
+    /// [`Self::release_at_exit`]: the action is resident through output
+    /// upload, so its memory comes back early only once the worker shows its
+    /// processes have all ended; the upload's own memory is the worker's.
     pub(crate) fn complete_action(&mut self, operation_id: &OperationId) -> Result<(), Error> {
         let pending_action_info = self.running_action_infos.remove(operation_id).err_tip(|| {
             format!(
@@ -660,11 +706,30 @@ impl Worker {
                 self.id, operation_id
             )
         })?;
-        self.restore_platform_properties(&pending_action_info.action_info.platform_properties);
+        self.restore_platform_properties(&pending_action_info.held());
         self.is_paused = false;
         self.pause_needs_kb = None;
         self.metrics.actions_completed.inc();
         Ok(())
+    }
+
+    /// Gives back the `names` properties of the operation's reservation,
+    /// its memory and CPU, when the worker says its processes have all
+    /// ended; disk and the slot stay until its result. Only for an operation
+    /// on this worker whose dispatch it acknowledged, which a message from
+    /// an earlier attempt precedes, and only once. Returns whether anything
+    /// came back.
+    pub(crate) fn release_at_exit(&mut self, operation_id: &OperationId, names: &[&str]) -> bool {
+        let Some(pending) = self.running_action_infos.get_mut(operation_id) else {
+            return false;
+        };
+        if !pending.accepted || pending.released.is_some() {
+            return false;
+        }
+        let released = pending.releasable(names);
+        pending.released = Some(released.clone());
+        self.restore_platform_properties(&released);
+        !released.properties.is_empty()
     }
 
     pub fn has_actions(&self) -> bool {
@@ -815,6 +880,7 @@ mod tests {
                     missed_reports: 0,
                     reported_peak_memory_kb: 0,
                     overdue_cause: None,
+                    released: None,
                 },
             );
             assert!(adopted.is_ok(), "an operation it runs was handed back");

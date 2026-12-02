@@ -95,6 +95,7 @@ async fn register(
                     adopts: false,
                     adoption_window_s: 0,
                     silence_timeout_s: 0,
+                    disk_property: String::new(),
                 })),
             })
             .unwrap(),
@@ -102,6 +103,39 @@ async fn register(
         .await
         .map_err(|e| make_input_err!("Could not send : {:?}", e))?;
     Ok(tx_stream)
+}
+
+/// The disk the worker's guard would give its next action rides on every
+/// keepalive beside its free memory; the scheduler vetoes on that figure.
+/// The upload backlog rides with them.
+#[nativelink_test(start_paused = true)]
+async fn the_keepalive_carries_the_guards_disk_figure() -> Result<(), Error> {
+    let mut test_context = setup_local_worker_customized(
+        config_with_keepalive_every(Duration::from_secs(1)),
+        |worker| worker.with_free_memory_fn(Arc::new(|| Some(4242))),
+    )
+    .await;
+    *test_context.actions_manager.free_disk_kb.lock().unwrap() = Some(1_234_567);
+    *test_context
+        .actions_manager
+        .upload_backlog_bytes
+        .lock()
+        .unwrap() = Some(7_654_321);
+    let client = test_context.client.clone();
+    client.keep_alives_succeed.store(true, Ordering::Release);
+    let _tx_stream = register(&mut test_context).await?;
+    while client.keep_alive_requests.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        client.keep_alive_requests.lock().unwrap()[0].load,
+        Some(WorkerLoad {
+            free_memory_kb: 4242,
+            free_disk_kb: Some(1_234_567),
+            upload_backlog_bytes: Some(7_654_321),
+        })
+    );
+    Ok(())
 }
 
 /// The worker's free memory is several cgroup file reads. Once the worker is
@@ -135,7 +169,9 @@ async fn free_memory_is_read_off_the_runtime() -> Result<(), Error> {
         assert_eq!(
             request.load,
             Some(WorkerLoad {
-                free_memory_kb: 4242
+                free_memory_kb: 4242,
+                free_disk_kb: None,
+                upload_backlog_bytes: None,
             })
         );
     }
@@ -383,6 +419,7 @@ async fn a_stuck_worker_gives_up_what_it_would_have_kept() -> Result<(), Error> 
         adopts: true,
         adoption_window_s: 60,
         silence_timeout_s: 0,
+        disk_property: String::new(),
     }))
     .await?;
     let action_info = ActionInfo {
@@ -486,6 +523,7 @@ impl WorkerApi for CountingScheduler {
                 adopts: false,
                 adoption_window_s: 0,
                 silence_timeout_s: 0,
+                disk_property: String::new(),
             })),
         };
         // The registration's answer, then an open stream.

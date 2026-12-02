@@ -16,7 +16,7 @@ use core::cmp::min;
 use core::convert::Into;
 use core::fmt::Debug;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::vec_deque::VecDeque;
@@ -63,8 +63,8 @@ use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_store::filesystem_store::{FileEntry, FileEntryImpl, FilesystemStore};
 use nativelink_store::grpc_store::GrpcStore;
 use nativelink_util::action_messages::{
-    ActionInfo, ActionResult, DirectoryInfo, ExecutionMetadata, FileInfo, NameOrPath, OperationId,
-    STORE_UNREACHABLE_ERROR_TIP, SymlinkInfo, to_execute_response,
+    ActionInfo, ActionResult, BOUND_KILL_ERROR_TIP, DirectoryInfo, ExecutionMetadata, FileInfo,
+    NameOrPath, OperationId, STORE_UNREACHABLE_ERROR_TIP, SymlinkInfo, to_execute_response,
 };
 use nativelink_util::common::{DigestInfo, fs};
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
@@ -114,12 +114,79 @@ const DEFAULT_HISTORICAL_RESULTS_STRATEGY: UploadCacheResultsStrategy =
 
 const RESOURCE_USAGE_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
-/// How many output files are open for upload at once, across the whole
-/// output tree: one semaphore, taken around each file from open to upload,
-/// so nested directories cannot multiply the bound. An unbounded set has hit
-/// the descriptor limit on actions with tens of thousands of outputs. The
-/// same number bounds each stream's fan-out.
+/// How many output files are open for upload at once on the worker, across
+/// every action's output tree, at the least: one pool, taken around each
+/// file from open to upload, so neither nested directories nor actions
+/// uploading together can multiply the bound. An unbounded set has hit the
+/// descriptor limit on actions with tens of thousands of outputs. The pool
+/// grows to `ACTION_UPLOAD_CONCURRENCY` for each slot the worker registers,
+/// so actions finishing together each keep their share. The same number
+/// bounds each stream's fan-out.
 const UPLOAD_CONCURRENCY: usize = 64;
+
+/// How many of the worker's upload permits one action holds or waits for at
+/// once. The pool serves its waiters in order, so without this one wide
+/// output tree would queue ahead of every other action's files.
+const ACTION_UPLOAD_CONCURRENCY: usize = 16;
+
+/// The permits an output file holds from open to end of upload: its
+/// action's, then the worker's. The file counts on its action's backlog
+/// from when the upload reaches it until it is uploaded.
+#[derive(Clone, Debug)]
+struct Uploads {
+    action: Arc<Semaphore>,
+    worker: Arc<Semaphore>,
+    backlog: Arc<UploadBacklog>,
+}
+
+/// An action's output bytes the upload has reached and not yet sent,
+/// counted into the worker's total until each file uploads or the upload
+/// ends. No pass over the outputs counts them ahead of the upload.
+#[derive(Debug)]
+struct UploadBacklog {
+    left: AtomicU64,
+    metrics: Arc<Metrics>,
+}
+
+impl UploadBacklog {
+    fn add(&self, bytes: u64) {
+        self.left.fetch_add(bytes, Ordering::Relaxed);
+        self.metrics
+            .upload_backlog_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Takes off `bytes`, or what is left if that is less, from the action
+    /// and the same from the worker, so the worker's total never drops
+    /// below the sum of its actions'.
+    fn uploaded(&self, bytes: u64) {
+        let left = self
+            .left
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                Some(left.saturating_sub(bytes))
+            })
+            .unwrap_or_else(|left| left);
+        self.metrics
+            .upload_backlog_bytes
+            .fetch_sub(left.min(bytes), Ordering::Relaxed);
+    }
+
+    fn clear(&self) {
+        let left = self.left.swap(0, Ordering::Relaxed);
+        self.metrics
+            .upload_backlog_bytes
+            .fetch_sub(left, Ordering::Relaxed);
+    }
+}
+
+impl Uploads {
+    async fn acquire(&self) -> Result<(SemaphorePermit<'_>, SemaphorePermit<'_>), Error> {
+        let closed = |e| make_err!(Code::Internal, "Upload semaphore closed: {e:?}");
+        let action = self.action.acquire().await.map_err(closed)?;
+        let worker = self.worker.acquire().await.map_err(closed)?;
+        Ok((action, worker))
+    }
+}
 
 /// What the sampler observed over an action's lifetime.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +207,9 @@ pub enum KillReason {
     Timeout,
     Memory,
     Disk,
+    /// The work volume ran short under its limit with nothing left to
+    /// evict, and this action held the most past its reservation.
+    DiskPressure,
     External,
 }
 
@@ -163,6 +233,17 @@ fn tag_missing_input(err: Error) -> Error {
 /// left behind is read to the end.
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Whether an action the kernel killed at a limit above its leaf is sent
+/// back with a larger reservation: the kernel picks the largest task, so
+/// one with no reservation, or over its line at its last sample, is the
+/// likely cause. One within its reservation is requeued as it was.
+pub const fn bound_kill_escalates(memory_reservation: Option<(u64, u64)>, last_kb: u64) -> bool {
+    match memory_reservation {
+        Some((_, limit_kb)) => last_kb > limit_kb,
+        None => true,
+    }
+}
+
 /// Classifies how an action ended. A kill the worker sent names itself; a
 /// SIGKILL nobody here sent, with the last memory sample within 10% of the
 /// limit, is the kernel's OOM killer; any other signal is external.
@@ -175,6 +256,7 @@ pub fn classify_outcome(
     match (kill_reason, signal) {
         (Some(KillReason::Memory), _) => (ResourceOutcome::KilledMemory, true),
         (Some(KillReason::Disk), _) => (ResourceOutcome::KilledDisk, true),
+        (Some(KillReason::DiskPressure), _) => (ResourceOutcome::KilledDiskPressure, true),
         (Some(KillReason::Timeout), _) => (ResourceOutcome::KilledTimeout, false),
         (None, None) => (ResourceOutcome::Completed, false),
         (None, Some(SIGKILL_NUMBER)) => {
@@ -274,6 +356,8 @@ struct ActionResourceUsageSampler {
 enum OverLimit {
     Memory(u64),
     Disk(u64),
+    /// Asked by the disk account; the figure is what the action wrote.
+    DiskPressure(u64),
     /// The worker's cgroup stayed under memory pressure and this action
     /// held the most memory of those running; the figures are its last
     /// sample and the pressure that chose it.
@@ -305,9 +389,43 @@ pub struct ActionMemoryWatch {
     /// how the sampler still counts it and a kill still reaches it. Only
     /// the Linux sampler fills it.
     process_groups: Mutex<Vec<u32>>,
+    /// The cgroup leaf the action runs in, while it runs. Every signal to
+    /// the action goes to the processes in it.
+    leaf: Mutex<Option<crate::cgroup_leaf::LeafLease>>,
 }
 
 impl ActionMemoryWatch {
+    pub fn leaf_path(&self) -> Option<PathBuf> {
+        self.leaf
+            .lock()
+            .as_ref()
+            .map(|lease| lease.path().to_path_buf())
+    }
+
+    /// The leaf and its counters as taken, which the action's figures are
+    /// measured from.
+    fn leaf_start(&self) -> Option<(PathBuf, crate::cgroup_leaf::LeafCounters)> {
+        self.leaf
+            .lock()
+            .as_ref()
+            .map(|lease| (lease.path().to_path_buf(), lease.start()))
+    }
+
+    /// Gives the leaf back; nothing signals through it afterwards. Returns
+    /// whether the action's memory is free: the leaf emptied, and what its
+    /// processes left in shared memory is no more than a reused leaf may
+    /// hold. False without a leaf.
+    async fn release_leaf(&self) -> bool {
+        let Some(lease) = self.leaf.lock().take() else {
+            return false;
+        };
+        crate::blocking::off_runtime("leaf_give_back", move || lease.end())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|left_kb| left_kb <= crate::cgroup_leaf::LEFTOVER_LIMIT_KB)
+    }
+
     pub fn last_memory_kb(&self) -> u64 {
         self.last_memory_kb.load(Ordering::Relaxed)
     }
@@ -442,9 +560,18 @@ struct Ceilings {
 }
 
 /// One disk sample every this many memory samples: a walk of the action
-/// directory is a stat per file, so it runs every ten seconds, not four
-/// times a second.
+/// directory is a stat per file, so it runs every
+/// `crate::disk::WALK_INTERVAL`, not four times a second.
 const DISK_SAMPLE_EVERY: u32 = 40;
+
+/// Where an action's directory is walked from, and where the walks go.
+struct DiskWalk {
+    directory: PathBuf,
+    /// The stamp taken just before the command started.
+    since: SystemTime,
+    walker: Arc<crate::disk::Walker>,
+    record: Arc<crate::disk::ActionDisk>,
+}
 
 /// `oom_limit_kb` is what a SIGKILL nobody here sent is judged against (see
 /// [`classify_outcome`]): the enforced ceiling, or the pod's limit without
@@ -453,7 +580,7 @@ fn start_action_resource_usage_sampler(
     pgid: u32,
     ceilings: Ceilings,
     oom_limit_kb: Option<u64>,
-    disk_directory: Option<(PathBuf, SystemTime)>,
+    disk_walk: Option<DiskWalk>,
     process_table: Arc<ProcessTableCache>,
 ) -> ActionResourceUsageSampler {
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -464,26 +591,29 @@ fn start_action_resource_usage_sampler(
             stop_rx,
             ceilings,
             oom_limit_kb,
-            disk_directory,
+            disk_walk,
             process_table
         )
     );
     ActionResourceUsageSampler { stop_tx, handle }
 }
 
-/// KiB on disk of the files under `directory` that the action wrote: regular
-/// files modified at or after `since`, the directory's stamp from just
-/// before its command started (see [`directory_stamp`]). Its
-/// inputs were materialized before that, as hard links into the CAS store
-/// or private copies, and keep their earlier times, so they are told apart
-/// by time rather than by link count: a hard link drops to one link the
-/// moment the store evicts the blob, and would then pass for the action's
-/// own. Symlinks and the directories' own blocks are not counted. Blocking;
-/// run it on the blocking pool.
+/// KiB on disk of the files under `directory`. What the action wrote is the
+/// regular files modified at or after `since`, the directory's stamp from
+/// just before its command started (see [`directory_stamp`]). Its inputs
+/// were materialized before that, as hard links into the CAS store or
+/// private copies, and keep their earlier times, so they are told apart by
+/// time rather than by link count: a hard link drops to one link the moment
+/// the store evicts the blob, and would then pass for the action's own.
+/// What it holds beyond the store adds every other regular file with one
+/// link, which is how a volume limit sees them. Symlinks and the
+/// directories' own blocks are not counted. Blocking; run it on the
+/// blocking pool.
 #[cfg(target_family = "unix")]
-pub fn directory_private_kb(directory: &Path, since: SystemTime) -> u64 {
+pub fn directory_disk_kb(directory: &Path, since: SystemTime) -> crate::disk::DirectorySample {
     crate::blocking::enter();
-    let mut total_blocks: u64 = 0;
+    let mut written_blocks: u64 = 0;
+    let mut private_blocks: u64 = 0;
     let mut pending = vec![directory.to_path_buf()];
     while let Some(dir) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -496,20 +626,26 @@ pub fn directory_private_kb(directory: &Path, since: SystemTime) -> u64 {
             let file_type = metadata.file_type();
             if file_type.is_dir() {
                 pending.push(entry.path());
-            } else if file_type.is_file()
-                && metadata.modified().is_ok_and(|modified| modified >= since)
-            {
-                total_blocks = total_blocks.saturating_add(metadata.blocks());
+            } else if file_type.is_file() {
+                if metadata.modified().is_ok_and(|modified| modified >= since) {
+                    written_blocks = written_blocks.saturating_add(metadata.blocks());
+                    private_blocks = private_blocks.saturating_add(metadata.blocks());
+                } else if metadata.nlink() == 1 {
+                    private_blocks = private_blocks.saturating_add(metadata.blocks());
+                }
             }
         }
     }
     // st_blocks are 512-byte units whatever the filesystem's block size.
-    total_blocks / 2
+    crate::disk::DirectorySample {
+        written_kb: written_blocks / 2,
+        private_kb: private_blocks / 2,
+    }
 }
 
 #[cfg(not(target_family = "unix"))]
-pub fn directory_private_kb(_directory: &Path, _since: SystemTime) -> u64 {
-    0
+pub fn directory_disk_kb(_directory: &Path, _since: SystemTime) -> crate::disk::DirectorySample {
+    crate::disk::DirectorySample::default()
 }
 
 /// Touches `directory` and returns the time the filesystem recorded for it.
@@ -548,11 +684,14 @@ pub fn directory_stamp(_directory: &Path) -> Result<SystemTime, Error> {
 /// pool as a task of its own, so the memory samples carry on while a large
 /// tree is being walked. `None` when there is no directory to measure.
 fn start_disk_sample(
-    directory: Option<&(PathBuf, SystemTime)>,
-) -> Option<JoinHandleDropGuard<u64>> {
-    let (directory, since) = directory?.clone();
-    Some(spawn_blocking!("action_disk_sample", move || {
-        directory_private_kb(&directory, since)
+    walk: Option<&DiskWalk>,
+) -> Option<JoinHandleDropGuard<Option<crate::disk::DirectorySample>>> {
+    let walk = walk?;
+    let (directory, since, walker) = (walk.directory.clone(), walk.since, walk.walker.clone());
+    Some(spawn!("action_disk_sample", async move {
+        walker
+            .walk(move || directory_disk_kb(&directory, since))
+            .await
     }))
 }
 
@@ -586,6 +725,14 @@ fn signal_process_group(pgid: u32, signal: i32) -> bool {
 /// is signalled.
 #[cfg(target_family = "unix")]
 async fn signal_action(action_pgid: u32, watch: &ActionMemoryWatch, signal: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(leaf) = watch.leaf_path() {
+        return crate::blocking::off_runtime("leaf_signal", move || {
+            crate::cgroup_leaf::signal_leaf(&leaf, signal)
+        })
+        .await
+        .unwrap_or(false);
+    }
     let mut seeds = watch.process_groups.lock().clone();
     seeds.push(action_pgid);
     crate::blocking::off_runtime("action_signal", move || {
@@ -613,16 +760,17 @@ async fn sample_action_resource_usage(
     mut stop_rx: watch::Receiver<bool>,
     mut ceilings: Ceilings,
     oom_limit_kb: Option<u64>,
-    disk_directory: Option<(PathBuf, SystemTime)>,
+    disk_walk: Option<DiskWalk>,
     process_table: Arc<ProcessTableCache>,
 ) -> SampledResourceUsage {
     let mut peak_memory_kb = 0;
     let mut last_memory_kb = 0;
     let mut peak_disk_kb = 0;
     let mut samples_over_limit = 0u32;
-    let mut samples_since_disk = DISK_SAMPLE_EVERY;
+    // The first walk comes one interval in, not at the first tick.
+    let mut samples_since_disk = 0;
     // The walk in flight, if one is; polled, never awaited, from the loop.
-    let mut disk_sample: Option<JoinHandleDropGuard<u64>> = None;
+    let mut disk_sample: Option<JoinHandleDropGuard<Option<crate::disk::DirectorySample>>> = None;
     // CPU time is cumulative per process and a process that exits stops
     // appearing, so summing the live group at the end would lose everything
     // short-lived. Keep the last figure seen for each pid and total them at
@@ -641,10 +789,38 @@ async fn sample_action_resource_usage(
     // per member process, so the whole sample runs on the blocking pool;
     // the tick map and the gate travel there and back. A pool that is gone
     // means the runtime is shutting down, which ends the sampler.
+    // The action's leaf and its counters as taken. A leaf whose files stop
+    // reading leaves the rest of the action to the process sampler.
+    let mut leaf = ceilings.watch.leaf_start();
+    let mut leaf_cpu_usec = None;
     let sample = async |peak_memory_kb: &mut u64,
                         cpu_ticks_by_pid: &mut HashMap<u32, u64>,
                         memory_gate: &mut ExactMemoryGate,
+                        leaf: &mut Option<(PathBuf, crate::cgroup_leaf::LeafCounters)>,
+                        leaf_cpu_usec: &mut Option<u64>,
                         exact: bool| {
+        if let Some((path, start)) = leaf.clone() {
+            let read = crate::blocking::off_runtime("leaf_sample", move || {
+                let fs = crate::cgroup_leaf::RealFs;
+                (
+                    crate::cgroup_leaf::read_counters(&fs, &path).ok(),
+                    crate::cgroup_leaf::is_empty(&fs, &path),
+                )
+            })
+            .await;
+            if let Ok((Some(now), empty)) = read {
+                let memory_kb = now.memory_kb.saturating_sub(start.memory_kb);
+                *peak_memory_kb = (*peak_memory_kb).max(memory_kb);
+                *leaf_cpu_usec = Some(now.cpu_usec.saturating_sub(start.cpu_usec));
+                // Not what the action held: an emptied leaf reads what the
+                // kernel left, and the final reading comes after the
+                // action's process exited and the rest were killed.
+                return ((!empty && !exact).then_some(memory_kb), empty);
+            }
+            warn!("The action's cgroup leaf stopped reading; sampling its processes");
+            *leaf = None;
+            *leaf_cpu_usec = None;
+        }
         let table = process_table.current().await;
         let watch = watch.clone();
         let mut ticks = core::mem::take(cpu_ticks_by_pid);
@@ -671,6 +847,8 @@ async fn sample_action_resource_usage(
             &mut peak_memory_kb,
             &mut cpu_ticks_by_pid,
             &mut memory_gate,
+            &mut leaf,
+            &mut leaf_cpu_usec,
             false,
         )
         .await;
@@ -731,7 +909,11 @@ async fn sample_action_resource_usage(
             && let core::task::Poll::Ready(finished) = futures::poll!(handle)
         {
             disk_sample = None;
-            if let Ok(disk_kb) = finished {
+            if let Ok(Some(sample)) = finished {
+                if let Some(walk) = &disk_walk {
+                    walk.record.record(sample);
+                }
+                let disk_kb = sample.written_kb;
                 peak_disk_kb = peak_disk_kb.max(disk_kb);
                 if let Some(limit_kb) = ceilings.disk_limit_kb
                     && disk_kb > limit_kb
@@ -742,15 +924,22 @@ async fn sample_action_resource_usage(
                 }
             }
         }
-        // The periodic walk belongs to the soft limit; the guard alone
-        // measures once, at the end, and pays no walk while running.
-        samples_since_disk += 1;
-        if ceilings.disk_limit_kb.is_some()
-            && samples_since_disk >= DISK_SAMPLE_EVERY
-            && disk_sample.is_none()
+        // The disk account chose this action to end for disk pressure.
+        if let Some(walk) = &disk_walk
+            && walk.record.kill_requested()
+            && let Some(over_limit_tx) = ceilings.over_limit_tx.take()
+            && over_limit_tx
+                .send(OverLimit::DiskPressure(walk.record.written_peak_kb()))
+                .is_err()
         {
+            debug!("Disk pressure kill asked, action already ended");
+        }
+        // The periodic walk: what the action wrote so far is what the disk
+        // guard and the soft limit read while it runs.
+        samples_since_disk += 1;
+        if disk_walk.is_some() && samples_since_disk >= DISK_SAMPLE_EVERY && disk_sample.is_none() {
             samples_since_disk = 0;
-            disk_sample = start_disk_sample(disk_directory.as_ref());
+            disk_sample = start_disk_sample(disk_walk.as_ref());
         }
 
         if *stop_rx.borrow() {
@@ -773,6 +962,8 @@ async fn sample_action_resource_usage(
         &mut peak_memory_kb,
         &mut cpu_ticks_by_pid,
         &mut memory_gate,
+        &mut leaf,
+        &mut leaf_cpu_usec,
         true,
     )
     .await
@@ -780,25 +971,38 @@ async fn sample_action_resource_usage(
         last_memory_kb = memory_kb;
     }
     // What the action left on disk at the end is the figure that matters
-    // for sizing; this walk, one stat per entry under the action directory,
-    // is the only one the guard mode pays.
+    // for sizing, so a last walk takes it. Not under the shared permits:
+    // the action's result waits on this walk, and a queue of other actions'
+    // walks would hold every result back.
     // Nothing is sampled from here on, so the pressure monitor must not
     // pick this action on a stale figure while its outputs upload.
     ceilings.watch.last_memory_kb.store(0, Ordering::Relaxed);
     drop(disk_sample.take());
-    if let Some(handle) = start_disk_sample(disk_directory.as_ref())
-        && let Ok(disk_kb) = handle.await
-    {
-        peak_disk_kb = peak_disk_kb.max(disk_kb);
+    if let Some(walk) = &disk_walk {
+        walk.record.mark_executed();
+        let (directory, since) = (walk.directory.clone(), walk.since);
+        if let Ok(sample) = crate::blocking::off_runtime("action_disk_sample", move || {
+            directory_disk_kb(&directory, since)
+        })
+        .await
+        {
+            walk.record.record(sample);
+            peak_disk_kb = peak_disk_kb.max(sample.written_kb);
+        }
     }
 
     SampledResourceUsage {
         peak_memory_kb,
-        cpu_time_ms: ticks_to_millis(
-            cpu_ticks_by_pid
-                .values()
-                .sum::<u64>()
-                .saturating_sub(baseline_ticks.unwrap_or(0)),
+        cpu_time_ms: leaf_cpu_usec.map_or_else(
+            || {
+                ticks_to_millis(
+                    cpu_ticks_by_pid
+                        .values()
+                        .sum::<u64>()
+                        .saturating_sub(baseline_ticks.unwrap_or(0)),
+                )
+            },
+            |usec| usec / 1000,
         ),
         last_memory_kb,
         peak_disk_kb,
@@ -2317,16 +2521,14 @@ async fn upload_file(
     hasher: DigestHasherFunc,
     metadata: std::fs::Metadata,
     digest_uploaders: Arc<Mutex<HashMap<DigestInfo, DigestUploader>>>,
-    uploads: Arc<Semaphore>,
+    uploads: Uploads,
 ) -> Result<FileInfo, Error> {
-    // Held from the open to the end of the upload: this is the bound on
-    // files open at once for the whole output tree.
-    let _permit = uploads
-        .acquire()
-        .await
-        .err_tip(|| "Upload semaphore closed")?;
-    let is_executable = is_executable(&metadata, &full_path);
     let file_size = metadata.len();
+    uploads.backlog.add(file_size);
+    // Held from the open to the end of the upload: this is the bound on
+    // files open at once for the worker.
+    let _permits = uploads.acquire().await?;
+    let is_executable = is_executable(&metadata, &full_path);
     let file = fs::open_file(&full_path, 0, u64::MAX)
         .await
         .err_tip(|| format!("Could not open file {full_path:?}"))?;
@@ -2421,6 +2623,7 @@ async fn upload_file(
         })
         .await
         .err_tip(|| format!("for {full_path:?}"))?;
+    uploads.backlog.uploaded(file_size);
 
     let name = full_path
         .as_ref()
@@ -2661,7 +2864,7 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
     full_work_directory: &'a str,
     hasher: DigestHasherFunc,
     digest_uploaders: Arc<Mutex<HashMap<DigestInfo, DigestUploader>>>,
-    uploads: Arc<Semaphore>,
+    uploads: Uploads,
 ) -> BoxFuture<'a, Result<(Directory, VecDeque<ProtoDirectory>), Error>> {
     Box::pin(async move {
         let mut file_futures = Vec::new();
@@ -2953,6 +3156,12 @@ pub trait RunningAction: Sync + Send + Sized + Unpin + 'static {
 
     /// Returns the work directory of the action.
     fn get_work_directory(&self) -> &String;
+
+    /// Whether every process the action started had ended when `execute`
+    /// returned, as its own cgroup leaf emptying shows.
+    fn processes_ended(&self) -> bool {
+        false
+    }
 }
 
 /// How much of an action's stdout or stderr stays in memory when no cap is
@@ -3181,9 +3390,32 @@ pub struct RunningActionImpl {
     /// The sampler's latest memory figure and the pressure monitor's kill
     /// request; see [`ActionMemoryWatch`].
     memory_watch: Arc<ActionMemoryWatch>,
+    /// What the walks of the action's directory found.
+    disk: Arc<crate::disk::ActionDisk>,
+    /// Its outputs still to upload.
+    upload_backlog: Arc<UploadBacklog>,
+    /// Its cgroup leaf emptied when its command ended: every process it
+    /// started is gone.
+    processes_ended: AtomicBool,
 }
 
 impl RunningActionImpl {
+    /// The most this action has been seen to have written, in KiB.
+    pub fn disk_written_peak_kb(&self) -> u64 {
+        self.disk.written_peak_kb()
+    }
+
+    /// How many walks of its directory have reported.
+    pub fn disk_walks(&self) -> u64 {
+        self.disk.walks()
+    }
+
+    /// Asks the action's sampler to end it for disk pressure, as the disk
+    /// account does; takes effect on the sampler's next pass.
+    pub fn request_disk_pressure_kill(&self) {
+        self.disk.request_kill();
+    }
+
     /// The memory the sampler last saw this action hold, 0 before a sample.
     pub fn last_memory_kb(&self) -> u64 {
         self.memory_watch.last_memory_kb()
@@ -3226,7 +3458,6 @@ impl RunningActionImpl {
             do_not_cache,
             input_lease,
             timeout,
-            running_actions_manager,
             state: Mutex::new(RunningActionImplState {
                 command_proto: None,
                 kill_channel_rx: Some(kill_channel_rx),
@@ -3246,6 +3477,13 @@ impl RunningActionImpl {
             // Only needs to be cleaned up after a prepare_action call, set there.
             did_cleanup: AtomicBool::new(true),
             memory_watch: Arc::new(ActionMemoryWatch::default()),
+            disk: Arc::new(crate::disk::ActionDisk::default()),
+            upload_backlog: Arc::new(UploadBacklog {
+                left: AtomicU64::new(0),
+                metrics: running_actions_manager.metrics.clone(),
+            }),
+            processes_ended: AtomicBool::new(false),
+            running_actions_manager,
         }
     }
 
@@ -3515,11 +3753,12 @@ impl RunningActionImpl {
         download_deadline: Option<Instant>,
     ) -> Result<Arc<Self>, Error> {
         // Before anything lands on disk: an action that reserved more than
-        // is free is refused as backpressure, not run into ENOSPC halfway
-        // through its inputs. Free means free after what the actions
-        // already admitted reserved: four 4 GiB actions dispatched in one
-        // second all see the same 10 GiB, so the disk alone would admit
-        // them all. The reservation is held until the action's cleanup.
+        // the room is refused as backpressure, not run into ENOSPC halfway
+        // through its inputs. The room is what is free after what the
+        // actions already admitted may still write: four 4 GiB actions
+        // dispatched in one second all see the same 10 GiB, so the disk
+        // alone would admit them all. The action is in the account until
+        // its cleanup.
         //
         // An action that runs alone is admitted whatever it reserved:
         // waiting frees nothing here, and the scheduler does not count a
@@ -3531,44 +3770,83 @@ impl RunningActionImpl {
                 *operation_id == self.operation_id || action.strong_count() == 0
             })
         };
-        if let Some(property) = self
+        if let Some(configured) = self
             .running_actions_manager
             .execution_configuration
             .resource_enforcement
             .as_ref()
             .and_then(|enforcement| enforcement.disk_property_name.as_deref())
-            && let Some(reserved_kb) = self
+        {
+            let disk = &self.running_actions_manager.disk;
+            // The scheduler's property when it vetoes on disk, so the two
+            // read the same reservation; then, and only then, the floor.
+            let scheduler_property = disk.scheduler_property();
+            let floor = scheduler_property.is_some();
+            let property = scheduler_property.as_deref().unwrap_or(configured);
+            let reserved_kb = self
                 .action_info
                 .platform_properties
                 .get(property)
                 .and_then(|value| value.parse::<u64>().ok())
-            && reserved_kb > 0
-            && let Some(free_kb) = {
-                // `statvfs` can wait on a busy volume.
-                let root = self.running_actions_manager.root_action_directory.clone();
-                crate::blocking::off_runtime("disk_guard", move || free_disk_kb(&root))
+                .unwrap_or(0);
+            // `statvfs` can wait on a busy volume.
+            let stat = {
+                let (probe, root) = (disk.probe(), disk.root().to_string());
+                crate::blocking::off_runtime("disk_guard", move || probe.stat(&root))
                     .await
                     .ok()
                     .flatten()
+            };
+            let mut admitted = disk.admit(
+                &self.operation_id,
+                reserved_kb,
+                alone,
+                stat,
+                floor,
+                self.disk.clone(),
+            );
+            // The ledger has room and the volume does not, yet: the caches
+            // may be holding it. Shrink them once, wait for the space to come
+            // back, and decide again on a fresh reading.
+            if let Err(refusal) = &admitted
+                && refusal.figures.action_room_kb.is_none_or(|action_room_kb| {
+                    action_room_kb.saturating_sub(refusal.held.held_kb) >= reserved_kb
+                })
+            {
+                let needed_kb = if refusal.floor {
+                    crate::disk::DISK_FLOOR_KB
+                } else {
+                    refusal.reserved_kb
+                }
+                .saturating_sub(refusal.room_kb);
+                let wait = download_deadline.map_or(crate::disk::DELETE_WAIT, |deadline| {
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(crate::disk::DELETE_WAIT)
+                });
+                disk.make_room(needed_kb, wait).await;
+                let (probe, root) = (disk.probe(), disk.root().to_string());
+                let stat = crate::blocking::off_runtime("disk_guard", move || probe.stat(&root))
+                    .await
+                    .ok()
+                    .flatten();
+                admitted = disk.admit(
+                    &self.operation_id,
+                    reserved_kb,
+                    alone,
+                    stat,
+                    floor,
+                    self.disk.clone(),
+                );
             }
-        {
-            // Held across the check and the insert, so two actions
-            // preparing at once cannot both pass on the same free space.
-            let mut reservations = self.running_actions_manager.disk_reservations_kb.lock();
-            let reserved_by_others_kb: u64 = reservations
-                .iter()
-                .filter(|(operation_id, _)| **operation_id != self.operation_id)
-                .map(|(_, kb)| *kb)
-                .sum();
-            if !alone && free_kb.saturating_sub(reserved_by_others_kb) < reserved_kb {
+            if let Err(refusal) = admitted {
                 self.metrics().disk_guard_refusals.inc();
                 return Err(make_err!(
                     Code::ResourceExhausted,
-                    "Not enough free disk for this action: reserved {reserved_kb} KiB ({property}), {free_kb} KiB free under {} with {reserved_by_others_kb} KiB reserved by the actions already admitted",
+                    "{refusal} under {} ({property}): reserved by the actions already admitted or kept back",
                     self.running_actions_manager.root_action_directory
                 ));
             }
-            reservations.insert(self.operation_id.clone(), reserved_kb);
         }
         {
             let mut state = self.state.lock();
@@ -4074,6 +4352,87 @@ impl RunningActionImpl {
             command_builder.env(name, value);
         }
 
+        // The reservation the scheduler placed this action by, if the
+        // worker is asked to hold it to that number.
+        let memory_reservation = self
+            .running_actions_manager
+            .execution_configuration
+            .resource_enforcement
+            .as_ref()
+            .and_then(|enforcement| {
+                let memory = enforcement.memory.as_ref()?;
+                let reserved_kb = self
+                    .action_info
+                    .platform_properties
+                    .get(&memory.property_name)?
+                    .parse::<u64>()
+                    .ok()?;
+                (reserved_kb > 0).then(|| {
+                    let limit_kb = reserved_kb.saturating_mul(100 + memory.headroom_percent) / 100;
+                    (reserved_kb, limit_kb)
+                })
+            });
+
+        // The join runs before the namespace hook below: hooks run in the
+        // order added, and the action's namespaces are entered from its leaf.
+        #[cfg(target_os = "linux")]
+        let leaf_join = match self
+            .running_actions_manager
+            .execution_configuration
+            .cgroup_leaves
+            .clone()
+        {
+            Some(pool) => {
+                let taker = pool.clone();
+                // The kernel kills at once where the sampler did: at twice
+                // the line two samples over it kill at.
+                let leaf_limit_kb =
+                    memory_reservation.map(|(_, limit_kb)| limit_kb.saturating_mul(2));
+                match crate::blocking::off_runtime("cgroup_leaf_take", move || {
+                    let (leaf, start) = taker.take(leaf_limit_kb)?;
+                    let dying = taker.dying();
+                    match crate::cgroup_leaf::open_join(&leaf) {
+                        Ok(fd) => Ok((leaf, start, fd, dying)),
+                        Err(err) => {
+                            taker.give_back(leaf);
+                            Err(err)
+                        }
+                    }
+                })
+                .await
+                {
+                    Ok(Ok((leaf, start, fd, dying))) => {
+                        if let Some(dying) = dying {
+                            self.metrics()
+                                .cgroup_dying_leaves
+                                .store(dying, Ordering::Relaxed);
+                        }
+                        let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
+                        // SAFETY: the hook is two writes and an open, each
+                        // async-signal-safe; `fd` outlives the spawn below.
+                        unsafe {
+                            command_builder.pre_exec(move || {
+                                crate::cgroup_leaf::join_in_child(raw);
+                                Ok(())
+                            });
+                        }
+                        Some((crate::cgroup_leaf::LeafLease::new(pool, leaf, start), fd))
+                    }
+                    failed => {
+                        warn!(
+                            ?failed,
+                            "No cgroup leaf for this action; sampling its processes"
+                        );
+                        self.metrics().cgroup_leaf_fallbacks.inc();
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
+        #[cfg(target_os = "linux")]
+        let cgroup_namespace = leaf_join.is_some();
         // Sandboxing of the command if we are running on Linux, this resolves issues where
         // children can spawn children and also provides better reproducibility.
         #[cfg(target_os = "linux")]
@@ -4122,6 +4481,7 @@ impl RunningActionImpl {
                             &root_action_directory,
                             &action_directory,
                             &bind_mounts,
+                            cgroup_namespace,
                         )
                     });
                 }
@@ -4137,8 +4497,8 @@ impl RunningActionImpl {
         command_builder.process_group(0);
 
         // The disk reservation, held to only with `disk: soft`. Measuring
-        // walks the whole action directory, inputs included, so the guard
-        // alone pays for it only for an action that reserved disk.
+        // walks the whole action directory, inputs included, so it is paid
+        // only for an action that reserved disk or under `disk: soft`.
         let disk_enforcement = self
             .running_actions_manager
             .execution_configuration
@@ -4155,11 +4515,14 @@ impl RunningActionImpl {
                 let limit_kb = (enforcement.disk_soft && reserved_kb > 0).then(|| {
                     reserved_kb.saturating_mul(100 + enforcement.disk_headroom_percent) / 100
                 });
-                (reserved_kb > 0 || enforcement.disk_soft).then_some((reserved_kb, limit_kb))
+                (reserved_kb > 0
+                    || enforcement.disk_soft
+                    || self.running_actions_manager.disk.walks_every_action())
+                .then_some((reserved_kb, limit_kb))
             });
         // The stamp the disk walk compares file times against, taken just
         // before the fork. Both block, so each runs on the blocking pool.
-        let disk_directory = match disk_enforcement {
+        let disk_walk = match disk_enforcement {
             Some(_) => {
                 let directory = PathBuf::from(&self.action_directory);
                 let stamped = directory.clone();
@@ -4171,7 +4534,12 @@ impl RunningActionImpl {
                             warn!(?err, "Timing the disk walk by the wall clock instead");
                             SystemTime::now()
                         });
-                Some((directory, since))
+                Some(DiskWalk {
+                    directory,
+                    since,
+                    walker: Arc::new(self.running_actions_manager.walk_pool.walker()),
+                    record: self.disk.clone(),
+                })
             }
             None => None,
         };
@@ -4182,6 +4550,27 @@ impl RunningActionImpl {
         .await?;
         let mut child_process =
             spawned.err_tip(|| format!("Could not execute command {args:?}"))?;
+        #[cfg(target_os = "linux")]
+        if let (Some((lease, fd)), Some(pid)) = (leaf_join, child_process.id()) {
+            drop(fd);
+            let leaf = lease.path().to_path_buf();
+            let joined = crate::blocking::off_runtime("cgroup_leaf_check", move || {
+                crate::cgroup_leaf::is_in(pid, &leaf)
+            })
+            .await
+            .unwrap_or(false);
+            if joined {
+                *self.memory_watch.leaf.lock() = Some(lease);
+            } else {
+                warn!(
+                    pid,
+                    "The action did not join its cgroup leaf; sampling its processes"
+                );
+                self.metrics().cgroup_leaf_fallbacks.inc();
+                // A misread would end the action with the leaf.
+                lease.detach();
+            }
+        }
         // Ours until the wait below collects it; the reaper leaves it alone.
         let _owned_child = crate::reaper::OwnedChild::new(child_process.id());
         let stdout_reader = child_process
@@ -4204,26 +4593,6 @@ impl RunningActionImpl {
             child_process,
         );
 
-        // The reservation the scheduler placed this action by, if the
-        // worker is asked to hold it to that number.
-        let memory_reservation = self
-            .running_actions_manager
-            .execution_configuration
-            .resource_enforcement
-            .as_ref()
-            .and_then(|enforcement| {
-                let memory = enforcement.memory.as_ref()?;
-                let reserved_kb = self
-                    .action_info
-                    .platform_properties
-                    .get(&memory.property_name)?
-                    .parse::<u64>()
-                    .ok()?;
-                (reserved_kb > 0).then(|| {
-                    let limit_kb = reserved_kb.saturating_mul(100 + memory.headroom_percent) / 100;
-                    (reserved_kb, limit_kb)
-                })
-            });
         self.memory_watch.reserved_memory_kb.store(
             memory_reservation.map_or(0, |(reserved_kb, _)| reserved_kb),
             Ordering::Relaxed,
@@ -4246,10 +4615,15 @@ impl RunningActionImpl {
                 .resource_enforcement
                 .as_ref()
                 .is_some_and(|enforcement| enforcement.pressure_kill.is_some());
-            let over_limit_tx =
-                (memory_limit_kb.is_some() || disk_limit_kb.is_some() || pressure_kill_armed)
-                    .then(|| over_limit_keepalive.take())
-                    .flatten();
+            // Under a limit every action is walked and may be chosen for a
+            // disk pressure kill.
+            let disk_pressure_armed = self.running_actions_manager.disk.walks_every_action();
+            let over_limit_tx = (memory_limit_kb.is_some()
+                || disk_limit_kb.is_some()
+                || pressure_kill_armed
+                || disk_pressure_armed)
+                .then(|| over_limit_keepalive.take())
+                .flatten();
             start_action_resource_usage_sampler(
                 pgid,
                 Ceilings {
@@ -4259,7 +4633,7 @@ impl RunningActionImpl {
                     watch: self.memory_watch.clone(),
                 },
                 oom_limit_kb,
-                disk_directory,
+                disk_walk,
                 self.running_actions_manager.process_table.clone(),
             )
         });
@@ -4404,6 +4778,28 @@ impl RunningActionImpl {
                         )));
 
                     }
+                    OverLimit::DiskPressure(observed_kb) => {
+                        self.running_actions_manager.metrics.disk_pressure_kills.inc();
+                        kill_reason = Some(KillReason::DiskPressure);
+                        // The volume is short now; no grace here.
+                        hard_kill(&mut child_process_guard, &self.memory_watch, "disk pressure").await;
+                        let reserved_kb = disk_enforcement.map_or(0, |(reserved_kb, _)| reserved_kb);
+                        warn!(
+                            operation_id = ?self.operation_id,
+                            reserved_kb,
+                            observed_kb,
+                            "Work volume short under its limit with nothing left to evict; killed the action furthest past its disk reservation"
+                        );
+                        let mut state = self.state.lock();
+                        state.error = Error::merge_option(state.error.take(), Some(Error::new(
+                            Code::ResourceExhausted,
+                            format!(
+                                "Action was killed to keep the worker within its disk limit: it wrote {observed_kb} KiB \
+                                 against a reservation of {reserved_kb} KiB, and nothing was left to evict. It runs again \
+                                 reserving what it wrote."
+                            ),
+                        )));
+                    }
                     OverLimit::Memory(observed_kb) => {
                         self.running_actions_manager.metrics.memory_reservation_kills.inc();
                         kill_reason = Some(KillReason::Memory);
@@ -4540,8 +4936,27 @@ impl RunningActionImpl {
                             .unwrap_or_default(),
                         None => SampledResourceUsage::default(),
                     };
+                    // Read before the leaf goes back: what its counters say
+                    // the kernel did to the action.
+                    #[cfg(target_os = "linux")]
+                    let leaf_end = match self.memory_watch.leaf_start() {
+                        Some((leaf, start)) => crate::blocking::off_runtime("leaf_end", move || {
+                            crate::cgroup_leaf::read_counters(&crate::cgroup_leaf::RealFs, &leaf)
+                                .ok()
+                                .map(|end| crate::cgroup_leaf::leaf_end(start, end))
+                        })
+                        .await
+                        .ok()
+                        .flatten(),
+                        None => None,
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let leaf_end: Option<crate::cgroup_leaf::LeafEnd> = None;
+                    let processes_ended = self.memory_watch.release_leaf().await;
+                    self.processes_ended.store(processes_ended, Ordering::Relaxed);
 
-                    let memory_limit_kb = oom_limit_kb;
+                    // In a leaf the kernel's kill is counted, not guessed.
+                    let memory_limit_kb = oom_limit_kb.filter(|_| leaf_end.is_none());
                     // The signal that ended the process, where the platform reports one.
                     #[cfg(target_family = "unix")]
                     let signal = exit_status.signal();
@@ -4553,6 +4968,35 @@ impl RunningActionImpl {
                         sampled_usage.last_memory_kb,
                         memory_limit_kb,
                     );
+                    let mut kernel_kill = None;
+                    let mut bound_kill_within_reservation = false;
+                    let (outcome, enforced) = match (kill_reason, leaf_end) {
+                        // An action that succeeded anyway stays a success.
+                        (None, Some(crate::cgroup_leaf::LeafEnd::OwnLimit)) if !exit_status.success() => {
+                            kernel_kill = Some(format!(
+                                "Action reached its memory limit of {} KiB, twice its reservation plus headroom, and the kernel \
+                                 killed it or refused it memory: out of memory. Raise the reservation or shrink the action.",
+                                memory_reservation.map_or(0, |(_, limit_kb)| limit_kb.saturating_mul(2)),
+                            ));
+                            (ResourceOutcome::KilledMemory, true)
+                        }
+                        // A straggler killed after the action exited is not the action's end.
+                        (None, Some(crate::cgroup_leaf::LeafEnd::AboveTheLeaf)) if signal == Some(SIGKILL_NUMBER) => {
+                            self.metrics().cgroup_bound_kills.inc();
+                            if bound_kill_escalates(memory_reservation, sampled_usage.last_memory_kb) {
+                                kernel_kill = Some(format!(
+                                    "Action was killed by the kernel when the worker's actions together reached their memory bound, \
+                                     holding {} KiB, past its reservation or with none: out of memory.",
+                                    sampled_usage.last_memory_kb,
+                                ));
+                                (ResourceOutcome::KilledMemory, true)
+                            } else {
+                                bound_kill_within_reservation = true;
+                                (outcome, enforced)
+                            }
+                        }
+                        _ => (outcome, enforced),
+                    };
 
                     let exit_code = exit_status.code().map_or_else(|| {
                         self.metrics().child_process_failure_error_code.inc();
@@ -4578,16 +5022,17 @@ impl RunningActionImpl {
                         exit_code
                     });
                     if kill_reason.is_none() && outcome == ResourceOutcome::KilledMemory {
+                        let message = kernel_kill.unwrap_or_else(|| format!(
+                            "Action was killed by the kernel at {} KiB, within 10% of the {} KiB memory limit: \
+                             out of memory. Raise the reservation or shrink the action.",
+                            sampled_usage.last_memory_kb,
+                            memory_limit_kb.unwrap_or(0),
+                        ));
                         let mut state = self.state.lock();
-                        state.error = Error::merge_option(state.error.take(), Some(Error::new(
-                            Code::FailedPrecondition,
-                            format!(
-                                "Action was killed by the kernel at {} KiB, within 10% of the {} KiB memory limit: \
-                                 out of memory. Raise the reservation or shrink the action.",
-                                sampled_usage.last_memory_kb,
-                                memory_limit_kb.unwrap_or(0),
-                            ),
-                        )));
+                        state.error = Error::merge_option(
+                            state.error.take(),
+                            Some(Error::new(Code::FailedPrecondition, message)),
+                        );
                     }
 
                     let (memory_property, disk_property) = self
@@ -4654,6 +5099,29 @@ impl RunningActionImpl {
                         });
                         state.execution_metadata.execution_completed_timestamp = (self.running_actions_manager.callbacks.now_fn)();
                     }
+                    // Only a scheduler that vetoes on disk requeues it reserving
+                    // what it wrote. Asked of one that no longer does (it
+                    // reconnected to an older one), the kill is an attempt
+                    // that spends `max_job_retries`: as backpressure it would
+                    // be rerun at the same size for ever.
+                    // The bound chose an action within its reservation: not
+                    // its failure, so not escalated, and tagged so the
+                    // scheduler does not count it against this worker.
+                    if bound_kill_within_reservation {
+                        return Err(make_err!(
+                            Code::Aborted,
+                            "Action was killed within its memory reservation"
+                        )
+                        .append(BOUND_KILL_ERROR_TIP));
+                    }
+                    if kill_reason == Some(KillReason::DiskPressure)
+                        && self.running_actions_manager.disk.scheduler_property().is_none()
+                    {
+                        return Err(make_err!(
+                            Code::Aborted,
+                            "Action was killed to keep the worker within its disk limit"
+                        ));
+                    }
                     return Ok(self);
                 },
                 _ = &mut kill_channel_rx => {
@@ -4717,7 +5185,11 @@ impl RunningActionImpl {
             output_paths.append(&mut command_proto.output_directories);
         }
         let digest_uploaders = Arc::new(Mutex::new(HashMap::new()));
-        let uploads = Arc::new(Semaphore::new(UPLOAD_CONCURRENCY));
+        let uploads = Uploads {
+            action: Arc::new(Semaphore::new(ACTION_UPLOAD_CONCURRENCY)),
+            worker: self.running_actions_manager.uploads.clone(),
+            backlog: self.upload_backlog.clone(),
+        };
         for entry in output_paths {
             let full_path = OsString::from(if command_proto.working_directory.is_empty() {
                 format!("{}/{}", self.work_directory, entry)
@@ -5251,6 +5723,8 @@ impl RunningAction for RunningActionImpl {
         );
         let metrics = self.metrics().clone();
         let kill_token = self.kill_token.clone();
+        // Whatever ends the upload, what it did not send leaves the backlog.
+        let _backlog = guard(self.upload_backlog.clone(), |backlog| backlog.clear());
         let upload_fut = metrics
             .upload_results
             .wrap(Self::inner_upload_results(self));
@@ -5355,6 +5829,10 @@ impl RunningAction for RunningActionImpl {
     fn get_work_directory(&self) -> &String {
         &self.work_directory
     }
+
+    fn processes_ended(&self) -> bool {
+        self.processes_ended.load(Ordering::Relaxed)
+    }
 }
 
 pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
@@ -5392,6 +5870,31 @@ pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
     fn memory_peaks(&self) -> Vec<(String, u64)> {
         Vec::new()
     }
+
+    /// The disk the worker could give its next action, in KiB, for the
+    /// keepalive; `None` where nothing accounts for it.
+    fn free_disk_kb(&self) -> Option<u64> {
+        None
+    }
+
+    /// Bytes of output files the uploads have reached and not yet sent, for
+    /// the keepalive; `None` where nothing counts them.
+    fn upload_backlog_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    /// The disk to advertise when the worker derives its capacity, in KiB.
+    fn derived_disk_kb(&self) -> Option<u64> {
+        None
+    }
+
+    /// What the scheduler was told: the disk the worker advertises, which
+    /// its guard holds the actions to, and the property the scheduler vetoes
+    /// on (`None` when it does not).
+    fn registered_disk(&self, _advertised_kb: Option<u64>, _scheduler_property: Option<&str>) {}
+
+    /// How many actions the worker registered to run at once.
+    fn registered_slots(&self, _max_inflight_tasks: u64) {}
 }
 
 /// A function to get the current system time, used to allow mocking for tests
@@ -5507,35 +6010,11 @@ impl ResourceEnforcement {
     }
 }
 
-/// Free space in KiB on the filesystem holding `path`, as an unprivileged
-/// process may use it.
-#[cfg(target_family = "unix")]
-pub fn free_disk_kb(path: &str) -> Option<u64> {
-    crate::blocking::enter();
-    let c_path = std::ffi::CString::new(path).ok()?;
-    let mut stat: libc::statvfs = unsafe { core::mem::zeroed() };
-    // SAFETY: `c_path` is a valid C string and `stat` is a zeroed out
-    // parameter the call fills in.
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &raw mut stat) };
-    if rc != 0 {
-        return None;
-    }
-    Some(widen(stat.f_bavail).saturating_mul(widen(stat.f_frsize)) / 1024)
-}
-
-/// `statvfs` fields are u32 or u64 depending on the platform.
-#[cfg(target_family = "unix")]
-fn widen(value: impl Into<u64>) -> u64 {
-    value.into()
-}
-
-#[cfg(not(target_family = "unix"))]
-pub fn free_disk_kb(_path: &str) -> Option<u64> {
-    None
-}
-
 #[derive(Debug, Default)]
 pub struct ExecutionConfiguration {
+    /// Where each action gets a cgroup leaf of its own; `None` measures
+    /// actions by sampling their processes.
+    pub cgroup_leaves: Option<Arc<crate::cgroup_leaf::LeafPool>>,
     /// Bytes of stdout or stderr kept in memory before the rest spills to a
     /// file under the action directory; 0 is the default cap of 4 MiB.
     pub max_captured_output_bytes: u64,
@@ -5563,6 +6042,8 @@ pub struct ExecutionConfiguration {
     /// Bazel persistent workers: whether an action that supports them runs
     /// in a pooled process, and how the pool is sized.
     pub persistent_workers: PersistentWorkersSettings,
+    /// The disk the pod's limits and the operator give the worker.
+    pub disk: crate::disk::DiskSettings,
 }
 
 /// See `ExecutionConfiguration::persistent_workers`. Off by default.
@@ -5908,10 +6389,9 @@ pub struct RunningActionsManagerImpl {
     action_done_tx: watch::Sender<()>,
     callbacks: Callbacks,
     metrics: Arc<Metrics>,
-    /// Disk each admitted action reserved, by operation, so the disk guard
-    /// checks against what is left after them. An entry lives from the
-    /// guard passing to `cleanup_action`.
-    disk_reservations_kb: Mutex<HashMap<OperationId, u64>>,
+    /// The account of the work volume the disk guard admits by. An action
+    /// is in it from the guard passing to `cleanup_action`.
+    disk: crate::disk::DiskAccountant,
     /// Track operations being cleaned up to avoid directory collisions during action retries.
     /// When an action fails and is retried on the same worker, we need to ensure the previous
     /// attempt's directory is fully cleaned up before creating a new one.
@@ -5932,15 +6412,143 @@ pub struct RunningActionsManagerImpl {
     /// actions this worker stages; see
     /// `ExecutionConfiguration::max_concurrent_input_downloads`.
     input_downloads: Semaphore,
+    /// The pool every output file's upload draws a permit from, shared by
+    /// all the actions this worker uploads.
+    uploads: Arc<Semaphore>,
+    /// The permits `uploads` was given in all.
+    upload_permits: AtomicUsize,
     #[cfg(target_os = "linux")]
     readonly_input_mounts: Vec<String>,
     persistent_worker_pool: PersistentWorkerPool,
     /// Retires idle persistent workers; ends with the manager.
     _persistent_worker_sweeper: JoinHandleDropGuard<()>,
     buck2_captures: Mutex<HashMap<OperationId, Buck2FileCapture>>,
+    /// The permits every action's directory walk shares.
+    walk_pool: Arc<crate::disk::WalkPool>,
+    /// What `check_volumes` worked out to advertise, plus one; 0 for none.
+    derived_disk_kb: AtomicU64,
 }
 
 impl RunningActionsManagerImpl {
+    /// Reads, once at start, what the work directory, the store and the
+    /// directory cache sit on, says so when it is an overlay, and leaves
+    /// out of the account a cache on another device.
+    pub async fn check_volumes(self: &Arc<Self>) {
+        let probe = self.disk.probe();
+        let mut paths = vec![
+            ("work directory", self.root_action_directory.clone()),
+            ("store", self.filesystem_store.content_path().to_string()),
+        ];
+        if let Some(directory_cache) = &self.directory_cache {
+            paths.push((
+                "directory cache",
+                directory_cache.cache_root().to_string_lossy().into_owned(),
+            ));
+        }
+        let manager = self.clone();
+        let overlay = crate::blocking::off_runtime("disk_volumes", move || {
+            manager.disk.check_devices();
+            let paths: Vec<(&str, &str)> = paths
+                .iter()
+                .map(|(what, path)| (*what, path.as_str()))
+                .collect();
+            crate::disk::report_volumes(probe.as_ref(), &paths)
+        })
+        .await
+        .unwrap_or(false);
+        self.disk.set_overlay(overlay);
+        // The disk to advertise, read once: the capacity and the budgets it
+        // comes from do not change under a running worker.
+        let (probe, root) = (self.disk.probe(), self.disk.root().to_string());
+        if let Ok(Some(stat)) =
+            crate::blocking::off_runtime("disk_capacity", move || probe.stat(&root)).await
+            && let Some(derived_kb) = self.disk.derived_action_room_kb(stat)
+        {
+            self.derived_disk_kb
+                .store(derived_kb.saturating_add(1), Ordering::Relaxed);
+        }
+        self.metrics
+            .disk_on_overlay
+            .store(u64::from(overlay), Ordering::Relaxed);
+    }
+
+    /// Whether `check_volumes` found an overlay filesystem.
+    pub fn on_overlay(&self) -> bool {
+        self.disk.on_overlay()
+    }
+
+    /// The account of the work volume.
+    pub const fn disk(&self) -> &crate::disk::DiskAccountant {
+        &self.disk
+    }
+
+    /// The permits the actions' periodic directory walks share.
+    pub const fn walk_pool(&self) -> &Arc<crate::disk::WalkPool> {
+        &self.walk_pool
+    }
+
+    /// One turn of the disk account, every second: read the volume, shrink
+    /// or regrow the caches, and publish the room for the keepalive.
+    pub async fn refresh_disk(&self) {
+        let (probe, root) = (self.disk.probe(), self.disk.root().to_string());
+        let stat = crate::blocking::off_runtime("disk_refresh", move || probe.stat(&root))
+            .await
+            .ok()
+            .flatten();
+        if let Some(stat) = stat {
+            match self.disk.control(stat, std::time::Instant::now()).await {
+                crate::disk::ControlOutcome::Stepped {
+                    shortfall_kb,
+                    evicted_kb,
+                } => {
+                    self.metrics
+                        .disk_shortfall_kb
+                        .store(shortfall_kb, Ordering::Relaxed);
+                    info!(
+                        shortfall_kb,
+                        evicted_kb, "Work volume short of space; evicted from the caches"
+                    );
+                }
+                crate::disk::ControlOutcome::Ineffective {
+                    evicted_kb,
+                    freed_kb,
+                } => {
+                    self.metrics.disk_evictions_ineffective.inc();
+                    warn!(
+                        evicted_kb,
+                        freed_kb,
+                        "Evicting from the caches freed little of what it evicted; lowering nothing for a while"
+                    );
+                }
+                crate::disk::ControlOutcome::Holding { shortfall_kb } => self
+                    .metrics
+                    .disk_shortfall_kb
+                    .store(shortfall_kb, Ordering::Relaxed),
+                crate::disk::ControlOutcome::Off
+                | crate::disk::ControlOutcome::Steady
+                | crate::disk::ControlOutcome::Waiting
+                | crate::disk::ControlOutcome::Regrew => {
+                    self.metrics.disk_shortfall_kb.store(0, Ordering::Relaxed);
+                }
+            }
+        }
+        if let Some(stat) = stat
+            && let Some((operation_id, reserved_kb, written_kb)) =
+                self.disk.pressure_kill(stat).await
+        {
+            warn!(
+                %operation_id,
+                reserved_kb,
+                written_kb,
+                "Work volume short under its limit with nothing left to evict; ending the action furthest past its disk reservation"
+            );
+        }
+        let room_kb = self.disk.publish(stat);
+        self.metrics
+            .disk_room_kb
+            .store(room_kb.unwrap_or(0), Ordering::Relaxed);
+    }
+
     /// How this manager runs actions, as it was built.
     pub const fn execution_configuration(&self) -> &ExecutionConfiguration {
         &self.execution_configuration
@@ -5955,6 +6563,11 @@ impl RunningActionsManagerImpl {
     /// the pool's size.
     pub fn free_input_downloads(&self) -> usize {
         self.input_downloads.available_permits()
+    }
+
+    /// Permits free in the upload pool right now.
+    pub fn free_uploads(&self) -> usize {
+        self.uploads.available_permits()
     }
 
     pub fn new_with_callbacks(
@@ -5990,15 +6603,30 @@ impl RunningActionsManagerImpl {
             args.execution_configuration.max_captured_output_bytes =
                 DEFAULT_MAX_CAPTURED_OUTPUT_BYTES;
         }
-        let persistent_worker_pool =
-            PersistentWorkerPool::new(args.execution_configuration.persistent_workers.pool);
+        let persistent_worker_pool = PersistentWorkerPool::new_with_leaves(
+            args.execution_configuration.persistent_workers.pool,
+            args.execution_configuration.cgroup_leaves.clone(),
+        );
         let persistent_worker_sweeper = persistent_worker_pool.spawn_sweeper();
         let input_downloads =
             input_download_pool(args.execution_configuration.max_concurrent_input_downloads);
+        let mut disk_consumers: Vec<Arc<dyn crate::disk::DiskConsumer>> =
+            vec![filesystem_store.clone()];
+        if let Some(directory_cache) = &args.directory_cache {
+            disk_consumers.push(directory_cache.clone());
+        }
+        let disk = crate::disk::DiskAccountant::new(
+            args.root_action_directory.clone(),
+            args.execution_configuration.disk.clone(),
+            disk_consumers,
+        );
+        disk.set_controls(args.active_input_leases);
         Ok(Self {
             root_action_directory: args.root_action_directory,
             execution_configuration: args.execution_configuration,
             input_downloads,
+            uploads: Arc::new(Semaphore::new(UPLOAD_CONCURRENCY)),
+            upload_permits: AtomicUsize::new(UPLOAD_CONCURRENCY),
             cas_store: args.cas_store,
             filesystem_store,
             upload_action_results: UploadActionResults::new(
@@ -6020,7 +6648,7 @@ impl RunningActionsManagerImpl {
                 directory_cache: args.directory_cache.as_ref().map(Arc::downgrade),
                 ..Default::default()
             }),
-            disk_reservations_kb: Mutex::new(HashMap::new()),
+            disk,
             cleaning_up_operations: Mutex::new(HashSet::new()),
             max_cleanup_wait: args.max_cleanup_wait,
             max_cleanup_backoff: args.max_cleanup_backoff,
@@ -6035,6 +6663,8 @@ impl RunningActionsManagerImpl {
             #[cfg(target_os = "linux")]
             use_namespaces: args.use_namespaces,
             process_table: Arc::new(ProcessTableCache::new(RESOURCE_USAGE_SAMPLE_INTERVAL)),
+            walk_pool: crate::disk::WalkPool::for_host(),
+            derived_disk_kb: AtomicU64::new(0),
         })
     }
 
@@ -6394,7 +7024,7 @@ impl RunningActionsManagerImpl {
                 )
             })
         };
-        self.disk_reservations_kb.lock().remove(operation_id);
+        self.disk.release(operation_id);
         // No need to copy anything, we just are telling the receivers an event happened.
         self.action_done_tx.send_modify(|()| {});
         result.map(|_| ())
@@ -6505,6 +7135,68 @@ fn is_operation_directory_name(name: &str) -> bool {
     matches!(OperationId::from(name), OperationId::Uuid(uuid) if uuid.to_string() == name)
 }
 
+/// The `memory.pressure` the worker-wide rule reads: with cgroup leaves,
+/// that of the cgroup holding every action, which none of the worker's own
+/// page cache is charged to; otherwise the worker's own.
+#[cfg(target_os = "linux")]
+pub fn monitored_pressure_file(
+    actions: Option<&Path>,
+) -> Result<PathBuf, crate::capacity::NoPressureFile> {
+    actions.map_or_else(crate::capacity::memory_pressure_file, |actions| {
+        Ok(actions.join("memory.pressure"))
+    })
+}
+
+/// Kills each action whose own leaf has stalled on memory near its own
+/// limit for the policy's window (see [`crate::cgroup_leaf::LeafStall`]).
+#[cfg(target_os = "linux")]
+async fn kill_leaves_stalled_at_their_limit(
+    manager: &RunningActionsManagerImpl,
+    policy: &PressureKill,
+    stalls: &mut HashMap<OperationId, crate::cgroup_leaf::LeafStall>,
+) {
+    let running: Vec<(Arc<RunningActionImpl>, PathBuf)> = manager
+        .running_actions
+        .lock()
+        .values()
+        .filter_map(Weak::upgrade)
+        .filter_map(|action| {
+            let leaf = action.memory_watch.leaf_path()?;
+            Some((action, leaf))
+        })
+        .collect();
+    stalls.retain(|id, _| running.iter().any(|(action, _)| &action.operation_id == id));
+    let leaves: Vec<PathBuf> = running.iter().map(|(_, leaf)| leaf.clone()).collect();
+    let Ok(readings) = crate::blocking::off_runtime("leaf_pressure", move || {
+        leaves
+            .iter()
+            .map(|leaf| crate::cgroup_leaf::read_stall(leaf))
+            .collect::<Vec<_>>()
+    })
+    .await
+    else {
+        return;
+    };
+    let now = Instant::now();
+    for ((action, _), reading) in running.iter().zip(readings) {
+        let Some((total_usec, near_limit)) = reading else {
+            continue;
+        };
+        let stall = stalls
+            .entry(action.operation_id.clone())
+            .or_insert_with(|| {
+                crate::cgroup_leaf::LeafStall::new(policy.full_avg10_percent, policy.after)
+            });
+        if stall.observe(total_usec, near_limit, now) && !action.memory_watch.kill_requested() {
+            warn!(
+                operation_id = ?action.operation_id,
+                "An action stalled on memory at its own limit; killing it"
+            );
+            action.request_memory_pressure_kill(policy.full_avg10_percent);
+        }
+    }
+}
+
 /// Reads the worker cgroup's `memory.pressure` every few seconds and, once
 /// its `full avg10` has stayed at or above the policy's percent for the
 /// policy's duration, asks the running action with the largest last sample
@@ -6515,7 +7207,15 @@ fn is_operation_directory_name(name: &str) -> bool {
 /// is readable.
 #[cfg(target_os = "linux")]
 async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, policy: PressureKill) {
-    let path = match crate::capacity::memory_pressure_file() {
+    let actions = manager.upgrade().and_then(|manager| {
+        manager
+            .execution_configuration
+            .cgroup_leaves
+            .as_ref()
+            .map(|pool| pool.actions().to_path_buf())
+    });
+    let mut stalls: HashMap<OperationId, crate::cgroup_leaf::LeafStall> = HashMap::new();
+    let path = match monitored_pressure_file(actions.as_deref()) {
         Ok(path) => path,
         // The kill is on by default, so a worker outside a cgroup v2
         // hierarchy gets here without having asked for it.
@@ -6544,6 +7244,9 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
         let Some(manager) = manager.upgrade() else {
             return;
         };
+        if actions.is_some() {
+            kill_leaves_stalled_at_their_limit(&manager, &policy, &mut stalls).await;
+        }
         let pressure_file = path.clone();
         let Some(full_avg10) = crate::blocking::off_runtime("memory_pressure", move || {
             std::fs::read_to_string(pressure_file)
@@ -6787,6 +7490,68 @@ impl RunningActionsManager for RunningActionsManagerImpl {
             })
             .collect()
     }
+
+    fn free_disk_kb(&self) -> Option<u64> {
+        self.execution_configuration
+            .resource_enforcement
+            .as_ref()?
+            .disk_property_name
+            .as_ref()?;
+        self.disk.room_kb()
+    }
+
+    fn derived_disk_kb(&self) -> Option<u64> {
+        self.derived_disk_kb.load(Ordering::Relaxed).checked_sub(1)
+    }
+
+    fn upload_backlog_bytes(&self) -> Option<u64> {
+        Some(self.metrics.upload_backlog_bytes.load(Ordering::Relaxed))
+    }
+
+    /// Grows the upload pool to each slot's share; it never shrinks, so an
+    /// upload under way keeps what it was given.
+    fn registered_slots(&self, max_inflight_tasks: u64) {
+        let want = usize::try_from(max_inflight_tasks)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(ACTION_UPLOAD_CONCURRENCY)
+            .clamp(UPLOAD_CONCURRENCY, Semaphore::MAX_PERMITS);
+        let had = self.upload_permits.fetch_max(want, Ordering::Relaxed);
+        if want > had {
+            self.uploads.add_permits(want - had);
+        }
+    }
+
+    fn registered_disk(&self, advertised_kb: Option<u64>, scheduler_property: Option<&str>) {
+        // A typed figure above what the volume leaves once the reserve and
+        // the caches have theirs cannot be kept: held to it, the cache
+        // controller would give the actions the caches' space for good.
+        let derived_kb = self.derived_disk_kb();
+        let advertised_kb = match (advertised_kb, derived_kb) {
+            (Some(typed_kb), Some(derived_kb)) if typed_kb > derived_kb => {
+                if self.disk.action_room_kb() != Some(derived_kb) {
+                    warn!(
+                        typed_kb,
+                        derived_kb,
+                        "The disk typed for this worker's actions is more than its volume leaves after the reserve and the caches' budgets; holding actions to the smaller figure"
+                    );
+                }
+                Some(derived_kb)
+            }
+            (advertised_kb, _) => advertised_kb,
+        };
+        if let Some(advertised_kb) = advertised_kb
+            && advertised_kb < crate::disk::DISK_FLOOR_KB
+            && self.disk.action_room_kb() != Some(advertised_kb)
+        {
+            error!(
+                advertised_kb,
+                floor_kb = crate::disk::DISK_FLOOR_KB,
+                "This worker advertises less disk for actions than the disk floor, so a scheduler that vetoes on disk never sends it anything. Give it a larger volume, or smaller store and directory cache budgets"
+            );
+        }
+        self.disk.set_action_room_kb(advertised_kb);
+        self.disk.set_scheduler_property(scheduler_property);
+    }
 }
 
 #[derive(Debug, Default, MetricsComponent)]
@@ -6845,10 +7610,38 @@ pub struct Metrics {
     memory_reservation_kills: CounterWithTime,
     #[metric(help = "Actions killed because the worker's cgroup stayed under memory pressure.")]
     memory_pressure_kills: CounterWithTime,
+    #[metric(
+        help = "Actions measured by sampling their processes because their cgroup leaf could not be used."
+    )]
+    cgroup_leaf_fallbacks: CounterWithTime,
+    #[metric(
+        help = "Removed cgroup leaves the kernel still keeps, as of the last action started."
+    )]
+    cgroup_dying_leaves: AtomicU64,
+    #[metric(help = "Bytes of output files the uploads have reached and not yet sent.")]
+    upload_backlog_bytes: AtomicU64,
+    #[metric(
+        help = "Actions the kernel killed when the worker's actions together reached their memory bound."
+    )]
+    cgroup_bound_kills: CounterWithTime,
     #[metric(help = "Actions refused because their disk reservation exceeded the free space.")]
     disk_guard_refusals: CounterWithTime,
     #[metric(help = "Actions killed for writing past their disk reservation.")]
     disk_reservation_kills: CounterWithTime,
+    #[metric(
+        help = "Actions killed because the work volume ran short under its limit with nothing left to evict."
+    )]
+    disk_pressure_kills: CounterWithTime,
+    #[metric(
+        help = "1 when the work directory, the store or the directory cache is on the container's overlay filesystem."
+    )]
+    disk_on_overlay: AtomicU64,
+    #[metric(help = "KiB of disk the worker could give its next action, as last worked out.")]
+    disk_room_kb: AtomicU64,
+    #[metric(help = "KiB the work volume is short of, beyond what the caches gave back.")]
+    disk_shortfall_kb: AtomicU64,
+    #[metric(help = "Evictions from the caches that freed less than half of what they evicted.")]
+    disk_evictions_ineffective: CounterWithTime,
     #[metric(help = "Actions served by a pooled persistent worker process.")]
     persistent_worker_dispatches: CounterWithTime,
     #[metric(

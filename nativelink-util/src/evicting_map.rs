@@ -606,7 +606,9 @@ pub struct EvictingMap<
     eviction_cursor: AtomicUsize,
     anchor_time: I,
     #[metric(help = "Maximum size of the store in bytes")]
-    max_bytes: u64,
+    max_bytes: AtomicU64,
+    /// `max_bytes` as configured, which `set_max_bytes` may lower.
+    configured_max_bytes: u64,
     #[metric(help = "Number of bytes to evict when the store is full")]
     evict_bytes: u64,
     #[metric(help = "Maximum number of seconds to keep an item in the store")]
@@ -635,6 +637,11 @@ pub struct EvictionSnapshot {
 }
 
 impl EvictionSnapshot {
+    /// The byte budget; 0 for none.
+    pub const fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
     /// Bytes the map holds, with evicted entries whose cleanup has not
     /// finished.
     pub const fn current_bytes(&self) -> u64 {
@@ -729,7 +736,8 @@ where
             }),
             eviction_cursor: AtomicUsize::new(0),
             anchor_time,
-            max_bytes: config.max_bytes as u64,
+            max_bytes: AtomicU64::new(config.max_bytes as u64),
+            configured_max_bytes: config.max_bytes as u64,
             evict_bytes: config.evict_bytes as u64,
             max_seconds: config.max_seconds.try_into().unwrap_or(i32::MAX),
             max_count: config.max_count,
@@ -886,7 +894,7 @@ where
     fn evict_items(&self) -> (Vec<T>, Vec<RemoveFuture>) {
         let deferred = self.evictor.get().is_some();
         let over_budget = |map: &Self| {
-            (map.max_bytes != 0 && map.state.bytes() >= map.max_bytes)
+            (map.max_bytes() != 0 && map.state.bytes() >= map.max_bytes())
                 || (map.max_count != 0
                     && u64::try_from(map.state.entries()).unwrap_or(u64::MAX) > map.max_count)
         };
@@ -894,7 +902,7 @@ where
         let target = if triggered && !deferred {
             self.low_watermark()
         } else {
-            self.max_bytes
+            self.max_bytes()
         };
         let (victims, removal_futures) = self.pop_victims(usize::MAX, |map, popped, head| {
             map.should_evict(map.state.entries(), head, map.state.bytes(), target)
@@ -910,7 +918,7 @@ where
             );
         }
         if deferred
-            && ((triggered && self.low_watermark() < self.max_bytes)
+            && ((triggered && self.low_watermark() < self.max_bytes())
                 || victims.len() >= SWEEP_BATCH)
         {
             self.cleanup.lock().sweep_requested = true;
@@ -959,7 +967,8 @@ where
     /// behind it. It never waits on leases: with nothing being cleaned up
     /// there is nothing to wait for.
     pub async fn wait_for_room(&self, timeout: Duration) {
-        if self.max_bytes == 0 {
+        let max_bytes = self.max_bytes();
+        if max_bytes == 0 {
             return;
         }
         let deadline = tokio::time::Instant::now() + timeout;
@@ -968,14 +977,14 @@ where
             notified.as_mut().enable();
             let indexed_bytes = self.state.bytes();
             let cleanup_bytes = self.state.cleanup_bytes.load(Ordering::SeqCst);
-            if cleanup_bytes == 0 || indexed_bytes + cleanup_bytes < self.max_bytes {
+            if cleanup_bytes == 0 || indexed_bytes + cleanup_bytes < max_bytes {
                 return;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 self.state.room_wait_timeouts.inc();
                 warn!(
                     cleanup_bytes,
-                    max_bytes = self.max_bytes,
+                    max_bytes,
                     ?timeout,
                     "Evicted files still being removed held this store at max_bytes for the whole wait; writing over the budget"
                 );
@@ -1137,14 +1146,26 @@ where
         is_over_size || old_item_exists || is_over_count
     }
 
-    /// Where a sweep that `max_bytes` started stops. An `evict_bytes` at or
-    /// above `max_bytes` would put it at 0, which `should_evict` reads as no
-    /// limit at all, so it falls back to `max_bytes`.
-    const fn low_watermark(&self) -> u64 {
-        if self.evict_bytes < self.max_bytes {
-            self.max_bytes - self.evict_bytes
+    /// Where a sweep that `max_bytes` started stops. A budget lowered below
+    /// the configured one keeps the same proportion of `evict_bytes`. An
+    /// `evict_bytes` at or above the budget would put it at 0, which
+    /// `should_evict` reads as no limit at all, so it falls back to the
+    /// budget.
+    fn low_watermark(&self) -> u64 {
+        let budget = self.max_bytes();
+        let evict_bytes = if budget < self.configured_max_bytes {
+            u64::try_from(
+                u128::from(self.evict_bytes) * u128::from(budget)
+                    / u128::from(self.configured_max_bytes),
+            )
+            .unwrap_or(u64::MAX)
         } else {
-            self.max_bytes
+            self.evict_bytes
+        };
+        if evict_bytes < budget {
+            budget - evict_bytes
+        } else {
+            budget
         }
     }
 
@@ -1158,13 +1179,36 @@ where
         let indexed_bytes = self.state.bytes();
         let cleanup_bytes = self.state.cleanup_bytes.load(Ordering::SeqCst);
         EvictionSnapshot {
-            max_bytes: self.max_bytes,
+            max_bytes: self.max_bytes(),
             current_bytes: indexed_bytes + cleanup_bytes,
             cleanup_bytes,
             max_items: self.max_count,
             current_items: self.state.entries(),
             max_seconds: self.max_seconds,
         }
+    }
+
+    /// The byte budget inserts evict against; 0 for none.
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes.load(Ordering::Relaxed)
+    }
+
+    /// The byte budget as configured; 0 for none.
+    pub const fn configured_max_bytes(&self) -> u64 {
+        self.configured_max_bytes
+    }
+
+    /// Changes the byte budget the next insert evicts against. Nothing is
+    /// evicted here; see `evict_to`.
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        self.max_bytes.store(max_bytes, Ordering::Relaxed);
+    }
+
+    /// What eviction could free now: everything not leased.
+    pub fn evictable_bytes(&self) -> u64 {
+        self.state
+            .bytes()
+            .saturating_sub(self.state.leased_bytes.load(Ordering::Relaxed))
     }
 
     /// Return the size of a `key`, if not found `None` is returned.

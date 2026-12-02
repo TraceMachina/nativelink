@@ -368,8 +368,20 @@ pub fn resolve_cgroup_dir(
     mount_root.to_path_buf()
 }
 
+/// The cgroup this worker took over (see `cgroup_leaf`); its own processes
+/// then sit in a child of it with no limit of its own.
+static PINNED_CGROUP_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Reads of this worker's cgroup go to `dir` from now on.
+pub fn pin_cgroup_dir(dir: PathBuf) {
+    drop(PINNED_CGROUP_DIR.set(dir));
+}
+
 /// This process's cgroup directory on the live system.
-fn cgroup_dir() -> PathBuf {
+pub fn cgroup_dir() -> PathBuf {
+    if let Some(dir) = PINNED_CGROUP_DIR.get() {
+        return dir.clone();
+    }
     let self_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
     resolve_cgroup_dir(Path::new("/sys/fs/cgroup"), self_cgroup.as_deref(), |dir| {
         dir.join("memory.max").is_file()

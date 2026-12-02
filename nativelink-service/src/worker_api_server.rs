@@ -311,15 +311,19 @@ impl WorkerApiServer {
             };
             // Only a worker that keeps its id can be given back what it
             // kept running.
-            if named {
-                worker.running_on_connect =
-                    connect_worker_request.running_operations.map(|running| {
-                        running
-                            .operation_ids
-                            .into_iter()
-                            .map(OperationId::from)
-                            .collect()
-                    });
+            if named && let Some(running) = connect_worker_request.running_operations {
+                worker.running_on_connect = Some(
+                    running
+                        .operation_ids
+                        .into_iter()
+                        .map(OperationId::from)
+                        .collect(),
+                );
+                worker.uploading_on_connect = running
+                    .uploading
+                    .into_iter()
+                    .map(OperationId::from)
+                    .collect();
             }
             self.scheduler
                 .add_worker(worker)
@@ -711,7 +715,9 @@ impl WorkerConnection {
             .update_action(
                 &self.worker_id,
                 &operation_id,
-                UpdateOperationType::ExecutionComplete,
+                UpdateOperationType::ExecutionComplete {
+                    processes_ended: execute_complete.processes_ended.is_some(),
+                },
             )
             .await
             .err_tip(|| format!("Failed to operation {operation_id}"))?;

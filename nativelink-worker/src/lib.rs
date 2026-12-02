@@ -15,7 +15,9 @@
 pub mod blocking;
 pub mod buck2_file_capture;
 pub mod capacity;
+pub mod cgroup_leaf;
 pub mod directory_cache;
+pub mod disk;
 pub mod held;
 pub mod input_mounts;
 pub mod liveness;

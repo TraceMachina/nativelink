@@ -78,7 +78,9 @@ async fn drops_missing_actions() -> Result<(), Error> {
                 "c458c1f4-136e-486d-b9cd-cea07460cde4",
             )?),
             &WorkerId::default(),
-            UpdateOperationType::ExecutionComplete,
+            UpdateOperationType::ExecutionComplete {
+                processes_ended: false,
+            },
         )
         .await
         .unwrap();

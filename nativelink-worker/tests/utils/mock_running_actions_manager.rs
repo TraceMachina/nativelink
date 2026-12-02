@@ -51,6 +51,16 @@ pub(crate) struct MockRunningActionsManager {
     metrics: Arc<Metrics>,
     /// What `memory_peaks` answers, for the keepalive's memory report.
     pub(crate) memory_peaks: std::sync::Mutex<Vec<(String, u64)>>,
+    /// What `free_disk_kb` and `derived_disk_kb` answer.
+    pub(crate) free_disk_kb: std::sync::Mutex<Option<u64>>,
+    /// What `upload_backlog_bytes` answers.
+    pub(crate) upload_backlog_bytes: std::sync::Mutex<Option<u64>>,
+    pub(crate) derived_disk_kb: std::sync::Mutex<Option<u64>>,
+    /// Each `registered_disk` call: what was advertised, and the
+    /// scheduler's disk property.
+    pub(crate) registered_disk: std::sync::Mutex<Vec<(Option<u64>, Option<String>)>>,
+    /// Each `registered_slots` call.
+    pub(crate) registered_slots: std::sync::Mutex<Vec<u64>>,
     /// The actions `create_and_add_action` handed out, in order.
     handed_out: std::sync::Mutex<Vec<Weak<MockRunningAction>>>,
     /// At each `kill_all`, how many owners each handed-out action had.
@@ -87,6 +97,11 @@ impl MockRunningActionsManager {
             tx_kill_operation,
             metrics: Arc::new(Metrics::default()),
             memory_peaks: std::sync::Mutex::new(Vec::new()),
+            free_disk_kb: std::sync::Mutex::new(None),
+            upload_backlog_bytes: std::sync::Mutex::new(None),
+            derived_disk_kb: std::sync::Mutex::new(None),
+            registered_disk: std::sync::Mutex::new(Vec::new()),
+            registered_slots: std::sync::Mutex::new(Vec::new()),
             handed_out: std::sync::Mutex::new(Vec::new()),
             owners_at_kill_all: std::sync::Mutex::new(Vec::new()),
             kill_all_holds: core::sync::atomic::AtomicBool::new(false),
@@ -276,6 +291,32 @@ impl RunningActionsManager for MockRunningActionsManager {
         self.memory_peaks.lock().unwrap().clone()
     }
 
+    fn free_disk_kb(&self) -> Option<u64> {
+        *self.free_disk_kb.lock().unwrap()
+    }
+
+    fn upload_backlog_bytes(&self) -> Option<u64> {
+        *self.upload_backlog_bytes.lock().unwrap()
+    }
+
+    fn derived_disk_kb(&self) -> Option<u64> {
+        *self.derived_disk_kb.lock().unwrap()
+    }
+
+    fn registered_disk(&self, advertised_kb: Option<u64>, scheduler_property: Option<&str>) {
+        self.registered_disk
+            .lock()
+            .unwrap()
+            .push((advertised_kb, scheduler_property.map(str::to_string)));
+    }
+
+    fn registered_slots(&self, max_inflight_tasks: u64) {
+        self.registered_slots
+            .lock()
+            .unwrap()
+            .push(max_inflight_tasks);
+    }
+
     fn metrics(&self) -> &Arc<Metrics> {
         &self.metrics
     }
@@ -308,6 +349,8 @@ pub(crate) struct MockRunningAction {
     tx_resp: mpsc::UnboundedSender<RunningActionReturns>,
 
     do_not_cache: bool,
+    /// What `processes_ended` answers.
+    pub(crate) processes_ended: core::sync::atomic::AtomicBool,
 }
 
 impl Default for MockRunningAction {
@@ -331,6 +374,7 @@ impl MockRunningAction {
             rx_resp: Mutex::new(rx_resp),
             tx_resp,
             do_not_cache,
+            processes_ended: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -456,6 +500,11 @@ impl MockRunningAction {
 }
 
 impl RunningAction for MockRunningAction {
+    fn processes_ended(&self) -> bool {
+        self.processes_ended
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
     fn get_operation_id(&self) -> &OperationId {
         // For testing purposes we create a static OperationId that's
         // initialized once.

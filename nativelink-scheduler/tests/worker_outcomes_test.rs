@@ -34,7 +34,7 @@ use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_util::action_messages::{
-    ActionResult, ActionStage, LOST_RESULT_ERROR_TIP, OperationId, WorkerId,
+    ActionResult, ActionStage, BOUND_KILL_ERROR_TIP, LOST_RESULT_ERROR_TIP, OperationId, WorkerId,
 };
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
@@ -505,6 +505,37 @@ async fn tripwire_drains_a_worker_whose_attempts_keep_failing_test() -> Result<(
         .update_action(&w2, &operation_id, finished(0))
         .await?;
     assert!(!is_draining(&scheduler, &w2).await);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn tripwire_skips_a_kill_by_the_workers_memory_bound_test() -> Result<(), Error> {
+    let scheduler = make_scheduler(&tripwire(2, 50, 100));
+    let w1 = WorkerId("w1".to_string());
+    let mut rx1 = setup_new_worker(&scheduler, &w1).await?;
+
+    for digest in [40u8, 41] {
+        let mut listener = setup_action(&scheduler, digest).await?;
+        let operation_id = next_start(&mut rx1).await;
+        expect_stage(&mut listener, "executing").await;
+        scheduler
+            .update_action(
+                &w1,
+                &operation_id,
+                UpdateOperationType::UpdateWithError(
+                    make_err!(
+                        Code::Aborted,
+                        "Action was killed within its memory reservation"
+                    )
+                    .append(BOUND_KILL_ERROR_TIP),
+                ),
+            )
+            .await?;
+    }
+    assert!(
+        !is_draining(&scheduler, &w1).await,
+        "kills by the worker's own memory bound are not the worker failing"
+    );
     Ok(())
 }
 

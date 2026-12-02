@@ -1197,6 +1197,37 @@ pub struct ResourceEnforcementConfig {
     )]
     pub disk_headroom_percent: u64,
 
+    /// The smallest limit that bounds the volume holding the work
+    /// directory, in KiB: a scratch volume's size limit and the
+    /// container's `ephemeral-storage` limit. Inside a pod the volume
+    /// reports the node's disk, so without this (or `disk_dedicated`) the
+    /// worker takes no capacity from it and advertises no disk of its own.
+    /// Default: unset
+    #[serde(
+        default,
+        deserialize_with = "convert_optional_numeric_with_shellexpand"
+    )]
+    pub disk_limit_kb: Option<u64>,
+
+    /// The container's `ephemeral-storage` limit as the downward API
+    /// reports it, in KiB: a cross-check that only ever lowers
+    /// `disk_limit_kb`, since without a container limit that field reads
+    /// the node's allocatable storage.
+    /// Default: unset
+    #[serde(
+        default,
+        deserialize_with = "convert_optional_numeric_with_shellexpand"
+    )]
+    pub ephemeral_storage_limit_kb: Option<u64>,
+
+    /// The volume holding the work directory belongs to this worker alone
+    /// (a persistent volume, a dedicated disk, a machine of its own), so its
+    /// size is the worker's disk capacity. Ignored on an overlay
+    /// filesystem, whose free space is the node's.
+    /// Default: false
+    #[serde(default)]
+    pub disk_dedicated: bool,
+
     /// Kill one running action once the worker's cgroup has spent at least
     /// this share of the last ten seconds, as a whole number from 0 to 100,
     /// with every task stalled on memory (`full avg10` in cgroup v2
@@ -1232,6 +1263,20 @@ pub struct ResourceEnforcementConfig {
         deserialize_with = "convert_duration_with_shellexpand"
     )]
     pub memory_pressure_kill_after_s: u64,
+
+    /// Run each action in a cgroup v2 leaf of its own under the worker's
+    /// cgroup. The kernel then counts every process the action starts,
+    /// wherever it moves, ends them together, and kills inside the leaf
+    /// instead of the whole container at its limit. The worker takes its
+    /// cgroup over at start: its own processes move to a `worker` child and
+    /// the actions share an `actions` child bounded below the worker's
+    /// limit. That needs a writable cgroup v2 hierarchy (a privileged
+    /// container) and a cgroup holding no process but the worker and its
+    /// parents. Where the worker cannot take it, it logs why and measures
+    /// actions by sampling their processes, as it does with this off.
+    /// Default: false
+    #[serde(default)]
+    pub cgroup_leaves: bool,
 }
 
 const fn default_memory_pressure_kill_percent() -> u64 {
@@ -1252,8 +1297,12 @@ impl Default for ResourceEnforcementConfig {
             memory_property_name: default_memory_property_name(),
             memory_headroom_percent: default_memory_headroom_percent(),
             disk_headroom_percent: default_memory_headroom_percent(),
+            disk_limit_kb: None,
+            ephemeral_storage_limit_kb: None,
+            disk_dedicated: false,
             memory_pressure_kill_percent: default_memory_pressure_kill_percent(),
             memory_pressure_kill_after_s: default_memory_pressure_kill_after_s(),
+            cgroup_leaves: false,
         }
     }
 }

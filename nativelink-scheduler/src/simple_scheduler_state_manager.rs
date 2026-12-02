@@ -39,8 +39,8 @@ use nativelink_util::metrics::{
 };
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, DispatchFacts, Escalation,
-    MatchingEngineStateManager, OperationFilter, OperationStageFlags, OrderDirection,
-    UpdateOperationType, WorkerStateManager,
+    EscalationKind, MatchingEngineStateManager, OperationFilter, OperationStageFlags,
+    OrderDirection, UpdateOperationType, WorkerStateManager,
 };
 use nativelink_util::origin_event::OriginMetadata;
 use opentelemetry::KeyValue;
@@ -189,6 +189,11 @@ impl core::fmt::Display for TimeoutCause {
 /// Maximum number of times an update to the database
 /// can fail before giving up.
 const MAX_UPDATE_RETRIES: usize = 5;
+
+/// How many times an action is requeued after its worker's disk ran short
+/// before it fails: each requeue reserves at least what it wrote, so an
+/// action that still outgrows its worker that often will not fit.
+const MAX_DISK_PRESSURE_REQUEUES: usize = 3;
 
 /// Requeues the same action asking for more: the next dispatch carries the
 /// raised reservation and the worker holds it to that. The last step also
@@ -1848,7 +1853,7 @@ where
             },
             UpdateOperationType::UpdateWithError(_) => "Error",
             UpdateOperationType::UpdateWithDisconnect(_) => "Disconnect",
-            UpdateOperationType::ExecutionComplete => "ExecutionComplete",
+            UpdateOperationType::ExecutionComplete { .. } => "ExecutionComplete",
             UpdateOperationType::UpdateWithDecline(_) => "Decline",
             UpdateOperationType::UpdateWithEscalation(_) => "Escalation",
         };
@@ -2154,6 +2159,46 @@ where
                         ActionStage::Queued
                     }
                 }
+                UpdateOperationType::UpdateWithEscalation(escalation)
+                    if matches!(
+                        escalation.kind,
+                        EscalationKind::Disk | EscalationKind::DiskAsIs
+                    ) =>
+                {
+                    // Not the action's failure either, and with a budget of
+                    // its own, so one that keeps outgrowing its worker's
+                    // disk ends: each requeue reserves at least what it wrote,
+                    // or goes back as it was where no worker advertises disk.
+                    awaited_action.disk_escalations += 1;
+                    if awaited_action.disk_escalations > MAX_DISK_PRESSURE_REQUEUES {
+                        ActionStage::Completed(ActionResult {
+                            execution_metadata: ExecutionMetadata {
+                                worker: maybe_worker_id
+                                    .map_or_else(String::default, ToString::to_string),
+                                ..ExecutionMetadata::default()
+                            },
+                            error: Some(
+                                make_err!(
+                                    Code::FailedPrecondition,
+                                    "Job cancelled after being ended for disk pressure {} times, more than {}, each time having written more than its worker could hold; the last figure was {} KiB of {} {}",
+                                    awaited_action.disk_escalations,
+                                    MAX_DISK_PRESSURE_REQUEUES,
+                                    escalation.value,
+                                    escalation.property,
+                                    format!("for operation_id: {operation_id}, maybe_worker_id: {maybe_worker_id:?}"),
+                                )
+                                .merge(escalation.reason.clone()),
+                            ),
+                            ..ActionResult::default()
+                        })
+                    } else {
+                        if escalation.kind == EscalationKind::Disk {
+                            raise_reservation(&mut awaited_action, escalation);
+                        }
+                        is_retry = true;
+                        ActionStage::Queued
+                    }
+                }
                 UpdateOperationType::UpdateWithEscalation(escalation) => {
                     // The scheduler's own sizing decision, not a failure of
                     // the action: it has its own budget and does not spend
@@ -2201,7 +2246,7 @@ where
                     debug!(reason = %decline.reason, "Dispatch declined, requeuing untried");
                     ActionStage::Queued
                 }
-                UpdateOperationType::ExecutionComplete => {
+                UpdateOperationType::ExecutionComplete { .. } => {
                     warn!("inner_update_operation got an ExecutionComplete, that's unexpected.");
                     return Ok(());
                 }

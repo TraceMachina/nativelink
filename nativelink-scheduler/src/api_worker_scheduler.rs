@@ -39,20 +39,20 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     WorkerLoad, update_for_worker,
 };
 use nativelink_util::action_messages::{
-    ActionStage, ActionUniqueQualifier, MISSING_INPUT_ERROR_TIP, OperationId,
+    ActionStage, ActionUniqueQualifier, BOUND_KILL_ERROR_TIP, MISSING_INPUT_ERROR_TIP, OperationId,
     STORE_UNREACHABLE_ERROR_TIP, WorkerId,
 };
 use nativelink_util::instant_wrapper::sample_steady_clock;
 use nativelink_util::leadership::{Leadership, is_not_leader, not_leader};
 use nativelink_util::metrics::{
-    WorkerDisconnectReason, record_dispatch_requeue, record_execution_cpu_time,
-    record_execution_peak_memory, record_held_workers, record_matching_worker_lock_wait,
-    record_worker_connected, record_worker_disconnected, record_worker_hold,
-    record_worker_keepalive, record_worker_keepalive_gap, record_worker_state,
-    record_worker_tripwire,
+    WorkerDisconnectReason, record_disk_floor_veto, record_dispatch_requeue,
+    record_execution_cpu_time, record_execution_peak_memory, record_held_workers,
+    record_matching_worker_lock_wait, record_worker_connected, record_worker_disconnected,
+    record_worker_hold, record_worker_keepalive, record_worker_keepalive_gap,
+    record_worker_state, record_worker_tripwire,
 };
 use nativelink_util::operation_state_manager::{
-    Decline, Escalation, LossEscalation, UpdateOperationType, WorkerStateManager,
+    Decline, Escalation, EscalationKind, LossEscalation, UpdateOperationType, WorkerStateManager,
 };
 use nativelink_util::origin_event::{get_node_id, publish_origin_event};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
@@ -153,7 +153,10 @@ fn attempt_end_reason(update: &UpdateOperationType) -> Option<(AttemptEndReason,
             Some((AttemptEndReason::WorkerLost, String::new()))
         }
         UpdateOperationType::UpdateWithEscalation(escalation) => Some((
-            AttemptEndReason::OutOfMemory,
+            match escalation.kind {
+                EscalationKind::Memory => AttemptEndReason::OutOfMemory,
+                EscalationKind::Disk | EscalationKind::DiskAsIs => AttemptEndReason::OutOfDisk,
+            },
             escalation.reason.message_string(),
         )),
         UpdateOperationType::UpdateWithDecline(_) => {
@@ -189,7 +192,7 @@ fn attempt_end_reason(update: &UpdateOperationType) -> Option<(AttemptEndReason,
         }
         UpdateOperationType::UpdateWithActionStage(_)
         | UpdateOperationType::KeepAlive
-        | UpdateOperationType::ExecutionComplete => None,
+        | UpdateOperationType::ExecutionComplete { .. } => None,
     }
 }
 
@@ -459,6 +462,9 @@ fn fit_leftover_permille(action: &PlatformProperties, worker: &Worker) -> u64 {
 /// How many property shapes `static_verdicts` holds before it is emptied.
 const MAX_STATIC_VERDICTS: usize = 4096;
 
+/// No action goes to a worker reporting less free disk than this, in KiB.
+const DISK_FLOOR_KB: u64 = 1 << 20;
+
 use uuid::Uuid;
 
 /// Metrics for tracking scheduler performance.
@@ -659,6 +665,23 @@ pub const TRIPWIRE_DRAIN_FLOOR: usize = 2;
 /// worker do.
 pub const AVOID_FALLBACK_AFTER: Duration = Duration::from_secs(30);
 
+/// The properties an action's processes hold, given back when the worker
+/// shows they have all ended: memory under `live_memory_veto`, and CPU by
+/// the name the scheduler already reads it by, else the name workers
+/// default to. Disk is not among them. `None` without the veto: placement
+/// must see the worker's live free memory, which counts the upload's own
+/// memory that the held reservation used to absorb.
+fn released_at_exit<'a>(
+    live_memory_veto: &'a Option<String>,
+    memory_escalation: &'a Option<MemoryEscalationSpec>,
+) -> Option<[&'a str; 2]> {
+    let memory = live_memory_veto.as_deref()?;
+    let cpu = memory_escalation
+        .as_ref()
+        .map_or("cpu_count", |policy| policy.cpu_property.as_str());
+    Some([memory, cpu])
+}
+
 /// How many of `worker`'s running actions have to finish, the largest
 /// reservations first, before `platform_properties` fits it: the most any
 /// one `Minimum` it asks needs. `usize::MAX` when all of them would not do.
@@ -677,11 +700,9 @@ fn completions_to_fit(platform_properties: &PlatformProperties, worker: &Worker)
             let mut reserved: Vec<u64> = worker
                 .running_action_infos
                 .values()
-                .filter_map(|pending| {
-                    match pending.action_info.platform_properties.properties.get(name) {
-                        Some(PlatformPropertyValue::Minimum(reserved)) => Some(*reserved),
-                        _ => None,
-                    }
+                .filter_map(|pending| match pending.holds(name) {
+                    Some(PlatformPropertyValue::Minimum(reserved)) => Some(*reserved),
+                    _ => None,
                 })
                 .collect();
             reserved.sort_unstable_by(|a, b| b.cmp(a));
@@ -768,6 +789,9 @@ struct ApiWorkerSchedulerImpl {
     /// The `minimum` property compared against each worker's reported free
     /// memory before placement; unset means no veto.
     live_memory_veto: Option<String>,
+    /// The `minimum` property compared against each worker's reported free
+    /// disk before placement; unset means no veto.
+    live_disk_veto: Option<String>,
     /// How a memory kill is turned into a retry with a larger reservation;
     /// unset means the kill fails the action.
     memory_escalation: Option<MemoryEscalationSpec>,
@@ -928,11 +952,12 @@ impl ApiWorkerSchedulerImpl {
         // more room than the last one can make a vetoed action eligible
         // again; less room never does.
         let more_room = load.is_some_and(|load| {
-            let more = worker
-                .last_load
-                .as_ref()
-                .is_none_or(|last| load.free_memory_kb > last.free_memory_kb);
+            let more = worker.last_load.as_ref().is_none_or(|last| {
+                load.free_memory_kb > last.free_memory_kb || load.free_disk_kb > last.free_disk_kb
+            });
             worker.last_load = Some(load);
+            // The report counts everything sent before it.
+            worker.disk_since_load_kb = 0;
             more
         });
         // A keepalive is the worker saying it is ready to be asked again,
@@ -1036,6 +1061,7 @@ impl ApiWorkerSchedulerImpl {
         let res = worker
             .send_initial_connection_result(
                 self.live_memory_veto.as_deref(),
+                self.live_disk_veto.as_deref(),
                 self.silence_timeout_s,
             )
             .err_tip(|| "Failed to send initial connection result to worker");
@@ -1582,6 +1608,16 @@ impl ApiWorkerSchedulerImpl {
         verdict
     }
 
+    /// The disk the action reserves under the `live_disk_veto` property, if
+    /// the veto is on and the action declares it.
+    fn live_disk_veto_kb(&self, platform_properties: &PlatformProperties) -> Option<u64> {
+        let property = self.live_disk_veto.as_deref()?;
+        match platform_properties.properties.get(property) {
+            Some(PlatformPropertyValue::Minimum(kb)) => Some(*kb),
+            _ => None,
+        }
+    }
+
     /// The memory the action reserves under the `live_memory_veto` property,
     /// if the veto is on and the action declares it.
     fn live_memory_veto_kb(&self, platform_properties: &PlatformProperties) -> Option<u64> {
@@ -1670,6 +1706,7 @@ impl ApiWorkerSchedulerImpl {
         // The index only does presence checks for Minimum properties since their
         // values change dynamically as jobs are assigned to workers.
         let needed_kb = self.live_memory_veto_kb(platform_properties);
+        let needed_disk_kb = self.live_disk_veto_kb(platform_properties);
         let worker_matches = |(worker_id, w): &(&WorkerId, &Worker)| -> bool {
             if !w.can_accept_work() {
                 if full_worker_logging {
@@ -1732,6 +1769,46 @@ impl ApiWorkerSchedulerImpl {
                     );
                 }
                 return false;
+            }
+
+            // Disk: the worker's report less what it was sent since, which
+            // the report cannot have counted. Below the floor nothing goes
+            // there, idle or not: the controller keeps the floor free while
+            // the caches can give it. Above it, a busy worker short of the
+            // reservation is skipped; an idle one admits alone, and an action
+            // asking the whole advertisement is not held to the report, so
+            // neither can be vetoed for ever.
+            if let (Some(property), Some(free_disk_kb)) = (
+                self.live_disk_veto.as_deref(),
+                w.last_load.and_then(|load| load.free_disk_kb),
+            ) {
+                let free_kb = free_disk_kb.saturating_sub(w.disk_since_load_kb);
+                if free_kb < DISK_FLOOR_KB {
+                    record_disk_floor_veto();
+                    if full_worker_logging {
+                        info!(
+                            "Worker {worker_id} vetoed on the disk floor: it reports {free_kb} KiB free"
+                        );
+                    }
+                    return false;
+                }
+                if let Some(needed_kb) = needed_disk_kb
+                    && needed_kb > free_kb
+                    && !w.running_action_infos.is_empty()
+                    && match w.total_platform_properties.properties.get(property) {
+                        Some(PlatformPropertyValue::Minimum(advertised_kb)) => {
+                            needed_kb < *advertised_kb
+                        }
+                        _ => true,
+                    }
+                {
+                    if full_worker_logging {
+                        info!(
+                            "Worker {worker_id} vetoed for this action: it reports {free_kb} KiB of disk free, the action asks {needed_kb} KiB ({property})"
+                        );
+                    }
+                    return false;
+                }
             }
 
             // Verify Minimum properties at runtime (their values are dynamic)
@@ -1960,6 +2037,7 @@ impl ApiWorkerSchedulerImpl {
         };
         Some(LossEscalation {
             escalation: Escalation {
+                kind: EscalationKind::Memory,
                 property: policy.property.clone(),
                 value,
                 reason: make_err!(
@@ -1985,6 +2063,103 @@ impl ApiWorkerSchedulerImpl {
         }
     }
 
+    /// A result the worker says it ended for disk pressure is the worker's
+    /// disk running short, not the action failing: it goes back to the queue
+    /// reserving what it wrote, through the escalation path and its budget.
+    fn disk_pressure_requeue(
+        &self,
+        worker_id: &WorkerId,
+        operation_id: &OperationId,
+        update: &UpdateOperationType,
+    ) -> Option<UpdateOperationType> {
+        let property = self.live_disk_veto.as_ref()?;
+        let UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(result)) = update
+        else {
+            return None;
+        };
+        let pending = self
+            .workers
+            .peek(worker_id)?
+            .running_action_infos
+            .get(operation_id)?;
+        let usage = pending.last_usage.as_ref()?;
+        if usage.outcome != ResourceOutcome::KilledDiskPressure as i32 {
+            return None;
+        }
+        let reserved_kb = usage.reserved.map_or(0, |reserved| reserved.disk_kb);
+        let value = usage.peak_disk_kb.max(reserved_kb).max(1);
+        let (largest_kb, _) = self.fleet_largest_worker(property, "");
+        let reason = result.error.clone().unwrap_or_else(|| {
+            make_err!(
+                Code::ResourceExhausted,
+                "Action was ended for disk pressure at {} KiB written",
+                usage.peak_disk_kb
+            )
+        });
+        if largest_kb == 0 {
+            // No worker advertises disk, so a reservation would match none:
+            // the action goes back as it was, counted against the disk
+            // budget so an action that always outgrows its worker ends.
+            warn!(
+                ?worker_id,
+                ?operation_id,
+                peak_disk_kb = usage.peak_disk_kb,
+                "Action ended for disk pressure on its worker, and no worker advertises disk to reserve it on; requeuing it as it was"
+            );
+            return Some(UpdateOperationType::UpdateWithEscalation(Escalation {
+                kind: EscalationKind::DiskAsIs,
+                property: property.clone(),
+                value: usage.peak_disk_kb,
+                reason,
+                cpu: None,
+            }));
+        }
+        // Past what the largest worker advertises, as memory does: first run
+        // it alone there, reserving that worker's whole advertisement, since
+        // a lone action may use the room the caches give up as well; fail
+        // only once it is ended for disk pressure at that size.
+        let value = if value > largest_kb && reserved_kb < largest_kb {
+            largest_kb
+        } else {
+            value
+        };
+        if value > largest_kb {
+            warn!(
+                ?worker_id,
+                ?operation_id,
+                peak_disk_kb = usage.peak_disk_kb,
+                largest_kb,
+                "Action ended for disk pressure with the largest worker's whole disk reserved for it; failing it"
+            );
+            let mut failed = result.clone();
+            let no_worker = make_err!(
+                Code::FailedPrecondition,
+                "Action was ended for disk pressure having written {value} KiB with the largest worker's whole disk for actions ({largest_kb} KiB of {property}) reserved for it alone; no worker can run it. It needs a worker with more disk or to write less"
+            );
+            failed.error = Some(match result.error.clone() {
+                Some(worker_error) => no_worker.merge(worker_error),
+                None => no_worker,
+            });
+            return Some(UpdateOperationType::UpdateWithActionStage(
+                ActionStage::Completed(failed),
+            ));
+        }
+        warn!(
+            ?worker_id,
+            ?operation_id,
+            reserved_kb,
+            peak_disk_kb = usage.peak_disk_kb,
+            "Action ended for disk pressure on its worker; requeuing it reserving what it wrote"
+        );
+        Some(UpdateOperationType::UpdateWithEscalation(Escalation {
+            kind: EscalationKind::Disk,
+            property: property.clone(),
+            value,
+            reason,
+            cpu: None,
+        }))
+    }
+
     /// Turns a result that the worker's last usage report says was a memory
     /// kill into a requeue with a larger reservation, when escalation is
     /// configured and there is room to grow. Returns the update to apply
@@ -1995,6 +2170,10 @@ impl ApiWorkerSchedulerImpl {
         operation_id: &OperationId,
         update: UpdateOperationType,
     ) -> (UpdateOperationType, bool) {
+        if let Some(update) = self.disk_pressure_requeue(worker_id, operation_id, &update) {
+            let requeued = matches!(update, UpdateOperationType::UpdateWithEscalation(_));
+            return (update, requeued);
+        }
         let Some(policy) = &self.memory_escalation else {
             return (update, false);
         };
@@ -2097,6 +2276,7 @@ impl ApiWorkerSchedulerImpl {
         );
         (
             UpdateOperationType::UpdateWithEscalation(Escalation {
+                kind: EscalationKind::Memory,
                 property: policy.property.clone(),
                 value,
                 reason,
@@ -2193,9 +2373,12 @@ impl ApiWorkerSchedulerImpl {
                         .as_ref()
                         .is_some_and(|err| err.code == Code::DeadlineExceeded),
                 ),
+                // Nor a kill by the worker's bound on all its actions: an
+                // action within its reservation was chosen to save the rest.
                 UpdateOperationType::UpdateWithError(err)
                     if err.code != Code::ResourceExhausted
-                        && !err.message_string().contains(STORE_UNREACHABLE_ERROR_TIP) =>
+                        && !err.message_string().contains(STORE_UNREACHABLE_ERROR_TIP)
+                        && !err.message_string().contains(BOUND_KILL_ERROR_TIP) =>
                 {
                     Some(true)
                 }
@@ -2216,11 +2399,20 @@ impl ApiWorkerSchedulerImpl {
             UpdateOperationType::UpdateWithDecline(_) => (true, true),
             UpdateOperationType::UpdateWithDisconnect(_)
             | UpdateOperationType::UpdateWithEscalation(_) => (true, false),
-            UpdateOperationType::ExecutionComplete => {
-                // The process has exited but the action is still resident on
-                // the worker until its result arrives, so nothing is released
-                // here; `complete_action` returns the budget and the slot
-                // together.
+            UpdateOperationType::ExecutionComplete { processes_ended } => {
+                // The process has exited and the outputs upload. Memory and
+                // CPU come back now only when the worker saw every process
+                // of the action end and placement reads the worker's live
+                // free memory; disk and the slot come back with the result,
+                // in `complete_action`.
+                if *processes_ended
+                    && let Some(names) =
+                        released_at_exit(&self.live_memory_veto, &self.memory_escalation)
+                    && worker.release_at_exit(operation_id, &names)
+                {
+                    debug!(%operation_id, ?worker_id, "Processes ended; memory and CPU released while the outputs upload");
+                    self.capacity_changed();
+                }
                 return Ok(());
             }
         };
@@ -2373,12 +2565,18 @@ impl ApiWorkerSchedulerImpl {
         // A dispatch starts a new attempt. A result still held for this
         // operation is an earlier attempt's, and must not complete this one.
         self.lost_results.forget(&operation_id);
+        let dispatched_disk_kb = self.live_disk_veto_kb(&action_info.platform_properties);
         if let Some(worker) = self.workers.get_mut(&worker_id) {
             let notify_worker_result = worker.notify_update(WorkerUpdate::RunAction(Box::new((
                 operation_id.clone(),
                 action_info.clone(),
                 dispatched_at,
             ))));
+            if notify_worker_result.is_ok()
+                && let Some(disk_kb) = dispatched_disk_kb
+            {
+                worker.disk_since_load_kb = worker.disk_since_load_kb.saturating_add(disk_kb);
+            }
 
             if let Err(notify_worker_result) = notify_worker_result {
                 if notify_worker_result.code == Code::ResourceExhausted {
@@ -2819,9 +3017,11 @@ impl ApiWorkerSchedulerImpl {
             ),
             None => (HashMap::new(), None, false),
         };
+        let names = released_at_exit(&self.live_memory_veto, &self.memory_escalation);
         let Some(worker) = self.workers.peek_mut(worker_id) else {
             return self.lost_operations(worker_id, left, fleet.filter(|_| !earlier_draining));
         };
+        let uploading = core::mem::take(&mut worker.uploading_on_connect);
         let mut adopted = HashSet::new();
         for (operation_id, action_info) in adoptable {
             // Reported twice, it would be charged twice.
@@ -2837,6 +3037,7 @@ impl ApiWorkerSchedulerImpl {
                 missed_reports: 0,
                 reported_peak_memory_kb: 0,
                 overdue_cause: None,
+                released: None,
             });
             // The worker runs it, whatever became of its acknowledgement, and
             // the store has it on the worker, whatever kill this replica
@@ -2844,6 +3045,11 @@ impl ApiWorkerSchedulerImpl {
             pending.accepted = true;
             pending.missed_reports = 0;
             pending.kill_requested_at = None;
+            // What the worker reports now, not what the last connection
+            // released, decides what it holds.
+            pending.released = names
+                .filter(|_| uploading.contains(&operation_id))
+                .map(|names| pending.releasable(&names));
             match worker.adopt_action(operation_id.clone(), pending) {
                 Ok(()) => {
                     adopted.insert(operation_id);
@@ -3180,6 +3386,7 @@ impl ApiWorkerScheduler {
         platform_property_manager: Arc<PlatformPropertyManager>,
         allocation_strategy: WorkerAllocationStrategy,
         live_memory_veto: Option<String>,
+        live_disk_veto: Option<String>,
         memory_escalation: Option<MemoryEscalationSpec>,
         reservation_hold: Option<ReservationHoldSpec>,
         outcome_tripwire: Option<WorkerOutcomeTripwireSpec>,
@@ -3208,6 +3415,7 @@ impl ApiWorkerScheduler {
                 worker_state_manager,
                 allocation_strategy,
                 live_memory_veto,
+                live_disk_veto,
                 memory_escalation,
                 reservation_hold,
                 outcome_tripwire,
@@ -3755,6 +3963,7 @@ impl ApiWorkerScheduler {
                     missed_reports: 0,
                     reported_peak_memory_kb: 0,
                     overdue_cause: None,
+                    released: None,
                 },
                 update: UpdateOperationType::UpdateWithDisconnect(None),
             });
@@ -4397,7 +4606,13 @@ impl WorkerScheduler for ApiWorkerScheduler {
             .decide_under_lock(async |inner| {
                 let (update, escalated) = inner.maybe_escalate(worker_id, operation_id, update);
                 if escalated {
-                    record_dispatch_requeue("memory_escalation");
+                    record_dispatch_requeue(match &update {
+                        UpdateOperationType::UpdateWithEscalation(Escalation {
+                            kind: EscalationKind::Disk | EscalationKind::DiskAsIs,
+                            ..
+                        }) => "disk_pressure",
+                        _ => "memory_escalation",
+                    });
                 }
                 inner.update_action(worker_id, operation_id, update).await
             })

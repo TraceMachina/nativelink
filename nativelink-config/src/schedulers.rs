@@ -349,6 +349,19 @@ pub struct SimpleSpec {
     #[serde(default)]
     pub live_memory_veto: Option<String>,
 
+    /// The name of a `minimum` platform property, usually `disk_kb`, that
+    /// the scheduler compares against the free disk each worker reports
+    /// with its keepalive, less what it has sent the worker since: a busy
+    /// worker reporting less than the action reserves is skipped for that
+    /// action, and no action of any size goes to a worker reporting less
+    /// than 1 GiB. The worker's own disk guard reads the same property. An
+    /// idle worker, and an action reserving a worker's whole advertised
+    /// disk, are not vetoed on the reservation. Workers that report no free
+    /// disk are never vetoed.
+    /// Default: unset (off)
+    #[serde(default)]
+    pub live_disk_veto: Option<String>,
+
     /// When a worker reports an action killed for memory (`KILLED_MEMORY`,
     /// by its own reservation enforcement or by the kernel), requeue the
     /// action with a larger reservation instead of failing it. Escalations

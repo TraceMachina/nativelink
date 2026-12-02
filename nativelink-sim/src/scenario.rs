@@ -67,6 +67,12 @@ pub enum Step {
     KillWorker {
         worker: usize,
     },
+    /// The worker's disk changes: it reports `free_kb` free from its next
+    /// keepalive, and its guard admits by it at once.
+    SetDisk {
+        worker: usize,
+        free_kb: u64,
+    },
     /// The worker process dies and a new one starts in its place under the
     /// same id, as a container restarted in its pod does. `half_open`
     /// leaves the dead process's connection open at the scheduler's end
@@ -336,6 +342,9 @@ impl Step {
                 spec.max_inflight
             ),
             Self::KillWorker { worker } => format!("Step::KillWorker {{ worker: {worker} }}"),
+            Self::SetDisk { worker, free_kb } => {
+                format!("Step::SetDisk {{ worker: {worker}, free_kb: {free_kb} }}")
+            }
             Self::RestartWorker { worker, half_open } => {
                 format!("Step::RestartWorker {{ worker: {worker}, half_open: {half_open} }}")
             }
@@ -956,6 +965,7 @@ async fn apply(world: &mut World, step: &Step) -> Result<(), Error> {
         }
         Step::AddWorkers { count, spec } => world.add_workers(replica, *count, spec)?,
         Step::KillWorker { worker } => world.kill_worker(*worker),
+        Step::SetDisk { worker, free_kb } => world.set_disk(*worker, *free_kb),
         Step::RestartWorker { worker, half_open } => world.restart_worker(*worker, *half_open),
         Step::StopWorker { worker } => {
             world.trace().record(fault(format!("stop w{worker}")));

@@ -41,7 +41,7 @@ use nativelink_proto::build::bazel::remote::execution::v2::Platform;
 use nativelink_proto::build::bazel::remote::execution::v2::platform::Property;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_worker::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    ConnectWorkerRequest, ConnectionResult, ExecuteResult, ExecuteResultAccepted,
+    ConnectWorkerRequest, ConnectionResult, ExecuteComplete, ExecuteResult, ExecuteResultAccepted,
     KillOperationRequest, OperationMemory, RunningOperations, StartExecute, UpdateForWorker,
     execute_declined, execute_result,
 };
@@ -217,6 +217,7 @@ async fn kill_all_called_on_disconnect() -> Result<(), Error> {
                         adopts: false,
                         adoption_window_s: 0,
                         silence_timeout_s: 0,
+                        disk_property: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -260,6 +261,7 @@ async fn reconnects_when_action_stuck_in_transit_on_disconnect() -> Result<(), E
                     adopts: false,
                     adoption_window_s: 0,
                     silence_timeout_s: 0,
+                    disk_property: String::new(),
                 })),
             })
             .unwrap(),
@@ -366,6 +368,7 @@ async fn blake3_digest_function_registered_properly() -> Result<(), Error> {
                         adopts: false,
                         adoption_window_s: 0,
                         silence_timeout_s: 0,
+                        disk_property: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -496,6 +499,7 @@ async fn start_action_lifecycle_test(single_use: bool) -> Result<(), Error> {
                         adopts: false,
                         adoption_window_s: 0,
                         silence_timeout_s: 0,
+                        disk_property: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -624,6 +628,16 @@ async fn start_action_lifecycle_test(single_use: bool) -> Result<(), Error> {
             .load(Ordering::Relaxed),
         u64::from(!single_use)
     );
+    // The mock's processes are not known to have ended: nothing claims it.
+    if !single_use {
+        assert_eq!(
+            *test_context.client.execution_completes.lock().unwrap(),
+            vec![ExecuteComplete {
+                operation_id: String::new(),
+                processes_ended: None,
+            }]
+        );
+    }
 
     // Now our client should be notified that our runner finished.
     let execution_response = test_context.client.expect_execution_response(Ok(())).await;
@@ -840,6 +854,7 @@ async fn experimental_precondition_script_fails() -> Result<(), Error> {
                         adopts: false,
                         adoption_window_s: 0,
                         silence_timeout_s: 0,
+                        disk_property: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -943,6 +958,7 @@ async fn kill_action_request_kills_action() -> Result<(), Error> {
                         adopts: false,
                         adoption_window_s: 0,
                         silence_timeout_s: 0,
+                        disk_property: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -1055,6 +1071,7 @@ async fn cas_not_found_returns_failed_precondition_test() -> Result<(), Error> {
                         adopts: false,
                         adoption_window_s: 0,
                         silence_timeout_s: 0,
+                        disk_property: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -1192,6 +1209,7 @@ async fn non_cas_not_found_returns_internal_error_test() -> Result<(), Error> {
                         adopts: false,
                         adoption_window_s: 0,
                         silence_timeout_s: 0,
+                        disk_property: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -1333,6 +1351,7 @@ async fn keep_alive_fail_logs() -> Result<(), Error> {
                     adopts: false,
                     adoption_window_s: 0,
                     silence_timeout_s: 0,
+                    disk_property: String::new(),
                 })),
             })
             .unwrap(),
@@ -1389,6 +1408,7 @@ async fn keepalive_reports_running_peaks() -> Result<(), Error> {
                     adopts: false,
                     adoption_window_s: 0,
                     silence_timeout_s: 0,
+                    disk_property: String::new(),
                 })),
             })
             .unwrap(),
@@ -1451,6 +1471,7 @@ async fn connected_worker(
                     adopts: false,
                     adoption_window_s: 0,
                     silence_timeout_s: 0,
+                    disk_property: String::new(),
                 })),
             })
             .unwrap(),
@@ -1607,6 +1628,7 @@ async fn a_hung_keepalive_waits_for_the_scheduler_to_close_the_stream() -> Resul
                     adopts: false,
                     adoption_window_s: 0,
                     silence_timeout_s: 0,
+                    disk_property: String::new(),
                 })),
             })
             .unwrap(),
@@ -1693,6 +1715,7 @@ async fn a_hung_acknowledgement_does_not_block_the_loop() -> Result<(), Error> {
                     adopts: false,
                     adoption_window_s: 0,
                     silence_timeout_s: 0,
+                    disk_property: String::new(),
                 })),
             })
             .unwrap(),
@@ -1798,6 +1821,7 @@ async fn a_failed_acknowledgement_leaves_a_single_use_worker_unspent() -> Result
             adopts: false,
             adoption_window_s: 0,
             silence_timeout_s: 0,
+            disk_property: String::new(),
         })),
     };
     let tx_stream = test_context.maybe_tx_stream.take().unwrap();
@@ -1942,6 +1966,7 @@ async fn disconnect_with_action_in_transit(single_use: bool) -> Result<(), Error
                         adopts: false,
                         adoption_window_s: 0,
                         silence_timeout_s: 0,
+                        disk_property: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -2065,6 +2090,7 @@ async fn a_worker_at_capacity_declines_the_next_dispatch() -> Result<(), Error> 
                     adopts: false,
                     adoption_window_s: 0,
                     silence_timeout_s: 0,
+                    disk_property: String::new(),
                 })),
             })
             .unwrap(),
@@ -2150,6 +2176,7 @@ async fn connect_memory_worker(config: LocalWorkerConfig) -> Result<TestContext,
                 adopts: false,
                 adoption_window_s: 0,
                 silence_timeout_s: 0,
+                disk_property: String::new(),
             })),
         },
     )
@@ -2323,6 +2350,7 @@ async fn registration_flag_follows_the_scheduler_connection() -> Result<(), Erro
                     adopts: false,
                     adoption_window_s: 0,
                     silence_timeout_s: 0,
+                    disk_property: String::new(),
                 })),
             })
             .unwrap(),
@@ -2469,6 +2497,7 @@ fn answer(worker_id: &str, adopts: bool) -> ConnectionResult {
         adopts,
         adoption_window_s: if adopts { ADOPTION_WINDOW_S } else { 0 },
         silence_timeout_s: 0,
+        disk_property: String::new(),
     }
 }
 
@@ -2507,6 +2536,7 @@ fn reported(operation_ids: &[&str]) -> RunningOperations {
     RunningOperations {
         operation_ids: operation_ids.iter().map(ToString::to_string).collect(),
         memory: Vec::new(),
+        uploading: Vec::new(),
     }
 }
 
@@ -2661,6 +2691,62 @@ async fn a_result_is_held_across_losses_until_acknowledged() -> Result<(), Error
     drop(tx);
     let (after, _tx) = accept(&test_context, adopting).await?;
     assert_eq!(after.running_operations, Some(reported(&[])));
+    Ok(())
+}
+
+/// An action whose processes all ended says so on its `ExecuteComplete`,
+/// and a connection made while its outputs upload reports it uploading, so
+/// a scheduler adopting it holds only its disk. Once its result is produced
+/// it is held, no longer uploading.
+#[nativelink_test]
+async fn a_reconnect_during_the_upload_reports_the_action_uploading() -> Result<(), Error> {
+    let test_context = keeping_worker().await;
+    let (_, tx) = accept(&test_context, adopting).await?;
+    let action = dispatch(&test_context, &tx, "uploading").await?;
+    action.processes_ended.store(true, Ordering::Relaxed);
+    action.expect_prepare_action(Ok(())).await?;
+    action.expect_execute(Ok(())).await?;
+    let completes = test_context.client.execution_completes.clone();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while completes.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| make_input_err!("no ExecuteComplete was sent"))?;
+    assert_eq!(
+        *completes.lock().unwrap(),
+        vec![ExecuteComplete {
+            operation_id: "uploading".to_string(),
+            processes_ended: Some(()),
+        }]
+    );
+
+    drop(tx);
+    let request = test_context.client.take_connect_worker().await;
+    assert_eq!(
+        request.running_operations,
+        Some(RunningOperations {
+            uploading: vec!["uploading".to_string()],
+            ..reported(&["uploading"])
+        })
+    );
+    action.upload_results(Ok(())).await?;
+    action
+        .get_finished_result(Ok(ActionResult::default()))
+        .await?;
+    action.cleanup(Ok(())).await?;
+    test_context
+        .actions_manager
+        .expect_cache_action_result()
+        .await;
+    let tx = answer_with(&test_context, &request, adopting).await?;
+    test_context.client.expect_execution_response(Ok(())).await;
+    settle().await;
+
+    drop(tx);
+    let (again, _tx) = accept(&test_context, adopting).await?;
+    assert_eq!(again.running_operations, Some(reported(&["uploading"])));
     Ok(())
 }
 
@@ -3693,5 +3779,93 @@ async fn an_action_cache_save_with_no_free_slot_is_skipped() -> Result<(), Error
     save().await;
     assert_eq!(start.elapsed(), Duration::from_secs(30));
     assert!(logs_contain("Every Action Cache save slot is taken"));
+    Ok(())
+}
+
+/// The worker tells its manager how many actions it registered to run at
+/// once, which sizes its upload pool.
+#[nativelink_test]
+async fn the_manager_learns_the_registered_slots() -> Result<(), Error> {
+    let mut test_context = setup_local_worker(HashMap::new()).await;
+    let streaming_response = test_context.maybe_streaming_response.take().unwrap();
+    let request = test_context
+        .client
+        .expect_connect_worker(Ok(streaming_response))
+        .await;
+    let tx_stream = test_context.maybe_tx_stream.take().unwrap();
+    tx_stream
+        .send(Frame::data(
+            encode_stream_proto(&UpdateForWorker {
+                update: Some(Update::ConnectionResult(ConnectionResult {
+                    worker_id: "foobar".to_string(),
+                    ..Default::default()
+                })),
+            })
+            .unwrap(),
+        ))
+        .await
+        .map_err(|e| make_input_err!("Could not send : {:?}", e))?;
+    let registered = &test_context.actions_manager.registered_slots;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while registered.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| make_input_err!("the manager never heard the slots"))?;
+    assert!(request.max_inflight_tasks > 0);
+    assert_eq!(
+        *test_context
+            .actions_manager
+            .registered_slots
+            .lock()
+            .unwrap(),
+        vec![request.max_inflight_tasks]
+    );
+    Ok(())
+}
+
+/// The worker tells its manager what it advertised for disk and which
+/// property the scheduler vetoes disk on, so the guard holds actions to the
+/// one and reads reservations from the other.
+#[nativelink_test]
+async fn the_guard_learns_the_advertised_disk_and_the_schedulers_property() -> Result<(), Error> {
+    let mut test_context = setup_local_worker(HashMap::from([(
+        "disk_kb".to_string(),
+        WorkerProperty::Values(vec!["5000000".to_string()]),
+    )]))
+    .await;
+    let streaming_response = test_context.maybe_streaming_response.take().unwrap();
+    test_context
+        .client
+        .expect_connect_worker(Ok(streaming_response))
+        .await;
+    let tx_stream = test_context.maybe_tx_stream.take().unwrap();
+    tx_stream
+        .send(Frame::data(
+            encode_stream_proto(&UpdateForWorker {
+                update: Some(Update::ConnectionResult(ConnectionResult {
+                    worker_id: "foobar".to_string(),
+                    disk_property: "disk_kb".to_string(),
+                    ..Default::default()
+                })),
+            })
+            .unwrap(),
+        ))
+        .await
+        .map_err(|e| make_input_err!("Could not send : {:?}", e))?;
+    while test_context
+        .actions_manager
+        .registered_disk
+        .lock()
+        .unwrap()
+        .is_empty()
+    {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        test_context.actions_manager.registered_disk.lock().unwrap()[0],
+        (Some(5_000_000), Some("disk_kb".to_string()))
+    );
     Ok(())
 }
