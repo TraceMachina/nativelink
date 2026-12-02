@@ -89,6 +89,10 @@ fn unix_nanos_now() -> u64 {
 
 /// Configuration for the directory cache
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "one switch per experimental behavior"
+)]
 pub struct DirectoryCacheConfig {
     /// Maximum number of cached directories
     pub max_entries: usize,
@@ -118,6 +122,8 @@ pub struct DirectoryCacheConfig {
     pub experimental_get_tree_prefetch: bool,
     /// See `nativelink-config`'s `DirectoryCacheConfig::experimental_clone_executables`.
     pub experimental_clone_executables: bool,
+    /// See `nativelink-config`'s `DirectoryCacheConfig::experimental_hardlink_code_files`.
+    pub experimental_hardlink_code_files: bool,
 }
 
 /// Receives every CAS digest before the directory cache starts materializing
@@ -143,6 +149,7 @@ impl Default for DirectoryCacheConfig {
             max_concurrent_fetches: DEFAULT_MAX_CONCURRENT_FETCHES,
             experimental_get_tree_prefetch: false,
             experimental_clone_executables: false,
+            experimental_hardlink_code_files: false,
         }
     }
 }
@@ -165,6 +172,8 @@ struct CachedDirectoryMetadata {
     /// the future holding the pin is cancelled mid-await. Eviction skips
     /// entries with a non-zero count.
     ref_count: Arc<AtomicUsize>,
+    /// The entry's code files, relative to `path`; see [`CodeFiles`].
+    code_files: Arc<Vec<PathBuf>>,
 }
 
 /// RAII pin on a cache entry: while alive, eviction will not select the
@@ -192,6 +201,122 @@ pub struct PreparedDirectory {
     path: PathBuf,
     size: u64,
     pin: EntryPin,
+    code_files: Arc<Vec<PathBuf>>,
+}
+
+/// Collects, while an entry is built, the files in it that an action should
+/// reach by hardlink even when the rest of the tree is cloned: dynamic
+/// libraries, loadable bundles and `#!` scripts. macOS assesses each of them
+/// on first use per inode, and a clone is a new inode in every action.
+///
+/// Mach-O main executables are deliberately left out. dyld resolves
+/// `@executable_path` from a name the kernel recorded for the inode, and an
+/// inode with one name per action can resolve it into another action's tree.
+#[derive(Debug)]
+struct CodeFiles {
+    /// The root of the tree under construction.
+    root: PathBuf,
+    paths: std::sync::Mutex<Vec<PathBuf>>,
+}
+
+impl CodeFiles {
+    fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            paths: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Records `path`, which must be under the root.
+    fn push(&self, path: &Path) {
+        if let Ok(relative) = path.strip_prefix(&self.root) {
+            self.paths
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(relative.to_owned());
+        }
+    }
+
+    fn finish(self) -> Arc<Vec<PathBuf>> {
+        Arc::new(
+            self.paths
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+/// Libraries that find their own location through `dladdr`, which reads the
+/// same kernel-recorded name `@executable_path` does. They stay clones.
+#[cfg(target_os = "macos")]
+const SELF_LOCATING_LIBRARIES: &[&str] = &["libjvm.dylib"];
+
+/// The most digests whose classification is remembered. Past this the memory
+/// is dropped and files are read again.
+#[cfg(target_os = "macos")]
+const MAX_REMEMBERED_CODE_DIGESTS: usize = 1 << 20;
+
+/// Whether the file is a dynamic library, a loadable bundle or a `#!` script,
+/// judged by its first bytes: Bazel marks every input executable, so the mode
+/// says nothing. A universal binary is judged by its first slice.
+#[cfg(target_os = "macos")]
+fn is_shareable_code(file: &mut (impl std::io::Read + std::io::Seek)) -> std::io::Result<bool> {
+    // From `<mach-o/loader.h>` and `<mach-o/fat.h>`. A thin header is
+    // little-endian on every Mac that runs today; a universal one big-endian.
+    const MH_MAGIC: u32 = 0xfeed_face;
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const FAT_MAGIC: u32 = 0xcafe_babe;
+    const FAT_MAGIC_64: u32 = 0xcafe_babf;
+    const MH_DYLIB: u32 = 0x6;
+    const MH_BUNDLE: u32 = 0x8;
+    // A Java class file starts with `FAT_MAGIC` too, followed by a version
+    // that reads as 45 architectures or more.
+    const MAX_FAT_ARCHS: u32 = 42;
+
+    fn fill(file: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..])? {
+                0 => break,
+                n => filled += n,
+            }
+        }
+        Ok(filled)
+    }
+    let word = |bytes: &[u8], at: usize| [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
+
+    let mut header = [0; 24];
+    let filled = fill(file, &mut header)?;
+    if filled >= 2 && header.starts_with(b"#!") {
+        return Ok(true);
+    }
+    if filled < 16 {
+        return Ok(false);
+    }
+    let mut thin = [0; 16];
+    let fat_magic = u32::from_be_bytes(word(&header, 0));
+    if fat_magic == FAT_MAGIC || fat_magic == FAT_MAGIC_64 {
+        if filled < header.len()
+            || !(1..=MAX_FAT_ARCHS).contains(&u32::from_be_bytes(word(&header, 4)))
+        {
+            return Ok(false);
+        }
+        let offset = u64::from(u32::from_be_bytes(word(&header, 16)));
+        let offset = if fat_magic == FAT_MAGIC {
+            offset
+        } else {
+            (offset << 32) | u64::from(u32::from_be_bytes(word(&header, 20)))
+        };
+        file.seek(std::io::SeekFrom::Start(offset))?;
+        if fill(file, &mut thin)? < thin.len() {
+            return Ok(false);
+        }
+    } else {
+        thin.copy_from_slice(&header[..16]);
+    }
+    let magic = u32::from_le_bytes(word(&thin, 0));
+    Ok((magic == MH_MAGIC || magic == MH_MAGIC_64)
+        && matches!(u32::from_le_bytes(word(&thin, 12)), MH_DYLIB | MH_BUNDLE))
 }
 
 impl PreparedDirectory {
@@ -272,6 +397,16 @@ pub struct DirectoryCache {
     /// CAS blob with APFS `clonefile(2)`. Only ever non-zero on macOS with
     /// `experimental_clone_executables` enabled.
     executable_clone_hits: AtomicU64,
+    /// Whether code files are hardlinked into a cloned tree:
+    /// `experimental_hardlink_code_files` is set and this is macOS.
+    hardlink_code_files: bool,
+    /// Whether the blob with a given digest is a code file, so each blob is
+    /// read once however many trees it appears in.
+    #[cfg(target_os = "macos")]
+    code_digests: std::sync::Mutex<HashMap<DigestInfo, bool>>,
+    /// Count of code files hardlinked from a cache entry into a cloned tree.
+    /// Only ever non-zero on macOS with `experimental_hardlink_code_files`.
+    code_file_hardlinks: AtomicU64,
     /// Count of executable files whose clone was attempted and failed, so
     /// they were copied instead. Steadily rising with `executable_clone_hits`
     /// at zero means cloning is enabled but failing for every file (for
@@ -369,6 +504,11 @@ impl DirectoryCache {
             );
         }
 
+        let config_hardlink_code_files = config.experimental_hardlink_code_files;
+        #[cfg(not(target_os = "macos"))]
+        if config_hardlink_code_files {
+            warn!("experimental_hardlink_code_files only has an effect on macOS");
+        }
         let cache = Self {
             config,
             cache: Arc::new(RwLock::new(HashMap::new())),
@@ -381,6 +521,10 @@ impl DirectoryCache {
             clonefile_hits: AtomicU64::new(0),
             hardlink_hits: AtomicU64::new(0),
             executable_clone_hits: AtomicU64::new(0),
+            hardlink_code_files: cfg!(target_os = "macos") && config_hardlink_code_files,
+            #[cfg(target_os = "macos")]
+            code_digests: std::sync::Mutex::new(HashMap::new()),
+            code_file_hardlinks: AtomicU64::new(0),
             executable_clone_misses: AtomicU64::new(0),
             file_copy_hits: AtomicU64::new(0),
             subtree_hits: AtomicU64::new(0),
@@ -513,6 +657,7 @@ impl DirectoryCache {
             clonefile_hits = self.clonefile_hits.load(Ordering::Relaxed),
             hardlink_hits = self.hardlink_hits.load(Ordering::Relaxed),
             executable_clone_hits = self.executable_clone_hits.load(Ordering::Relaxed),
+            code_file_hardlinks = self.code_file_hardlinks.load(Ordering::Relaxed),
             executable_clone_misses = self.executable_clone_misses.load(Ordering::Relaxed),
             file_copy_hits = self.file_copy_hits.load(Ordering::Relaxed),
             subtree_hits = self.subtree_hits.load(Ordering::Relaxed),
@@ -561,7 +706,7 @@ impl DirectoryCache {
         dest_path: &Path,
         lease: Option<&dyn DigestLease>,
     ) -> Result<bool, Error> {
-        let (hit, _size) = self
+        let (hit, _size, _code_files) = self
             .get_or_create_entry(digest, dest_path, None, true, lease)
             .await?;
         Ok(hit)
@@ -625,13 +770,15 @@ impl DirectoryCache {
         protos: Option<&HashMap<DigestInfo, ProtoDirectory>>,
         prefetch_on_miss: bool,
         lease: Option<&dyn DigestLease>,
-    ) -> Result<(bool, u64), Error> {
+    ) -> Result<(bool, u64, Arc<Vec<PathBuf>>), Error> {
         self.maybe_log_summary();
         acquire_digest(lease, &digest);
 
         // Fast path: serve from an existing entry.
-        if let Some(size) = self.try_materialize_from_cache(&digest, dest_path).await? {
-            return Ok((true, size));
+        if let Some((size, code_files)) =
+            self.try_materialize_from_cache(&digest, dest_path).await?
+        {
+            return Ok((true, size, code_files));
         }
 
         debug!(?digest, "Directory cache MISS");
@@ -684,21 +831,21 @@ impl DirectoryCache {
         &self,
         digest: &DigestInfo,
         dest_path: &Path,
-    ) -> Result<Option<u64>, Error> {
+    ) -> Result<Option<(u64, Arc<Vec<PathBuf>>)>, Error> {
         let Some(PreparedDirectory {
             path: cache_path,
             size,
             pin,
+            code_files,
         }) = self.acquire_entry(digest).await
         else {
             return Ok(None);
         };
         debug!(?digest, ?cache_path, "Directory cache HIT");
-        match hardlink_directory_tree(&cache_path, dest_path).await {
-            Ok(method) => {
+        match self.materialize(&cache_path, &code_files, dest_path).await {
+            Ok(()) => {
                 drop(pin);
-                self.record_clone_method(method);
-                Ok(Some(size))
+                Ok(Some((size, code_files)))
             }
             Err(e) => {
                 if !self.invalidate_entry(digest, &pin).await {
@@ -732,23 +879,73 @@ impl DirectoryCache {
         protos: Option<&HashMap<DigestInfo, ProtoDirectory>>,
         prefetch_on_miss: bool,
         lease: Option<&dyn DigestLease>,
-    ) -> Result<(bool, u64), Error> {
+    ) -> Result<(bool, u64, Arc<Vec<PathBuf>>), Error> {
         // Re-check: another task may have just constructed this digest while
         // we waited on the construction lock. If the entry turns out to be
         // damaged it is invalidated and we fall through to rebuild it fresh
         // (exactly once — we hold the construction lock).
-        if let Some(size) = self.try_materialize_from_cache(&digest, dest_path).await? {
-            return Ok((true, size));
+        if let Some((size, code_files)) =
+            self.try_materialize_from_cache(&digest, dest_path).await?
+        {
+            return Ok((true, size, code_files));
         }
 
         let prepared = self
             .construct_entry(digest, protos, prefetch_on_miss, lease)
             .await?;
-        let method = hardlink_directory_tree(prepared.path(), dest_path)
+        self.materialize(prepared.path(), &prepared.code_files, dest_path)
             .await
             .err_tip(|| "Failed to hardlink newly cached directory")?;
+        Ok((false, prepared.size, prepared.code_files.clone()))
+    }
+
+    /// Copies a cache entry's tree to `dest_path` the fastest way the
+    /// filesystem allows, then, when that way was a clone, puts the entry's
+    /// code files back as hardlinks: a clone is a new inode, and macOS
+    /// assesses a library or script again for every new inode.
+    async fn materialize(
+        &self,
+        cache_path: &Path,
+        code_files: &Arc<Vec<PathBuf>>,
+        dest_path: &Path,
+    ) -> Result<(), Error> {
+        let method = hardlink_directory_tree(cache_path, dest_path).await?;
         self.record_clone_method(method);
-        Ok((false, prepared.size))
+        if method != CloneMethod::Clonefile || code_files.is_empty() {
+            return Ok(());
+        }
+        let (cache_path, dest_path) = (cache_path.to_owned(), dest_path.to_owned());
+        let code_files = code_files.clone();
+        let linked = nativelink_util::spawn_blocking!("directory_cache_link_code", move || {
+            let mut linked = 0u64;
+            for relative in code_files.iter() {
+                let destination = dest_path.join(relative);
+                let Some(name) = destination.file_name() else {
+                    continue;
+                };
+                // Link beside the clone, then rename over it, so the file is
+                // never missing and a link that cannot be made leaves the
+                // clone in place.
+                let mut staged = std::ffi::OsString::from(".nativelink-link.");
+                staged.push(name);
+                let staged = destination.with_file_name(staged);
+                match std::fs::hard_link(cache_path.join(relative), &staged) {
+                    Ok(()) => {}
+                    // The inode has as many links as the filesystem allows.
+                    Err(e) if e.kind() == std::io::ErrorKind::TooManyLinks => continue,
+                    Err(e) => return Err(e),
+                }
+                std::fs::rename(&staged, &destination)?;
+                linked += 1;
+            }
+            Ok(linked)
+        })
+        .await
+        .map_err(|e| make_err!(Code::Internal, "Linking code files panicked: {e:?}"))?
+        .err_tip(|| "Failed to hardlink code files into a cloned directory")?;
+        self.code_file_hardlinks
+            .fetch_add(linked, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Constructs and publishes a pinned entry, without copying it elsewhere.
@@ -791,8 +988,9 @@ impl DirectoryCache {
         let protos = prefetched.as_ref().or(protos);
         let temp_path = self.allocate_scratch_path(TEMP_PREFIX);
         let mut temp_guard = ScratchGuard::new(temp_path.clone());
+        let code_files = CodeFiles::new(&temp_path);
         let size = match self
-            .construct_directory(digest, &temp_path, protos, lease)
+            .construct_directory(digest, &temp_path, protos, lease, &code_files)
             .await
         {
             Ok(size) => size,
@@ -826,6 +1024,7 @@ impl DirectoryCache {
         // Publish already pinned: a concurrent insertion must not evict the
         // tree before its caller has finished copying or mounting it. The
         // returned handle keeps the pin alive for the entire use.
+        let code_files = code_files.finish();
         let ref_count = Arc::new(AtomicUsize::new(1));
         let pin = EntryPin {
             ref_count: Arc::clone(&ref_count),
@@ -840,6 +1039,7 @@ impl DirectoryCache {
                     size,
                     last_access: AtomicU64::new(unix_nanos_now()),
                     ref_count,
+                    code_files: code_files.clone(),
                 },
             );
             // Maintain the lock-free metric mirrors. A replaced entry cannot
@@ -859,6 +1059,7 @@ impl DirectoryCache {
             path: cache_path,
             size,
             pin,
+            code_files,
         })
     }
 
@@ -975,6 +1176,7 @@ impl DirectoryCache {
             pin: EntryPin {
                 ref_count: Arc::clone(&metadata.ref_count),
             },
+            code_files: metadata.code_files.clone(),
         })
     }
 
@@ -1092,6 +1294,7 @@ impl DirectoryCache {
         dest_path: &'a Path,
         protos: Option<&'a HashMap<DigestInfo, ProtoDirectory>>,
         lease: Option<&'a dyn DigestLease>,
+        code_files: &'a CodeFiles,
     ) -> Pin<Box<dyn Future<Output = Result<u64, Error>> + Send + 'a>> {
         Box::pin(async move {
             debug!(?digest, ?dest_path, "Constructing directory");
@@ -1140,7 +1343,9 @@ impl DirectoryCache {
             );
             for file in &directory.files {
                 node_futures.push(Box::pin(async move {
-                    self.create_file(dest_path, file).await.map(|()| 0)
+                    self.create_file(dest_path, file, code_files)
+                        .await
+                        .map(|()| 0)
                 }));
             }
             for dir_node in &directory.directories {
@@ -1150,7 +1355,7 @@ impl DirectoryCache {
                     acquire_digest(lease, &dir_digest);
                 }
                 node_futures.push(Box::pin(
-                    self.create_subdirectory(dest_path, dir_node, protos, lease),
+                    self.create_subdirectory(dest_path, dir_node, protos, lease, code_files),
                 ));
             }
             for symlink in &directory.symlinks {
@@ -1203,7 +1408,141 @@ impl DirectoryCache {
     ///  * If the blob is not locally hardlinkable (the fast tier is not a
     ///    `FilesystemStore`, or the blob is not present in it / was evicted),
     ///    fall back to fetch+write for that file rather than failing.
-    async fn create_file(&self, parent: &Path, file_node: &FileNode) -> Result<(), Error> {
+    async fn create_file(
+        &self,
+        parent: &Path,
+        file_node: &FileNode,
+        code_files: &CodeFiles,
+    ) -> Result<(), Error> {
+        self.create_file_inode(parent, file_node).await?;
+        #[cfg(target_os = "macos")]
+        if self.hardlink_code_files {
+            let file_path = parent.join(&file_node.name);
+            if self.is_code_file(file_node, &file_path).await? {
+                if file_node.is_executable {
+                    self.share_executable_inode(file_node, &file_path).await?;
+                }
+                code_files.push(&file_path);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = code_files;
+        Ok(())
+    }
+
+    /// Whether an action should reach this file of an entry by hardlink; see
+    /// [`CodeFiles`]. Reads the start of each distinct blob once.
+    #[cfg(target_os = "macos")]
+    async fn is_code_file(&self, file_node: &FileNode, file_path: &Path) -> Result<bool, Error> {
+        if SELF_LOCATING_LIBRARIES.contains(&file_node.name.as_str()) {
+            return Ok(false);
+        }
+        let Some(digest) = file_node
+            .digest
+            .as_ref()
+            .and_then(|digest| DigestInfo::try_from(digest).ok())
+        else {
+            return Ok(false);
+        };
+        if is_zero_digest(digest) {
+            return Ok(false);
+        }
+        let remembered = self
+            .code_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&digest)
+            .copied();
+        if let Some(is_code) = remembered {
+            return Ok(is_code);
+        }
+        let path = file_path.to_owned();
+        let is_code = nativelink_util::spawn_blocking!("directory_cache_classify", move || {
+            is_shareable_code(&mut std::fs::File::open(&path)?)
+        })
+        .await
+        .map_err(|e| make_err!(Code::Internal, "Classifying a file panicked: {e:?}"))?
+        .err_tip(|| format!("Failed to read the start of {}", file_path.display()))?;
+        let mut code_digests = self
+            .code_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if code_digests.len() >= MAX_REMEMBERED_CODE_DIGESTS {
+            code_digests.clear();
+        }
+        code_digests.insert(digest, is_code);
+        Ok(is_code)
+    }
+
+    /// Replaces an entry's private copy of an executable code file with a
+    /// hardlink to the store's executable variant of the blob. An entry is
+    /// built per `Directory` digest, so its private copy is a new inode
+    /// whenever anything else in the tree changed; the variant is one inode
+    /// per blob for as long as the blob stays in the store, the same one an
+    /// uncached action links. A non-executable code file needs none of this:
+    /// it is already a link to the blob.
+    ///
+    /// Best effort: without a variant to link, the private copy stays.
+    #[cfg(target_os = "macos")]
+    async fn share_executable_inode(
+        &self,
+        file_node: &FileNode,
+        file_path: &Path,
+    ) -> Result<(), Error> {
+        let (Some(filesystem_store), Some(digest)) = (
+            &self.filesystem_store,
+            file_node
+                .digest
+                .as_ref()
+                .and_then(|digest| DigestInfo::try_from(digest).ok()),
+        ) else {
+            return Ok(());
+        };
+        {
+            let _permit = self.acquire_fetch_permit().await?;
+            if let Err(error) = self
+                .cas_store
+                .populate_fast_store(StoreKey::Digest(digest))
+                .await
+            {
+                trace!(
+                    ?digest,
+                    ?error,
+                    "Blob not in the fast store, keeping the copy"
+                );
+                return Ok(());
+            }
+        }
+        let variant = match filesystem_store
+            .get_executable_hardlink_source(&digest)
+            .await
+        {
+            Ok(variant) => variant,
+            Err(error) => {
+                trace!(?digest, ?error, "No executable variant, keeping the copy");
+                return Ok(());
+            }
+        };
+        let Some(name) = file_path.file_name() else {
+            return Ok(());
+        };
+        // Link beside the copy, then rename over it; see `materialize`.
+        let mut staged = std::ffi::OsString::from(".nativelink-link.");
+        staged.push(name);
+        let staged = file_path.with_file_name(staged);
+        if let Err(error) = fs::hard_link(&variant, &staged).await {
+            trace!(?digest, ?error, "Variant not linkable, keeping the copy");
+            return Ok(());
+        }
+        fs::rename(&staged, file_path).await.err_tip(|| {
+            format!(
+                "Failed to place the shared inode at {}",
+                file_path.display()
+            )
+        })
+    }
+
+    async fn create_file_inode(&self, parent: &Path, file_node: &FileNode) -> Result<(), Error> {
         let file_path = parent.join(&file_node.name);
         let digest = DigestInfo::try_from(
             file_node
@@ -1485,6 +1824,7 @@ impl DirectoryCache {
         dir_node: &DirectoryNode,
         protos: Option<&HashMap<DigestInfo, ProtoDirectory>>,
         lease: Option<&dyn DigestLease>,
+        code_files: &CodeFiles,
     ) -> Result<u64, Error> {
         let dir_path = parent.join(&dir_node.name);
         let digest =
@@ -1503,9 +1843,14 @@ impl DirectoryCache {
             // byte-identical wherever else it appears; construction recurses
             // through this method, so nested subtrees get their own entries
             // too (leaf-level reuse).
-            let (hit, _size) = self
+            let (hit, _size, subtree_code_files) = self
                 .get_or_create_entry(digest, &dir_path, protos, false, lease)
                 .await?;
+            // The subtree's code files are now links to its own entry's
+            // inodes; an action reaches them through this entry the same way.
+            for relative in subtree_code_files.iter() {
+                code_files.push(&dir_path.join(relative));
+            }
             let counter = if hit {
                 &self.subtree_hits
             } else {
@@ -1524,7 +1869,7 @@ impl DirectoryCache {
         }
 
         // Recursively construct subdirectory
-        self.construct_directory(digest, &dir_path, protos, lease)
+        self.construct_directory(digest, &dir_path, protos, lease, code_files)
             .await
     }
 
@@ -1705,6 +2050,7 @@ impl DirectoryCache {
             clonefile_hits: self.clonefile_hits.load(Ordering::Relaxed),
             hardlink_hits: self.hardlink_hits.load(Ordering::Relaxed),
             executable_clone_hits: self.executable_clone_hits.load(Ordering::Relaxed),
+            code_file_hardlinks: self.code_file_hardlinks.load(Ordering::Relaxed),
             executable_clone_misses: self.executable_clone_misses.load(Ordering::Relaxed),
             file_copy_hits: self.file_copy_hits.load(Ordering::Relaxed),
             subtree_hits: self.subtree_hits.load(Ordering::Relaxed),
@@ -1738,6 +2084,12 @@ impl MetricsComponent for DirectoryCache {
             &self.executable_clone_hits,
             MetricKind::Counter,
             "Executable files cloned from the CAS blob with APFS clonefile(2) (macOS only)"
+        );
+        publish!(
+            "code_file_hardlinks",
+            &self.code_file_hardlinks,
+            MetricKind::Counter,
+            "Libraries and scripts hardlinked from a cache entry into a cloned tree (macOS only)"
         );
         publish!(
             "executable_clone_misses",
@@ -1798,6 +2150,9 @@ pub struct CacheStats {
     /// Executable files cloned from the CAS blob with APFS `clonefile(2)`
     /// (macOS).
     pub executable_clone_hits: u64,
+    /// Libraries and scripts hardlinked from a cache entry into a cloned
+    /// tree (macOS, with `experimental_hardlink_code_files`).
+    pub code_file_hardlinks: u64,
     /// Executable files whose clone failed and that were copied instead
     /// (macOS).
     pub executable_clone_misses: u64,
@@ -3107,7 +3462,7 @@ mod tests {
             let creates = futures::future::join_all(
                 parents
                     .iter()
-                    .map(|parent| cache.create_file(parent, &file_node)),
+                    .map(|parent| cache.create_file_inode(parent, &file_node)),
             );
             let (evicted, created) = tokio::join!(evict, creates);
             evicted?;
@@ -3166,7 +3521,7 @@ mod tests {
             is_executable: true,
             ..Default::default()
         };
-        cache.create_file(&parent, &file_node).await?;
+        cache.create_file_inode(&parent, &file_node).await?;
 
         let stats = cache.stats().await;
         assert_eq!(stats.executable_clone_hits, 0, "the clone must have failed");
@@ -3552,6 +3907,217 @@ mod tests {
         assert_eq!(mode("data").await?, 0o444);
         assert_eq!(fs::read(dest.join("tool")).await?, b"#!/bin/sh\necho ran\n");
         assert_eq!(fs::read(dest.join("data")).await?, b"plain data");
+        Ok(())
+    }
+
+    /// A thin little-endian Mach-O header of `filetype`, padded like a file.
+    #[cfg(target_os = "macos")]
+    fn mach_o(filetype: u32, tag: u8) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for word in [0xfeed_facf_u32, 0x0100_000c, 0, filetype] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.resize(4096, tag);
+        bytes
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_is_shareable_code_classifies_by_header() {
+        const MH_OBJECT: u32 = 0x1;
+        const MH_EXECUTE: u32 = 0x2;
+        const MH_DYLIB: u32 = 0x6;
+        const MH_BUNDLE: u32 = 0x8;
+        // A universal binary whose first slice, at offset 64, is `slice`.
+        let universal = |slice: &[u8]| {
+            let mut bytes = Vec::new();
+            for word in [0xcafe_babe_u32, 1, 0x0100_000c, 0, 64, 4096, 0] {
+                bytes.extend_from_slice(&word.to_be_bytes());
+            }
+            bytes.resize(64, 0);
+            bytes.extend_from_slice(slice);
+            bytes
+        };
+        let java_class = [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52, 0, 0, 0, 0, 0, 0, 0, 0];
+        let cases: Vec<(&str, Vec<u8>, bool)> = vec![
+            ("dylib", mach_o(MH_DYLIB, 1), true),
+            ("bundle", mach_o(MH_BUNDLE, 1), true),
+            ("main executable", mach_o(MH_EXECUTE, 1), false),
+            ("object", mach_o(MH_OBJECT, 1), false),
+            ("universal dylib", universal(&mach_o(MH_DYLIB, 1)), true),
+            (
+                "universal main executable",
+                universal(&mach_o(MH_EXECUTE, 1)),
+                false,
+            ),
+            ("universal, truncated", universal(&[]), false),
+            ("java class", java_class.to_vec(), false),
+            ("script", b"#!/bin/sh\necho".to_vec(), true),
+            ("shortest script", b"#!".to_vec(), true),
+            (
+                "text",
+                b"# not a script, just a comment line".to_vec(),
+                false,
+            ),
+            ("one byte", b"#".to_vec(), false),
+            ("empty", Vec::new(), false),
+            (
+                "truncated header",
+                mach_o(MH_DYLIB, 1)[..12].to_vec(),
+                false,
+            ),
+        ];
+        for (name, bytes, expected) in cases {
+            let got = is_shareable_code(&mut std::io::Cursor::new(bytes)).unwrap();
+            assert_eq!(got, expected, "{name}");
+        }
+    }
+
+    /// With `experimental_hardlink_code_files`, the libraries and scripts of
+    /// a cloned tree are the cache entry's own inodes in every action, and
+    /// everything else, main executables included, is private to each.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn test_code_files_are_hardlinked_into_cloned_trees() -> Result<(), Error> {
+        use std::os::unix::fs::MetadataExt;
+
+        const MH_EXECUTE: u32 = 0x2;
+        const MH_DYLIB: u32 = 0x6;
+
+        for (hardlink_code_files, subtree_caching) in [(true, false), (true, true), (false, false)]
+        {
+            let temp_dir = TempDir::new().unwrap();
+            let (cas_store, slow_store) = make_fast_slow_store(&temp_dir).await;
+            let file = |name: &str, digest: DigestInfo, is_executable| FileNode {
+                name: name.to_string(),
+                digest: Some(digest.into()),
+                is_executable,
+                ..Default::default()
+            };
+            let lib = ProtoDirectory {
+                files: vec![
+                    // Found by its header, with or without the executable bit.
+                    file(
+                        "libfoo.dylib",
+                        upload_blob(&slow_store, 31, &mach_o(MH_DYLIB, 31)).await,
+                        false,
+                    ),
+                    file(
+                        "libjvm.dylib",
+                        upload_blob(&slow_store, 32, &mach_o(MH_DYLIB, 32)).await,
+                        true,
+                    ),
+                ],
+                ..Default::default()
+            };
+            let lib_digest = upload_blob(&slow_store, 33, &lib.encode_to_vec()).await;
+            let root = ProtoDirectory {
+                files: vec![
+                    file(
+                        "data.txt",
+                        upload_blob(&slow_store, 34, b"data").await,
+                        true,
+                    ),
+                    file(
+                        "run.sh",
+                        upload_blob(&slow_store, 35, b"#!/bin/sh\n").await,
+                        true,
+                    ),
+                    file(
+                        "tool",
+                        upload_blob(&slow_store, 36, &mach_o(MH_EXECUTE, 36)).await,
+                        true,
+                    ),
+                ],
+                directories: vec![DirectoryNode {
+                    name: "lib".to_string(),
+                    digest: Some(lib_digest.into()),
+                }],
+                ..Default::default()
+            };
+            let root_digest = upload_blob(&slow_store, 37, &root.encode_to_vec()).await;
+
+            let cache_root = temp_dir.path().join("cache");
+            let cache = DirectoryCache::new(
+                DirectoryCacheConfig {
+                    cache_root: cache_root.clone(),
+                    experimental_hardlink_code_files: hardlink_code_files,
+                    experimental_subtree_caching: subtree_caching,
+                    ..Default::default()
+                },
+                cas_store,
+            )
+            .await?;
+            let first = temp_dir.path().join("first");
+            let second = temp_dir.path().join("second");
+            assert!(!cache.get_or_create(root_digest, &first).await?);
+            assert!(cache.get_or_create(root_digest, &second).await?);
+            // A different root holding the same library and script: a new
+            // entry, and still the same two inodes.
+            let mut other_root = root.clone();
+            other_root.files.insert(
+                1,
+                file("extra", upload_blob(&slow_store, 39, b"extra").await, false),
+            );
+            let other_digest = upload_blob(&slow_store, 38, &other_root.encode_to_vec()).await;
+            let third = temp_dir.path().join("third");
+            assert!(!cache.get_or_create(other_digest, &third).await?);
+            let stats = cache.stats().await;
+            let case = format!("hardlink {hardlink_code_files}, subtrees {subtree_caching}");
+            assert_eq!(stats.hardlink_hits, 0, "{case}: both trees must be clones");
+
+            let inode = |tree: &Path, name: &str| {
+                let path = tree.join(name);
+                async move { fs::metadata(&path).await.map(|m| (m.ino(), m.nlink())) }
+            };
+            for (name, shared) in [
+                ("lib/libfoo.dylib", hardlink_code_files),
+                ("run.sh", hardlink_code_files),
+                ("tool", false),
+                ("lib/libjvm.dylib", false),
+                ("data.txt", false),
+            ] {
+                let (first_inode, first_links) = inode(&first, name).await?;
+                let (second_inode, _) = inode(&second, name).await?;
+                assert_eq!(first_inode == second_inode, shared, "{case}: {name}");
+                let (third_inode, _) = inode(&third, name).await?;
+                assert_eq!(
+                    first_inode == third_inode,
+                    shared,
+                    "{case}: {name} in a tree with another root"
+                );
+                assert_eq!(
+                    first_links > 2,
+                    shared,
+                    "{case}: {name} has {first_links} links"
+                );
+                assert_eq!(
+                    fs::read(first.join(name)).await?,
+                    fs::read(second.join(name)).await?,
+                    "{case}: {name}"
+                );
+            }
+            // Three trees, two code files each; with subtree caching the
+            // library is also linked into each of the two parent entries.
+            let expected = match (hardlink_code_files, subtree_caching) {
+                (false, _) => 0,
+                (true, false) => 6,
+                (true, true) => 8,
+            };
+            assert_eq!(stats.code_file_hardlinks, expected, "{case}");
+            for tree in [&first, &second, &third] {
+                for directory in [tree.clone(), tree.join("lib")] {
+                    let mut entries = fs::read_dir(&directory).await?;
+                    while let Some(entry) = entries.next_entry().await? {
+                        let name = entry.file_name();
+                        assert!(
+                            !name.to_string_lossy().starts_with(".nativelink-link."),
+                            "{case}: staging name left behind: {name:?}"
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
