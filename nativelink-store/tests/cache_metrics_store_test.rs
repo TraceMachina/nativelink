@@ -145,7 +145,7 @@ async fn repair_truncated_cache(corrupt_tier: &str, truncated: &'static str) -> 
     add_lua_script(
         &mut responses,
         LUA_VERSION_SET_SCRIPT,
-        "d89e3573a1f9689c22115e8a41bd332d0c7c2643",
+        "065838e2b5a021af46720d30fa4c51ec05070fe8",
     );
     add_to_response(
         &mut responses,

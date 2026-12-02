@@ -15,10 +15,11 @@
 use core::default::Default;
 use std::collections::HashMap;
 use std::env;
+use std::io::IsTerminal;
 use std::sync::{Arc, OnceLock};
 
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD_NO_PAD;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use base64::{Engine, alphabet};
 use ginepro::LoadBalancedChannel;
 use hyper::http::Response;
 use nativelink_error::{Code, Error, ResultExt, make_err};
@@ -103,6 +104,27 @@ fn tracing_stdout_layer() -> impl Layer<Registry> {
             .with_filter(stdout_filter)
             .boxed(),
     }
+}
+
+/// Initialize plain logging to stderr for a one-shot command, such as
+/// `nativelink --check`, that runs without a Tokio runtime and must not reach
+/// an OTLP collector.
+///
+/// Only `WARN` and above are printed unless `RUST_LOG` says otherwise, so the
+/// warnings the config parser logs (deprecated syntax, ignored fields) reach
+/// the user. Does nothing if a global subscriber is already set.
+pub fn init_stderr_tracing() {
+    let filter = EnvFilter::builder()
+        .with_default_directive(LevelFilter::WARN.into())
+        .from_env_lossy();
+    let layer = fmt::layer()
+        .compact()
+        .without_time()
+        .with_target(false)
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_writer(std::io::stderr)
+        .with_filter(filter);
+    drop(registry().with(layer).try_init());
 }
 
 /// Initialize tracing with OpenTelemetry support.
@@ -472,6 +494,20 @@ fn with_transport<B: WithTonicConfig>(
 /// TODO(palfrey): Bazel supports other headers, and we should optimize their usage.
 const BAZEL_REQUESTMETADATA_HEADER: &str = "build.bazel.remote.execution.v2.requestmetadata-bin";
 
+/// Standard base64 that decodes with or without `=` padding. The gRPC wire
+/// spec (PROTOCOL-HTTP2.md) says implementations "MUST accept padded and
+/// un-padded values" for binary (`-bin`) headers, while `BASE64_STANDARD`
+/// requires padding and `BASE64_STANDARD_NO_PAD` rejects it.
+const BINARY_HEADER_ENGINE: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
+/// Decodes a gRPC binary (`-bin`) header value, padded or not.
+fn decode_binary_header(value: &[u8]) -> Result<Vec<u8>, base64::DecodeError> {
+    BINARY_HEADER_ENGINE.decode(value)
+}
+
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::FutureExt;
 use url::Url;
@@ -575,7 +611,7 @@ NativeLink instance configured to require this OpenTelemetry Baggage header:
         let mut cx = parent_cx.with_span(span);
 
         if let Some(bazel_header) = req.headers().get(BAZEL_REQUESTMETADATA_HEADER)
-            && let Ok(decoded) = BASE64_STANDARD_NO_PAD.decode(bazel_header.as_bytes())
+            && let Ok(decoded) = decode_binary_header(bazel_header.as_bytes())
             && let Ok(metadata) = RequestMetadata::decode(decoded.as_slice())
         {
             let metadata_str = format!("{metadata:?}");
@@ -672,7 +708,7 @@ pub fn forward_client_headers<T>(request: &mut tonic::Request<T>, names: &[Strin
                 tonic::metadata::MetadataKey::<tonic::metadata::Binary>::from_bytes(
                     name.as_bytes(),
                 ),
-                BASE64_STANDARD_NO_PAD.decode(value.trim_end_matches('=')),
+                decode_binary_header(value.as_bytes()),
             ) {
                 request
                     .metadata_mut()
@@ -721,6 +757,7 @@ pub fn inject_context<T>(request: &mut tonic::Request<T>) {
 
 #[cfg(test)]
 mod tests {
+    use base64::prelude::BASE64_STANDARD_NO_PAD;
     use nativelink_macro::nativelink_test;
     use serial_test::serial;
 
@@ -1181,6 +1218,29 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(baggage.contains("enduser.id=alice"), "{baggage}");
+    }
+
+    // gRPC PROTOCOL-HTTP2.md: for `-bin` headers, "Implementations MUST
+    // accept padded and un-padded values". A padded request-metadata header
+    // used to fail the inbound decode and be silently dropped.
+    #[test]
+    fn binary_header_decodes_padded_and_unpadded() {
+        for (encoded, expected) in [
+            ("aGk", "hi"),
+            ("aGk=", "hi"),
+            ("aGVsbG8", "hello"),
+            ("aGVsbG8=", "hello"),
+            ("aA", "h"),
+            ("aA==", "h"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                decode_binary_header(encoded.as_bytes()).as_deref(),
+                Ok(expected.as_bytes()),
+                "{encoded:?}"
+            );
+        }
+        assert!(decode_binary_header(b"not base64!").is_err());
     }
 
     #[test]
