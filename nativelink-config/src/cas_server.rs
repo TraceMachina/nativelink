@@ -4089,7 +4089,7 @@ mod tests {
             .as_deref()
             .unwrap()[0];
         assert_eq!(entry.persist_stream_on_disconnect_timeout_s, 7);
-        assert!(entry.unknown_fields.is_empty());
+        assert_eq!(entry.unknown_fields, Vec::new());
     }
 
     #[test]
@@ -4120,12 +4120,12 @@ mod tests {
         let cas = &services.cas.as_deref().unwrap()[0];
         assert_eq!(cas.instance_name, "main");
         assert_eq!(cas.cas_store, "CAS");
-        assert!(cas.unknown_fields.is_empty());
+        assert_eq!(cas.unknown_fields, Vec::new());
         assert_eq!(
             services.bytestream.as_deref().unwrap()[0].instance_name,
             "main"
         );
-        assert!(cfg.problems().is_empty());
+        assert_eq!(cfg.problems(), Vec::new());
     }
 
     #[test]

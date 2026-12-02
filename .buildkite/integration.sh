@@ -94,10 +94,13 @@ docker events --filter type=container --filter event=die \
     done &
 
 echo "+++ :docker: Integration tests"
-# Expands inside the dev shell. Host Bazel must not load its C++ libraries.
+# Expands inside the dev shell. Host Bazel must not load its C++ libraries, nor
+# the dev shell's lre.bazelrc: GitHub runs these tests without it, and its LRE
+# platforms break chunking_cache_test.
 # shellcheck disable=SC2016
 nix develop --impure --command bash -euo pipefail -c '
 unset LD_LIBRARY_PATH
+rm -f lre.bazelrc
 PATH=$SHIMS:$PERL/bin:$PATH
 ./run_integration_tests.sh
 '
