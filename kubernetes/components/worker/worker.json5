@@ -60,6 +60,48 @@
           ac_store: "GRPC_LOCAL_AC_STORE",
         },
         work_directory: "/tmp/nativelink/work",
+        use_namespaces: true,
+        use_mount_namespace: true,
+        directory_cache: {
+          max_entries: 10000,
+          max_size_bytes: "100GB",
+          experimental_subtree_caching: true,
+        },
+        // WARNING: `experimental_readonly_input_mounts` is only safe for
+        // trusted workloads (an action can remount inputs writable inside its
+        // own user namespace and corrupt the shared cache). Paths below are
+        // canonical input-root-relative toolchain directories derived via
+        // `bazel aquery --config=nl-rbe`.
+        experimental_readonly_input_mounts: [
+          // Hermetic LLVM toolchain (@llvm//platforms:linux_x86_64_gnu.2.28).
+          "external/llvm++llvm_toolchain_minimal+llvm-toolchain-minimal-linux-amd64",
+          "external/llvm++glibc+glibc_headers_x86_64-linux-gnu.2.28",
+          "external/llvm++glibc+glibc_x86_64-linux-gnu.2.28",
+          "external/llvm++kernel_headers+linux_kernel_headers_x86.4.19.325",
+          "external/llvm++llvm+llvm-project/libcxx/include",
+          "external/llvm++llvm+llvm-project/compiler-rt/include",
+
+          // Downloaded Rust toolchains (@rust_toolchains//:all).
+          "external/rules_rust++rust+rust_linux_x86_64__stable__rustc",
+          "external/rules_rust++rust+rust_linux_x86_64__stable__cargo",
+          "external/rules_rust++rust+rust_linux_x86_64__stable__clippy",
+          "external/rules_rust++rust+rust_linux_x86_64__nightly__rustc",
+          "external/rules_rust++rust+rust_linux_x86_64__nightly__cargo",
+          "external/rules_rust++rust+rust_linux_x86_64__nightly__clippy",
+          "external/rules_rust++rust+rustfmt_nightly-2026-08-26__x86_64-unknown-linux-gnu_tools",
+
+          // rules_rust synthesized sysroot trees under bazel-out (rust_toolchain / clippy_toolchain).
+          "bazel-out/k8-fastbuild/bin/external/rules_rust++rust+rust_linux_x86_64__x86_64-unknown-linux-gnu__stable_tools",
+          "bazel-out/k8-opt/bin/external/rules_rust++rust+rust_linux_x86_64__x86_64-unknown-linux-gnu__stable_tools",
+          "bazel-out/k8-dbg/bin/external/rules_rust++rust+rust_linux_x86_64__x86_64-unknown-linux-gnu__stable_tools",
+          "bazel-out/linux_x86_64_gnu.2.28-opt-exec/bin/external/rules_rust++rust+rust_linux_x86_64__x86_64-unknown-linux-gnu__stable_tools",
+          "bazel-out/linux_x86_64_gnu.2.28-fastbuild-exec/bin/external/rules_rust++rust+rust_linux_x86_64__x86_64-unknown-linux-gnu__stable_tools",
+          "bazel-out/k8-fastbuild/bin/external/rules_rust++rust+rust_linux_x86_64__x86_64-unknown-linux-gnu__nightly_tools",
+          "bazel-out/k8-opt/bin/external/rules_rust++rust+rust_linux_x86_64__x86_64-unknown-linux-gnu__nightly_tools",
+          "bazel-out/k8-dbg/bin/external/rules_rust++rust+rust_linux_x86_64__x86_64-unknown-linux-gnu__nightly_tools",
+          "bazel-out/linux_x86_64_gnu.2.28-opt-exec/bin/external/rules_rust++rust+rust_linux_x86_64__x86_64-unknown-linux-gnu__nightly_tools",
+          "bazel-out/linux_x86_64_gnu.2.28-fastbuild-exec/bin/external/rules_rust++rust+rust_linux_x86_64__x86_64-unknown-linux-gnu__nightly_tools",
+        ],
         platform_properties: {
           cpu_count: {
             query_cmd: "nproc",
