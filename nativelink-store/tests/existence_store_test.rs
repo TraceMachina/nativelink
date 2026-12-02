@@ -449,7 +449,7 @@ async fn reads_served_by_a_fast_tier_do_not_extend_the_ttl() -> Result<(), Error
     lossy.lose(digest).await;
 
     for _ in 0..3 {
-        MockClock::advance(Duration::from_secs(300));
+        MockClock::advance(Duration::from_mins(5));
         assert_eq!(
             store.get_part_unchunked(digest, 0, None).await?,
             VALUE.as_bytes(),

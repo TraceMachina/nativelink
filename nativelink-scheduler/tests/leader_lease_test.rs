@@ -609,7 +609,7 @@ async fn a_leasing_db_writes_only_under_the_lease_it_hands_out() -> Result<(), E
         .add_action(
             OperationId::from("before"),
             action(),
-            Duration::from_secs(60),
+            Duration::from_mins(1),
         )
         .await
         .err()
@@ -626,16 +626,12 @@ async fn a_leasing_db_writes_only_under_the_lease_it_hands_out() -> Result<(), E
         leadership.gate(),
         Instant::now() + timing.gate
     ));
-    db.add_action(OperationId::from("held"), action(), Duration::from_secs(60))
+    db.add_action(OperationId::from("held"), action(), Duration::from_mins(1))
         .await?;
 
     fake.set_string("sl_", "pod-b/1 9 10.0.0.6:9090");
     let refused = db
-        .add_action(
-            OperationId::from("after"),
-            action(),
-            Duration::from_secs(60),
-        )
+        .add_action(OperationId::from("after"), action(), Duration::from_mins(1))
         .await
         .err()
         .expect("a write under another's lease");
@@ -649,12 +645,8 @@ async fn a_leasing_db_writes_only_under_the_lease_it_hands_out() -> Result<(), E
 async fn a_db_built_without_the_lease_hands_out_none() -> Result<(), Error> {
     let (db, _fake) = db_on_fake_redis(false).await?;
     assert!(db.leader_lease().is_none());
-    db.add_action(
-        OperationId::from("plain"),
-        action(),
-        Duration::from_secs(60),
-    )
-    .await?;
+    db.add_action(OperationId::from("plain"), action(), Duration::from_mins(1))
+        .await?;
     Ok(())
 }
 

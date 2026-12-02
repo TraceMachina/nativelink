@@ -226,10 +226,10 @@ const fn carries_the_scheduler(services: &ServicesConfig) -> bool {
 /// `admin`, nested at `prefix`, answered by the leader's admin API while
 /// this process stands by; see `answer_on_standby`.
 fn admin_on_standby(
-    admin: axum::Router,
+    admin: Router,
     leaderships: Arc<[Arc<Leadership>]>,
     prefix: Arc<str>,
-) -> axum::Router {
+) -> Router {
     admin.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             let leaderships = leaderships.clone();
@@ -1455,10 +1455,10 @@ mod tests {
     #[nativelink_test]
     async fn a_standby_admin_answer_turns_the_connection_away() -> Result<(), Error> {
         let ask = |leadership: Arc<Leadership>| async move {
-            let router = axum::Router::new().nest_service(
+            let router = Router::new().nest_service(
                 "/admin",
                 admin_on_standby(
-                    axum::Router::new().route(
+                    Router::new().route(
                         "/scheduler/main/workers",
                         axum::routing::get(|| async { "workers" }),
                     ),

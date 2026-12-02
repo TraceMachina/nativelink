@@ -12658,6 +12658,33 @@ done
         return unsafe { libc::kill(pid, 0) } != 0;
     }
 
+    /// The host pid of the job running `sleep {duration}`, once it runs. On
+    /// Linux it is found by that command line: the action may run in mount
+    /// and PID namespaces of its own, where the pid it sees is not the
+    /// host's and a file beside its directory is hidden from the host.
+    /// Elsewhere it reads the pid the action wrote in its own directory.
+    #[cfg(target_os = "linux")]
+    fn find_job(_work_directory: &str, duration: &str) -> Option<i32> {
+        let wanted = format!("sleep\0{duration}\0");
+        std::fs::read_dir("/proc")
+            .ok()?
+            .flatten()
+            .find_map(|entry| {
+                let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
+                let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
+                (cmdline == wanted.as_bytes()).then_some(pid)
+            })
+    }
+
+    #[cfg(all(target_family = "unix", not(target_os = "linux")))]
+    fn find_job(work_directory: &str, _duration: &str) -> Option<i32> {
+        std::fs::read_to_string(format!("{work_directory}/job.pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
     /// A kill reaches a job that `set -m` moved to a process group of its
     /// own while its parent stayed in the action's. The job is found by
     /// following parent pids, so the scan has to come before any signal:
@@ -12679,14 +12706,15 @@ done
         )
         .await?;
         for round in 0..6 {
-            let pid_file = format!("{root_action_directory}/job-{round}.pid");
+            // A sleep no other process runs, so the job can be told apart.
+            let duration = format!("30.{}{round}", std::process::id());
             let action_digest = upload_action(
                 &cas_store,
                 &Command {
                     arguments: vec![
                         "bash".to_string(),
                         "-c".to_string(),
-                        format!("set -m; sleep 30 & echo $! > {pid_file}; wait"),
+                        format!("set -m; sleep {duration} & echo $! > job.pid; wait"),
                     ],
                     working_directory: ".".to_string(),
                     environment_variables: vec![EnvironmentVariable {
@@ -12703,12 +12731,11 @@ done
                     dispatch_with_properties(action_digest, &[]),
                 )
                 .await?;
+            let work_directory = action.get_work_directory().clone();
             let run = nativelink_util::spawn!("job_action", run_action(action));
             let give_up = std::time::Instant::now() + Duration::from_secs(20);
             let job_pid = loop {
-                if let Ok(text) = std::fs::read_to_string(&pid_file)
-                    && let Ok(pid) = text.trim().parse::<i32>()
-                {
+                if let Some(pid) = find_job(&work_directory, &duration) {
                     break pid;
                 }
                 assert!(

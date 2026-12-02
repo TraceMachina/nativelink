@@ -280,7 +280,7 @@ async fn a_refused_plain_write_writes_nothing() -> Result<(), Error> {
     let (store, fake, _leadership) = leading().await?;
     fake.set_string("sl_", "pod-b/1 2 10.0.0.6:9090");
     let refused = store
-        .update_data(Plain("alive"), Some(Duration::from_secs(60)))
+        .update_data(Plain("alive"), Some(Duration::from_mins(1)))
         .await
         .unwrap_err();
     assert!(is_not_leader(&refused), "{refused:?}");
