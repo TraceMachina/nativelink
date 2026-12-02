@@ -16,9 +16,10 @@ use core::ops::{Bound, RangeBounds};
 use core::time::Duration;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_lock::Mutex;
+use async_trait::async_trait;
 use futures::{FutureExt, Stream, stream};
 use nativelink_config::stores::EvictionPolicy;
 use nativelink_error::{Code, Error, ResultExt, error_if, make_err};
@@ -28,6 +29,7 @@ use nativelink_util::action_messages::{
 };
 use nativelink_util::evicting_map::{EvictingMap, LenEntry};
 use nativelink_util::instant_wrapper::InstantWrapper;
+use nativelink_util::leadership::Leadership;
 use nativelink_util::metrics::{
     EXECUTION_METRICS, ExecutionResult, ExecutionStage, make_execution_attributes,
 };
@@ -40,17 +42,31 @@ use crate::awaited_action_db::{
     AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, CLIENT_KEEPALIVE_DURATION,
     SortedAwaitedAction, SortedAwaitedActionState,
 };
+use crate::journal::{
+    JournalSink, Replayed, SnapshotCursor, SnapshotSource, client_line, defer, gone_line, put_line,
+};
+use crate::leader_lease::{LeaderLease, StateReplay};
 
 /// Number of events to process per cycle.
 const MAX_ACTION_EVENTS_RX_PER_CYCLE: usize = 1024;
+
+/// Operations, or client entries, a snapshot reads per hold of the lock.
+const SNAPSHOT_SLICE: usize = 1_000;
 
 /// Represents a client that is currently listening to an action.
 /// When the client is dropped, it will send the `AwaitedAction` to the
 /// `event_tx` if there are other cleanups needed.
 #[derive(Debug)]
 pub(crate) struct ClientAwaitedAction {
+    /// The client's own operation id.
+    client_operation_id: OperationId,
+
     /// The `OperationId` that the client is listening to.
     operation_id: OperationId,
+
+    /// The state the entry belongs to: replay replaces the state, and an
+    /// entry of the one before it changes nothing once dropped.
+    generation: u64,
 
     /// The sender to notify of this struct being dropped.
     event_tx: mpsc::UnboundedSender<ActionEvent>,
@@ -58,11 +74,15 @@ pub(crate) struct ClientAwaitedAction {
 
 impl ClientAwaitedAction {
     pub(crate) const fn new(
+        client_operation_id: OperationId,
         operation_id: OperationId,
+        generation: u64,
         event_tx: mpsc::UnboundedSender<ActionEvent>,
     ) -> Self {
         Self {
+            client_operation_id,
             operation_id,
+            generation,
             event_tx,
         }
     }
@@ -75,9 +95,11 @@ impl ClientAwaitedAction {
 impl Drop for ClientAwaitedAction {
     fn drop(&mut self) {
         // If we failed to send it means noone is listening.
-        drop(self.event_tx.send(ActionEvent::ClientDroppedOperation(
-            self.operation_id.clone(),
-        )));
+        drop(self.event_tx.send(ActionEvent::ClientDroppedOperation {
+            client_operation_id: self.client_operation_id.clone(),
+            operation_id: self.operation_id.clone(),
+            generation: self.generation,
+        }));
     }
 }
 
@@ -103,8 +125,12 @@ pub(crate) enum ActionEvent {
     /// which the subscriber holds, so an entry the map evicted while its
     /// client was still listening is put back rather than lost.
     ClientKeepAlive(OperationId, Arc<ClientAwaitedAction>),
-    /// A client has dropped and pointed to `OperationId`.
-    ClientDroppedOperation(OperationId),
+    /// A client's entry, naming `operation_id`, has gone.
+    ClientDroppedOperation {
+        client_operation_id: OperationId,
+        operation_id: OperationId,
+        generation: u64,
+    },
 }
 
 /// Information required to track an individual client
@@ -342,6 +368,18 @@ pub struct AwaitedActionDbImpl<I: InstantWrapper, NowFn: Fn() -> I> {
 
     /// Mints the id of each new operation.
     operation_id_fn: OperationIdFn,
+
+    /// The client map's eviction, to build it again on replay.
+    eviction_config: EvictionPolicy,
+
+    /// Bumped each time replay replaces the state.
+    generation: u64,
+
+    /// Where each change is recorded, when the state is journaled.
+    journal: Option<Arc<dyn JournalSink>>,
+
+    /// The ticket of the last record pushed, for the caller to await.
+    ticket: Option<u64>,
 }
 
 /// Mints operation ids; a random UUID unless a test needs them repeatable.
@@ -367,6 +405,136 @@ impl core::fmt::Debug for OperationIdFn {
 }
 
 impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbImpl<I, NowFn> {
+    /// Sends `lines` to the journal, if there is one.
+    fn record(&mut self, lines: impl FnOnce() -> Vec<String>) {
+        if let Some(journal) = &self.journal {
+            self.ticket = Some(journal.push(lines()));
+        }
+    }
+
+    fn put_record(action: &AwaitedAction) -> Vec<String> {
+        put_line(action).map_or_else(
+            |err| {
+                error!(?err, operation_id = %action.operation_id(), "Could not journal a transition");
+                Vec::new()
+            },
+            |line| vec![line],
+        )
+    }
+
+    /// The next slice of a snapshot of the state: every operation's `put`,
+    /// then every client entry's `client`, a slice at a time.
+    fn snapshot_slice(&self, cursor: &mut SnapshotCursor) -> Option<Vec<String>> {
+        if !cursor.operations_done {
+            let from = cursor
+                .after_operation
+                .as_ref()
+                .map_or(Bound::Unbounded, Bound::Excluded);
+            let mut lines = Vec::new();
+            let mut taken = 0;
+            for (operation_id, tx) in self
+                .operation_id_to_awaited_action
+                .range::<OperationId, _>((from, Bound::Unbounded))
+                .take(SNAPSHOT_SLICE)
+            {
+                lines.extend(Self::put_record(&tx.borrow()));
+                cursor.after_operation = Some(operation_id.clone());
+                taken += 1;
+            }
+            cursor.operations_done = taken < SNAPSHOT_SLICE;
+            return Some(lines);
+        }
+        if cursor.clients_done {
+            return None;
+        }
+        let from = cursor
+            .after_client
+            .clone()
+            .map_or(Bound::Unbounded, Bound::Excluded);
+        let mut lines = Vec::new();
+        let mut last = None;
+        self.client_operation_to_awaited_action.range(
+            (from, Bound::Unbounded),
+            |client_operation_id, entry| {
+                lines.push(client_line(client_operation_id, entry.operation_id()));
+                last = Some(client_operation_id.clone());
+                lines.len() < SNAPSHOT_SLICE
+            },
+        );
+        cursor.clients_done = lines.len() < SNAPSHOT_SLICE;
+        if last.is_some() {
+            cursor.after_client = last;
+        }
+        Some(lines)
+    }
+
+    /// Replaces the state with `replayed`. Every operation is reachable
+    /// again under each client id naming it, and each client's lease starts
+    /// now, so it has a whole timeout to come back.
+    async fn load(&mut self, replayed: Replayed) {
+        for tx in self.operation_id_to_awaited_action.values() {
+            EXECUTION_METRICS.execution_active_count.add(
+                -1,
+                &[opentelemetry::KeyValue::new(
+                    nativelink_util::metrics::EXECUTION_STAGE,
+                    ExecutionStage::from(&tx.borrow().state().stage),
+                )],
+            );
+        }
+        self.generation += 1;
+        let anchor = (self.now_fn)();
+        let now = anchor.now();
+        self.client_operation_to_awaited_action = EvictingMap::new(&self.eviction_config, anchor);
+        self.operation_id_to_awaited_action.clear();
+        self.action_info_hash_key_to_awaited_action.clear();
+        self.sorted_action_info_hash_keys = SortedAwaitedActions::default();
+        self.connected_clients_for_operation_id.clear();
+        let (operations, clients) = replayed.into_state();
+        for (operation_id, mut action) in operations {
+            action.update_client_keep_alive(now);
+            let stage = action.state().stage.clone();
+            if let ActionUniqueQualifier::Cacheable(unique_key) =
+                &action.action_info().unique_qualifier
+                && !stage.is_finished()
+            {
+                self.action_info_hash_key_to_awaited_action
+                    .insert(unique_key.clone(), operation_id.clone());
+            }
+            if let Err(err) = self.sorted_action_info_hash_keys.insert_sort_map_for_stage(
+                &stage,
+                &SortedAwaitedAction {
+                    sort_key: action.sort_key(),
+                    operation_id: operation_id.clone(),
+                },
+            ) {
+                error!(?err, %operation_id, "Replay found an operation twice");
+            }
+            EXECUTION_METRICS.execution_active_count.add(
+                1,
+                &[opentelemetry::KeyValue::new(
+                    nativelink_util::metrics::EXECUTION_STAGE,
+                    ExecutionStage::from(&stage),
+                )],
+            );
+            self.operation_id_to_awaited_action
+                .insert(operation_id, watch::channel(action).0);
+        }
+        for (client_operation_id, operation_id) in clients {
+            *self
+                .connected_clients_for_operation_id
+                .entry(operation_id.clone())
+                .or_default() += 1;
+            let entry = Arc::new(ClientAwaitedAction::new(
+                client_operation_id.clone(),
+                operation_id,
+                self.generation,
+                self.action_event_tx.clone(),
+            ));
+            self.client_operation_to_awaited_action
+                .insert(client_operation_id, entry)
+                .await;
+        }
+    }
     async fn get_awaited_action_by_id(
         &self,
         client_operation_id: &OperationId,
@@ -406,7 +574,15 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         for action in action_events {
             debug!(?action, "Handling action");
             match action {
-                ActionEvent::ClientDroppedOperation(operation_id) => {
+                ActionEvent::ClientDroppedOperation {
+                    client_operation_id,
+                    operation_id,
+                    generation,
+                } => {
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.record(|| vec![gone_line(&client_operation_id, &operation_id)]);
                     // Cleanup operation_id_to_awaited_action.
                     let Some(tx) = self.operation_id_to_awaited_action.remove(&operation_id) else {
                         error!(
@@ -505,7 +681,9 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
                         );
                     }
                 }
-                ActionEvent::ClientKeepAlive(client_id, client_awaited_action) => {
+                ActionEvent::ClientKeepAlive(client_id, client_awaited_action)
+                    if client_awaited_action.generation == self.generation =>
+                {
                     // The map evicts by age, so an entry can be gone while its
                     // client still listens (after a clock step, or past the
                     // retain window). The subscriber holds the entry, which
@@ -534,6 +712,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
                         });
                     }
                 }
+                ActionEvent::ClientKeepAlive(..) => {}
             }
         }
         NoEarlyReturn
@@ -759,10 +938,17 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             }
         }
 
+        let ticket = self
+            .journal
+            .as_ref()
+            .map(|journal| journal.push(Self::put_record(&new_awaited_action)));
         // Notify all listeners of the new state and ignore if no one is listening.
         // Note: Do not use `.send()` as it will not update the state if all listeners
         // are dropped.
         drop(tx.send_replace(new_awaited_action));
+        if ticket.is_some() {
+            self.ticket = ticket;
+        }
 
         Ok(())
     }
@@ -775,12 +961,20 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
     /// cleanup of the other maps on drop.
     fn make_client_awaited_action(
         &mut self,
+        client_operation_id: &OperationId,
         operation_id: &OperationId,
         awaited_action: AwaitedAction,
     ) -> (Arc<ClientAwaitedAction>, watch::Receiver<AwaitedAction>) {
+        self.record(|| {
+            let mut lines = Self::put_record(&awaited_action);
+            lines.push(client_line(client_operation_id, operation_id));
+            lines
+        });
         let (tx, rx) = watch::channel(awaited_action);
         let client_awaited_action = Arc::new(ClientAwaitedAction::new(
+            client_operation_id.clone(),
             operation_id.clone(),
+            self.generation,
             self.action_event_tx.clone(),
         ));
         self.operation_id_to_awaited_action
@@ -827,7 +1021,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         let sort_key = awaited_action.sort_key();
 
         let (client_awaited_action, rx) =
-            self.make_client_awaited_action(&operation_id.clone(), awaited_action);
+            self.make_client_awaited_action(&client_operation_id, &operation_id, awaited_action);
 
         debug!(
             %client_operation_id,
@@ -935,9 +1129,13 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         });
         let subscription = tx.subscribe();
         let client_awaited_action = Arc::new(ClientAwaitedAction::new(
+            client_operation_id.clone(),
             operation_id.clone(),
+            self.generation,
             self.action_event_tx.clone(),
         ));
+        let operation_id = operation_id.clone();
+        self.record(|| vec![client_line(client_operation_id, &operation_id)]);
 
         self.client_operation_to_awaited_action
             .insert(client_operation_id.clone(), client_awaited_action.clone())
@@ -953,11 +1151,89 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
     }
 }
 
+/// The leadership and the lease of a scheduler on shared state.
+struct SharedLease(Arc<Leadership>, Arc<dyn LeaderLease>);
+
+impl core::fmt::Debug for SharedLease {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("SharedLease")
+            .field(&self.0)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What replaces the db's state with the journal's on taking over.
+struct TakeOver<I: InstantWrapper, NowFn: Fn() -> I> {
+    inner: Weak<Mutex<AwaitedActionDbImpl<I, NowFn>>>,
+    tasks_change_notify: Arc<Notify>,
+}
+
+#[async_trait]
+impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> StateReplay
+    for TakeOver<I, NowFn>
+{
+    async fn replay(&self) -> Result<(), Error> {
+        let Some(inner) = self.inner.upgrade() else {
+            return Ok(());
+        };
+        let journal = inner.lock().await.journal.clone();
+        let Some(journal) = journal else {
+            return Ok(());
+        };
+        let replayed = journal.read().await?;
+        let mut state = inner.lock().await;
+        state.load(replayed).await;
+        // Under the lock, so no change lands between the two.
+        journal.begin(Arc::new(StateSource {
+            inner: Arc::downgrade(&inner),
+        }));
+        drop(state);
+        self.tasks_change_notify.notify_one();
+        Ok(())
+    }
+
+    async fn end(&self) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let journal = inner.lock().await.journal.clone();
+        if let Some(journal) = journal {
+            journal.end_term().await;
+        }
+    }
+}
+
+/// The db's state as a snapshot reads it.
+struct StateSource<I: InstantWrapper, NowFn: Fn() -> I> {
+    inner: Weak<Mutex<AwaitedActionDbImpl<I, NowFn>>>,
+}
+
+#[async_trait]
+impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> SnapshotSource
+    for StateSource<I, NowFn>
+{
+    async fn slice(&self, cursor: &mut SnapshotCursor) -> Option<Vec<String>> {
+        self.inner.upgrade()?.lock().await.snapshot_slice(cursor)
+    }
+
+    async fn operations(&self) -> usize {
+        match self.inner.upgrade() {
+            Some(inner) => inner.lock().await.operation_id_to_awaited_action.len(),
+            None => 0,
+        }
+    }
+}
+
 #[derive(Debug, MetricsComponent)]
 pub struct MemoryAwaitedActionDb<I: InstantWrapper, NowFn: Fn() -> I> {
     #[metric]
     inner: Arc<Mutex<AwaitedActionDbImpl<I, NowFn>>>,
     tasks_change_notify: Arc<Notify>,
+    /// Whether a journal records the state, for a new leader to replay.
+    journaled: bool,
+    /// The leadership and lease of the scheduler that leads on this
+    /// state, when the state is shared.
+    leader_lease: Option<SharedLease>,
     _handle_awaited_action_events: JoinHandleDropGuard<()>,
 }
 
@@ -984,7 +1260,26 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static>
         now_fn: NowFn,
         operation_id_fn: OperationIdFn,
     ) -> Self {
+        Self::new_with_journal(
+            eviction_config,
+            tasks_change_notify,
+            now_fn,
+            operation_id_fn,
+            None,
+        )
+    }
+
+    /// Same as `new_with_operation_id_fn()`, recording every change in
+    /// `journal`. A change is answered once its record is durable there.
+    pub fn new_with_journal(
+        eviction_config: &EvictionPolicy,
+        tasks_change_notify: Arc<Notify>,
+        now_fn: NowFn,
+        operation_id_fn: OperationIdFn,
+        journal: Option<Arc<dyn JournalSink>>,
+    ) -> Self {
         let (action_event_tx, mut action_event_rx) = mpsc::unbounded_channel();
+        let journaled = journal.is_some();
         let inner = Arc::new(Mutex::new(AwaitedActionDbImpl {
             client_operation_to_awaited_action: EvictingMap::new(eviction_config, (now_fn)()),
             operation_id_to_awaited_action: BTreeMap::new(),
@@ -994,11 +1289,17 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static>
             action_event_tx,
             now_fn,
             operation_id_fn,
+            eviction_config: *eviction_config,
+            generation: 0,
+            journal,
+            ticket: None,
         }));
         let weak_inner = Arc::downgrade(&inner);
         Self {
             inner,
             tasks_change_notify,
+            journaled,
+            leader_lease: None,
             _handle_awaited_action_events: spawn!("handle_awaited_action_events", async move {
                 let mut dropped_operation_ids = Vec::with_capacity(MAX_ACTION_EVENTS_RX_PER_CYCLE);
                 loop {
@@ -1015,6 +1316,63 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static>
                         .await;
                 }
             }),
+        }
+    }
+}
+
+impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static>
+    MemoryAwaitedActionDb<I, NowFn>
+{
+    /// Replaces the state with what the journal's records add up to.
+    pub async fn load(&self, replayed: Replayed) {
+        self.inner.lock().await.load(replayed).await;
+        self.tasks_change_notify.notify_one();
+    }
+
+    /// One scheduler at a time leads on this state: the one holding
+    /// `lease`, whose writes `leadership` fences.
+    #[must_use]
+    pub fn with_leader_lease(
+        mut self,
+        leadership: Arc<Leadership>,
+        lease: Arc<dyn LeaderLease>,
+    ) -> Self {
+        self.leader_lease = Some(SharedLease(leadership, lease));
+        self
+    }
+
+    /// Replaces the state with what the journal holds and starts appending
+    /// after it: what a new leader does before it opens.
+    pub async fn take_over(&self) -> Result<(), Error> {
+        self.take_over_handle().replay().await
+    }
+
+    fn take_over_handle(&self) -> TakeOver<I, NowFn> {
+        TakeOver {
+            inner: Arc::downgrade(&self.inner),
+            tasks_change_notify: self.tasks_change_notify.clone(),
+        }
+    }
+
+    /// The state, for the journal to snapshot.
+    #[must_use]
+    pub fn snapshot_source(&self) -> Arc<dyn SnapshotSource> {
+        Arc::new(StateSource {
+            inner: Arc::downgrade(&self.inner),
+        })
+    }
+
+    /// Waits for the record of the change just made, if one was pushed.
+    async fn durable(
+        &self,
+        ticket: Option<u64>,
+        journal: Option<Arc<dyn JournalSink>>,
+    ) -> Result<(), Error> {
+        match (ticket, journal) {
+            (Some(ticket), Some(journal)) if !defer(&journal, ticket) => {
+                journal.durable(ticket).await
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -1092,12 +1450,26 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> Awaite
     }
 
     async fn update_awaited_action(&self, new_awaited_action: AwaitedAction) -> Result<(), Error> {
-        self.inner
-            .lock()
-            .await
-            .update_awaited_action(new_awaited_action)?;
+        let (ticket, journal) = {
+            let mut inner = self.inner.lock().await;
+            inner.update_awaited_action(new_awaited_action)?;
+            (inner.ticket.take(), inner.journal.clone())
+        };
         self.tasks_change_notify.notify_one();
-        Ok(())
+        self.durable(ticket, journal).await
+    }
+
+    fn leader_lease(&self) -> Option<(Arc<Leadership>, Arc<dyn LeaderLease>)> {
+        self.leader_lease
+            .as_ref()
+            .map(|SharedLease(leadership, lease)| (leadership.clone(), lease.clone()))
+    }
+
+    fn state_replay(&self) -> Option<Arc<dyn StateReplay>> {
+        self.journaled.then(|| {
+            let replay: Arc<dyn StateReplay> = Arc::new(self.take_over_handle());
+            replay
+        })
     }
 
     async fn add_action(
@@ -1106,13 +1478,13 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> Awaite
         action_info: Arc<ActionInfo>,
         _no_event_action_timeout: Duration,
     ) -> Result<Self::Subscriber, Error> {
-        let subscriber = self
-            .inner
-            .lock()
-            .await
-            .add_action(client_operation_id, action_info)
-            .await?;
+        let (subscriber, ticket, journal) = {
+            let mut inner = self.inner.lock().await;
+            let subscriber = inner.add_action(client_operation_id, action_info).await?;
+            (subscriber, inner.ticket.take(), inner.journal.clone())
+        };
         self.tasks_change_notify.notify_one();
+        self.durable(ticket, journal).await?;
         Ok(subscriber)
     }
 }

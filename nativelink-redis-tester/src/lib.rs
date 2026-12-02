@@ -22,7 +22,8 @@ pub use dynamic_fake_redis::{
 };
 pub use fake_redis::{
     add_lua_script, add_to_response, add_to_response_raw, fake_redis_sentinel_master_stream,
-    fake_redis_sentinel_stream, fake_redis_stream, make_fake_redis_with_responses,
+    fake_redis_sentinel_stream, fake_redis_stream, make_fake_redis_with_multiple_responses,
+    make_fake_redis_with_responses, make_fake_redis_with_shared_responses,
 };
 pub use pubsub::MockPubSub;
 pub use read_only_redis::ReadOnlyRedis;

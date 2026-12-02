@@ -3515,3 +3515,57 @@ async fn a_registration_without_an_answer_is_given_up_after_the_endpoint_timeout
     assert!(asked_at.elapsed() >= Duration::from_secs(10));
     Ok(())
 }
+
+/// Behind standbys that keep answering that they do not lead, a worker
+/// that keeps nothing still retries at most 5 s apart once its at-once
+/// retries run out: the leader may have just taken over.
+#[nativelink_test]
+async fn not_leader_answers_back_off_no_more_than_five_seconds() -> Result<(), Error> {
+    use utils::local_worker_test_utils::MockWorkerApiClient;
+    use utils::mock_running_actions_manager::MockRunningActionsManager;
+
+    let client = MockWorkerApiClient::new();
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let worker = {
+        let client = client.clone();
+        let delays = delays.clone();
+        nativelink_worker::local_worker::LocalWorker::new_with_connection_factory_and_actions_manager(
+            Arc::new(LocalWorkerConfig::default()),
+            Arc::new(MockRunningActionsManager::new()),
+            Box::new(move || {
+                let client = client.clone();
+                Box::pin(async move { Ok(client) })
+            }),
+            Box::new(move |delay| {
+                delays.lock().unwrap().push(delay);
+                Box::pin(tokio::task::yield_now())
+            }),
+        )
+        .with_jitter_fn(Box::new(|| 999))
+        .with_observed_capacity(None)
+    };
+    let (shutdown, _) = tokio::sync::broadcast::channel(1);
+    let _run = nativelink_util::spawn!("standby_worker", worker.run(shutdown.subscribe()));
+
+    let not_leader = || {
+        let mut status = tonic::Status::unavailable("not the scheduler leader");
+        status
+            .metadata_mut()
+            .insert("nativelink-not-leader", "1".parse().unwrap());
+        status
+    };
+    // Enough answers for six backoff steps, past where the uncapped delay
+    // passes 5 s.
+    for _ in 0..54 {
+        drop(client.take_connect_worker().await);
+        client.answer_connect_worker(Err(not_leader()));
+    }
+    drop(client.take_connect_worker().await);
+    let delays = delays.lock().unwrap().clone();
+    assert_eq!(delays.len(), 6, "{delays:?}");
+    assert!(
+        delays.iter().all(|delay| *delay <= Duration::from_secs(5)),
+        "{delays:?}"
+    );
+    Ok(())
+}

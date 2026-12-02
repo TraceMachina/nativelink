@@ -31,9 +31,9 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     UpdateForWorker, update_for_worker,
 };
 use nativelink_redis_tester::Fault;
+use nativelink_scheduler::memory_awaited_action_db::OperationIdFn;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::simple_scheduler_state_manager::SimpleSchedulerStateManager;
-use nativelink_scheduler::store_awaited_action_db::StoreAwaitedActionDb;
 use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
@@ -46,8 +46,8 @@ use nativelink_util::operation_state_manager::{
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use tokio::sync::{Notify, mpsc};
 use utils::scheduler_utils::{
-    Backend, BackendScheduler, DbScript, Write, fake_redis_store, make_base_action_info,
-    scheduler_on, scripted_scheduler_on,
+    Backend, BackendScheduler, DbScript, Write, journaled_db, make_base_action_info, scheduler_on,
+    scripted_scheduler_on,
 };
 
 mod utils {
@@ -413,12 +413,12 @@ async fn an_assignment_whose_redis_reply_is_lost_is_sent() -> Result<(), Error> 
             scheduler,
             fake_redis,
             ..
-        } = scheduler_on(Backend::FakeRedis, &spec()).await?;
+        } = scheduler_on(Backend::Journaled, &spec()).await?;
         let fake_redis = fake_redis.expect("a fake Redis");
         // Queued with no worker to take it, so the next write of its record
         // is the assignment.
         let mut listener = add_action(&scheduler).await?;
-        fake_redis.fail_commands("EVALSHA", Some("aa_"), fault, Some(1));
+        fake_redis.fail_commands("EVALSHA", Some("sj_"), fault, Some(1));
         let (worker_id, mut rx) = add_worker(&scheduler).await?;
         runs_once(&case, &scheduler, &worker_id, &mut rx, &mut listener).await?;
     }
@@ -435,9 +435,9 @@ async fn an_action_whose_first_write_reply_is_dropped_is_added() -> Result<(), E
         scheduler,
         fake_redis,
         ..
-    } = scheduler_on(Backend::FakeRedis, &spec()).await?;
+    } = scheduler_on(Backend::Journaled, &spec()).await?;
     let fake_redis = fake_redis.expect("a fake Redis");
-    fake_redis.fail_commands("EVALSHA", Some("aa_"), Fault::AppliedThenDropped, Some(1));
+    fake_redis.fail_commands("EVALSHA", Some("sj_"), Fault::AppliedThenDropped, Some(1));
     let mut listener = add_action(&scheduler).await?;
     let (worker_id, mut rx) = add_worker(&scheduler).await?;
     runs_once("added", &scheduler, &worker_id, &mut rx, &mut listener).await
@@ -457,7 +457,7 @@ async fn the_abandoned_queue_sweep_goes_on_past_a_write_whose_outcome_is_unknown
         fake_redis,
         ..
     } = scheduler_on(
-        Backend::FakeRedis,
+        Backend::Journaled,
         &SimpleSpec {
             client_action_timeout_s: TIMEOUT_S,
             ..spec()
@@ -468,7 +468,7 @@ async fn the_abandoned_queue_sweep_goes_on_past_a_write_whose_outcome_is_unknown
     drop(add_action_of(&scheduler, 7).await?);
     drop(add_action_of(&scheduler, 8).await?);
     MockClock::advance(Duration::from_secs(TIMEOUT_S + 2));
-    fake_redis.fail_commands("EVALSHA", Some("aa_"), Fault::AppliedThenDropped, Some(1));
+    fake_redis.fail_commands("EVALSHA", Some("sj_"), Fault::AppliedThenDropped, Some(1));
     scheduler.sweep_abandoned_queued_actions_for_test().await?;
     let queued = scheduler
         .filter_operations(OperationFilter {
@@ -490,15 +490,13 @@ async fn the_abandoned_queue_sweep_goes_on_past_a_write_whose_outcome_is_unknown
 async fn failing_a_queued_action_whose_write_outcome_is_unknown_reads_it_back() -> Result<(), Error>
 {
     MockClock::set_time(Duration::from_secs(NOW_TIME));
-    let (store, fake_redis) = fake_redis_store().await?;
-    let db = StoreAwaitedActionDb::new(
-        store,
-        Arc::new(Notify::new()),
-        MockInstantWrapped::default,
-        OperationId::default,
-        60,
-        100_000,
-        false,
+    let (db, fake_redis) = journaled_db(
+        &SimpleSpec {
+            retain_completed_for_s: 60,
+            ..Default::default()
+        },
+        &Arc::new(Notify::new()),
+        OperationIdFn::default(),
     )
     .await?;
     let manager = SimpleSchedulerStateManager::new(
@@ -529,7 +527,7 @@ async fn failing_a_queued_action_whose_write_outcome_is_unknown_reads_it_back() 
     .await
     .expect("the action is queued");
     let operation_id = queued.as_state().await?.0.client_operation_id.clone();
-    fake_redis.fail_commands("EVALSHA", Some("aa_"), Fault::AppliedThenDropped, Some(1));
+    fake_redis.fail_commands("EVALSHA", Some("sj_"), Fault::AppliedThenDropped, Some(1));
     manager
         .fail_queued_operation(
             &operation_id,

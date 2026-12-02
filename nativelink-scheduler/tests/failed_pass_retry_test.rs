@@ -154,7 +154,7 @@ async fn a_failed_pass_is_run_again_until_the_action_is_dispatched() -> Result<(
 /// none.
 #[nativelink_test]
 async fn a_failed_pass_is_run_again_on_the_store_backend() -> Result<(), Error> {
-    let mut fixture = one_action_one_worker(Backend::FakeRedis, -1, |script| {
+    let mut fixture = one_action_one_worker(Backend::Journaled, -1, |script| {
         arm(script, Fails::Assignment, 2);
     })
     .await?;

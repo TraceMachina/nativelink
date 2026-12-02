@@ -12,10 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The queue order the matcher sees must be the same on every backend:
-//! highest priority first, then oldest first. The memory backend reverses
-//! its `BTreeSet`; the Redis backend sorts the index. This runs one scenario
-//! through both so they cannot disagree again.
+//! The queue order the matcher sees: highest priority first, then oldest
+//! first, from the memory backend's `BTreeSet` reversed, and the same from
+//! a successor that replayed the journal.
 
 use core::ops::Bound;
 use core::time::Duration;
@@ -24,26 +23,30 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use futures::StreamExt;
+use nativelink_config::schedulers::SimpleSpec;
 use nativelink_config::stores::{EvictionPolicy, RedisSpec};
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
-use nativelink_redis_tester::FakeRedisBackend;
 use nativelink_scheduler::awaited_action_db::{
-    AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, PersistedSortKey,
-    SortedAwaitedActionState,
+    AwaitedActionDb, AwaitedActionSubscriber, SortedAwaitedActionState,
 };
-use nativelink_scheduler::memory_awaited_action_db::MemoryAwaitedActionDb;
-use nativelink_scheduler::store_awaited_action_db::StoreAwaitedActionDb;
-use nativelink_store::redis_store::{RedisStore, RedisSubscriptionManager};
+use nativelink_scheduler::journal::{Journal, JournalSink};
+use nativelink_scheduler::leader_lease::LeaseTiming;
+use nativelink_scheduler::memory_awaited_action_db::{MemoryAwaitedActionDb, OperationIdFn};
+use nativelink_store::redis_store::RedisStore;
 use nativelink_util::action_messages::{
     ActionInfo, ActionUniqueKey, ActionUniqueQualifier, OperationId,
 };
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
-use nativelink_util::instant_wrapper::MockInstantWrapped;
-use nativelink_util::store_trait::SchedulerStore;
+use nativelink_util::instant_wrapper::{InstantWrapper, MockInstantWrapped};
 use pretty_assertions::assert_eq;
 use tokio::sync::Notify;
+use utils::scheduler_utils::journaled_db;
+
+mod utils {
+    pub(crate) mod scheduler_utils;
+}
 
 const INSTANCE_NAME: &str = "queue_order_instance";
 
@@ -98,7 +101,11 @@ async fn queued_order<Db: AwaitedActionDb>(db: &Db) -> Result<Vec<(i32, u64)>, E
         Duration::from_mins(1),
     )
     .await?;
+    read_order(db).await
+}
 
+/// The queue as the matcher reads it: `(priority, insert_ms)` per action.
+async fn read_order<Db: AwaitedActionDb>(db: &Db) -> Result<Vec<(i32, u64)>, Error> {
     let stream = db
         .get_range_of_actions(
             SortedAwaitedActionState::Queued,
@@ -138,37 +145,42 @@ async fn memory_backend_serves_highest_priority_then_oldest() -> Result<(), Erro
     Ok(())
 }
 
+/// A successor's queue, rebuilt from the journal's records, is in the order
+/// the leader's was: the sort keys come from the actions, not the log.
 #[nativelink_test]
-async fn redis_backend_serves_highest_priority_then_oldest() -> Result<(), Error> {
-    let fake_redis_backend: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
-    let fake_redis_port = fake_redis_backend.clone().run().await;
-    let spec = RedisSpec {
-        addresses: vec![format!("redis://127.0.0.1:{fake_redis_port}")],
-        experimental_pub_sub_channel: Some("queue_order_channel".to_string()),
-        ..Default::default()
-    };
-    let store = RedisStore::new_standard(spec).await?;
-    fake_redis_backend.set_subscription_manager(store.subscription_manager().await?);
-
-    let db = StoreAwaitedActionDb::new(
-        store,
-        Arc::new(Notify::new()),
-        MockInstantWrapped::default,
-        OperationId::default,
-        60,
-        60,
-        false,
+async fn a_replayed_queue_serves_in_the_same_order() -> Result<(), Error> {
+    let (leader, fake) = journaled_db(
+        &SimpleSpec::default(),
+        &Arc::new(Notify::new()),
+        OperationIdFn::default(),
     )
     .await?;
-    assert_eq!(queued_order(&db).await?, EXPECTED);
+    assert_eq!(queued_order(&leader).await?, EXPECTED);
+    let port = fake.clone().run().await;
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{port}")],
+        ..Default::default()
+    })
+    .await?;
+    let journal = Journal::new(
+        store,
+        None,
+        LeaseTiming::for_worker_timeout(Duration::from_secs(10)),
+        Arc::new(|duration| Box::pin(MockInstantWrapped::default().sleep(duration))),
+    );
+    let successor = MemoryAwaitedActionDb::new(
+        &EvictionPolicy::default(),
+        Arc::new(Notify::new()),
+        MockInstantWrapped::default,
+    );
+    successor.load(journal.read().await?).await;
+    assert_eq!(read_order(&successor).await?, EXPECTED);
     Ok(())
 }
 
 #[nativelink_test]
 async fn memory_backend_mints_operation_ids_from_the_given_fn() -> Result<(), Error> {
     use core::sync::atomic::{AtomicU64, Ordering};
-
-    use nativelink_scheduler::memory_awaited_action_db::OperationIdFn;
 
     let next = Arc::new(AtomicU64::new(1));
     let db = MemoryAwaitedActionDb::new_with_operation_id_fn(
@@ -192,111 +204,5 @@ async fn memory_backend_mints_operation_ids_from_the_given_fn() -> Result<(), Er
             &OperationId::from(expected)
         );
     }
-    Ok(())
-}
-
-/// During a rolling upgrade the Redis index holds sort keys in two widths.
-/// A scheduler before the nanosecond key writes 16 hex digits, this one 32
-/// with leading zeros, and the index sorts the strings, so every action an
-/// older scheduler queued comes first, each block by priority and then age.
-/// That is the documented order (`AwaitedActionSortKey`), not a defect; this
-/// pins it, including its cost: a high-priority action queued after the
-/// upgrade waits behind a low-priority one queued before it.
-#[nativelink_test]
-async fn redis_index_serves_older_schedulers_keys_first_during_an_upgrade() -> Result<(), Error> {
-    let fake_redis_backend: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
-    let fake_redis_port = fake_redis_backend.clone().run().await;
-    let store = RedisStore::new_standard(RedisSpec {
-        addresses: vec![format!("redis://127.0.0.1:{fake_redis_port}")],
-        experimental_pub_sub_channel: Some("queue_order_upgrade_channel".to_string()),
-        ..Default::default()
-    })
-    .await?;
-    fake_redis_backend.set_subscription_manager(store.subscription_manager().await?);
-    let db = StoreAwaitedActionDb::new(
-        store,
-        Arc::new(Notify::new()),
-        MockInstantWrapped::default,
-        OperationId::default,
-        60,
-        60,
-        false,
-    )
-    .await?;
-
-    // (seed, priority, insert_ms, queued by an older scheduler)
-    let queued = [
-        (1, 0, 100_000, true),
-        (2, 5, 150_000, false),
-        (3, 0, 50_000, false),
-        (4, 3, 120_000, true),
-        (5, 0, 50_500, false),
-    ];
-    for (seed, priority, insert_ms, _) in queued {
-        db.add_action(
-            OperationId::from(format!("client-{seed}")),
-            action(seed, priority, insert_ms),
-            Duration::from_mins(1),
-        )
-        .await?;
-    }
-    // An older scheduler's records carry the 16-digit key in the index.
-    let older: Vec<u8> = queued
-        .iter()
-        .filter(|(.., older)| *older)
-        .map(|(seed, ..)| *seed)
-        .collect();
-    for fields in fake_redis_backend.table.lock().unwrap().values_mut() {
-        let Some(redis::Value::BulkString(data)) = fields.get("data") else {
-            continue;
-        };
-        let Ok(awaited) = AwaitedAction::try_from(data.as_slice()) else {
-            continue;
-        };
-        let info = awaited.action_info();
-        if older.contains(&info.command_digest.packed_hash()[0]) {
-            fields.insert(
-                "sort_key".to_string(),
-                redis::Value::BulkString(
-                    PersistedSortKey::from_action_info(info)
-                        .index_field()
-                        .into_bytes(),
-                ),
-            );
-        }
-    }
-
-    let stream = db
-        .get_range_of_actions(
-            SortedAwaitedActionState::Queued,
-            Bound::Unbounded,
-            Bound::Unbounded,
-            true,
-        )
-        .await?;
-    let mut stream = core::pin::pin!(stream);
-    let mut order = Vec::new();
-    while let Some(subscriber) = stream.next().await {
-        let awaited = subscriber?.borrow().await?;
-        let info = awaited.action_info();
-        let ms = info
-            .insert_timestamp
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        order.push((info.priority, u64::try_from(ms).unwrap()));
-    }
-    assert_eq!(
-        order,
-        [
-            // Queued before the upgrade: priority, then age.
-            (3, 120_000),
-            (0, 100_000),
-            // Queued after it, the priority-5 action included.
-            (5, 150_000),
-            (0, 50_000),
-            (0, 50_500),
-        ]
-    );
     Ok(())
 }

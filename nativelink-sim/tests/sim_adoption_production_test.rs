@@ -446,15 +446,19 @@ fn replica_dies_while_executing(name: &str, worker_moves: bool) -> Scenario {
         .at(3_000, Step::SchedulerDown.on(0))
         .at(3_000, Step::move_client("c1", 1))
         .settle(Duration::from_mins(4));
-    if worker_moves {
-        scenario = scenario.at(
+    scenario = if worker_moves {
+        scenario.at(
             3_200,
             Step::MoveWorker {
                 worker: 0,
                 replica: 1,
             },
-        );
-    }
+        )
+    } else {
+        // Its link is down from the death on, so it reaches no replica,
+        // the new leader included.
+        scenario.at(3_000, link(Link::Down))
+    };
     scenario
 }
 
@@ -476,9 +480,9 @@ fn a_replica_dies_and_its_worker_reaches_the_peer() -> Result<(), Error> {
 }
 
 /// Stranded, the worker keeps the action to its window's end and then
-/// stops it; the peer requeues it only once the worker's lease, which lasts
-/// the window beyond a worker timeout, has lapsed. It runs twice, never in
-/// two places at once.
+/// stops it; the new leader requeues it only once its hold of the workers
+/// the old leader had, two worker timeouts and the window, has passed. It
+/// runs twice, never in two places at once.
 #[test]
 fn a_replica_dies_and_its_worker_reaches_no_replica() -> Result<(), Error> {
     let report = run_replicas(
@@ -554,8 +558,11 @@ fn a_worker_process_restarted_in_place_has_its_action_requeued_at_once() -> Resu
     Ok(())
 }
 
-/// As above with two replicas: `r0` dies with the worker process, and the
-/// restarted process reaches `r1` under the same id.
+/// As above with two replicas: `r0`, the leader, dies with the worker
+/// process, and the restarted process reaches `r1` under the same id once
+/// `r1` has taken the lease. The action is requeued as soon as it does:
+/// within one capped backoff of the takeover, the first connection the new
+/// leader takes.
 #[test]
 fn a_worker_process_restarted_in_place_after_its_replica_died_is_requeued_at_once()
 -> Result<(), Error> {
@@ -583,10 +590,20 @@ fn a_worker_process_restarted_in_place_after_its_replica_died_is_requeued_at_onc
         .settle(Duration::from_mins(4));
     let report = run_replicas(&scenario, &["w0", "w1"])?;
     assert_eq!(executions(&report, "a1"), 2);
+    let takeover = report
+        .records
+        .iter()
+        .find(|r| r.at_ms > 3_000 && matches!(r.event, Event::WorkerConnected { .. }))
+        .map(|r| r.at_ms)
+        .expect("the new leader takes a connection");
+    assert!(
+        takeover >= 3_000 + WORKER_TIMEOUT_MS,
+        "a leader at {takeover} ms, before the lease lapsed"
+    );
     let again = dispatched_at(&report, "a1")[1];
     assert!(
-        again < 3_000 + WORKER_TIMEOUT_MS,
-        "dispatched again at {again} ms"
+        again <= takeover + 6_000,
+        "dispatched again at {again} ms, the new leader leading from {takeover} ms"
     );
     assert!(ran_twice_at_once(&report).is_empty());
     Ok(())

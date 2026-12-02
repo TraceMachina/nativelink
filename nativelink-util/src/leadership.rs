@@ -24,6 +24,7 @@ pub use nativelink_error::{NOT_LEADER, NOT_LEADER_KEY};
 use parking_lot::RwLock;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
+use tracing::{debug, error};
 
 /// The error a standby, or a leader past its gate, answers with.
 #[must_use]
@@ -39,6 +40,22 @@ pub fn is_not_leader(err: &Error) -> bool {
             .messages
             .iter()
             .any(|message| message.contains(NOT_LEADER))
+}
+
+/// The status a request that failed with `err` answers, logged at error
+/// unless the scheduler does not lead: a standby turns away every worker
+/// and client that reaches it, so that is a debug line, and the RPC metrics
+/// count those answers by status.
+#[must_use]
+pub fn logged_status(err: Error) -> tonic::Status {
+    let turned_away = is_not_leader(&err);
+    let status = tonic::Status::from(err);
+    if turned_away {
+        debug!(error = %status, "Turned away: this scheduler does not lead");
+    } else {
+        error!(error = %status);
+    }
+    status
 }
 
 /// The scheduler probe's answer, from the leadership of the schedulers in
@@ -255,5 +272,17 @@ impl Leadership {
     #[must_use]
     pub fn watch_role(&self) -> watch::Receiver<Role> {
         self.role.subscribe()
+    }
+
+    /// Runs `work` while this process leads: not at all unless it leads,
+    /// and dropped at its next await once it no longer does, so a pass in
+    /// flight at a step-down does nothing more. `None` when cut short.
+    pub async fn while_leading<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        let mut roles = self.watch_role();
+        tokio::select! {
+            biased;
+            _ = roles.wait_for(|role| *role != Role::Leader) => None,
+            done = work => Some(done),
+        }
     }
 }

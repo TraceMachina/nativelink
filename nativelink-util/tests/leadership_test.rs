@@ -12,15 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
 use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
+use nativelink_util::background_spawn;
 use nativelink_util::leadership::{
     Leadership, Role, admin_redirect, is_not_leader, not_leader, probe_answer,
 };
 use pretty_assertions::assert_eq;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 const GATE: Duration = Duration::from_secs(12);
@@ -143,5 +146,64 @@ async fn a_standby_redirects_admin_requests_to_the_leaders_address() -> Result<(
     assert_eq!(admin_redirect(core::slice::from_ref(&standby)), None);
     standby.set_role(Role::Starting);
     assert_eq!(admin_redirect(&[standby]), None);
+    Ok(())
+}
+
+/// Work run while leading starts only on a leader, and a step-down drops it
+/// at its next await: what follows that await never runs. A process alone
+/// always leads, so its work always finishes.
+#[nativelink_test]
+async fn work_while_leading_ends_at_a_step_down() -> Result<(), Error> {
+    let leadership = Leadership::shared();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let step = |ran: Arc<AtomicUsize>, go: oneshot::Receiver<()>| async move {
+        ran.fetch_add(1, Ordering::AcqRel);
+        drop(go.await);
+        ran.fetch_add(1, Ordering::AcqRel);
+    };
+
+    let (_go, wait) = oneshot::channel();
+    assert_eq!(
+        leadership.while_leading(step(ran.clone(), wait)).await,
+        None
+    );
+    assert_eq!(
+        ran.load(Ordering::Acquire),
+        0,
+        "a standby ran a leader's work"
+    );
+
+    leadership.set_role(Role::Leader);
+    let (go, wait) = oneshot::channel();
+    let pass = {
+        let leadership = leadership.clone();
+        let step = step(ran.clone(), wait);
+        background_spawn!("pass", async move { leadership.while_leading(step).await })
+    };
+    while ran.load(Ordering::Acquire) == 0 {
+        tokio::task::yield_now().await;
+    }
+    leadership.set_role(Role::Starting);
+    go.send(()).unwrap_or_default();
+    assert_eq!(
+        pass.await
+            .map_err(|err| make_err!(Code::Internal, "{err}"))?,
+        None
+    );
+    assert_eq!(
+        ran.load(Ordering::Acquire),
+        1,
+        "the pass went on after the step-down"
+    );
+
+    let (go, wait) = oneshot::channel();
+    go.send(()).unwrap_or_default();
+    assert_eq!(
+        Leadership::alone()
+            .while_leading(step(ran.clone(), wait))
+            .await,
+        Some(())
+    );
+    assert_eq!(ran.load(Ordering::Acquire), 3);
     Ok(())
 }

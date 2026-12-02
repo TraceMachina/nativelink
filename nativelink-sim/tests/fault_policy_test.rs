@@ -15,49 +15,27 @@
 //! Each fault of the fake Redis is what a `RedisStore` client sees.
 
 use core::time::Duration;
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use nativelink_config::stores::RedisSpec;
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
 use nativelink_redis_tester::{FakeRedisBackend, Fault};
-use nativelink_scheduler::awaited_action_db::{AwaitedActionDb, AwaitedActionSubscriber};
-use nativelink_scheduler::store_awaited_action_db::StoreAwaitedActionDb;
+use nativelink_scheduler::journal::JournalStore;
 use nativelink_store::redis_store::{RedisStore, RedisSubscriptionManager};
-use nativelink_util::action_messages::{
-    ActionInfo, ActionResult, ActionStage, ActionUniqueKey, ActionUniqueQualifier, OperationId,
-};
-use nativelink_util::common::DigestInfo;
-use nativelink_util::digest_hasher::DigestHasherFunc;
-use nativelink_util::instant_wrapper::MockInstantWrapped;
+use nativelink_util::leadership::Leadership;
 use nativelink_util::store_trait::SchedulerStore;
-use tokio::sync::Notify;
 
-fn action(seed: u8) -> Arc<ActionInfo> {
-    Arc::new(ActionInfo {
-        command_digest: DigestInfo::new([seed; 32], 1),
-        input_root_digest: DigestInfo::new([seed; 32], 2),
-        timeout: Duration::from_secs(1),
-        platform_properties: HashMap::new(),
-        priority: 0,
-        load_timestamp: SystemTime::UNIX_EPOCH,
-        insert_timestamp: SystemTime::UNIX_EPOCH,
-        unique_qualifier: ActionUniqueQualifier::Cacheable(ActionUniqueKey {
-            execution_scope: None,
-            instance_name: "fault_policy".to_string(),
-            digest_function: DigestHasherFunc::Sha256,
-            digest: DigestInfo::new([seed; 32], 3),
-        }),
-    })
-}
+/// The store as the journal reaches it.
+type Store = dyn JournalStore;
+
+const LEASE: &str = "fault-policy/1 1 10.0.0.5:9090";
 
 /// A client of `fake` through a listener of its own, and that listener's
-/// port.
+/// port. Its fenced writes carry the lease the fake holds, so they land.
 async fn connect(
     fake: FakeRedisBackend<RedisSubscriptionManager>,
-) -> Result<(u16, impl AwaitedActionDb), Error> {
+) -> Result<(u16, Arc<Store>), Error> {
     let port = fake.clone().run().await;
     let store = RedisStore::new_standard(RedisSpec {
         addresses: vec![format!("redis://127.0.0.1:{port}")],
@@ -66,39 +44,27 @@ async fn connect(
     })
     .await?;
     fake.add_subscriber(port, store.subscription_manager().await?);
-    let db = StoreAwaitedActionDb::new(
-        store,
-        Arc::new(Notify::new()),
-        MockInstantWrapped::default,
-        OperationId::default,
-        60,
-        60,
-        false,
-    )
-    .await?;
-    Ok((port, db))
+    let leadership = Leadership::shared();
+    store.fence_with(leadership.clone())?;
+    fake.set_string("sl_", LEASE);
+    leadership.extend(
+        &Arc::from(LEASE),
+        leadership.gate(),
+        tokio::time::Instant::now() + Duration::from_hours(1),
+    );
+    let store: Arc<Store> = store;
+    Ok((port, store))
 }
 
-async fn setup() -> Result<
-    (
-        FakeRedisBackend<RedisSubscriptionManager>,
-        impl AwaitedActionDb,
-    ),
-    Error,
-> {
+async fn setup() -> Result<(FakeRedisBackend<RedisSubscriptionManager>, Arc<Store>), Error> {
     let fake: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
-    let (_, db) = connect(fake.clone()).await?;
-    Ok((fake, db))
+    let (_, store) = connect(fake.clone()).await?;
+    Ok((fake, store))
 }
 
-async fn add<Db: AwaitedActionDb>(db: &Db, seed: u8) -> Result<(), Error> {
-    db.add_action(
-        OperationId::from(format!("client-{seed}")),
-        action(seed),
-        Duration::from_mins(1),
-    )
-    .await
-    .map(drop)
+/// One fenced write, as the journal sends.
+async fn add(store: &Arc<Store>, seed: u8) -> Result<(), Error> {
+    store.set(&format!("record-{seed}"), b"written").await
 }
 
 #[nativelink_test]
@@ -165,11 +131,11 @@ async fn a_partition_fails_the_client_and_healing_restores_it() -> Result<(), Er
     Ok(())
 }
 
-/// Whether a write through `db` succeeds within a minute of trying.
-async fn recovers<Db: AwaitedActionDb>(db: &Db, seed: u8) -> bool {
+/// Whether a write through `store` succeeds within a minute of trying.
+async fn recovers(store: &Arc<Store>, seed: u8) -> bool {
     tokio::time::timeout(Duration::from_mins(1), async {
         loop {
-            if add(db, seed).await.is_ok() {
+            if add(store, seed).await.is_ok() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -241,48 +207,14 @@ async fn a_silent_listener_leaves_its_client_waiting_until_restored() -> Result<
     Ok(())
 }
 
-/// A conflict is a versioned write from a copy of the record another
-/// writer has since replaced.
-#[nativelink_test]
-async fn a_write_that_lost_a_race_is_counted() -> Result<(), Error> {
-    let fake = FakeRedisBackend::new();
-    let (_, first) = connect(fake.clone()).await?;
-    let (_, second) = connect(fake.clone()).await?;
-    let written = first
-        .add_action(
-            OperationId::from("client-1"),
-            action(1),
-            Duration::from_mins(1),
-        )
-        .await?;
-    let read = second
-        .get_awaited_action_by_id(&OperationId::from("client-1"))
-        .await?
-        .expect("the other client's action is in the store");
-    assert_eq!(fake.version_conflicts(), 0);
-    let complete = |mut awaited: nativelink_scheduler::awaited_action_db::AwaitedAction| {
-        let mut state = awaited.state().as_ref().clone();
-        state.stage = ActionStage::Completed(ActionResult::default());
-        awaited.worker_set_state(Arc::new(state), SystemTime::now());
-        awaited
-    };
-    let stale = read.borrow().await?;
-    first
-        .update_awaited_action(complete(written.borrow().await?))
-        .await?;
-    drop(second.update_awaited_action(complete(stale)).await);
-    assert_eq!(fake.version_conflicts(), 1);
-    Ok(())
-}
-
 #[nativelink_test]
 async fn eviction_removes_matching_keys() -> Result<(), Error> {
     let (fake, db) = setup().await?;
     add(&db, 1).await?;
-    let before = fake.table.lock().unwrap().len();
+    let before = fake.string_keys("record-").len();
     assert!(before > 0);
-    let evicted = fake.evict_prefix("");
+    let evicted = fake.evict_prefix("record-");
     assert_eq!(evicted, before);
-    assert!(fake.table.lock().unwrap().is_empty());
+    assert!(fake.string_keys("record-").is_empty());
     Ok(())
 }

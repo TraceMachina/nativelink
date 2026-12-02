@@ -35,25 +35,29 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 };
 use nativelink_redis_tester::FakeRedisBackend;
 use nativelink_scheduler::awaited_action_db::{
-    AwaitedAction, AwaitedActionDb, SortedAwaitedAction, SortedAwaitedActionState,
+    AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, SortedAwaitedAction,
+    SortedAwaitedActionState,
 };
 use nativelink_scheduler::default_scheduler_factory::{
-    client_action_timeout_s, memory_awaited_action_db_factory, retain_completed_for_s,
+    memory_awaited_action_db_factory, retain_completed_for_s, worker_timeout_s,
 };
+use nativelink_scheduler::journal::{Journal, JournalSink, JournalSleep};
+use nativelink_scheduler::leader_lease::{LeaseTiming, StateReplay};
 use nativelink_scheduler::memory_awaited_action_db::{MemoryAwaitedActionDb, OperationIdFn};
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
-use nativelink_scheduler::store_awaited_action_db::StoreAwaitedActionDb;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
-use nativelink_store::redis_store::{RedisStore, RedisSubscriptionManager};
+use nativelink_store::redis_store::{RedisStore, RedisSubscriptionManager, StandardRedisManager};
 use nativelink_util::action_messages::{
     ActionInfo, ActionState, ActionUniqueKey, ActionUniqueQualifier, OperationId, WorkerId,
 };
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
-use nativelink_util::instant_wrapper::MockInstantWrapped;
+use nativelink_util::instant_wrapper::{InstantWrapper, MockInstantWrapped};
+use nativelink_util::leadership::Leadership;
 use nativelink_util::operation_state_manager::ActionStateResult;
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::store_trait::SchedulerStore;
+use redis::aio::ConnectionManager;
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 
 pub(crate) const INSTANCE_NAME: &str = "foobar_instance_name";
@@ -256,18 +260,168 @@ pub(crate) fn update_eq(
     }
 }
 
-/// The two awaited-action backends a scheduler can run on. A scheduler case
-/// runs on both, so the two cannot disagree without a test failing.
+/// The two ways a scheduler keeps its state. A scheduler case runs on both,
+/// so the two cannot disagree without a test failing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Backend {
     /// `MemoryAwaitedActionDb`.
     Memory,
-    /// `StoreAwaitedActionDb` over a Redis store talking to the fake Redis.
-    FakeRedis,
+    /// `MemoryAwaitedActionDb` journaled to the fake Redis, as on a
+    /// scheduler configured with Redis; after every write, the journal
+    /// replayed must hold it.
+    Journaled,
 }
 
 impl Backend {
-    pub(crate) const ALL: [Self; 2] = [Self::Memory, Self::FakeRedis];
+    pub(crate) const ALL: [Self; 2] = [Self::Memory, Self::Journaled];
+}
+
+type MockNow = fn() -> MockInstantWrapped;
+type JournaledDb = MemoryAwaitedActionDb<MockInstantWrapped, MockNow>;
+
+/// The lease value the journal's writes carry; set in the fake as the
+/// lease's, so every write lands.
+const JOURNAL_LEASE: &str = "test/1 1 10.0.0.5:9090";
+
+/// A journaled memory db whose every write is checked against a replay of
+/// the journal: what a successor would rebuild holds the write.
+#[derive(MetricsComponent)]
+pub(crate) struct ReplayChecked {
+    inner: JournaledDb,
+    /// Reads the journal as a successor would; it appends nothing.
+    reader: Arc<Journal>,
+}
+
+impl ReplayChecked {
+    /// Waits for the journal to replay `operation` at `version` or later.
+    /// Within the reply bound the write is durable; one answered past it
+    /// lands later, so this reads a few times before it gives up.
+    async fn check(&self, operation: &OperationId, version: i64) {
+        let mut seen = None;
+        for _ in 0..200 {
+            let replayed = self.reader.read().await.expect("the journal reads");
+            seen = replayed.version_of(operation);
+            if seen.is_some_and(|seen| seen >= version) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the journal replays {operation} at {seen:?}, not version {version} as written");
+    }
+}
+
+fn version_of(action: &AwaitedAction) -> i64 {
+    serde_json::to_value(action).expect("an action encodes")["version"]
+        .as_i64()
+        .expect("an action has a version")
+}
+
+impl AwaitedActionDb for ReplayChecked {
+    fn state_replay(&self) -> Option<Arc<dyn StateReplay>> {
+        self.inner.state_replay()
+    }
+
+    type Subscriber = <JournaledDb as AwaitedActionDb>::Subscriber;
+
+    async fn get_awaited_action_by_id(
+        &self,
+        client_operation_id: &OperationId,
+    ) -> Result<Option<Self::Subscriber>, Error> {
+        self.inner
+            .get_awaited_action_by_id(client_operation_id)
+            .await
+    }
+
+    async fn get_all_awaited_actions(
+        &self,
+    ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+        self.inner.get_all_awaited_actions().await
+    }
+
+    async fn get_by_operation_id(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<Self::Subscriber>, Error> {
+        self.inner.get_by_operation_id(operation_id).await
+    }
+
+    async fn get_range_of_actions(
+        &self,
+        state: SortedAwaitedActionState,
+        start: Bound<SortedAwaitedAction>,
+        end: Bound<SortedAwaitedAction>,
+        desc: bool,
+    ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+        self.inner
+            .get_range_of_actions(state, start, end, desc)
+            .await
+    }
+
+    async fn update_awaited_action(&self, new_awaited_action: AwaitedAction) -> Result<(), Error> {
+        let operation = new_awaited_action.operation_id().clone();
+        let version = version_of(&new_awaited_action) + 1;
+        self.inner.update_awaited_action(new_awaited_action).await?;
+        self.check(&operation, version).await;
+        Ok(())
+    }
+
+    async fn add_action(
+        &self,
+        client_operation_id: OperationId,
+        action_info: Arc<ActionInfo>,
+        no_event_action_timeout: Duration,
+    ) -> Result<Self::Subscriber, Error> {
+        let subscriber = self
+            .inner
+            .add_action(client_operation_id, action_info, no_event_action_timeout)
+            .await?;
+        let action = subscriber.borrow().await?;
+        self.check(action.operation_id(), version_of(&action)).await;
+        Ok(subscriber)
+    }
+}
+
+/// A memory db for `spec` journaled to a fake Redis of its own, its state
+/// replayed from the (empty) journal as a new leader's is.
+pub(crate) async fn journaled_db(
+    spec: &SimpleSpec,
+    task_change_notify: &Arc<Notify>,
+    operation_ids: OperationIdFn,
+) -> Result<(ReplayChecked, FakeRedisBackend<RedisSubscriptionManager>), Error> {
+    let (store, fake_redis) = fake_redis_store().await?;
+    let leadership = Leadership::shared();
+    store.fence_with(leadership.clone())?;
+    fake_redis.set_string("sl_", JOURNAL_LEASE);
+    assert!(leadership.extend(
+        &Arc::from(JOURNAL_LEASE),
+        leadership.gate(),
+        tokio::time::Instant::now() + Duration::from_hours(10 * 365 * 24)
+    ));
+    let timing = LeaseTiming::for_worker_timeout(Duration::from_secs(worker_timeout_s(
+        spec.worker_timeout_s,
+    )));
+    let sleep: JournalSleep =
+        Arc::new(|duration| Box::pin(MockInstantWrapped::default().sleep(duration)));
+    let journal = Journal::new(store.clone(), Some(leadership), timing, sleep.clone());
+    let now: MockNow = MockInstantWrapped::default;
+    let inner = MemoryAwaitedActionDb::new_with_journal(
+        &EvictionPolicy {
+            max_seconds: retain_completed_for_s(spec.retain_completed_for_s),
+            ..Default::default()
+        },
+        task_change_notify.clone(),
+        now,
+        operation_ids,
+        Some(journal),
+    );
+    inner.take_over().await?;
+    Ok((
+        ReplayChecked {
+            inner,
+            reader: Journal::new(store, None, timing, sleep),
+        },
+        fake_redis,
+    ))
 }
 
 /// A scheduler on one backend, with what keeps that backend alive.
@@ -276,7 +430,7 @@ pub(crate) struct BackendScheduler {
     pub(crate) scheduler: Arc<SimpleScheduler>,
     pub(crate) worker_scheduler: Arc<dyn WorkerScheduler>,
     pub(crate) task_change_notify: Arc<Notify>,
-    /// The fake Redis server for `Backend::FakeRedis`, kept so the test can
+    /// The fake Redis server for `Backend::Journaled`, kept so the test can
     /// reach it (fault policies, inspection) and so it outlives the store.
     pub(crate) fake_redis: Option<FakeRedisBackend<RedisSubscriptionManager>>,
 }
@@ -317,18 +471,9 @@ pub(crate) async fn scheduler_with_events_on(
             );
             (scheduler, worker_scheduler, None)
         }
-        Backend::FakeRedis => {
-            let (store, fake_redis) = fake_redis_store().await?;
-            let db = StoreAwaitedActionDb::new(
-                store,
-                task_change_notify.clone(),
-                MockInstantWrapped::default,
-                OperationId::default,
-                retain_completed_for_s(spec.retain_completed_for_s),
-                client_action_timeout_s(spec.client_action_timeout_s),
-                false,
-            )
-            .await?;
+        Backend::Journaled => {
+            let (db, fake_redis) =
+                journaled_db(spec, &task_change_notify, OperationIdFn::default()).await?;
             let (scheduler, worker_scheduler) = SimpleScheduler::new_with_callback(
                 spec,
                 db,
@@ -353,7 +498,7 @@ pub(crate) async fn scheduler_with_events_on(
 /// clock, as records do on the memory backend.
 pub(crate) async fn fake_redis_store() -> Result<
     (
-        Arc<impl SchedulerStore>,
+        Arc<RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>>>,
         FakeRedisBackend<RedisSubscriptionManager>,
     ),
     Error,
@@ -385,6 +530,10 @@ pub(crate) struct GatedQueueDb<A: AwaitedActionDb> {
 }
 
 impl<A: AwaitedActionDb> AwaitedActionDb for GatedQueueDb<A> {
+    fn state_replay(&self) -> Option<Arc<dyn StateReplay>> {
+        self.inner.state_replay()
+    }
+
     type Subscriber = A::Subscriber;
 
     async fn get_awaited_action_by_id(
@@ -489,18 +638,9 @@ pub(crate) async fn gated_scheduler_on(
             );
             (scheduler, worker_scheduler, None)
         }
-        Backend::FakeRedis => {
-            let (store, fake_redis) = fake_redis_store().await?;
-            let inner = StoreAwaitedActionDb::new(
-                store,
-                task_change_notify.clone(),
-                MockInstantWrapped::default,
-                operation_ids,
-                retain_completed_for_s(spec.retain_completed_for_s),
-                client_action_timeout_s(spec.client_action_timeout_s),
-                false,
-            )
-            .await?;
+        Backend::Journaled => {
+            let (inner, fake_redis) =
+                journaled_db(spec, &task_change_notify, OperationIdFn::new(operation_ids)).await?;
             let (scheduler, worker_scheduler) = SimpleScheduler::new_with_callback(
                 spec,
                 GatedQueueDb {
@@ -644,6 +784,10 @@ pub(crate) struct ScriptedDb<A: AwaitedActionDb> {
 }
 
 impl<A: AwaitedActionDb> AwaitedActionDb for ScriptedDb<A> {
+    fn state_replay(&self) -> Option<Arc<dyn StateReplay>> {
+        self.inner.state_replay()
+    }
+
     type Subscriber = A::Subscriber;
 
     async fn get_awaited_action_by_id(
@@ -799,18 +943,9 @@ pub(crate) async fn scripted_scheduler_on(
             );
             (scheduler, worker_scheduler, None)
         }
-        Backend::FakeRedis => {
-            let (store, fake_redis) = fake_redis_store().await?;
-            let inner = StoreAwaitedActionDb::new(
-                store,
-                task_change_notify.clone(),
-                MockInstantWrapped::default,
-                OperationId::default,
-                retain_completed_for_s(spec.retain_completed_for_s),
-                client_action_timeout_s(spec.client_action_timeout_s),
-                false,
-            )
-            .await?;
+        Backend::Journaled => {
+            let (inner, fake_redis) =
+                journaled_db(spec, &task_change_notify, OperationIdFn::default()).await?;
             let (scheduler, worker_scheduler) = SimpleScheduler::new_with_callback(
                 spec,
                 ScriptedDb { inner, script },

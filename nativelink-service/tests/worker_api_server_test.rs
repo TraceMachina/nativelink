@@ -1656,6 +1656,32 @@ async fn spawned_timers_evict_on_the_injected_clock() -> Result<(), Box<dyn core
     Ok(())
 }
 
+/// The timers act only while the scheduler leads: once it stands down,
+/// they evict no worker, however late the clock they are given reads.
+#[nativelink_test(start_paused = true)]
+async fn spawned_timers_evict_nothing_once_the_scheduler_stops_leading()
+-> Result<(), Box<dyn core::error::Error>> {
+    let (scheduler, schedulers, config) = plain_scheduler(BASE_WORKER_TIMEOUT_S);
+    let leadership = Leadership::shared();
+    assert!(leadership.extend(
+        &Arc::from("pod-a/1 1 10.0.0.5:9090"),
+        leadership.gate(),
+        tokio::time::Instant::now() + Duration::from_mins(1)
+    ));
+    leadership.set_role(Role::Leader);
+    scheduler.set_leadership(leadership.clone());
+    let server =
+        WorkerApiServer::new_with_now_fn(&config, &schedulers, Box::new(static_now_fn), [1u8; 6])?;
+    let (worker_id, _stream, _tx) = connect_with_prefix(&server, "").await?;
+
+    leadership.set_role(Role::Starting);
+    let late: NowFn = Box::new(|| Ok(Duration::from_secs(BASE_NOW_S + BASE_WORKER_TIMEOUT_S + 1)));
+    WorkerApiServer::spawn_timers(&config, &schedulers, &Arc::new(late));
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(scheduler.contains_worker_for_test(&worker_id).await);
+    Ok(())
+}
+
 /// Once the scheduler's gate has closed, the worker's stream yields
 /// nothing more and ends: a scheduler that may have been replaced must not
 /// tell a worker anything.

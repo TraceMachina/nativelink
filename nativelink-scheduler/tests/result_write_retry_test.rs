@@ -148,7 +148,7 @@ async fn a_result_write_is_retried_within_a_budget_for_every_passing_error() -> 
 async fn a_result_write_is_retried_within_a_budget_on_the_store_backend() -> Result<(), Error> {
     for code in PASSING {
         for refusals in [1, BUDGET] {
-            check(Backend::FakeRedis, code, refusals).await?;
+            check(Backend::Journaled, code, refusals).await?;
         }
     }
     Ok(())

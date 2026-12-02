@@ -3783,69 +3783,6 @@ async fn wait_execution_after_completion_answers_for_the_retention_window() -> R
     Ok(())
 }
 
-/// RFC-0064 `action-retention-tied-to-real-listeners/04`: the client
-/// keepalive key carries the client timeout as its TTL and every refresh
-/// renews it, so a keepalive never outlives the decision it informs and a
-/// waiting client's never runs out.
-#[nativelink_test]
-async fn the_client_keepalive_key_expires_with_the_client_timeout() -> Result<(), Error> {
-    for timeout_s in [30, 3_600] {
-        MockClock::set_time(Duration::from_secs(NOW_TIME));
-        let BackendScheduler {
-            scheduler,
-            fake_redis,
-            ..
-        } = scheduler_on(
-            Backend::FakeRedis,
-            &SimpleSpec {
-                client_action_timeout_s: timeout_s,
-                ..Default::default()
-            },
-        )
-        .await?;
-        let fake = fake_redis.expect("the fake Redis backend");
-        let mut action_listener = setup_action(
-            &scheduler,
-            DigestInfo::new([96u8; 32], 512),
-            HashMap::new(),
-            make_system_time(1),
-        )
-        .await?;
-        let keepalive = || {
-            let (key, seconds) = fake
-                .expiries
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(key, _)| key.starts_with("ck_"))
-                .map(|(key, seconds)| (key.clone(), *seconds))
-                .expect("the client's keepalive was written");
-            let left = fake.time_to_live(&key);
-            (key, seconds, left)
-        };
-
-        // A waiting client refreshes its keepalive once it is ten seconds
-        // old; the listener does that on its way to waiting for a change.
-        let full = Duration::from_secs(timeout_s);
-        for refresh in 0..2 {
-            MockClock::advance(Duration::from_secs(11));
-            drop(tokio::time::timeout(Duration::from_millis(200), action_listener.changed()).await);
-            let (key, seconds, left) = keepalive();
-            assert_eq!(
-                seconds,
-                i64::try_from(timeout_s).unwrap(),
-                "{key}, refresh {refresh}"
-            );
-            assert_eq!(
-                left,
-                Some(full),
-                "{key}: refresh {refresh} renews the whole TTL"
-            );
-        }
-    }
-    Ok(())
-}
-
 /// How many actions a listing of the queued stage returns, read as the
 /// matcher reads it: no client behind it.
 async fn queued_count(scheduler: &SimpleScheduler) -> Result<usize, Error> {
@@ -5324,9 +5261,6 @@ async fn check_room_opening_mid_pass(
             .await
     };
 
-    if let Some(fake_redis) = &built.fake_redis {
-        fake_redis.reset_command_counts();
-    }
     // One pass lists the whole queue and reads `read_before_room` of it.
     listing_gate.add_permits(1);
     let mut waiting = oldest_first.as_slice();
@@ -5357,20 +5291,6 @@ async fn check_room_opening_mid_pass(
         "{case}: nothing is dispatched while the worker has no room"
     );
 
-    if let Some(fake_redis) = &built.fake_redis {
-        // The pass listed the queue once and read each record once; the
-        // action it assigned costs a few reads more. A pass that read every
-        // record again for each action it placed would be far over this.
-        const READS_FOR_AN_ASSIGNMENT: u64 = 4;
-        let counts = fake_redis.command_counts();
-        let count_of = |command: &str| counts.get(command).copied().unwrap_or_default();
-        assert_eq!(count_of("FT.AGGREGATE"), 1, "{case}: one listing a pass");
-        assert!(
-            count_of("HMGET") <= read_before_room as u64 + READS_FOR_AN_ASSIGNMENT,
-            "{case}: {} record reads for {read_before_room} actions read",
-            count_of("HMGET")
-        );
-    }
     match running {
         Some(operation_id) => finish(operation_id).await?,
         None => {
@@ -5410,6 +5330,16 @@ fn positions_in_a_pass(count: usize) -> Vec<usize> {
     positions
 }
 
+/// The rooms a pass can find open mid-way on `backend`. A slot is freed by
+/// finishing the action the pass just sent, which on the journaled backend
+/// no worker hears of before the pass's batch lands, at the pass's end.
+const fn rooms_on(backend: Backend) -> &'static [Room] {
+    match backend {
+        Backend::Memory => &[Room::SlotFreed, Room::MoreMemoryReported],
+        Backend::Journaled => &[Room::MoreMemoryReported],
+    }
+}
+
 /// A burst of equal-priority actions is served oldest first even when room
 /// opens in the middle of the pass that is reading it, on both backends:
 /// the room goes to the oldest action waiting, not to the one under the
@@ -5420,7 +5350,7 @@ async fn room_opening_mid_pass_serves_a_burst_oldest_first() -> Result<(), Error
         for count in [1, 2, 16] {
             for spread in Spread::ALL {
                 for read_before_room in positions_in_a_pass(count) {
-                    for room in [Room::SlotFreed, Room::MoreMemoryReported] {
+                    for &room in rooms_on(backend) {
                         check_room_opening_mid_pass(backend, count, spread, read_before_room, room)
                             .await?;
                     }
@@ -5434,8 +5364,8 @@ async fn room_opening_mid_pass_serves_a_burst_oldest_first() -> Result<(), Error
 /// The same at the size the order was first seen to break: 1,000 actions
 /// queued inside a second, and 2,000. Every combination runs on the memory
 /// backend at 1,000 and one of each spread and position at 2,000. On the
-/// fake Redis a burst of 1,000 takes seconds to queue, so it runs the one
-/// row: a millisecond apart, the slot freed half way through the pass.
+/// journaled backend a burst of 1,000 takes seconds to queue, so it runs the
+/// one row: a millisecond apart, memory reported half way through the pass.
 #[nativelink_test]
 async fn room_opening_mid_pass_serves_a_thousand_actions_oldest_first() -> Result<(), Error> {
     let rooms = [Room::SlotFreed, Room::MoreMemoryReported];
@@ -5462,11 +5392,11 @@ async fn room_opening_mid_pass_serves_a_thousand_actions_oldest_first() -> Resul
         .await?;
     }
     check_room_opening_mid_pass(
-        Backend::FakeRedis,
+        Backend::Journaled,
         1000,
         Spread::MillisApart,
         500,
-        Room::SlotFreed,
+        Room::MoreMemoryReported,
     )
     .await
 }
@@ -5503,7 +5433,7 @@ async fn one_keepalive(in_flight: usize, report: bool) -> Result<(u64, usize), E
         fake_redis,
         ..
     } = scheduler_on(
-        Backend::FakeRedis,
+        Backend::Journaled,
         &SimpleSpec {
             worker_timeout_s: WORKER_TIMEOUT_S,
             ..SimpleSpec::default()
@@ -6021,94 +5951,6 @@ async fn a_client_waiting_when_its_action_completes_gets_the_result_without_the_
                 .await
                 .unwrap_or_else(|| panic!("{case}: the waiting client never read the result"))
                 .err_tip(|| format!("{case}: the waiting client"))?;
-        }
-    }
-    Ok(())
-}
-
-/// How the record an Execute client listens on goes bad on Redis.
-#[derive(Clone, Copy, Debug)]
-enum RecordFault {
-    /// Every read of it is refused.
-    ReadRefused,
-    /// It is evicted.
-    Evicted,
-}
-
-/// A client whose operation's record can no longer be read is told so with
-/// an error, so it can resubmit, rather than left waiting on a stream that
-/// will never move. Queued or executing, on its next poll.
-#[nativelink_test]
-async fn a_record_that_cannot_be_read_ends_the_client_stream_with_an_error() -> Result<(), Error> {
-    for fault in [RecordFault::ReadRefused, RecordFault::Evicted] {
-        for executing in [false, true] {
-            let case = format!("{fault:?}, executing {executing}");
-            MockClock::set_time(Duration::from_secs(NOW_TIME));
-            let BackendScheduler {
-                scheduler,
-                fake_redis,
-                ..
-            } = scheduler_on(Backend::FakeRedis, &SimpleSpec::default()).await?;
-            let fake_redis = fake_redis.expect("the fake Redis backend has a server");
-            let worker_id = WorkerId("worker_id".to_string());
-            let (tx, mut rx_from_worker) = mpsc::channel(16);
-            if executing {
-                scheduler
-                    .add_worker(Worker::new(
-                        worker_id.clone(),
-                        PlatformProperties::default(),
-                        tx,
-                        NOW_TIME,
-                        1,
-                    ))
-                    .await?;
-                tokio::task::yield_now().await;
-                verify_initial_connection_message(worker_id.clone(), &mut rx_from_worker).await;
-            }
-            let mut listener = setup_action(
-                &scheduler,
-                DigestInfo::new([1u8; 32], 512),
-                HashMap::new(),
-                make_system_time(1),
-            )
-            .await?;
-            let expected = if executing {
-                ActionStage::Executing
-            } else {
-                ActionStage::Queued
-            };
-            loop {
-                let (state, _) = tokio::time::timeout(Duration::from_secs(10), listener.changed())
-                    .await
-                    .unwrap_or_else(|_| panic!("{case}: the client never saw {expected:?}"))?;
-                if state.stage == expected {
-                    break;
-                }
-            }
-
-            match fault {
-                RecordFault::ReadRefused => fake_redis.fail_commands(
-                    "HMGET",
-                    Some("aa_"),
-                    Fault::Error("refused".into()),
-                    None,
-                ),
-                RecordFault::Evicted => {
-                    fake_redis.evict_prefix("aa_");
-                }
-            }
-
-            // The client polls on the mock clock; give it a minute.
-            match on_the_mock_clock(listener.changed(), Duration::from_mins(1)).await {
-                None => panic!("{case}: the client's stream stayed silent for a minute"),
-                Some(Ok((state, _))) => {
-                    panic!(
-                        "{case}: the client was told {:?}, not an error",
-                        state.stage
-                    )
-                }
-                Some(Err(_)) => {}
-            }
         }
     }
     Ok(())

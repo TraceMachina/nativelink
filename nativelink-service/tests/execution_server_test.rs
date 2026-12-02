@@ -46,6 +46,7 @@ use nativelink_util::action_messages::{
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
+use nativelink_util::leadership::not_leader;
 use nativelink_util::operation_state_manager::{ActionStateResult, ActionStateResultStream};
 use nativelink_util::origin_event::{
     BAZEL_METADATA_KEY, OriginMetadata, request_metadata_to_baggage,
@@ -1312,6 +1313,86 @@ async fn wait_execution_by_the_name_execute_returned_asks_for_the_same_operation
             );
             assert!(waited.is_ok(), "waiting by {name}: {:?}", waited.err());
         }
+    }
+    Ok(())
+}
+
+/// A standby turns away every client that reaches it: that answer is
+/// `Unavailable` as before, and no error line. Another failure still logs
+/// one.
+#[nativelink_test]
+async fn a_standby_turns_a_client_away_without_an_error_line()
+-> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = make_store_manager().await?;
+    let (execution_server, mock_scheduler) = make_execution_server(&store_manager)?;
+    let wait = |id: &str| {
+        execution_server.wait_execution(Request::new(WaitExecutionRequest {
+            name: format!("{INSTANCE_NAME}/{id}"),
+        }))
+    };
+    let (refused, _) = tokio::join!(
+        wait("standby-operation"),
+        mock_scheduler.expect_filter_operations(Err(not_leader())),
+    );
+    assert_eq!(
+        refused.err().map(|status| status.code()),
+        Some(TonicCode::Unavailable)
+    );
+    assert!(!logs_contain("ERROR"));
+
+    let (failed, _) = tokio::join!(
+        wait("failing-operation"),
+        mock_scheduler.expect_filter_operations(Err(make_err!(Code::Internal, "the store failed"))),
+    );
+    assert!(failed.is_err());
+    assert!(logs_contain("ERROR"));
+    Ok(())
+}
+
+/// A client's stream that a step-down ends, as not the leader, ends
+/// without an error line; one that ends any other way still logs one.
+#[nativelink_test]
+async fn a_stream_a_step_down_ends_logs_no_error_line() -> Result<(), Box<dyn core::error::Error>> {
+    struct EndsWith(Arc<ActionState>, Option<Error>);
+
+    #[async_trait]
+    impl ActionStateResult for EndsWith {
+        async fn as_state(&self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error> {
+            Ok((self.0.clone(), None))
+        }
+
+        async fn changed(&mut self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error> {
+            Err(self.1.take().expect("changed once"))
+        }
+
+        async fn as_action_info(&self) -> Result<(Arc<ActionInfo>, Option<OriginMetadata>), Error> {
+            Err(make_err!(Code::Unimplemented, "not here"))
+        }
+    }
+
+    let store_manager = make_store_manager().await?;
+    let (execution_server, mock_scheduler) = make_execution_server(&store_manager)?;
+    let state = Arc::new(ActionState {
+        client_operation_id: OperationId::from("ended"),
+        stage: ActionStage::Queued,
+        action_digest: DigestInfo::new([0u8; 32], 0),
+        last_transition_timestamp: SystemTime::UNIX_EPOCH,
+    });
+    for (ending, logged) in [
+        (not_leader(), false),
+        (make_err!(Code::Internal, "the store failed"), true),
+    ] {
+        let result: Box<dyn ActionStateResult> = Box::new(EndsWith(state.clone(), Some(ending)));
+        let stream: ActionStateResultStream = Box::pin(stream::once(async move { result }));
+        let (response, _) = tokio::join!(
+            execution_server.wait_execution(Request::new(WaitExecutionRequest {
+                name: format!("{INSTANCE_NAME}/ended"),
+            })),
+            mock_scheduler.expect_filter_operations(Ok(stream)),
+        );
+        let mut operations = response?.into_inner();
+        while let Some(Ok(_)) = operations.next().await {}
+        assert_eq!(logs_contain("ERROR"), logged);
     }
     Ok(())
 }

@@ -25,6 +25,8 @@ use nativelink_proto::com::github::trace_machina::nativelink::events::OriginEven
 use nativelink_store::redis_store::{RedisStore, StandardRedisManager};
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::instant_wrapper::InstantWrapper;
+use nativelink_util::leadership::Leadership;
+use nativelink_util::store_trait::SchedulerStore;
 use redis::aio::ConnectionManager;
 use tokio::sync::{Notify, mpsc};
 use tracing::warn;
@@ -32,12 +34,13 @@ use tracing::warn;
 use crate::cache_lookup_scheduler::CacheLookupScheduler;
 use crate::grpc_scheduler::GrpcScheduler;
 use crate::historical_resource_scheduler::{HistoricalResourceScheduler, replica_id, snapshot_key};
+use crate::journal::Journal;
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
-use crate::memory_awaited_action_db::MemoryAwaitedActionDb;
+use crate::leader_lease::{LeaseTiming, StoreLeaderLease};
+use crate::memory_awaited_action_db::{MemoryAwaitedActionDb, OperationIdFn};
 use crate::property_modifier_scheduler::PropertyModifierScheduler;
 use crate::resource_sketch::ResourceSketch;
 use crate::simple_scheduler::SimpleScheduler;
-use crate::store_awaited_action_db::StoreAwaitedActionDb;
 use crate::worker_scheduler::WorkerScheduler;
 
 /// Default timeout for recently completed actions in seconds.
@@ -295,26 +298,32 @@ async fn simple_scheduler_factory(
                         "Could not downcast to redis store in RedisAwaitedActionDb::new"
                     )
                 })?;
-            let awaited_action_db = StoreAwaitedActionDb::new(
-                store,
+            // The state lives in memory, journaled to the store for the
+            // next leader, and one scheduler leads under the lease.
+            let leadership = Leadership::shared();
+            store.fence_with(leadership.clone()).err_tip(
+                || "A scheduler on shared state needs a store of its own that can fence its writes",
+            )?;
+            let timing = LeaseTiming::for_worker_timeout(Duration::from_secs(worker_timeout_s(
+                spec.worker_timeout_s,
+            )));
+            let journal = Journal::new(
+                store.clone(),
+                Some(leadership.clone()),
+                timing,
+                Arc::new(|duration| Box::pin(tokio::time::sleep(duration))),
+            );
+            let awaited_action_db = MemoryAwaitedActionDb::new_with_journal(
+                &EvictionPolicy {
+                    max_seconds: retain_completed_for_s(spec.retain_completed_for_s),
+                    ..Default::default()
+                },
                 task_change_notify.clone(),
                 now_fn,
-                Default::default,
-                // Passed through as 0, the store wrote every completed
-                // record with no expiry (the Lua update treats 0 as
-                // forever), so the scheduler's Redis kept every action ever
-                // run and the search index grew without bound.
-                retain_completed_for_s(spec.retain_completed_for_s),
-                // Same normalisation SimpleScheduler applies, so the
-                // keepalive stops being kept exactly when the timeout that
-                // reads it comes due.
-                client_action_timeout_s(spec.client_action_timeout_s),
-                spec.enable_active_action_count_metric,
+                OperationIdFn::default(),
+                Some(journal),
             )
-            .await
-            .err_tip(|| "In state_manager_factory::redis_state_manager")?
-            .with_leader_lease()
-            .err_tip(|| "In state_manager_factory::redis_state_manager")?;
+            .with_leader_lease(leadership, Arc::new(StoreLeaderLease::new(store)));
             let (action_scheduler, worker_scheduler) = SimpleScheduler::new_with_resource_sketch(
                 spec,
                 awaited_action_db,
@@ -341,6 +350,17 @@ pub const fn retain_completed_for_s(configured: u32) -> u32 {
 /// The client action timeout a configured value means: 0 is the default.
 /// The Redis db takes it as the keepalive key's TTL, where 0 would be an
 /// `EXPIRE 0` that deletes the keepalive as it is written.
+/// The worker timeout the scheduler runs with: the configured one, or the
+/// default when it is unset.
+#[must_use]
+pub const fn worker_timeout_s(configured: u64) -> u64 {
+    if configured == 0 {
+        crate::simple_scheduler::DEFAULT_WORKER_TIMEOUT_S
+    } else {
+        configured
+    }
+}
+
 pub const fn client_action_timeout_s(configured: u64) -> u64 {
     if configured == 0 {
         crate::simple_scheduler::DEFAULT_CLIENT_ACTION_TIMEOUT_S

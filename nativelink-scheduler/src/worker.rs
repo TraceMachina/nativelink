@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::cell::RefCell;
+use core::future::Future;
 use core::hash::{Hash, Hasher};
 use core::time::Duration;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nativelink_error::{Code, Error, ResultExt};
+use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::MetricsComponent;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ActionResourceUsage, ConnectionResult, ExecuteResultAccepted, KillOperationRequest,
@@ -28,8 +30,8 @@ use nativelink_util::action_messages::{ActionInfo, OperationId, WorkerId};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime, FuncCounterWrapper};
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
-use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::{OwnedPermit, Sender};
 
 pub type WorkerTimestamp = u64;
 
@@ -249,6 +251,36 @@ pub fn channel_capacity(max_inflight_tasks: u64) -> usize {
         _ => ceiling,
     };
     dispatches + CHANNEL_HEADROOM
+}
+
+tokio::task_local! {
+    /// Set over a matching pass: its start messages wait, each with its
+    /// place in its worker's channel, until the pass's journal batch lands.
+    static HELD_STARTS: RefCell<Vec<(OwnedPermit<UpdateForWorker>, UpdateForWorker)>>;
+}
+
+/// Start messages a pass holds until its assignments are durable.
+#[derive(Default)]
+pub(crate) struct HeldStarts(Vec<(OwnedPermit<UpdateForWorker>, UpdateForWorker)>);
+
+impl HeldStarts {
+    /// Sends them; a worker gone meanwhile loses its message, and its
+    /// eviction requeues what it was charged.
+    pub(crate) fn send(self) {
+        for (permit, message) in self.0 {
+            permit.send(message);
+        }
+    }
+}
+
+/// Runs `pass`, holding the start messages it sends.
+pub(crate) async fn holding_starts<F: Future>(pass: F) -> (F::Output, HeldStarts) {
+    HELD_STARTS
+        .scope(RefCell::new(Vec::new()), async {
+            let output = pass.await;
+            (output, HeldStarts(HELD_STARTS.with(RefCell::take)))
+        })
+        .await
 }
 
 fn send_msg_to_worker(
@@ -522,9 +554,30 @@ impl Worker {
                     worker_id,
                     request_metadata: action_info.origin_metadata.bazel_metadata.clone(),
                 };
-                // Send first: a channel that will not take the message
-                // leaves the ledger untouched, and the caller requeues.
-                send_msg_to_worker(tx, update_for_worker::Update::StartAction(start_execute))?;
+                // A place in the channel first: a channel that will not take
+                // the message leaves the ledger untouched, and the caller
+                // requeues. Within a matching pass the message waits there.
+                let permit = tx.clone().try_reserve_owned().map_err(|err| match err {
+                    TrySendError::Full(_) => {
+                        Error::new(Code::ResourceExhausted, "Worker channel full".to_string())
+                    }
+                    TrySendError::Closed(_) => {
+                        make_err!(Code::Internal, "Worker disconnected")
+                    }
+                })?;
+                let mut start = Some((
+                    permit,
+                    UpdateForWorker {
+                        update: Some(update_for_worker::Update::StartAction(start_execute)),
+                    },
+                ));
+                if HELD_STARTS
+                    .try_with(|held| held.borrow_mut().extend(start.take()))
+                    .is_err()
+                    && let Some((permit, message)) = start
+                {
+                    permit.send(message);
+                }
                 // Dispatched here again while on the ledger, as a requeue on
                 // another replica crossing an adoption here can do: the run
                 // keeps its entry and the reservation charged for it, and

@@ -2282,7 +2282,9 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
                 not_leader_retries_ref.store(0, Ordering::Release);
                 let attempt = attempts_ref.fetch_add(1, Ordering::AcqRel);
                 let delay = reconnect_delay(attempt, jitter_fn());
-                let delay = if kept {
+                // Capped too behind standbys: the leader is there, only not
+                // yet reached, and may have just taken over.
+                let delay = if kept || is_not_leader(&err) {
                     delay.min(KEPT_RETRY_MAX_DELAY)
                 } else {
                     delay

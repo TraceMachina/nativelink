@@ -42,7 +42,7 @@ use nativelink_util::action_messages::{
     ActionStage, ActionUniqueQualifier, MISSING_INPUT_ERROR_TIP, OperationId,
     STORE_UNREACHABLE_ERROR_TIP, WorkerId,
 };
-use nativelink_util::leadership::{Leadership, not_leader};
+use nativelink_util::leadership::{Leadership, is_not_leader, not_leader};
 use nativelink_util::metrics::{
     WorkerDisconnectReason, record_dispatch_requeue, record_execution_cpu_time,
     record_execution_peak_memory, record_held_workers, record_worker_connected,
@@ -485,6 +485,7 @@ pub struct SchedulerMetrics {
     pub dispatches_unacknowledged: AtomicU64,
 }
 
+use crate::journal::deferring_durability;
 use crate::leader_lease::LeaseTiming;
 use crate::match_outcome::{
     MatchOutcome, PropertyShape, UnsatisfiableReason, explain_unsatisfiable,
@@ -3703,6 +3704,9 @@ impl WorkerScheduler for ApiWorkerScheduler {
                 .requeue_unreported(&worker_id, reported, worker_timestamp)
                 .await
         {
+            if is_not_leader(&err) {
+                return Err(err);
+            }
             warn!(
                 ?worker_id,
                 ?err,
@@ -3811,6 +3815,9 @@ impl WorkerScheduler for ApiWorkerScheduler {
         )
         .await
         {
+            if is_not_leader(&err) {
+                return Err(err);
+            }
             warn!(
                 ?worker_id,
                 ?err,
@@ -3826,12 +3833,19 @@ impl WorkerScheduler for ApiWorkerScheduler {
         operation_id: &OperationId,
         update: UpdateOperationType,
     ) -> Result<(), Error> {
-        let mut inner = self.inner.lock().await;
-        let (update, escalated) = inner.maybe_escalate(worker_id, operation_id, update);
-        if escalated {
-            record_dispatch_requeue("memory_escalation");
-        }
-        inner.update_action(worker_id, operation_id, update).await
+        // The change is decided under the lock and made durable outside it,
+        // so one result's journal round trip never holds up the next.
+        let (result, deferred) = deferring_durability(async {
+            let mut inner = self.inner.lock().await;
+            let (update, escalated) = inner.maybe_escalate(worker_id, operation_id, update);
+            if escalated {
+                record_dispatch_requeue("memory_escalation");
+            }
+            inner.update_action(worker_id, operation_id, update).await
+        })
+        .await;
+        let durable = deferred.durable().await;
+        result.and(durable)
     }
 
     async fn worker_dispatch_accepted(

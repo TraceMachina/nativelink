@@ -557,8 +557,20 @@ async fn an_action_one_completion_from_fitting_is_held_once_newer_work_takes_its
             };
             complete(scheduler, &held_now[0], older).await?;
             scheduler.do_try_match_for_test().await?;
-            tokio::task::yield_now().await;
-            assert_eq!(memory_of(&dispatches(held_rx)), vec![NEXT_KB], "{case}");
+            // The background pass may be the one that sends it, and on the
+            // journaled backend it sends once the assignment is durable.
+            let sent = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let sent = dispatches(held_rx);
+                    if !sent.is_empty() {
+                        return sent;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_default();
+            assert_eq!(memory_of(&sent), vec![NEXT_KB], "{case}");
         }
     }
     Ok(())

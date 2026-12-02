@@ -37,13 +37,12 @@ use nativelink_proto::build::bazel::remote::execution::v2::{
 };
 use nativelink_proto::google::longrunning::{Operation, operation};
 use nativelink_redis_tester::FakeRedisBackend;
-use nativelink_scheduler::default_scheduler_factory::{
-    client_action_timeout_s, retain_completed_for_s,
-};
+use nativelink_scheduler::default_scheduler_factory::{retain_completed_for_s, worker_timeout_s};
+use nativelink_scheduler::journal::Journal;
 use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
+use nativelink_scheduler::leader_lease::{LeaseTiming, StoreLeaderLease};
 use nativelink_scheduler::memory_awaited_action_db::{MemoryAwaitedActionDb, OperationIdFn};
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
-use nativelink_scheduler::store_awaited_action_db::StoreAwaitedActionDb;
 use nativelink_scheduler::worker::ADOPTION_WINDOW;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_service::execution_server::ExecutionServer;
@@ -56,7 +55,8 @@ use nativelink_util::action_messages::OperationId;
 use nativelink_util::background_spawn;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
-use nativelink_util::leadership::NOT_LEADER_KEY;
+use nativelink_util::instant_wrapper::InstantWrapper;
+use nativelink_util::leadership::{Leadership, NOT_LEADER_KEY};
 use nativelink_util::operation_state_manager::{
     ClientStateManager, OperationFilter, OperationStageFlags, OrderDirection,
 };
@@ -82,7 +82,7 @@ const CAS_NAME: &str = "cas";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Backend {
     Memory,
-    /// `StoreAwaitedActionDb` over a `RedisStore` on the fake Redis.
+    /// The memory backend journaled to a `RedisStore` on the fake Redis.
     FakeRedis,
     /// This many scheduler replicas on one fake Redis, each as `FakeRedis`
     /// is: its own store connection, worker registry, matcher and sweeps.
@@ -412,21 +412,46 @@ impl World {
                 })
                 .await?;
                 fake.add_subscriber(*port, store.subscription_manager().await?);
-                let db = StoreAwaitedActionDb::new(
-                    store,
+                // As the scheduler factory builds it: the state in memory,
+                // journaled to the store. Replicas lead under the lease; a
+                // lone scheduler leads from the start, as the only writer.
+                let leadership = Leadership::shared();
+                store.fence_with(leadership.clone())?;
+                let leased = matches!(self.backend, Backend::Replicas(_));
+                if !leased {
+                    let value: Arc<str> = Arc::from("sim/1 1 sim");
+                    fake.set_string("sl_", &value);
+                    leadership.extend(
+                        &value,
+                        leadership.gate(),
+                        tokio::time::Instant::now() + Duration::from_hours(10 * 365 * 24),
+                    );
+                }
+                let timing = LeaseTiming::for_worker_timeout(Duration::from_secs(
+                    worker_timeout_s(self.spec.worker_timeout_s),
+                ));
+                let journal = Journal::new(
+                    store.clone(),
+                    Some(leadership.clone()),
+                    timing,
+                    Arc::new(|duration| Box::pin(SimInstant::now().sleep(duration))),
+                );
+                let db = MemoryAwaitedActionDb::new_with_journal(
+                    &EvictionPolicy {
+                        // As the scheduler factory passes it: 0 is the
+                        // default, not "forever" or "expire now".
+                        max_seconds: retain_completed_for_s(self.spec.retain_completed_for_s),
+                        ..Default::default()
+                    },
                     notify.clone(),
                     SimInstant::now,
-                    operation_ids(self.next_operation_id.clone()),
-                    // As the scheduler factory passes them: 0 is the
-                    // default, not "forever" or "expire now".
-                    retain_completed_for_s(self.spec.retain_completed_for_s),
-                    client_action_timeout_s(self.spec.client_action_timeout_s),
-                    false,
-                )
-                .await?;
-                let db = if matches!(self.backend, Backend::Replicas(_)) {
-                    db.with_leader_lease()?
+                    OperationIdFn::new(operation_ids(self.next_operation_id.clone())),
+                    Some(journal),
+                );
+                let db = if leased {
+                    db.with_leader_lease(leadership, Arc::new(StoreLeaderLease::new(store)))
                 } else {
+                    db.take_over().await?;
                     db
                 };
                 SimpleScheduler::new_with_now_fn(

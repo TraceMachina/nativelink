@@ -157,6 +157,11 @@ pub enum Step {
     RedisLatency {
         ms: Option<u64>,
     },
+    /// The store is past `maxmemory` (`true`) or has room again: a write
+    /// that may grow memory is refused, a delete is not.
+    RedisOutOfMemory {
+        out_of_memory: bool,
+    },
     /// What the clock reads jumps forward; timers do not move. There is one
     /// clock, so every replica, worker and client sees the jump.
     ClockJump {
@@ -298,6 +303,7 @@ impl Step {
                 | Self::IsolatePrimary { .. }
                 | Self::HealIsolation
                 | Self::RedisLatency { .. }
+                | Self::RedisOutOfMemory { .. }
         )
     }
 
@@ -362,6 +368,9 @@ impl Step {
             }
             Self::HealIsolation => "Step::HealIsolation".to_string(),
             Self::RedisLatency { ms } => format!("Step::RedisLatency {{ ms: {ms:?} }}"),
+            Self::RedisOutOfMemory { out_of_memory } => {
+                format!("Step::RedisOutOfMemory {{ out_of_memory: {out_of_memory} }}")
+            }
             Self::ClockJump { ms } => format!("Step::ClockJump {{ ms: {ms} }}"),
             Self::On { replica, step } => format!("{}.on({replica})", step.to_code()),
             Self::MoveWorker { worker, replica } => {
@@ -1050,6 +1059,12 @@ async fn apply(world: &mut World, step: &Step) -> Result<(), Error> {
                 .trace()
                 .record(fault(format!("redis latency {ms:?} ms")));
             redis(world)?.set_latency(ms.map(Duration::from_millis));
+        }
+        Step::RedisOutOfMemory { out_of_memory } => {
+            world
+                .trace()
+                .record(fault(format!("redis out of memory {out_of_memory}")));
+            redis(world)?.set_out_of_memory(*out_of_memory);
         }
         Step::ClockJump { ms } => {
             SimClock::jump(Duration::from_millis(*ms));

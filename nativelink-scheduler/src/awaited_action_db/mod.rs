@@ -25,7 +25,7 @@ use nativelink_util::action_messages::{ActionInfo, ActionStage, OperationId};
 use nativelink_util::leadership::Leadership;
 use serde::{Deserialize, Serialize};
 
-use crate::leader_lease::LeaderLease;
+use crate::leader_lease::{LeaderLease, StateReplay};
 use crate::worker_registry::SharedWorkerRegistry;
 
 mod awaited_action;
@@ -202,6 +202,12 @@ pub trait AwaitedActionDb: Send + Sync + MetricsComponent + Unpin + 'static {
     /// is fenced with, and the lease to lead under. `None` where the
     /// scheduler always leads.
     fn leader_lease(&self) -> Option<(Arc<Leadership>, Arc<dyn LeaderLease>)> {
+        None
+    }
+
+    /// For state a new leader rebuilds before it opens, what rebuilds it.
+    /// `None` where there is nothing to rebuild.
+    fn state_replay(&self) -> Option<Arc<dyn StateReplay>> {
         None
     }
 }

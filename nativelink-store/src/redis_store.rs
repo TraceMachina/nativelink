@@ -50,20 +50,23 @@ use nativelink_util::telemetry_spool::{SegmentPointer, SegmentPointers};
 use nativelink_util::{background_spawn, spawn};
 use parking_lot::{Mutex, RwLock};
 use patricia_tree::StringPatriciaMap;
-use redis::aio::{ConnectionLike, ConnectionManager, ConnectionManagerConfig};
+use redis::aio::{
+    ConnectionLike, ConnectionManager, ConnectionManagerConfig, MultiplexedConnection,
+};
 use redis::cluster::ClusterClient;
 use redis::cluster_async::ClusterConnection;
 use redis::sentinel::{SentinelClient, SentinelNodeConnectionInfo, SentinelServerType};
 use redis::{
-    AsyncCommands, AsyncIter, Client, IntoConnectionInfo, PushInfo, RedisError, ScanOptions,
-    Script, SetExpiry, SetOptions, Value, pipe,
+    AsyncCommands, AsyncConnectionConfig, AsyncIter, Client, ConnectionAddr, ConnectionInfo,
+    IntoConnectionInfo, PushInfo, RedisConnectionInfo, RedisError, Role, ScanOptions, Script,
+    SetExpiry, SetOptions, Value, pipe,
 };
 use serde::Deserialize;
 use serde::de::IntoDeserializer;
 use tokio::select;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedSemaphorePermit, Semaphore};
-use tokio::time::{sleep, timeout};
+use tokio::time::{MissedTickBehavior, interval_at, sleep, timeout};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, error, info, trace, warn};
 use url::Url;
@@ -96,6 +99,13 @@ const DEFAULT_RETRY_DELAY: f32 = 0.1;
 /// connection, or brief replica lag. Used by `update`'s verify and by the read
 /// paths so a transient error doesn't fail an otherwise healthy request.
 const MAX_REDIS_RETRY_ATTEMPTS: u32 = 5;
+
+/// A primary that is no longer the master, or takes no write: `READONLY`
+/// or `NOREPLICAS`.
+fn is_demoted(err: &RedisError) -> bool {
+    err.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly)
+        || err.code() == Some("NOREPLICAS")
+}
 
 /// Whether a Redis error is worth re-resolving the master and retrying: a
 /// dropped/refused connection, an IO error, or a write that hit a freshly
@@ -305,6 +315,142 @@ where
 
     /// See `RedisManager::lease_connection`; made on first use.
     lease_connection: tokio::sync::Mutex<Option<C>>,
+
+    /// In sentinel mode, the sentinels the master is checked against.
+    sentinels: Option<SentinelWatch>,
+}
+
+/// The bound on each sentinel's answer to a master check. Short, as the
+/// check waits for every sentinel and one cut off is normal in a partition.
+const SENTINEL_ANSWER_WITHIN: Duration = Duration::from_millis(500);
+
+/// How often a sentinel-mode store checks that it still talks to the
+/// master. A connection whose packets are dropped without a reset fails no
+/// command whose caller gives up first, so waiting for an error to
+/// re-resolve the master can wait forever.
+const MASTER_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What a sentinel-mode store's connect and its master check share.
+#[derive(Debug, Default)]
+struct SentinelState {
+    /// The master's `host:port` the current connection was made to.
+    dialed: Option<String>,
+    /// The master the last connect reached, which becomes `dialed` once the
+    /// store uses that connection.
+    dialing: Option<String>,
+    /// The master the lease connection reached. It can be ahead of
+    /// `dialed`, as it is dialed again on its own.
+    lease_dialed: Option<String>,
+    /// The newest configuration any sentinel has answered with: its epoch
+    /// and the master's `host:port`. Kept across checks, so a sentinel cut
+    /// off since then cannot send the store back to an older master, and
+    /// tried first when the store connects again.
+    newest: Option<(u64, String)>,
+}
+
+/// The sentinels a sentinel-mode store checks its master against.
+struct SentinelWatch {
+    master_name: String,
+    /// The bound on the master's `ROLE`.
+    within: Duration,
+    state: Arc<Mutex<SentinelState>>,
+    /// The configured sentinel first, then the others the last answers
+    /// named, each with its link once one is open.
+    sentinels: AsyncMutex<Vec<(ConnectionInfo, Option<MultiplexedConnection>)>>,
+}
+
+/// A client for `master` (`host:port`) when it answers `ROLE` as the master
+/// within `within`; otherwise whether it answered with another role.
+async fn newest_master_client(
+    master: &str,
+    settings: &RedisConnectionInfo,
+    within: Duration,
+) -> Result<Client, bool> {
+    let client = master
+        .rsplit_once(':')
+        .and_then(|(host, port)| {
+            ConnectionAddr::Tcp(host.to_string(), port.parse().ok()?)
+                .into_connection_info()
+                .ok()
+        })
+        .and_then(|info| Client::open(info.set_redis_settings(settings.clone())).ok())
+        .ok_or(false)?;
+    let config = AsyncConnectionConfig::new()
+        .set_connection_timeout(Some(within))
+        .set_response_timeout(Some(within));
+    let role = timeout(within, async {
+        let mut connection = client
+            .get_multiplexed_async_connection_with_config(&config)
+            .await?;
+        redis::cmd("ROLE")
+            .query_async::<Role>(&mut connection)
+            .await
+    })
+    .await;
+    match role {
+        Ok(Ok(Role::Primary { .. })) => Ok(client),
+        Ok(Ok(_)) => Err(true),
+        _ => Err(false),
+    }
+}
+
+/// One sentinel's answer within `within`: the epoch and `host:port` of the
+/// master its configuration names, and the other sentinels it knows. A
+/// sentinel that does not answer loses its link.
+async fn ask_sentinel(
+    sentinel: &ConnectionInfo,
+    link: &mut Option<MultiplexedConnection>,
+    master_name: &str,
+    within: Duration,
+) -> Option<(u64, String, Vec<ConnectionAddr>)> {
+    let answer = timeout(within, async {
+        if link.is_none() {
+            let config = AsyncConnectionConfig::new()
+                .set_connection_timeout(Some(within))
+                .set_response_timeout(Some(within));
+            *link = Some(
+                Client::open(sentinel.clone())?
+                    .get_multiplexed_async_connection_with_config(&config)
+                    .await?,
+            );
+        }
+        let Some(connection) = link.as_mut() else {
+            return Ok(None);
+        };
+        let masters: Vec<HashMap<String, String>> = redis::cmd("SENTINEL")
+            .arg("MASTERS")
+            .query_async(connection)
+            .await?;
+        let peers: Vec<HashMap<String, String>> = redis::cmd("SENTINEL")
+            .arg("SENTINELS")
+            .arg(master_name)
+            .query_async(connection)
+            .await?;
+        Ok::<_, RedisError>(Some((masters, peers)))
+    })
+    .await;
+    let Ok(Ok(Some((masters, peers)))) = answer else {
+        *link = None;
+        return None;
+    };
+    let master = masters
+        .into_iter()
+        .find(|master| master.get("name").map(String::as_str) == Some(master_name))?;
+    let epoch = master
+        .get("config-epoch")
+        .and_then(|epoch| epoch.parse().ok())
+        .unwrap_or(0);
+    let named = format!("{}:{}", master.get("ip")?, master.get("port")?);
+    let peers = peers
+        .iter()
+        .filter_map(|peer| {
+            Some(ConnectionAddr::Tcp(
+                peer.get("ip")?.clone(),
+                peer.get("port")?.parse().ok()?,
+            ))
+        })
+        .collect();
+    Some((epoch, named, peers))
 }
 
 impl<C> Debug for StandardRedisManager<C>
@@ -333,7 +479,10 @@ where
         Ok(())
     }
 
-    async fn new(connect_func: Box<RedisConnectFn<C>>) -> Result<Self, Error> {
+    async fn new(
+        connect_func: Box<RedisConnectFn<C>>,
+        sentinels: Option<SentinelWatch>,
+    ) -> Result<Self, Error> {
         let connection_manager = connect_func().await?;
         let update_if_version_matches_script = Script::new(LUA_VERSION_SET_SCRIPT);
         let connection = Self {
@@ -343,12 +492,24 @@ where
             reconnect_lock: tokio::sync::Mutex::new(()),
             subscriptions: Mutex::new(HashSet::new()),
             lease_connection: tokio::sync::Mutex::new(None),
+            sentinels,
         };
         {
             let mut connection_manager = connection.connection_manager.write().await;
             connection.configure(&mut connection_manager.0).await?;
         }
+        connection.note_in_use();
         Ok(connection)
+    }
+
+    /// The master the last connect reached is now the one in use.
+    fn note_in_use(&self) {
+        if let Some(watch) = &self.sentinels {
+            let mut state = watch.state.lock();
+            if let Some(reached) = state.dialing.take() {
+                state.dialed = Some(reached);
+            }
+        }
     }
 }
 
@@ -414,7 +575,10 @@ impl RedisManager<ConnectionManager> for StandardRedisManager<ConnectionManager>
                 replayed.insert(subscription);
             }
             *guard = (connection_manager.clone(), new_uuid);
+            self.note_in_use();
         }
+        // The lease's own connection was dialed to the old master too.
+        self.lease_connection.lock().await.take();
         info!(old = %uuid, new = %new_uuid, "StandardRedisManager re-resolved the Redis master");
         Ok((connection_manager, new_uuid))
     }
@@ -424,13 +588,28 @@ impl RedisManager<ConnectionManager> for StandardRedisManager<ConnectionManager>
     }
 
     async fn lease_connection(&self) -> Result<ConnectionManager, Error> {
+        if let Some(connection) = self.lease_connection.lock().await.as_ref() {
+            return Ok(connection.clone());
+        }
+        // A connect records the master it reached as the one the store is
+        // about to use, which the re-resolve that swaps the connection takes
+        // as its own: so not beside one, and the record is put back.
+        let _reconnect_guard = self.reconnect_lock.lock().await;
         let mut connection = self.lease_connection.lock().await;
         if let Some(connection) = connection.as_ref() {
             return Ok(connection.clone());
         }
+        let dialing = self
+            .sentinels
+            .as_ref()
+            .map(|watch| watch.state.lock().dialing.clone());
         let made = (self.connect_func)()
             .await
             .err_tip(|| "Connecting for the scheduler lease")?;
+        if let (Some(watch), Some(dialing)) = (&self.sentinels, dialing) {
+            let mut state = watch.state.lock();
+            state.lease_dialed = core::mem::replace(&mut state.dialing, dialing);
+        }
         *connection = Some(made.clone());
         Ok(made)
     }
@@ -467,6 +646,103 @@ impl RedisManager<ConnectionManager> for StandardRedisManager<ConnectionManager>
         }
         debug!(pattern, new_subscription, "new psubscribe complete");
         Ok(())
+    }
+}
+
+impl StandardRedisManager<ConnectionManager> {
+    /// Checks once that the connection still reaches the master, and
+    /// re-resolves it when a sentinel's newer configuration names another
+    /// master, or else the master does not answer `ROLE` in time or answers
+    /// as a replica. A sentinel out of reach is no evidence either way.
+    /// Returns whether it re-resolved.
+    async fn check_master(&self) -> Result<bool, Error> {
+        let Some(watch) = &self.sentinels else {
+            return Ok(false);
+        };
+        let (mut connection, uuid) = self.get_connection().await?;
+        let mut sentinels = watch.sentinels.lock().await;
+        let answers = future::join_all(sentinels.iter_mut().map(|(sentinel, link)| {
+            ask_sentinel(sentinel, link, &watch.master_name, SENTINEL_ANSWER_WITHIN)
+        }))
+        .await;
+
+        let mut best: Option<(u64, String)> = None;
+        let mut named = Vec::new();
+        for (epoch, master, peers) in answers.into_iter().flatten() {
+            if best
+                .as_ref()
+                .is_none_or(|(best_epoch, _)| epoch > *best_epoch)
+            {
+                best = Some((epoch, master));
+            }
+            named.extend(peers);
+        }
+        let replaced = {
+            let mut state = watch.state.lock();
+            if let Some((epoch, master)) = best
+                && state
+                    .newest
+                    .as_ref()
+                    .is_none_or(|(newest, _)| epoch >= *newest)
+            {
+                state.newest = Some((epoch, master));
+            }
+            match (&state.newest, &state.dialed) {
+                (Some((epoch, master)), Some(dialed)) if master != dialed => Some(format!(
+                    "the sentinels' newest configuration (epoch {epoch}) names {master}, not {dialed}"
+                )),
+                _ => None,
+            }
+        };
+        // Evidence from the sentinels needs no word from the master.
+        let reason = match replaced {
+            Some(reason) => Some(reason),
+            None => match timeout(
+                watch.within,
+                redis::cmd("ROLE").query_async::<Role>(&mut connection),
+            )
+            .await
+            {
+                Ok(Ok(Role::Primary { .. })) => None,
+                Ok(Ok(_)) => Some("it no longer answers ROLE as a master".to_string()),
+                Ok(Err(err)) if is_retryable_redis_error(&err) => {
+                    Some(format!("its ROLE failed: {err}"))
+                }
+                // It answered, if not to `ROLE`: it is reachable.
+                Ok(Err(_)) => None,
+                Err(_) => Some(format!("it did not answer ROLE within {:?}", watch.within)),
+            },
+        };
+
+        // The next check asks the configured sentinel and every one named now.
+        if !named.is_empty() {
+            let mut links: HashMap<String, Option<MultiplexedConnection>> = sentinels
+                .drain(1..)
+                .map(|(sentinel, link)| (sentinel.addr().to_string(), link))
+                .collect();
+            let configured = sentinels[0].0.clone();
+            for addr in named {
+                let key = addr.to_string();
+                if sentinels
+                    .iter()
+                    .any(|(sentinel, _)| sentinel.addr().to_string() == key)
+                {
+                    continue;
+                }
+                let link = links.remove(&key).flatten();
+                sentinels.push((configured.clone().set_addr(addr), link));
+            }
+        }
+        drop(sentinels);
+
+        let Some(reason) = reason else {
+            return Ok(false);
+        };
+        warn!(%reason, "Re-resolving the Redis master through the sentinels");
+        self.reconnect(uuid)
+            .await
+            .err_tip(|| format!("Re-resolving the Redis master because {reason}"))?;
+        Ok(true)
     }
 }
 
@@ -559,12 +835,21 @@ where
     /// its lease value; see `SchedulerStore::fence_with`.
     leadership: OnceLock<Arc<Leadership>>,
 
+    /// Whether the server runs scripts that declare flags (Redis 7 and
+    /// later), read once.
+    runs_flagged_scripts: OnceLock<bool>,
+
     /// The sentinels a sentinel-mode store was given, asked which master
     /// they name; `None` for a store that has none.
     sentinels: Option<Sentinels>,
 
     /// Set once the lack of sentinels to ask has been logged.
     said_no_sentinels: core::sync::atomic::AtomicBool,
+
+    /// Set while a lease command waits for its answer: still set at the
+    /// next one, the last was given up on by its caller, with no error the
+    /// store could see, and the lease connection is dialed again.
+    lease_in_flight: core::sync::atomic::AtomicBool,
 }
 
 /// The sentinels of a sentinel-mode store, and the master they watch.
@@ -574,9 +859,9 @@ struct Sentinels {
     master_name: String,
     /// `user:password@`, or nothing, for every sentinel asked.
     credentials: String,
-    /// The master's `host:port` as the sentinels named it when the store
-    /// last connected.
-    dialed: Arc<Mutex<Option<String>>>,
+    /// Where the store last connected, the master's `host:port` as the
+    /// sentinels named it, shared with its master check.
+    state: Arc<Mutex<SentinelState>>,
 }
 
 impl<C, M> Debug for RedisStore<C, M>
@@ -719,8 +1004,10 @@ where
             has_remove_callback_subscribe: OnceCell::const_new(),
             remove_callbacks,
             leadership: OnceLock::new(),
+            runs_flagged_scripts: OnceLock::new(),
             sentinels: None,
             said_no_sentinels: core::sync::atomic::AtomicBool::new(false),
+            lease_in_flight: core::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -937,10 +1224,13 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
     async fn connect(
         spec: RedisSpec,
         tx: UnboundedSender<PushInfo>,
-        dialed: Option<Arc<Mutex<Option<String>>>>,
+        sentinel_state: Option<Arc<Mutex<SentinelState>>>,
     ) -> Result<ConnectionManager, Error> {
         let connection_timeout = Duration::from_millis(spec.connection_timeout_ms);
         let command_timeout = Duration::from_millis(spec.command_timeout_ms);
+        let newest = sentinel_state
+            .as_ref()
+            .and_then(|state| state.lock().newest.clone());
 
         let addr = &spec.addresses[0];
         let local_addr = addr.clone();
@@ -956,71 +1246,94 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
         parsed_addr = parsed_addr.set_redis_settings(redis_settings);
         debug!(?parsed_addr, "Parsed redis addr");
 
-        let client = timeout(
-            connection_timeout,
-            spawn!("connect", async move {
-                match spec.mode {
-                    RedisMode::Standard => Client::open(parsed_addr).map_err(Into::<Error>::into),
-                    RedisMode::Cluster => {
-                        return Err(Error::new(
-                            Code::Internal,
-                            "Use RedisStore::new_cluster for cluster connections".to_owned(),
-                        ));
-                    }
-                    RedisMode::Sentinel => async {
-                        let url_parsing = Url::parse(&local_addr)?;
-                        let master_name = url_parsing
-                            .query_pairs()
-                            .find(|(key, _)| key == "sentinelServiceName")
-                            .map_or_else(|| "master".into(), |(_, value)| value.to_string());
-
-                        let redis_connection_info = parsed_addr.redis_settings().clone();
-                        let sentinel_connection_info = SentinelNodeConnectionInfo::default()
-                            .set_redis_connection_info(redis_connection_info);
-
-                        // We fish this out because sentinels don't support db, we need to set it
-                        // on the client only. See also https://github.com/redis-rs/redis-rs/issues/1950
-                        let original_db = parsed_addr.redis_settings().db();
-                        if original_db != 0 {
-                            // sentinel_connection_info has the actual DB set
-                            let revised_settings = parsed_addr.redis_settings().clone().set_db(0);
-                            parsed_addr = parsed_addr.set_redis_settings(revised_settings);
-                        }
-
-                        SentinelClient::build(
-                            vec![parsed_addr],
-                            master_name,
-                            Some(sentinel_connection_info),
-                            SentinelServerType::Master,
-                        )
-                        .map_err(Into::<Error>::into)
-                    }
-                    .and_then(|mut s| async move { Ok(s.async_get_client().await) })
-                    .await?
-                    .map_err(Into::<Error>::into)
-                    .inspect(|client| {
-                        let address = match client.get_connection_info().addr() {
-                            redis::ConnectionAddr::Tcp(host, port)
-                            | redis::ConnectionAddr::TcpTls { host, port, .. } => {
-                                Some(format!("{host}:{port}"))
+        // A sentinel asked anew can be a stale one behind the same address,
+        // naming the master this store is leaving.
+        let newest_master = match newest {
+            Some((_, master)) => {
+                match newest_master_client(
+                    &master,
+                    parsed_addr.redis_settings(),
+                    connection_timeout,
+                )
+                .await
+                {
+                    Ok(client) => Some(client),
+                    Err(answered) => {
+                        // Its own answer outranks the epoch: sentinels
+                        // restarted without their state count from zero.
+                        if answered && let Some(state) = &sentinel_state {
+                            let mut state = state.lock();
+                            if state
+                                .newest
+                                .as_ref()
+                                .is_some_and(|(_, newest)| *newest == master)
+                            {
+                                state.newest = None;
                             }
-                            _ => None,
-                        };
-                        if let Some(dialed) = &dialed {
-                            *dialed.lock() = address;
                         }
-                    }),
+                        None
+                    }
                 }
-                // Keep the underlying error's code rather than forcing
-                // InvalidArgument. Not every connect failure is a bad URL: a
-                // sentinel failover in progress reports the master as missing,
-                // which is transient and retryable, and overriding it to a
-                // permanent status made clients give up on a recoverable blip.
-                .err_tip(|| format!("While connecting to redis with url: {local_addr}"))
-            }),
-        )
-        .await
-        .err_tip(|| format!("Timeout while connecting to redis with url: {addr}"))???;
+            }
+            None => None,
+        };
+        let client = if let Some(client) = newest_master {
+            client
+        } else {
+            timeout(
+                connection_timeout,
+                spawn!("connect", async move {
+                    match spec.mode {
+                        RedisMode::Standard => {
+                            Client::open(parsed_addr).map_err(Into::<Error>::into)
+                        }
+                        RedisMode::Cluster => {
+                            return Err(Error::new(
+                                Code::Internal,
+                                "Use RedisStore::new_cluster for cluster connections".to_owned(),
+                            ));
+                        }
+                        RedisMode::Sentinel => async {
+                            let master_name = sentinel_master_name(&local_addr)?;
+
+                            let redis_connection_info = parsed_addr.redis_settings().clone();
+                            let sentinel_connection_info = SentinelNodeConnectionInfo::default()
+                                .set_redis_connection_info(redis_connection_info);
+
+                            // We fish this out because sentinels don't support db, we need to set it
+                            // on the client only. See also https://github.com/redis-rs/redis-rs/issues/1950
+                            let original_db = parsed_addr.redis_settings().db();
+                            if original_db != 0 {
+                                // sentinel_connection_info has the actual DB set
+                                let revised_settings =
+                                    parsed_addr.redis_settings().clone().set_db(0);
+                                parsed_addr = parsed_addr.set_redis_settings(revised_settings);
+                            }
+
+                            SentinelClient::build(
+                                vec![parsed_addr],
+                                master_name,
+                                Some(sentinel_connection_info),
+                                SentinelServerType::Master,
+                            )
+                            .map_err(Into::<Error>::into)
+                        }
+                        .and_then(|mut s| async move { Ok(s.async_get_client().await) })
+                        .await?
+                        .map_err(Into::<Error>::into),
+                    }
+                    // Keep the underlying error's code rather than forcing
+                    // InvalidArgument. Not every connect failure is a bad URL: a
+                    // sentinel failover in progress reports the master as missing,
+                    // which is transient and retryable, and overriding it to a
+                    // permanent status made clients give up on a recoverable blip.
+                    .err_tip(|| format!("While connecting to redis with url: {local_addr}"))
+                }),
+            )
+            .await
+            .err_tip(|| format!("Timeout while connecting to redis with url: {addr}"))???
+        };
+        let dialed = client.get_connection_info().addr().to_string();
 
         let connection_manager_config = {
             ConnectionManagerConfig::new()
@@ -1039,6 +1352,9 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
             connection_manager.psubscribe(pub_sub_channel).await?;
         }
 
+        if let Some(state) = sentinel_state {
+            state.lock().dialing = Some(dialed);
+        }
         Ok(connection_manager)
     }
 
@@ -1055,14 +1371,31 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
 
         let (tx, subscriber_channel) = unbounded_channel();
         let migrate_temporary_indexes = spec.migrate_temporary_indexes;
-        let sentinels = if spec.mode == RedisMode::Sentinel {
-            sentinels_of(&spec.addresses[0])
+        let watch = if spec.mode == RedisMode::Sentinel {
+            let sentinel = spec.addresses[0]
+                .replace("redis+sentinel://", "redis://")
+                .into_connection_info()?;
+            // Sentinels take no database.
+            let settings = sentinel
+                .redis_settings()
+                .clone()
+                .set_protocol(redis::ProtocolVersion::RESP3)
+                .set_db(0);
+            Some(SentinelWatch {
+                master_name: sentinel_master_name(&spec.addresses[0])?,
+                within: Duration::from_millis(spec.health_check_timeout_ms),
+                state: Arc::default(),
+                sentinels: AsyncMutex::new(vec![(sentinel.set_redis_settings(settings), None)]),
+            })
         } else {
             None
         };
-        let dialed = sentinels.as_ref().map(|sentinels| sentinels.dialed.clone());
+        let sentinel_state = watch.as_ref().map(|watch| watch.state.clone());
+        let sentinels = sentinel_state
+            .clone()
+            .and_then(|state| sentinels_of(&spec.addresses[0], state));
 
-        Self::new_from_builder_and_parts(
+        let store = Self::new_from_builder_and_parts(
             spec.experimental_pub_sub_channel.clone(),
             || Uuid::new_v4().to_string(),
             spec.key_prefix.clone(),
@@ -1074,9 +1407,16 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
             Duration::from_millis(spec.health_check_timeout_ms),
             (spec.key_ttl_s > 0).then(|| Duration::from_secs(spec.key_ttl_s)),
             subscriber_channel,
-            StandardRedisManager::new(Box::new(move || {
-                Box::pin(Self::connect(spec.clone(), tx.clone(), dialed.clone()))
-            }))
+            StandardRedisManager::new(
+                Box::new(move || {
+                    Box::pin(Self::connect(
+                        spec.clone(),
+                        tx.clone(),
+                        sentinel_state.clone(),
+                    ))
+                }),
+                watch,
+            )
             .await?,
         )
         .await
@@ -1089,8 +1429,49 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
             store.sentinels = sentinels;
             store
         })
-        .map(Arc::new)
+        .map(Arc::new)?;
+        // Once, as it connects, so the lease's first try waits on nothing.
+        if let Ok((mut connection, _)) = store.connection_manager.get_connection().await {
+            store.runs_flagged_scripts(&mut connection).await;
+        }
+
+        if store.connection_manager.sentinels.is_some() {
+            let weak_store = Arc::downgrade(&store);
+            background_spawn!("redis_master_check", async move {
+                let mut tick = interval_at(
+                    tokio::time::Instant::now() + MASTER_CHECK_INTERVAL,
+                    MASTER_CHECK_INTERVAL,
+                );
+                tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    let Some(store) = weak_store.upgrade() else {
+                        return;
+                    };
+                    if let Err(err) = store.connection_manager.check_master().await {
+                        warn!(?err, "Could not re-resolve the Redis master");
+                    }
+                }
+            });
+        }
+        Ok(store)
     }
+
+    /// Checks once that this sentinel-mode store still talks to the master,
+    /// as it does every second on its own, and re-resolves the master
+    /// through the sentinels if not. Returns whether it re-resolved.
+    pub async fn check_master(&self) -> Result<bool, Error> {
+        self.connection_manager.check_master().await
+    }
+}
+
+/// The master's name in a sentinel address, `master` unless the address
+/// names another with `sentinelServiceName`.
+fn sentinel_master_name(addr: &str) -> Result<String, Error> {
+    Ok(Url::parse(addr)?
+        .query_pairs()
+        .find(|(key, _)| key == "sentinelServiceName")
+        .map_or_else(|| "master".into(), |(_, value)| value.to_string()))
 }
 
 /// Deletes the temp key of an upload that did not publish, however it
@@ -1324,6 +1705,12 @@ where
         // strlen reads 0 and would fail an otherwise healthy write. Re-resolve
         // the master and retry so a transient topology change (failover or brief
         // replica lag) doesn't drop the value.
+        //
+        // The connection the upload began on may be to a master the store has
+        // since left; one that still answers would take the publish and lose
+        // it. Check and publish on the current one, where a copy the chunks
+        // did not all reach fails the check.
+        (client.connection_manager, client.uuid) = self.connection_manager.get_connection().await?;
         let mut attempt: u32 = 0;
         let blob_len = loop {
             attempt += 1;
@@ -1416,6 +1803,7 @@ where
         // old master before its reply was lost in a failover left the final
         // key complete, which the retry below recognizes.
         // Reconnect once on a transient failover error in case the master moved between the verify and here.
+        (client.connection_manager, client.uuid) = self.connection_manager.get_connection().await?;
         let mut publish = pipe();
         publish.atomic().rename(temp_key, final_key);
         match self.key_ttl {
@@ -2340,6 +2728,13 @@ redis.call('SET', KEYS[1], v, 'PX', ARGV[2])
 return { 1, v }
 ";
 
+/// `LUA_LEASE_ACQUIRE_SCRIPT` as sent to Redis 7 and later, which run it
+/// while out of memory: the plain script's `SET` and `INCR` are refused
+/// then, and a leader lost meanwhile would have no successor. Redis 6
+/// cannot compile a script that declares flags.
+pub static LUA_LEASE_ACQUIRE_ALLOW_OOM_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| format!("#!lua flags=allow-oom\n{LUA_LEASE_ACQUIRE_SCRIPT}"));
+
 /// Extends the scheduler lease if it is still the holder's.
 /// Args: KEYS[1] the lease; ARGV[1] the holder's value, ARGV[2] TTL in ms.
 /// Returns 1 when extended, 0 when the lease is not that value.
@@ -2361,16 +2756,69 @@ end
 return 0
 ";
 
+/// Appends one batch of the scheduler's journal under the lease, once
+/// however often it is sent: the batch's key is its sequence number, and
+/// the head only moves forward.
+/// Args:
+///   KEYS[1]: The batch, `sj_<seq>`.
+///   KEYS[2]: The scheduler lease.
+///   KEYS[3]: The head, `sj_head`.
+///   ARGV[1]: The writer's lease value.
+///   ARGV[2]: The sequence number.
+///   ARGV[3]: The batch.
+/// Returns the head before the append, or -1 when the lease is not the
+/// writer's.
+pub const LUA_JOURNAL_APPEND_SCRIPT: &str = r"-- nativelink: journal append
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then
+    return -1
+end
+redis.call('SET', KEYS[1], ARGV[3])
+local head = tonumber(redis.call('GET', KEYS[3]) or '0')
+if tonumber(ARGV[2]) > head then
+    redis.call('SET', KEYS[3], ARGV[2])
+end
+return head
+";
+
+/// Sets a string under the lease.
+/// Args: KEYS[1] the key, KEYS[2] the lease; ARGV[1] the writer's lease
+/// value, ARGV[2] the value.
+/// Returns 1 when set, -1 when the lease is not the writer's.
+pub const LUA_FENCED_STRING_SET_SCRIPT: &str = r"-- nativelink: fenced string set
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then
+    return -1
+end
+redis.call('SET', KEYS[1], ARGV[2])
+return 1
+";
+
+/// Deletes keys under the lease. `UNLINK` runs out of memory too.
+/// Args: KEYS[1] the lease, KEYS[2*] the keys; ARGV[1] the writer's lease
+/// value.
+/// Returns how many were deleted, or -1 when the lease is not the writer's.
+pub const LUA_FENCED_UNLINK_SCRIPT: &str = r"-- nativelink: fenced unlink
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+    return -1
+end
+return redis.call('UNLINK', unpack(KEYS, 2))
+";
+
+static JOURNAL_APPEND: LazyLock<Script> = LazyLock::new(|| Script::new(LUA_JOURNAL_APPEND_SCRIPT));
+static FENCED_STRING_SET: LazyLock<Script> =
+    LazyLock::new(|| Script::new(LUA_FENCED_STRING_SET_SCRIPT));
+static FENCED_UNLINK: LazyLock<Script> = LazyLock::new(|| Script::new(LUA_FENCED_UNLINK_SCRIPT));
 static FENCED_VERSION_SET: LazyLock<Script> =
     LazyLock::new(|| Script::new(LUA_FENCED_VERSION_SET_SCRIPT));
 static FENCED_SET: LazyLock<Script> = LazyLock::new(|| Script::new(LUA_FENCED_SET_SCRIPT));
 static LEASE_ACQUIRE: LazyLock<Script> = LazyLock::new(|| Script::new(LUA_LEASE_ACQUIRE_SCRIPT));
+static LEASE_ACQUIRE_ALLOW_OOM: LazyLock<Script> =
+    LazyLock::new(|| Script::new(&LUA_LEASE_ACQUIRE_ALLOW_OOM_SCRIPT));
 static LEASE_RENEW: LazyLock<Script> = LazyLock::new(|| Script::new(LUA_LEASE_RENEW_SCRIPT));
 static LEASE_RELEASE: LazyLock<Script> = LazyLock::new(|| Script::new(LUA_LEASE_RELEASE_SCRIPT));
 
 /// The sentinels a `redis+sentinel://` address names, to be asked over
 /// RESP3 as the store's own connection is made.
-fn sentinels_of(address: &str) -> Option<Sentinels> {
+fn sentinels_of(address: &str, state: Arc<Mutex<SentinelState>>) -> Option<Sentinels> {
     let url = Url::parse(address).ok()?;
     let master_name = url
         .query_pairs()
@@ -2389,7 +2837,7 @@ fn sentinels_of(address: &str) -> Option<Sentinels> {
         )],
         master_name,
         credentials,
-        dialed: Arc::new(Mutex::new(None)),
+        state,
     })
 }
 
@@ -2875,6 +3323,332 @@ where
         format!("{}{key}", self.key_prefix)
     }
 
+    /// The lease connection for one lease command, dialed again when the
+    /// last command's caller gave up before its answer.
+    async fn lease_connection(&self) -> Result<C, Error> {
+        if self
+            .lease_in_flight
+            .swap(true, core::sync::atomic::Ordering::AcqRel)
+        {
+            self.connection_manager.forget_lease_connection().await;
+        }
+        self.connection_manager.lease_connection().await
+    }
+
+    fn lease_answered(&self) {
+        self.lease_in_flight
+            .store(false, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Re-resolves `client` after a fenced write was refused, so the write
+    /// is asked once more of the master the store resolves now: a handle
+    /// reconnects on its own to the address it was given, which after a
+    /// failover can be a restarted, empty server that holds no lease. True
+    /// when it may be sent again.
+    async fn re_resolved(&self, client: &mut ClientWithPermit<C>, leadership: &Leadership) -> bool {
+        client.reconnect(&self.connection_manager).await.is_ok() && leadership.is_open()
+    }
+
+    /// Runs a fenced script whose first argument is the lease value and
+    /// which answers -1 when the lease is another's. A refusal closes the
+    /// gate. Out of memory is `ResourceExhausted`; a primary that is no
+    /// longer the master is `not_the_master`; a dropped connection or a
+    /// timeout, after which the script may or may not have run, is
+    /// `Unavailable`.
+    async fn fenced_script(
+        &self,
+        script: &Script,
+        keys: &[String],
+        args: &[&[u8]],
+    ) -> Result<i64, Error> {
+        let leadership = self.leadership.get().ok_or_else(|| {
+            make_err!(
+                Code::FailedPrecondition,
+                "This store fences no scheduler's writes"
+            )
+        })?;
+        let Some(fence) = leadership.token() else {
+            return Err(not_leader());
+        };
+        let mut invocation = script.prepare_invoke();
+        for key in keys {
+            invocation.key(key);
+        }
+        invocation.arg(fence.as_ref());
+        for arg in args {
+            invocation.arg(*arg);
+        }
+        let mut client = self.get_client().await?;
+        let mut reply: Result<i64, RedisError> = invocation
+            .invoke_async(&mut client.connection_manager)
+            .await;
+        // Asked once more of the master the store resolves now: a refusal
+        // or a demotion is evidence only from it.
+        if (matches!(reply, Ok(-1)) || reply.as_ref().is_err_and(is_demoted))
+            && self.re_resolved(&mut client, leadership).await
+        {
+            reply = invocation
+                .invoke_async(&mut client.connection_manager)
+                .await;
+        }
+        match reply {
+            Ok(-1) => {
+                // A refusal of an earlier term's write leaves this term's gate.
+                if leadership.value().as_deref() == Some(fence.as_ref()) {
+                    leadership.refuse();
+                }
+                warn!("The store refused a scheduler write: the lease is another's");
+                Err(not_leader())
+            }
+            Ok(answer) => Ok(answer),
+            Err(err) => {
+                let retryable = is_retryable_redis_error(&err);
+                if retryable {
+                    drop(client.reconnect(&self.connection_manager).await);
+                }
+                Err(
+                    if err.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly)
+                        || err.code() == Some("NOREPLICAS")
+                    {
+                        not_the_master(&format!("it answered {err}"))
+                    } else if err
+                        .to_string()
+                        .contains("command not allowed when used memory")
+                    {
+                        // Redis 6 wraps it in a script error, which the
+                        // conversion does not see.
+                        make_err!(Code::ResourceExhausted, "{err}")
+                    } else if retryable {
+                        make_err!(Code::Unavailable, "{err}")
+                    } else {
+                        err.into()
+                    },
+                )
+            }
+        }
+    }
+
+    /// Appends `batch` as the journal's batch `seq` under the lease, and
+    /// answers the head as it was. Sent again after an unanswered try, it
+    /// lands once.
+    pub async fn journal_append(
+        &self,
+        batch_key: &str,
+        head_key: &str,
+        seq: u64,
+        batch: &[u8],
+    ) -> Result<u64, Error> {
+        let head = self
+            .fenced_script(
+                &JOURNAL_APPEND,
+                &[
+                    self.lease_key(batch_key),
+                    self.lease_key(LEASE_KEY),
+                    self.lease_key(head_key),
+                ],
+                &[seq.to_string().as_bytes(), batch],
+            )
+            .await
+            .err_tip(|| "In RedisStore::journal_append")?;
+        Ok(head.unsigned_abs())
+    }
+
+    /// Sets `key` to `value` under the lease.
+    pub async fn fenced_string_set(&self, key: &str, value: &[u8]) -> Result<(), Error> {
+        self.fenced_script(
+            &FENCED_STRING_SET,
+            &[self.lease_key(key), self.lease_key(LEASE_KEY)],
+            &[value],
+        )
+        .await
+        .map(drop)
+        .err_tip(|| format!("In RedisStore::fenced_string_set for {key}"))
+    }
+
+    /// Deletes `keys` under the lease, which works out of memory too.
+    pub async fn fenced_unlink(&self, keys: &[String]) -> Result<(), Error> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut prefixed = vec![self.lease_key(LEASE_KEY)];
+        prefixed.extend(keys.iter().map(|key| self.lease_key(key)));
+        self.fenced_script(&FENCED_UNLINK, &prefixed, &[])
+            .await
+            .map(drop)
+            .err_tip(|| "In RedisStore::fenced_unlink")
+    }
+
+    /// The strings at `keys`, `None` where a key is missing.
+    pub async fn get_strings(&self, keys: &[String]) -> Result<Vec<Option<Bytes>>, Error> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut client = self.get_client().await?;
+        let values: Vec<Option<Vec<u8>>> = redis::cmd("MGET")
+            .arg(
+                keys.iter()
+                    .map(|key| self.lease_key(key))
+                    .collect::<Vec<_>>(),
+            )
+            .query_async(&mut client.connection_manager)
+            .await
+            .map_err(Error::from)
+            .err_tip(|| "In RedisStore::get_strings")?;
+        Ok(values
+            .into_iter()
+            .map(|value| value.map(Bytes::from))
+            .collect())
+    }
+
+    /// Every key starting with `prefix`, without the store's key prefix.
+    pub async fn keys_with_prefix(&self, prefix: &str) -> Result<Vec<String>, Error> {
+        let escaped: String = self
+            .lease_key(prefix)
+            .chars()
+            .flat_map(|c| {
+                matches!(c, '*' | '?' | '[' | ']' | '\\')
+                    .then_some('\\')
+                    .into_iter()
+                    .chain([c])
+            })
+            .collect();
+        let mut client = self.get_client().await?;
+        let mut found = Vec::new();
+        let mut keys: AsyncIter<String> = client
+            .connection_manager
+            .scan_options(
+                ScanOptions::default()
+                    .with_pattern(format!("{escaped}*"))
+                    .with_count(self.scan_count),
+            )
+            .await
+            .map_err(Error::from)
+            .err_tip(|| "In RedisStore::keys_with_prefix")?;
+        while let Some(key) = keys.next_item().await {
+            let key = key.map_err(Error::from)?;
+            if let Some(key) = key.strip_prefix(&self.key_prefix) {
+                found.push(key.to_string());
+            }
+        }
+        Ok(found)
+    }
+
+    /// The fields of the hash at each of `keys`, in one round trip, `None`
+    /// where one is missing.
+    pub async fn hash_fields(
+        &self,
+        keys: &[String],
+        fields: &[&str],
+    ) -> Result<Vec<Vec<Option<Bytes>>>, Error> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pipeline = pipe();
+        for key in keys {
+            pipeline.cmd("HMGET").arg(self.lease_key(key)).arg(fields);
+        }
+        let mut client = self.get_client().await?;
+        let values: Vec<Vec<Option<Vec<u8>>>> = pipeline
+            .query_async(&mut client.connection_manager)
+            .await
+            .map_err(Error::from)
+            .err_tip(|| "In RedisStore::hash_fields")?;
+        Ok(values
+            .into_iter()
+            .map(|values| {
+                values
+                    .into_iter()
+                    .map(|value| value.map(Bytes::from))
+                    .collect()
+            })
+            .collect())
+    }
+
+    /// What the store puts before every key.
+    #[must_use]
+    pub fn key_prefix(&self) -> &str {
+        &self.key_prefix
+    }
+
+    /// The names of the search indexes the server holds; none on a server
+    /// without the search module.
+    pub async fn search_indexes(&self) -> Result<Vec<String>, Error> {
+        let mut client = self.get_client().await?;
+        match redis::cmd("FT._LIST")
+            .query_async::<Vec<String>>(&mut client.connection_manager)
+            .await
+        {
+            Ok(names) => Ok(names),
+            Err(err)
+                if err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("unknown command") =>
+            {
+                Ok(Vec::new())
+            }
+            Err(err) => Err(Error::from(err)).err_tip(|| "In RedisStore::search_indexes"),
+        }
+    }
+
+    /// Drops the search index `name`, leaving the keys it indexed.
+    pub async fn drop_search_index(&self, name: &str) -> Result<(), Error> {
+        let mut client = self.get_client().await?;
+        redis::cmd("FT.DROPINDEX")
+            .arg(name)
+            .query_async::<()>(&mut client.connection_manager)
+            .await
+            .map_err(Error::from)
+            .err_tip(|| format!("In RedisStore::drop_search_index for {name}"))
+    }
+
+    /// `INFO <section>` as the server prints it.
+    pub async fn info(&self, section: &str) -> Result<String, Error> {
+        let mut client = self.get_client().await?;
+        redis::cmd("INFO")
+            .arg(section)
+            .query_async(&mut client.connection_manager)
+            .await
+            .map_err(Error::from)
+            .err_tip(|| format!("In RedisStore::info for {section}"))
+    }
+
+    /// `CONFIG GET <name>`, `None` when the server has no such setting.
+    /// Managed servers often refuse `CONFIG`: that is an error.
+    pub async fn config_get(&self, name: &str) -> Result<Option<String>, Error> {
+        let mut client = self.get_client().await?;
+        let mut pairs: HashMap<String, String> = redis::cmd("CONFIG")
+            .arg("GET")
+            .arg(name)
+            .query_async(&mut client.connection_manager)
+            .await
+            .map_err(Error::from)
+            .err_tip(|| format!("In RedisStore::config_get for {name}"))?;
+        Ok(pairs.remove(name))
+    }
+
+    /// Whether the server is Redis 7 or later, from `INFO server`, asked
+    /// once, as the store connects, or at the first lease try if that
+    /// failed. Not known yet, as when the question fails, is no.
+    async fn runs_flagged_scripts(&self, connection: &mut C) -> bool {
+        if let Some(runs) = self.runs_flagged_scripts.get() {
+            return *runs;
+        }
+        let Ok(info) = redis::cmd("INFO")
+            .arg("server")
+            .query_async::<String>(connection)
+            .await
+        else {
+            return false;
+        };
+        let major = info
+            .lines()
+            .find_map(|line| line.strip_prefix("redis_version:"))
+            .and_then(|version| version.split('.').next()?.trim().parse::<u32>().ok());
+        let runs = major.is_some_and(|major| major >= 7);
+        *self.runs_flagged_scripts.get_or_init(|| runs)
+    }
+
     /// A lease command's reply; an error that may mean the master moved
     /// drops the lease connection, so the next command re-resolves it.
     async fn on_lease_reply<T>(&self, reply: Result<T, RedisError>) -> Result<T, Error> {
@@ -3045,9 +3819,23 @@ where
                     .err_tip(|| format!("In RedisStore::update_data for {redis_key}"));
             }
         };
+        let (outcome, version) = if outcome == -1 && self.re_resolved(&mut client, leadership).await
+        {
+            invocation
+                .invoke_async(&mut client.connection_manager)
+                .await
+                .err_tip(|| {
+                    format!("(after re-resolving) In RedisStore::update_data for {redis_key}")
+                })?
+        } else {
+            (outcome, version)
+        };
         match outcome {
             -1 => {
-                leadership.refuse();
+                // A refusal of an earlier term's write leaves this term's gate.
+                if leadership.value().as_deref() == Some(fence.as_ref()) {
+                    leadership.refuse();
+                }
                 warn!(%redis_key, "The store refused a scheduler write: the lease is another's");
                 return Err(not_leader()).err_tip(|| {
                     format!("The store refused the write of {redis_key} under a lease that is no longer current")
@@ -3417,30 +4205,48 @@ where
         admin_address: &str,
         confirm_within: Duration,
     ) -> Result<LeaseAnswer, Error> {
-        let mut connection = self.connection_manager.lease_connection().await?;
-        let answer: Result<(i64, String), RedisError> = LEASE_ACQUIRE
-            .prepare_invoke()
-            .key(self.lease_key(LEASE_KEY))
-            .key(self.lease_key(LEASE_GENERATION_KEY))
-            .arg(token)
-            .arg(millis(ttl))
-            .arg(admin_address)
-            .invoke_async(&mut connection)
-            .await;
-        let (ours, value) = self
-            .on_lease_reply(answer)
-            .await
-            .err_tip(|| "In RedisStore::acquire_lease")?;
-        let replicas = if ours == 1 {
-            self.count_replicas(&mut connection, confirm_within).await
-        } else {
-            0
-        };
-        Ok(LeaseAnswer {
-            value,
-            ours: ours == 1,
-            replicas,
-        })
+        let mut confirmed = false;
+        loop {
+            let mut connection = self.lease_connection().await?;
+            let script = if self.runs_flagged_scripts(&mut connection).await {
+                &*LEASE_ACQUIRE_ALLOW_OOM
+            } else {
+                &*LEASE_ACQUIRE
+            };
+            let answer: Result<(i64, String), RedisError> = script
+                .prepare_invoke()
+                .key(self.lease_key(LEASE_KEY))
+                .key(self.lease_key(LEASE_GENERATION_KEY))
+                .arg(token)
+                .arg(millis(ttl))
+                .arg(admin_address)
+                .invoke_async(&mut connection)
+                .await;
+            self.lease_answered();
+            let (ours, value) = self
+                .on_lease_reply(answer)
+                .await
+                .err_tip(|| "In RedisStore::acquire_lease")?;
+            // A take counts only on the master the store resolves now: the
+            // lease connection may have reconnected on its own to an empty
+            // server at an old master's address. The same token is sent
+            // again, so a take that landed on the master is only refreshed.
+            if ours == 1 && !confirmed {
+                confirmed = true;
+                self.connection_manager.forget_lease_connection().await;
+                continue;
+            }
+            let replicas = if ours == 1 {
+                self.count_replicas(&mut connection, confirm_within).await
+            } else {
+                0
+            };
+            return Ok(LeaseAnswer {
+                value,
+                ours: ours == 1,
+                replicas,
+            });
+        }
     }
 
     async fn renew_lease(
@@ -3449,41 +4255,58 @@ where
         ttl: Duration,
         confirm_within: Duration,
     ) -> Result<Option<i64>, Error> {
-        let mut connection = self.connection_manager.lease_connection().await?;
-        let answer: Result<i64, RedisError> = LEASE_RENEW
-            .prepare_invoke()
-            .key(self.lease_key(LEASE_KEY))
-            .arg(value)
-            .arg(millis(ttl))
-            .invoke_async(&mut connection)
-            .await;
-        if self
-            .on_lease_reply(answer)
-            .await
-            .err_tip(|| "In RedisStore::renew_lease")?
-            != 1
-        {
-            return Ok(None);
+        let mut confirmed = false;
+        loop {
+            let mut connection = self.lease_connection().await?;
+            let answer: Result<i64, RedisError> = LEASE_RENEW
+                .prepare_invoke()
+                .key(self.lease_key(LEASE_KEY))
+                .arg(value)
+                .arg(millis(ttl))
+                .invoke_async(&mut connection)
+                .await;
+            self.lease_answered();
+            let renewed = self.on_lease_reply(answer).await;
+            if renewed.as_ref().is_ok_and(|renewed| *renewed == 1) {
+                return Ok(Some(
+                    self.count_replicas(&mut connection, confirm_within).await,
+                ));
+            }
+            // Not ours there, or a demoted primary: asked once more of the
+            // master the store resolves now, as `acquire_lease` confirms a
+            // take.
+            if confirmed || renewed.as_ref().is_err_and(|err| !is_not_the_master(err)) {
+                return renewed
+                    .map(|_| None)
+                    .err_tip(|| "In RedisStore::renew_lease");
+            }
+            confirmed = true;
+            self.connection_manager.forget_lease_connection().await;
         }
-        Ok(Some(
-            self.count_replicas(&mut connection, confirm_within).await,
-        ))
     }
 
     async fn check_lease_master(&self, within: Duration) -> Result<(), Error> {
         let checked = timeout(within, async {
-            let mut connection = self.connection_manager.lease_connection().await?;
-            let role: Vec<Value> = redis::cmd("ROLE")
-                .query_async(&mut connection)
-                .await
-                .map_err(Error::from)?;
-            let role = role
-                .first()
-                .and_then(|role| redis::from_redis_value::<String>(role.clone()).ok());
-            if let Some(role) = role
-                && role != "master"
-            {
-                return Err(not_the_master(&format!("ROLE reports it a {role}")));
+            let mut confirmed = false;
+            loop {
+                let mut connection = self.lease_connection().await?;
+                let role: Result<Vec<Value>, RedisError> =
+                    redis::cmd("ROLE").query_async(&mut connection).await;
+                self.lease_answered();
+                let role = role.map_err(Error::from)?;
+                let role = role
+                    .first()
+                    .and_then(|role| redis::from_redis_value::<String>(role.clone()).ok());
+                let Some(role) = role.filter(|role| role != "master") else {
+                    break;
+                };
+                if confirmed {
+                    return Err(not_the_master(&format!("ROLE reports it a {role}")));
+                }
+                // The lease connection may have reconnected on its own to
+                // an old master; asked again on one dialed now.
+                confirmed = true;
+                self.connection_manager.forget_lease_connection().await;
             }
             let Some(sentinels) = &self.sentinels else {
                 if !self
@@ -3498,8 +4321,8 @@ where
             };
             // An address, not a run id: a master restarted in place keeps its
             // address and gets a new run id, which a sentinel reports only at
-            // its next look.
-            let Some(ours) = sentinels.dialed.lock().clone() else {
+            // its next look. The lease connection's, as `ROLE` was asked there.
+            let Some(ours) = sentinels.state.lock().lease_dialed.clone() else {
                 return Ok(());
             };
             let named = self.masters_sentinels_name(sentinels, within / 2).await;
@@ -3532,13 +4355,14 @@ where
     }
 
     async fn release_lease(&self, value: &str) -> Result<(), Error> {
-        let mut connection = self.connection_manager.lease_connection().await?;
+        let mut connection = self.lease_connection().await?;
         let answer: Result<i64, RedisError> = LEASE_RELEASE
             .prepare_invoke()
             .key(self.lease_key(LEASE_KEY))
             .arg(value)
             .invoke_async(&mut connection)
             .await;
+        self.lease_answered();
         self.on_lease_reply(answer)
             .await
             .map(drop)
@@ -4195,7 +5019,7 @@ mod psubscribe_reconnect_race_tests {
                 }) as core::pin::Pin<Box<_>>
             });
 
-            let manager = Arc::new(StandardRedisManager::new(connect_func).await.unwrap());
+            let manager = Arc::new(StandardRedisManager::new(connect_func, None).await.unwrap());
 
             // Step 1: a pre-existing subscription so reconnect's replay loop
             // has an await point we can park it on.

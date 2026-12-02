@@ -82,7 +82,6 @@ rust_test_suite(
         "tests/sim_retention_test.rs",
         "tests/sim_scale_test.rs",
         "tests/sim_smoke_test.rs",
-        "tests/subscriber_cancel_test.rs",
     ],
     proc_macro_deps = [
         "//nativelink-macro",

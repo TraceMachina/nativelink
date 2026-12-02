@@ -2136,7 +2136,11 @@ pub struct RedisSpec {
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub connection_timeout_ms: u64,
 
-    /// Per-call ceiling for the `check_health` PING in milliseconds.
+    /// Per-call ceiling for the `check_health` PING in milliseconds. In
+    /// sentinel mode it also bounds the `ROLE` the store sends the master
+    /// every second: a master that does not answer within it is resolved
+    /// again through the sentinels. Each sentinel's answer to that check has
+    /// a fixed bound of 500 ms of its own.
     ///
     /// Default: 4000 (4 seconds)
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]

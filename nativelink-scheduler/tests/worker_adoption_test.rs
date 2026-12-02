@@ -33,7 +33,7 @@ use nativelink_metric::MetricsComponent;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ConnectionResult, UpdateForWorker, update_for_worker,
 };
-use nativelink_redis_tester::{FakeRedisBackend, Fault};
+use nativelink_redis_tester::FakeRedisBackend;
 use nativelink_scheduler::api_worker_scheduler::ApiWorkerScheduler;
 use nativelink_scheduler::platform_property_manager::PlatformPropertyManager;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
@@ -47,6 +47,7 @@ use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, OperationId, WorkerId,
 };
 use nativelink_util::common::DigestInfo;
+use nativelink_util::leadership::is_not_leader;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ClientStateManager, OperationFilter, UpdateOperationType, WorkerStateManager,
 };
@@ -275,7 +276,8 @@ async fn send_result(scheduler: &SimpleScheduler, operation_id: &OperationId) ->
 /// connection 1 and running the actions of clients 1 and 2.
 struct Running {
     scheduler: Arc<SimpleScheduler>,
-    fake_redis: Option<FakeRedisBackend<RedisSubscriptionManager>>,
+    /// Kept so the fake Redis the journal is on outlives the scheduler.
+    _fake_redis: Option<FakeRedisBackend<RedisSubscriptionManager>>,
     /// The worker's first connection.
     rx: FromScheduler,
     operations: Vec<OperationId>,
@@ -298,7 +300,7 @@ async fn running_two(backend: Backend) -> Result<Running, Error> {
     let operations = dispatched(&scheduler, &mut rx, 2).await?;
     Ok(Running {
         scheduler,
-        fake_redis,
+        _fake_redis: fake_redis,
         rx,
         operations,
         clients,
@@ -434,6 +436,33 @@ async fn a_reconnect_with_none_of_its_operations_requeues_them_all_at_once() -> 
             "{backend:?}"
         );
     }
+    Ok(())
+}
+
+/// A leader that lost its lease cannot requeue what a reconnecting worker
+/// no longer runs: the store refuses the change, and the reconnect fails
+/// with the refusal, so the worker goes to the leader that can, rather
+/// than staying on one that took nothing back.
+#[nativelink_test]
+async fn a_reconnect_to_a_deposed_leader_fails_with_its_refusal() -> Result<(), Error> {
+    let Running {
+        scheduler,
+        _fake_redis: fake_redis,
+        clients: _clients,
+        ..
+    } = running_two(Backend::Journaled).await?;
+    scheduler.worker_disconnected(&worker_id(), 1).await?;
+    fake_redis
+        .as_ref()
+        .expect("the journal's store")
+        .set_string("sl_", "pod-b/1 2 10.0.0.6:9090");
+
+    let (worker, _rx) = keeper(2, &[], NOW_TIME + 1);
+    let err = scheduler
+        .add_worker(worker)
+        .await
+        .expect_err("the reconnect was taken");
+    assert!(is_not_leader(&err), "{err:?}");
     Ok(())
 }
 
@@ -1607,40 +1636,5 @@ async fn adoption_reads_the_store_outside_the_worker_lock() -> Result<(), Error>
             .await
             .is_some()
     );
-    Ok(())
-}
-
-/// A store that cannot be read says nothing about whose the operations
-/// are. The connection is refused, so the worker tries again, rather than
-/// accepted with the worker told to stop work that is still its own.
-#[nativelink_test]
-async fn a_store_that_cannot_be_read_refuses_the_reconnect_and_stops_nothing() -> Result<(), Error>
-{
-    let Running {
-        scheduler,
-        fake_redis,
-        operations,
-        clients: _clients,
-        ..
-    } = running_two(Backend::FakeRedis).await?;
-    let fake_redis = fake_redis.expect("the Redis backend has a fake");
-    scheduler.worker_disconnected(&worker_id(), 1).await?;
-
-    fake_redis.fail_commands("*", None, Fault::Error("unreachable".into()), None);
-    let (worker, mut rx) = keeper(2, &operations, NOW_TIME + 1);
-    assert!(scheduler.add_worker(worker).await.is_err());
-    assert_eq!(
-        sent(&mut rx),
-        vec![],
-        "a refused connection is told nothing"
-    );
-    fake_redis.clear_faults();
-    assert_eq!(count(&scheduler, &operations, is_executing).await?, 2);
-
-    let (worker, mut rx) = keeper(3, &operations, NOW_TIME + 2);
-    connect(&scheduler, worker, &mut rx).await?;
-    assert_eq!(sent(&mut rx), vec![]);
-    send_result(&scheduler, &operations[0]).await?;
-    assert_eq!(count(&scheduler, &operations, is_completed).await?, 1);
     Ok(())
 }

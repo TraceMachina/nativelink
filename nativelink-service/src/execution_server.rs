@@ -49,6 +49,7 @@ use nativelink_util::action_messages::{
 };
 use nativelink_util::common::{self, DigestInfo};
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, make_ctx_for_hash_func};
+use nativelink_util::leadership::{is_not_leader, logged_status};
 use nativelink_util::metrics::{record_execute_stream_drop, record_execute_stream_heartbeat};
 use nativelink_util::operation_state_manager::{ActionStateResult, OperationFilter};
 use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_from_baggage};
@@ -504,7 +505,12 @@ impl ExecutionServer {
                 (Ok(operation), finished)
             }
             Err(err) => {
-                error!(?err, "Error in action_listener stream");
+                // A step-down ends every client's stream as not the leader.
+                if is_not_leader(&err) {
+                    debug!(?err, "Error in action_listener stream");
+                } else {
+                    error!(?err, "Error in action_listener stream");
+                }
                 (Err(err.into()), true)
             }
         }
@@ -832,7 +838,6 @@ impl Execution for ExecutionServer {
     type WaitExecutionStream = ExecuteStream;
 
     #[instrument(
-        err,
         level = Level::ERROR,
         skip_all,
         fields(request = ?grpc_request.get_ref())
@@ -844,24 +849,29 @@ impl Execution for ExecutionServer {
         let request = grpc_request.into_inner();
 
         let digest_function = request.digest_function;
-        let result = self
-            .inner_execute(request)
-            .instrument(error_span!("execution_server_execute"))
-            .with_context(
-                make_ctx_for_hash_func(digest_function)
-                    .err_tip(|| "In ExecutionServer::execute")?,
-            )
-            .await
-            .err_tip(|| "Failed on execute() command")?;
+        let result = async {
+            self.inner_execute(request)
+                .instrument(error_span!("execution_server_execute"))
+                .with_context(
+                    make_ctx_for_hash_func(digest_function)
+                        .err_tip(|| "In ExecutionServer::execute")?,
+                )
+                .await
+                .err_tip(|| "Failed on execute() command")
+        }
+        .await
+        .map_err(logged_status)?;
 
         match result {
             ExecuteOutcome::Stream(stream) => Ok(Response::new(Box::pin(stream))),
-            ExecuteOutcome::Reject(status) => Err(status),
+            ExecuteOutcome::Reject(status) => {
+                error!(error = %status);
+                Err(status)
+            }
         }
     }
 
     #[instrument(
-        err,
         level = Level::ERROR,
         skip_all,
         fields(request = ?grpc_request.get_ref())
@@ -876,7 +886,7 @@ impl Execution for ExecutionServer {
             .inner_wait_execution(request)
             .await
             .err_tip(|| "Failed on wait_execution() command")
-            .map_err(Into::into);
+            .map_err(logged_status);
         let stream = match stream_result {
             Ok(stream) => stream,
             Err(e) => return Err(e),

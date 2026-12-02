@@ -61,8 +61,9 @@ use uuid::Uuid;
 
 use crate::api_worker_scheduler::{AVOID_FALLBACK_AFTER, ApiWorkerScheduler, QueuedAction};
 use crate::awaited_action_db::{AwaitedActionDb, CLIENT_KEEPALIVE_DURATION};
+use crate::journal::{Deferred, deferring_durability};
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
-use crate::leader_lease::{LeaderDuties, LeaseTiming, run_lease};
+use crate::leader_lease::{LeaderDuties, LeaseTiming, StateReplay, run_lease};
 use crate::match_outcome::{MatchOutcome, PropertyShape, UnsatisfiableReason};
 use crate::platform_property_manager::PlatformPropertyManager;
 use crate::resource_sketch::ResourceSketch;
@@ -70,7 +71,7 @@ use crate::simple_scheduler_state_manager::{
     RetryLimits, SimpleSchedulerStateManager, WorkerView, is_lost_record,
 };
 use crate::unsatisfiable_tracker::UnsatisfiableTracker;
-use crate::worker::{ActionInfoWithProps, Worker, WorkerTimestamp};
+use crate::worker::{ActionInfoWithProps, HeldStarts, Worker, WorkerTimestamp, holding_starts};
 use crate::worker_registry::{SharedWorkerRegistry, WorkerRegistry};
 use crate::worker_scheduler::{WorkerScheduler, WorkerSummary};
 
@@ -78,7 +79,7 @@ use crate::worker_scheduler::{WorkerScheduler, WorkerSummary};
 /// (2.5s each). The old value of two meant one late keepalive under load
 /// evicted the worker and requeued everything it held.
 /// If this changes, remember to change the documentation in the config.
-const DEFAULT_WORKER_TIMEOUT_S: u64 = 10;
+pub(crate) const DEFAULT_WORKER_TIMEOUT_S: u64 = 10;
 
 /// Floor on how many queued actions one matching pass fails as unsatisfiable.
 /// The cap bleeds a large burst over several (back-to-back) passes instead of
@@ -226,6 +227,9 @@ pub struct SimpleScheduler {
     /// `lease_task` keeps.
     leadership: Arc<Leadership>,
     lease_task: OnceLock<JoinHandleDropGuard<()>>,
+
+    /// What a new leader replays before it opens.
+    state_replay: Option<Arc<dyn StateReplay>>,
     /// How long, after taking the lease, a worker the last leader had is
     /// held before what it ran is requeued.
     takeover_hold: Duration,
@@ -454,7 +458,26 @@ impl SimpleScheduler {
             return Ok(());
         }
         let match_started = Instant::now();
-        let result = self.do_try_match_inner(full_worker_logging).await;
+        // The pass's changes go to the journal as they are made, in as few
+        // batches as it takes, and the pass waits once, for the last, before
+        // any worker is told to start: one round trip a pass, not one an
+        // assignment, and no worker runs what a successor would not know.
+        let ((result, starts), deferred) = if self.state_replay.is_some() {
+            // Boxed: the pass's state is large to carry twice more.
+            let pass = Box::pin(self.do_try_match_inner(full_worker_logging));
+            deferring_durability(holding_starts(pass)).await
+        } else {
+            let result = self.do_try_match_inner(full_worker_logging).await;
+            ((result, HeldStarts::default()), Deferred::default())
+        };
+        let result = match deferred.durable().await {
+            Ok(()) => {
+                starts.send();
+                result
+            }
+            // The store refused the lease: no worker is told.
+            Err(err) => result.merge(Err(err)),
+        };
         record_matching_pass(match_started.elapsed().as_secs_f64(), result.is_ok());
         result
     }
@@ -663,6 +686,14 @@ impl SimpleScheduler {
             action_info: ActionInfoWithProps,
             now_fn: &(dyn Fn() -> SystemTime + Send + Sync),
         ) -> Result<Dispatch, Error> {
+            // A step-down stops a pass between dispatches, never inside one:
+            // an assignment the store took is always followed by its notify.
+            if workers
+                .leadership()
+                .is_some_and(|leadership| !leadership.is_leading())
+            {
+                return Err(not_leader());
+            }
             let origin_metadata = action_info.origin_metadata.clone();
             let event_origin_metadata = origin_metadata.clone();
             let attach_operation_fut = async move {
@@ -1287,6 +1318,7 @@ impl SimpleScheduler {
             let now_fn = now_fn.clone();
             Box::new(move || now_fn().now())
         };
+        let state_replay = awaited_action_db.state_replay();
         let (leadership, leader_lease) = match awaited_action_db.leader_lease() {
             Some((leadership, lease)) => (leadership, Some(lease)),
             None => (Leadership::alone(), None),
@@ -1407,17 +1439,24 @@ impl SimpleScheduler {
         let sweep_interval = Duration::from_secs(client_action_timeout_s);
         let abandoned_sweep: AbandonedSweep = {
             let state_manager = Arc::downgrade(&state_manager);
+            let leadership = leadership.clone();
             Arc::new(move || {
                 let state_manager = state_manager.clone();
+                let leadership = leadership.clone();
                 async move {
-                    match state_manager.upgrade() {
-                        Some(state_manager) => state_manager.sweep_abandoned_queued_actions().await,
-                        None => Ok(0),
-                    }
+                    let Some(state_manager) = state_manager.upgrade() else {
+                        return Ok(0);
+                    };
+                    // A sweep a step-down catches writes nothing more.
+                    leadership
+                        .while_leading(state_manager.sweep_abandoned_queued_actions())
+                        .await
+                        .unwrap_or(Ok(0))
                 }
                 .boxed()
             })
         };
+        let sweep = abandoned_sweep.clone();
         let sweep_state_manager = Arc::downgrade(&state_manager);
         let sweep_leadership = leadership.clone();
         let task_abandoned_sweep_spawn =
@@ -1428,10 +1467,10 @@ impl SimpleScheduler {
                         continue;
                     }
                     // Weak, so the sweep stops when the scheduler goes away.
-                    let Some(state_manager) = sweep_state_manager.upgrade() else {
+                    if sweep_state_manager.strong_count() == 0 {
                         return;
-                    };
-                    if let Err(err) = state_manager.sweep_abandoned_queued_actions().await {
+                    }
+                    if let Err(err) = sweep().await {
                         record_sweep_failure();
                         error!(?err, "Error while sweeping abandoned queued actions");
                     }
@@ -1453,11 +1492,13 @@ impl SimpleScheduler {
             let state_manager = Arc::downgrade(&state_manager);
             let worker_scheduler = Arc::downgrade(&worker_scheduler);
             let lost_since = Arc::new(Mutex::new(HashMap::new()));
+            let leadership = leadership.clone();
             Arc::new(move || {
                 let state_manager = state_manager.clone();
                 let worker_scheduler = worker_scheduler.clone();
                 let lost_since = lost_since.clone();
-                async move {
+                let leadership = leadership.clone();
+                let sweep = async move {
                     let (Some(state_manager), Some(worker_scheduler)) =
                         (state_manager.upgrade(), worker_scheduler.upgrade())
                     else {
@@ -1539,8 +1580,9 @@ impl SimpleScheduler {
                     }
                     *lost_since.lock() = lost_since_now;
                     true
-                }
-                .boxed()
+                };
+                // A sweep a step-down catches writes nothing more.
+                async move { leadership.while_leading(sweep).await.unwrap_or(true) }.boxed()
             })
         };
         // Disabled means no task at all, not a task that returns at once.
@@ -1682,6 +1724,7 @@ impl SimpleScheduler {
                 worker_match_logging_interval,
                 leadership: leadership.clone(),
                 lease_task: OnceLock::new(),
+                state_replay,
                 takeover_hold: LeaseTiming::for_worker_timeout(Duration::from_secs(
                     worker_timeout_s,
                 ))
@@ -1745,11 +1788,21 @@ impl SimpleScheduler {
 
 #[async_trait]
 impl LeaderDuties for SimpleScheduler {
+    async fn prepare(&self) -> Result<(), Error> {
+        match &self.state_replay {
+            Some(state_replay) => state_replay.replay().await,
+            None => Ok(()),
+        }
+    }
+
     async fn take_over(&self) {
         self.worker_scheduler.take_over(self.takeover_hold).await;
     }
 
     async fn step_down(&self, _reason: &str) {
+        if let Some(state_replay) = &self.state_replay {
+            state_replay.end().await;
+        }
         self.worker_scheduler.step_down().await;
     }
 }

@@ -29,7 +29,10 @@ use async_trait::async_trait;
 use nativelink_error::Error;
 use nativelink_util::leadership::{Leadership, Role};
 use nativelink_util::metrics::record_unreplicated_lease_renewal;
-use nativelink_util::store_trait::{LeaseAnswer, is_not_the_master};
+use nativelink_util::spawn;
+use nativelink_util::store_trait::{LeaseAnswer, SchedulerStore, is_not_the_master};
+use nativelink_util::task::JoinHandleDropGuard;
+use tokio::task::JoinError;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -115,9 +118,75 @@ pub trait LeaderLease: Send + Sync {
     }
 }
 
+/// The scheduler leader lease kept in the scheduler store.
+pub struct StoreLeaderLease<S> {
+    store: Arc<S>,
+}
+
+impl<S> core::fmt::Debug for StoreLeaderLease<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StoreLeaderLease").finish_non_exhaustive()
+    }
+}
+
+impl<S> StoreLeaderLease<S> {
+    pub const fn new(store: Arc<S>) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl<S: SchedulerStore> LeaderLease for StoreLeaderLease<S> {
+    async fn acquire(
+        &self,
+        token: &str,
+        ttl: Duration,
+        admin_address: &str,
+        confirm_within: Duration,
+    ) -> Result<LeaseAnswer, Error> {
+        self.store
+            .acquire_lease(token, ttl, admin_address, confirm_within)
+            .await
+    }
+
+    async fn renew(
+        &self,
+        value: &str,
+        ttl: Duration,
+        confirm_within: Duration,
+    ) -> Result<Option<i64>, Error> {
+        self.store.renew_lease(value, ttl, confirm_within).await
+    }
+
+    async fn release(&self, value: &str) -> Result<(), Error> {
+        self.store.release_lease(value).await
+    }
+
+    async fn check_master(&self, within: Duration) -> Result<(), Error> {
+        self.store.check_lease_master(within).await
+    }
+}
+
+/// What a new leader does before it opens: rebuilds the state the last
+/// one left.
+#[async_trait]
+pub trait StateReplay: Send + Sync {
+    async fn replay(&self) -> Result<(), Error>;
+
+    /// Stops what the replay began, as this process steps down.
+    async fn end(&self) {}
+}
+
 /// What leading starts and what stepping down stops, in the scheduler.
 #[async_trait]
 pub trait LeaderDuties: Send + Sync {
+    /// Rebuilds the state the last leader left, before this one opens. It
+    /// runs in a task of its own while the lease task goes on renewing, so
+    /// however long it takes the lease is kept.
+    async fn prepare(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Opens: workers and clients are accepted, and the matcher and sweeps
     /// run.
     async fn take_over(&self);
@@ -152,6 +221,16 @@ fn new_token(instance: &str) -> String {
     format!("{instance}/{}", Uuid::new_v4().simple())
 }
 
+type Preparing = Option<JoinHandleDropGuard<Result<(), Error>>>;
+
+/// The replay's outcome once it ends; never while there is none.
+async fn prepared(preparing: &mut Preparing) -> Result<Result<(), Error>, JoinError> {
+    match preparing {
+        Some(task) => task.await,
+        None => core::future::pending().await,
+    }
+}
+
 /// The lease task. Ends when `shutdown` turns true, stepping down and
 /// releasing the lease first if it leads, or when `duties` is gone.
 pub async fn run_lease(
@@ -180,10 +259,37 @@ pub async fn run_lease(
     // store confirmed was sent.
     let mut held: Option<(Arc<str>, Instant)> = None;
     let mut unreplicated_warned: Option<Instant> = None;
+    // The replay a new leader runs before it opens; dropped, it stops.
+    let mut preparing: Preparing = None;
     loop {
+        // A refusal or a shutdown is seen before the next renewal, however
+        // slow the last one was.
         tokio::select! {
-            _ = tick.tick() => {}
+            biased;
+            done = prepared(&mut preparing) => {
+                preparing = None;
+                match done {
+                    Ok(Ok(())) => {
+                        if held.is_some() {
+                            if let Some(duties) = duties.upgrade() {
+                                duties.take_over().await;
+                            }
+                            leadership.set_role(Role::Leader);
+                            info!("Leading: the scheduler's state is replayed");
+                        }
+                    }
+                    failed => {
+                        warn!(?failed, "Could not replay the scheduler's state");
+                        if let Some((value, _)) = held.take() {
+                            step_down(&*lease, &leadership, &duties, &value, timing, "the state could not be replayed").await;
+                            token = new_token(&instance);
+                        }
+                    }
+                }
+                continue;
+            }
             () = leadership.wait_refused() => {
+                preparing = None;
                 if let Some((value, _)) = held.take() {
                     step_down(&*lease, &leadership, &duties, &value, timing, "the store refused a write").await;
                     token = new_token(&instance);
@@ -192,6 +298,7 @@ pub async fn run_lease(
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
+                    drop(preparing.take());
                     if let Some((value, _)) = held.take() {
                         step_down(&*lease, &leadership, &duties, &value, timing, "shutting down").await;
                     }
@@ -199,6 +306,7 @@ pub async fn run_lease(
                 }
                 continue;
             }
+            _ = tick.tick() => {}
         }
         if duties.strong_count() == 0 {
             return;
@@ -216,11 +324,15 @@ pub async fn run_lease(
                     let value: Arc<str> = Arc::from(answer.value);
                     if leadership.extend(&value, leadership.gate(), sent + timing.gate) {
                         held = Some((value.clone(), sent));
-                        info!(lease = %value, "Took the scheduler lease");
-                        if let Some(duties) = duties.upgrade() {
-                            duties.take_over().await;
-                        }
-                        leadership.set_role(Role::Leader);
+                        info!(lease = %value, "Took the scheduler lease; replaying the state before opening");
+                        leadership.set_role(Role::Starting);
+                        let duties = duties.clone();
+                        preparing = Some(spawn!("scheduler_lease_prepare", async move {
+                            match duties.upgrade() {
+                                Some(duties) => duties.prepare().await,
+                                None => Ok(()),
+                            }
+                        }));
                     }
                     token = new_token(&instance);
                 }
@@ -257,6 +369,7 @@ pub async fn run_lease(
                     && is_not_the_master(&err)
                 {
                     held = None;
+                    preparing = None;
                     step_down(
                         &*lease,
                         &leadership,
@@ -272,6 +385,7 @@ pub async fn run_lease(
             }
             Ok(Err(err)) if is_not_the_master(&err) => {
                 held = None;
+                preparing = None;
                 step_down(
                     &*lease,
                     &leadership,
@@ -286,6 +400,7 @@ pub async fn run_lease(
             }
             Ok(Ok(None)) => {
                 held = None;
+                preparing = None;
                 step_down(
                     &*lease,
                     &leadership,
@@ -305,6 +420,7 @@ pub async fn run_lease(
             && Instant::now() >= confirmed + timing.step_down_after()
         {
             held = None;
+            preparing = None;
             step_down(
                 &*lease,
                 &leadership,

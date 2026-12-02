@@ -167,6 +167,7 @@ rust_test_suite(
         "tests/oss_store_test.rs",
         "tests/r2_store_test.rs",
         "tests/redis_scheduler_lease_test.rs",
+        "tests/redis_sentinel_failover_test.rs",
         "tests/redis_store_test.rs",
         "tests/ref_store_test.rs",
         "tests/s3_store_test.rs",

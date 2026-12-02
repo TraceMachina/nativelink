@@ -16,6 +16,8 @@
 //! when a standby takes over, when the gate moves, and the order a leader
 //! steps down in.
 
+use core::ops::Bound;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -27,20 +29,27 @@ use nativelink_config::schedulers::{
     ExperimentalRedisSchedulerBackend, ExperimentalSimpleSchedulerBackend, SchedulerSpec,
     SimpleSpec,
 };
-use nativelink_config::stores::{RedisMode, RedisSpec};
+use nativelink_config::stores::{EvictionPolicy, RedisMode, RedisSpec};
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
+use nativelink_metric::MetricsComponent;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     UpdateForWorker, update_for_worker,
 };
 use nativelink_redis_tester::{
-    FakeRedisBackend, add_to_response, fake_redis_sentinel_stream, make_fake_redis_with_responses,
+    FakeRedisBackend, Fault, add_to_response, fake_redis_sentinel_stream,
+    make_fake_redis_with_responses,
 };
-use nativelink_scheduler::awaited_action_db::AwaitedActionDb;
+use nativelink_scheduler::awaited_action_db::{
+    AwaitedAction, AwaitedActionDb, SortedAwaitedAction, SortedAwaitedActionState,
+};
 use nativelink_scheduler::default_scheduler_factory::scheduler_factory;
-use nativelink_scheduler::leader_lease::{LeaderDuties, LeaderLease, LeaseTiming, run_lease};
+use nativelink_scheduler::journal::Journal;
+use nativelink_scheduler::leader_lease::{
+    LeaderDuties, LeaderLease, LeaseTiming, StateReplay, StoreLeaderLease, run_lease,
+};
+use nativelink_scheduler::memory_awaited_action_db::{MemoryAwaitedActionDb, OperationIdFn};
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
-use nativelink_scheduler::store_awaited_action_db::StoreAwaitedActionDb;
 use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_registry::{WorkerLiveness, WorkerRegistry};
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
@@ -49,9 +58,11 @@ use nativelink_store::store_manager::StoreManager;
 use nativelink_util::action_messages::{ActionInfo, ActionStage, OperationId, WorkerId};
 use nativelink_util::background_spawn;
 use nativelink_util::common::DigestInfo;
-use nativelink_util::instant_wrapper::MockInstantWrapped;
+use nativelink_util::instant_wrapper::{InstantWrapper, MockInstantWrapped};
 use nativelink_util::leadership::{Leadership, Role, is_not_leader};
-use nativelink_util::operation_state_manager::{ClientStateManager, OperationFilter};
+use nativelink_util::operation_state_manager::{
+    ActionStateResult, ClientStateManager, OperationFilter,
+};
 use nativelink_util::platform_properties::PlatformProperties;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::store_trait::{LeaseAnswer, SchedulerStore, Store, not_the_master};
@@ -92,6 +103,9 @@ struct State {
     renewals_fail: Option<Error>,
     /// What looking for evidence that the primary was demoted answers.
     master_check: Option<Error>,
+    /// How long each renewal takes to be answered, and how many were sent.
+    renewals_take: Option<Duration>,
+    renewals: u32,
 }
 
 /// The lease in memory, on tokio's clock.
@@ -175,6 +189,15 @@ impl LeaderLease for FakeLease {
         ttl: Duration,
         _confirm_within: Duration,
     ) -> Result<Option<i64>, Error> {
+        let takes = {
+            let mut state = self.state.lock();
+            state.renewals += 1;
+            state.renewals_take
+        };
+        if let Some(takes) = takes {
+            // These tests run on tokio's paused clock.
+            tokio::time::sleep_until(Instant::now() + takes).await;
+        }
         let mut state = self.state.lock();
         if Self::live(&mut state).as_deref() != Some(value) {
             return Ok(None);
@@ -208,10 +231,36 @@ impl LeaderLease for FakeLease {
 struct Duties {
     leadership: Arc<Leadership>,
     log: Log,
+    /// How long each replay takes, or `None` for one that fails; replays
+    /// past these take no time and are not logged.
+    replays: Mutex<Vec<Option<Duration>>>,
 }
 
 #[async_trait]
 impl LeaderDuties for Duties {
+    async fn prepare(&self) -> Result<(), Error> {
+        let replay = {
+            let mut replays = self.replays.lock();
+            if replays.is_empty() {
+                return Ok(());
+            }
+            replays.remove(0)
+        };
+        let Some(takes) = replay else {
+            self.log.lock().push("replay failed".to_string());
+            return Err(make_err!(Code::Unavailable, "the store did not answer"));
+        };
+        self.log.lock().push("replay".to_string());
+        // These tests run on tokio's paused clock.
+        tokio::time::sleep_until(Instant::now() + takes).await;
+        self.log.lock().push(format!(
+            "replayed role={:?} open={}",
+            self.leadership.role(),
+            self.leadership.is_open()
+        ));
+        Ok(())
+    }
+
     async fn take_over(&self) {
         self.log.lock().push("take over".to_string());
     }
@@ -234,10 +283,15 @@ struct Running {
 }
 
 fn start(lease: Arc<FakeLease>, log: Log) -> Running {
+    start_replaying(lease, log, Vec::new())
+}
+
+fn start_replaying(lease: Arc<FakeLease>, log: Log, replays: Vec<Option<Duration>>) -> Running {
     let leadership = Leadership::shared();
     let duties: Arc<dyn LeaderDuties> = Arc::new(Duties {
         leadership: leadership.clone(),
         log: log.clone(),
+        replays: Mutex::new(replays),
     });
     let task = background_spawn!(
         "leader_lease_test",
@@ -340,6 +394,58 @@ async fn a_standby_takes_the_free_lease_and_opens() -> Result<(), Error> {
     run_for(timing().gate * 3).await;
     assert!(running.leadership.is_open());
     assert!(Instant::now() >= started + timing().gate * 3);
+    Ok(())
+}
+
+/// A replay that outlasts the lease's TTL keeps the lease: it runs beside
+/// the lease task, which goes on renewing, and the role stays `Starting`
+/// until it ends. Only then does the leader open, which starts its hold.
+#[nativelink_test(start_paused = true)]
+async fn a_replay_longer_than_the_lease_keeps_the_lease() -> Result<(), Error> {
+    let log = Log::default();
+    let running = start_replaying(FakeLease::new(&log), log, vec![Some(timing().ttl * 3)]);
+    run_for(timing().ttl * 2).await;
+    assert_eq!(running.leadership.role(), Role::Starting);
+    assert!(
+        running.leadership.is_open(),
+        "the lease lapsed while replaying"
+    );
+    assert_eq!(log_of(&running.log), vec!["replay"]);
+    run_for(timing().ttl * 2).await;
+    assert_eq!(running.leadership.role(), Role::Leader);
+    assert_eq!(
+        log_of(&running.log),
+        vec!["replay", "replayed role=Starting open=true", "take over"]
+    );
+    assert_eq!(
+        running
+            .leadership
+            .token()
+            .as_deref()
+            .map(|v| v.split(' ').nth(1)),
+        Some(Some("1")),
+        "the lease was taken again"
+    );
+    Ok(())
+}
+
+/// A replay that fails gives the lease up, so this process or another
+/// takes it again and replays from the start.
+#[nativelink_test(start_paused = true)]
+async fn a_replay_that_fails_steps_down_and_is_tried_again() -> Result<(), Error> {
+    let log = Log::default();
+    let running = start_replaying(FakeLease::new(&log), log, vec![None]);
+    run_for(timing().renew * 2).await;
+    assert_eq!(running.leadership.role(), Role::Leader);
+    assert_eq!(
+        log_of(&running.log),
+        vec![
+            "replay failed",
+            "step down (the state could not be replayed) role=Starting open=false",
+            "release",
+            "take over"
+        ]
+    );
     Ok(())
 }
 
@@ -470,6 +576,48 @@ async fn a_refused_write_steps_down_at_once_in_order() -> Result<(), Error> {
     Ok(())
 }
 
+/// A refusal that comes while a renewal is out, however slow, is acted on
+/// as that renewal ends, before another is sent; so every time.
+#[nativelink_test(start_paused = true)]
+async fn a_refusal_during_a_slow_renewal_steps_down_before_the_next() -> Result<(), Error> {
+    for _ in 0..8 {
+        let log = Log::default();
+        let running = start(FakeLease::new(&log), log);
+        run_for(timing().renew).await;
+        assert!(running.leadership.is_leading());
+        // Each renewal outlasts its attempt.
+        let before = {
+            let mut state = running.lease.state.lock();
+            state.renewals_take = Some(timing().renew * 2);
+            state.renewals
+        };
+        while running.lease.state.lock().renewals == before {
+            run_for(Duration::from_millis(100)).await;
+        }
+        running.lease.state.lock().held = Some((
+            "pod-b/1 9 10.0.0.6:9090".to_string(),
+            Instant::now() + Duration::from_hours(1),
+        ));
+        running.leadership.refuse();
+        run_for(timing().renew * 3).await;
+        assert_eq!(running.leadership.role(), Role::Standby);
+        assert_eq!(
+            running.lease.state.lock().renewals,
+            before + 1,
+            "a renewal went out after the refusal"
+        );
+        assert!(
+            log_of(&running.log)
+                .iter()
+                .any(|line| line.starts_with("step down (the store refused a write)")),
+            "{:?}",
+            log_of(&running.log)
+        );
+        running.task.abort();
+    }
+    Ok(())
+}
+
 /// Positive evidence that the primary is no longer the master, found
 /// after a renewal, steps the leader down at once, long before its gate.
 #[nativelink_test(start_paused = true)]
@@ -558,13 +706,43 @@ async fn shutdown_steps_down_and_releases() -> Result<(), Error> {
     Ok(())
 }
 
-// The lease as a store-backed awaited action db hands it out.
+// The lease as the journaled db hands it out.
 
-async fn db_on_fake_redis(
+/// The memory db journaled to a store on a fake Redis of its own, as the
+/// scheduler factory builds it, leading under the lease when `leads`.
+async fn journaled_on(
+    store: Arc<RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>>>,
+    leadership: Arc<Leadership>,
     leads: bool,
-) -> Result<
+) -> Result<MemoryAwaitedActionDb<MockInstantWrapped, fn() -> MockInstantWrapped>, Error> {
+    store.fence_with(leadership.clone())?;
+    let journal = Journal::new(
+        store.clone(),
+        Some(leadership.clone()),
+        timing(),
+        Arc::new(|duration| Box::pin(MockInstantWrapped::default().sleep(duration))),
+    );
+    let now: fn() -> MockInstantWrapped = MockInstantWrapped::default;
+    let db = MemoryAwaitedActionDb::new_with_journal(
+        &EvictionPolicy {
+            max_seconds: 60,
+            ..Default::default()
+        },
+        Arc::new(Notify::new()),
+        now,
+        OperationIdFn::default(),
+        Some(journal),
+    );
+    Ok(if leads {
+        db.with_leader_lease(leadership, Arc::new(StoreLeaderLease::new(store)))
+    } else {
+        db
+    })
+}
+
+async fn store_on_fake_redis() -> Result<
     (
-        impl AwaitedActionDb,
+        Arc<RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>>>,
         FakeRedisBackend<RedisSubscriptionManager>,
     ),
     Error,
@@ -580,73 +758,81 @@ async fn db_on_fake_redis(
     })
     .await?;
     fake.set_subscription_manager(store.subscription_manager().await?);
-    let db = StoreAwaitedActionDb::new(
-        store,
-        Arc::new(Notify::new()),
-        MockInstantWrapped::default,
-        OperationId::default,
-        60,
-        60,
-        false,
-    )
-    .await?;
-    Ok((if leads { db.with_leader_lease()? } else { db }, fake))
+    Ok((store, fake))
 }
 
 fn action() -> Arc<ActionInfo> {
     make_base_action_info(UNIX_EPOCH, DigestInfo::new([1; 32], 1))
 }
 
-/// A db built to lead under the lease fences its writes with the
-/// scheduler's leadership: none is sent before the lease is taken, they
-/// land while it is held, and once another holds it the next is refused
-/// and closes the gate.
+/// A journaled db built to lead under the lease appends only under the
+/// lease it hands out: nothing before the lease is taken and its state
+/// replayed, every change while it is held, and once another holds it the
+/// next append is refused and closes the gate.
 #[nativelink_test]
-async fn a_leasing_db_writes_only_under_the_lease_it_hands_out() -> Result<(), Error> {
-    let (db, fake) = db_on_fake_redis(true).await?;
+async fn a_journaled_db_appends_only_under_the_lease_it_hands_out() -> Result<(), Error> {
+    let (store, fake) = store_on_fake_redis().await?;
+    let db = journaled_on(store, Leadership::shared(), true).await?;
     let (leadership, lease) = db.leader_lease().expect("a leasing db hands out its lease");
-    let refused = db
-        .add_action(
+    drop(
+        db.add_action(
             OperationId::from("before"),
             action(),
             Duration::from_mins(1),
         )
-        .await
-        .err()
-        .expect("a write before the lease is taken");
-    assert!(is_not_leader(&refused), "{refused:?}");
+        .await?,
+    );
+    assert_eq!(fake.string("sj_head"), None, "appended before the lease");
 
-    let timing = timing();
     let answer = lease
-        .acquire("pod-a/1", timing.ttl, "10.0.0.5:9090", timing.renew)
+        .acquire("pod-a/1", timing().ttl, "10.0.0.5:9090", timing().renew)
         .await?;
     assert!(answer.ours);
     assert!(leadership.extend(
         &Arc::from(answer.value.as_str()),
         leadership.gate(),
-        Instant::now() + timing.gate
+        Instant::now() + timing().gate
     ));
-    db.add_action(OperationId::from("held"), action(), Duration::from_mins(1))
+    db.state_replay()
+        .expect("a journaled db replays")
+        .replay()
         .await?;
+    drop(
+        db.add_action(OperationId::from("held"), action(), Duration::from_mins(1))
+            .await?,
+    );
+    assert!(
+        fake.string("sj_head").is_some(),
+        "nothing appended under the lease"
+    );
 
     fake.set_string("sl_", "pod-b/1 9 10.0.0.6:9090");
-    let refused = db
-        .add_action(OperationId::from("after"), action(), Duration::from_mins(1))
-        .await
-        .err()
-        .expect("a write under another's lease");
-    assert!(is_not_leader(&refused), "{refused:?}");
+    let head = fake.string("sj_head");
+    let refused = on_the_mock_clock(
+        db.add_action(
+            OperationId::from("after"),
+            make_base_action_info(UNIX_EPOCH, DigestInfo::new([2; 32], 1)),
+            Duration::from_mins(1),
+        ),
+        timing().renew * 3,
+    )
+    .await;
+    assert!(refused.is_some(), "the change waited past the reply bound");
     assert_eq!(leadership.token(), None, "the refusal left the gate open");
+    assert_eq!(
+        fake.string("sj_head"),
+        head,
+        "appended under another's lease"
+    );
     Ok(())
 }
 
-/// Built without the lease, the db hands out none and fences nothing.
+/// Built without the lease, the journaled db hands out none.
 #[nativelink_test]
 async fn a_db_built_without_the_lease_hands_out_none() -> Result<(), Error> {
-    let (db, _fake) = db_on_fake_redis(false).await?;
+    let (store, _fake) = store_on_fake_redis().await?;
+    let db = journaled_on(store, Leadership::shared(), false).await?;
     assert!(db.leader_lease().is_none());
-    db.add_action(OperationId::from("plain"), action(), Duration::from_mins(1))
-        .await?;
     Ok(())
 }
 
@@ -679,17 +865,7 @@ async fn pair_on_store(
     store: Arc<RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>>>,
     admin_address: &str,
 ) -> Result<(Arc<SimpleScheduler>, Arc<dyn WorkerScheduler>), Error> {
-    let db = StoreAwaitedActionDb::new(
-        store,
-        Arc::new(Notify::new()),
-        MockInstantWrapped::default,
-        OperationId::default,
-        60,
-        60,
-        false,
-    )
-    .await?
-    .with_leader_lease()?;
+    let db = journaled_on(store, Leadership::shared(), true).await?;
     let spec = SimpleSpec {
         worker_timeout_s: WORKER_TIMEOUT.as_secs(),
         admin_address: admin_address.to_string(),
@@ -772,7 +948,8 @@ async fn of_two_schedulers_on_one_store_one_leads_and_the_other_refuses() -> Res
 /// Another process takes the lease. The leader's next write is refused, and
 /// it steps down: its worker's stream ends without being told to
 /// disconnect, which would have the worker stop what it runs, and it turns
-/// workers away from then on.
+/// workers away from then on. Its journal stops with it: no snapshot is
+/// tried, however long it stands by.
 #[nativelink_test]
 async fn a_leader_refused_by_the_store_steps_down_and_ends_its_worker_streams() -> Result<(), Error>
 {
@@ -796,6 +973,16 @@ async fn a_leader_refused_by_the_store_steps_down_and_ends_its_worker_streams() 
         .expect("a write under another's lease");
     assert!(is_not_leader(&refused), "{refused:?}");
     until_role(&leader, Role::Standby).await?;
+    fake.reset_command_counts();
+    assert_eq!(
+        on_the_mock_clock(core::future::pending::<()>(), timing().renew * 5).await,
+        None
+    );
+    assert_eq!(
+        fake.command_counts().get("INFO"),
+        None,
+        "a snapshot looked for room after the step-down"
+    );
     let mut after = Vec::new();
     while let Some(message) = on_the_mock_clock(rx.recv(), Duration::from_secs(1))
         .await
@@ -810,6 +997,280 @@ async fn a_leader_refused_by_the_store_steps_down_and_ends_its_worker_streams() 
     );
     let (worker, _rx) = a_worker(1_001);
     assert!(is_not_leader(&leader.add_worker(worker).await.unwrap_err()));
+    Ok(())
+}
+
+/// A step-down stops a matching pass between dispatches, never inside one.
+/// The pass has given the worker an action and waits for the store, which
+/// holds every command, to have that when the step-down begins; once the
+/// store takes the assignment, late, the worker is told to start it, so no
+/// assignment the store took is left without its notify.
+#[nativelink_test]
+async fn a_dispatch_in_flight_at_a_step_down_runs_through_to_its_notify() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(1_000));
+    let fake = FakeRedisBackend::new();
+    fake.set_clock(MockClock::time);
+    let port = fake.clone().run().await;
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{port}")],
+        experimental_pub_sub_channel: Some("sub_channel".to_string()),
+        ..Default::default()
+    })
+    .await?;
+    fake.set_subscription_manager(store.subscription_manager().await?);
+    let (leader, _) = pair_on_store(store, &format!("http://replica-{port}:9091")).await?;
+    until_role(&leader, Role::Leader).await?;
+    leader
+        .add_action(OperationId::from("in-flight"), action())
+        .await?;
+
+    fake.hold_listener(port);
+    let (worker, mut rx) = a_worker(1_000);
+    let adding = {
+        let leader = leader.clone();
+        background_spawn!("add_worker", async move { leader.add_worker(worker).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while leader
+            .worker_snapshot()
+            .await
+            .iter()
+            .all(|worker| worker.running_actions == 0)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| make_err!(Code::DeadlineExceeded, "nothing was matched"))?;
+    // What a step-down does first; the lease task, its renewals held too,
+    // would get there on its own timing.
+    leader.leadership().set_role(Role::Starting);
+    fake.release_held();
+
+    let mut after = Vec::new();
+    while let Ok(Some(message)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+        after.extend(message.update);
+    }
+    assert!(
+        after
+            .iter()
+            .any(|update| matches!(update, update_for_worker::Update::StartAction(_))),
+        "{after:?}"
+    );
+    drop(adding);
+    Ok(())
+}
+
+/// The step-down itself waits for the journal batch in flight. The store
+/// has taken the batch with the assignment but holds its answer as the
+/// leader steps down in order; the answer comes, and the worker is told to
+/// start the action before its stream ends.
+#[nativelink_test]
+async fn an_assignment_whose_batch_lands_during_a_step_down_is_started() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(1_000));
+    let fake = FakeRedisBackend::new();
+    fake.set_clock(MockClock::time);
+    let leader = leasing_scheduler(&fake).await?;
+    until_role(&leader, Role::Leader).await?;
+    leader
+        .add_action(OperationId::from("in-flight"), action())
+        .await?;
+
+    let head = fake.string("sj_head");
+    fake.fail_commands(
+        "EVALSHA",
+        Some("sj_"),
+        Fault::Held(Duration::from_secs(1)),
+        None,
+    );
+    let (worker, mut rx) = a_worker(1_000);
+    let adding = {
+        let leader = leader.clone();
+        background_spawn!("add_worker", async move { leader.add_worker(worker).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while fake.string("sj_head") == head {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| make_err!(Code::DeadlineExceeded, "the assignment was not sent"))?;
+    let leadership = leader.leadership();
+    leadership.set_role(Role::Starting);
+    leadership.close();
+    LeaderDuties::step_down(&*leader, "a test").await;
+
+    let mut after = Vec::new();
+    while let Ok(Some(message)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+        after.extend(message.update);
+    }
+    assert!(
+        after
+            .iter()
+            .any(|update| matches!(update, update_for_worker::Update::StartAction(_))),
+        "{after:?}"
+    );
+    drop(adding);
+    Ok(())
+}
+
+/// A step-down ends an executing sweep in flight. Two actions are overdue
+/// on a worker gone silent; the store holds the sweep's first timeout when
+/// the leader steps down, and the sweep times out nothing more.
+#[nativelink_test]
+async fn a_sweep_in_flight_at_a_step_down_times_out_nothing_more() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(1_000));
+    let fake = FakeRedisBackend::new();
+    fake.set_clock(MockClock::time);
+    let port = fake.clone().run().await;
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{port}")],
+        experimental_pub_sub_channel: Some("sub_channel".to_string()),
+        ..Default::default()
+    })
+    .await?;
+    fake.set_subscription_manager(store.subscription_manager().await?);
+    let (leader, _) = pair_on_store(store, &format!("http://replica-{port}:9091")).await?;
+    until_role(&leader, Role::Leader).await?;
+    let (worker, mut rx) = a_worker(1_000);
+    let worker_id = worker.id.clone();
+    leader.add_worker(worker).await?;
+    for n in 1..=2 {
+        leader
+            .add_action(
+                OperationId::from(format!("overdue-{n}").as_str()),
+                make_base_action_info(UNIX_EPOCH, DigestInfo::new([n; 32], 1)),
+            )
+            .await?;
+    }
+    leader.do_try_match_for_test().await?;
+    let mut started = 0;
+    while let Ok(message) = rx.try_recv() {
+        if let Some(update_for_worker::Update::StartAction(_)) = message.update {
+            started += 1;
+        }
+    }
+    assert_eq!(started, 2);
+    let registry = leader.worker_registry_for_test();
+    registry.remove_worker(&worker_id).await;
+    registry.hold_after_takeover(Duration::ZERO);
+    MockClock::advance(WORKER_TIMEOUT + Duration::from_secs(1));
+
+    fake.hold_listener(port);
+    let sweeping = {
+        let leader = leader.clone();
+        background_spawn!("executing_sweep", async move {
+            leader.sweep_executing_actions_for_test().await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !logs_contain("Timing out operation") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| make_err!(Code::DeadlineExceeded, "nothing was timed out"))?;
+    // What a step-down does first.
+    leader.leadership().set_role(Role::Starting);
+    leader.leadership().close();
+    fake.release_held();
+    tokio::time::timeout(Duration::from_secs(10), sweeping)
+        .await
+        .map_err(|_| make_err!(Code::DeadlineExceeded, "the sweep went on"))?
+        .map_err(|err| make_err!(Code::Internal, "{err}"))?;
+    logs_assert(|lines: &[&str]| {
+        let timed_out = lines
+            .iter()
+            .filter(|line| line.contains("Timing out operation"))
+            .count();
+        if timed_out == 1 {
+            Ok(())
+        } else {
+            Err(format!("{timed_out} timed out, not 1"))
+        }
+    });
+    Ok(())
+}
+
+/// How many of `listeners` see their action finished.
+async fn finished(listeners: &[Box<dyn ActionStateResult>]) -> Result<usize, Error> {
+    let mut finished = 0;
+    for listener in listeners {
+        if listener.as_state().await?.0.stage.is_finished() {
+            finished += 1;
+        }
+    }
+    Ok(finished)
+}
+
+/// A step-down ends an abandoned-queue sweep in flight. Two queued actions
+/// have had no client keepalive for longer than the client timeout; the
+/// store holds the sweep's first retirement when the leader steps down, and
+/// the sweep retires nothing more.
+#[nativelink_test]
+async fn an_abandoned_sweep_in_flight_at_a_step_down_retires_nothing_more() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(1_000));
+    let fake = FakeRedisBackend::new();
+    fake.set_clock(MockClock::time);
+    let port = fake.clone().run().await;
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{port}")],
+        experimental_pub_sub_channel: Some("sub_channel".to_string()),
+        ..Default::default()
+    })
+    .await?;
+    fake.set_subscription_manager(store.subscription_manager().await?);
+    let (leader, _) = pair_on_store(store, &format!("http://replica-{port}:9091")).await?;
+    until_role(&leader, Role::Leader).await?;
+    // Held, so the actions stay, but never polled, so no keepalive is sent.
+    let mut listeners = Vec::new();
+    for n in 1..=2 {
+        listeners.push(
+            leader
+                .add_action(
+                    OperationId::from(format!("abandoned-{n}").as_str()),
+                    make_base_action_info(UNIX_EPOCH, DigestInfo::new([n; 32], 1)),
+                )
+                .await?,
+        );
+    }
+    // Past the client timeout in one step, well short of what the state
+    // manager takes for the clock stepping. The lease, renewed on the real
+    // clock, is kept from expiring on the fake's.
+    let lease = fake.string("sl_").expect("the leader's lease");
+    MockClock::advance(Duration::from_secs(61));
+    fake.set_string("sl_", &lease);
+
+    fake.hold_listener(port);
+    let sweeping = {
+        let leader = leader.clone();
+        background_spawn!("abandoned_sweep", async move {
+            leader.sweep_abandoned_queued_actions_for_test().await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while finished(&listeners).await? == 0 {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .map_err(|_| make_err!(Code::DeadlineExceeded, "nothing was retired"))??;
+    // What a step-down does first.
+    leader.leadership().set_role(Role::Starting);
+    leader.leadership().close();
+    fake.release_held();
+    drop(
+        tokio::time::timeout(Duration::from_secs(10), sweeping)
+            .await
+            .map_err(|_| make_err!(Code::DeadlineExceeded, "the sweep went on"))?
+            .map_err(|err| make_err!(Code::Internal, "{err}"))?,
+    );
+    assert_eq!(
+        finished(&listeners).await?,
+        1,
+        "retired after the step-down"
+    );
     Ok(())
 }
 
@@ -1003,6 +1464,9 @@ async fn steps_down_when_sentinels_name(
         ]));
     }
     let mut sentinel = fake_redis_sentinel_stream("master", port);
+    // Its answer of no peers, which matches whatever master is asked about,
+    // gives way to the peers named here.
+    sentinel.remove("*3\r\n$8\r\nSENTINEL\r\n$9\r\nSENTINELS\r\n");
     add_to_response(
         &mut sentinel,
         redis::cmd("SENTINEL").arg("MASTER").arg("master"),
@@ -1151,19 +1615,8 @@ async fn a_second_scheduler_on_one_store_fails_to_build() -> Result<(), Error> {
     })
     .await?;
     fake.set_subscription_manager(store.subscription_manager().await?);
-    let db = |store| {
-        StoreAwaitedActionDb::new(
-            store,
-            Arc::new(Notify::new()),
-            MockInstantWrapped::default,
-            OperationId::default,
-            60,
-            60,
-            false,
-        )
-    };
-    let _first = db(store.clone()).await?.with_leader_lease()?;
-    let second = db(store).await?.with_leader_lease();
+    let _first = journaled_on(store.clone(), Leadership::shared(), true).await?;
+    let second = journaled_on(store, Leadership::shared(), true).await;
     assert!(second.is_err(), "a second scheduler fenced the same store");
     Ok(())
 }
@@ -1207,35 +1660,140 @@ async fn the_factory_leases_a_redis_scheduler_and_refuses_a_second() -> Result<(
     Ok(())
 }
 
-/// A standby runs no matching pass: it reads nothing of the queue the
-/// leader filled, so it judges nothing unsatisfiable and holds no worker
-/// for it. With one leader, that leader's own passes see the whole fleet.
+/// A db that counts the queue listings made of it: a matching pass makes
+/// one, and nothing else in these tests does.
+#[derive(MetricsComponent)]
+struct CountingDb<A: AwaitedActionDb> {
+    inner: A,
+    listings: Arc<AtomicUsize>,
+}
+
+impl<A: AwaitedActionDb> AwaitedActionDb for CountingDb<A> {
+    type Subscriber = A::Subscriber;
+
+    async fn get_awaited_action_by_id(
+        &self,
+        client_operation_id: &OperationId,
+    ) -> Result<Option<Self::Subscriber>, Error> {
+        self.inner
+            .get_awaited_action_by_id(client_operation_id)
+            .await
+    }
+
+    async fn get_all_awaited_actions(
+        &self,
+    ) -> Result<impl futures::Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+        self.inner.get_all_awaited_actions().await
+    }
+
+    async fn get_by_operation_id(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<Self::Subscriber>, Error> {
+        self.inner.get_by_operation_id(operation_id).await
+    }
+
+    async fn get_range_of_actions(
+        &self,
+        state: SortedAwaitedActionState,
+        start: Bound<SortedAwaitedAction>,
+        end: Bound<SortedAwaitedAction>,
+        desc: bool,
+    ) -> Result<impl futures::Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+        if matches!(state, SortedAwaitedActionState::Queued) {
+            self.listings.fetch_add(1, Ordering::AcqRel);
+        }
+        self.inner
+            .get_range_of_actions(state, start, end, desc)
+            .await
+    }
+
+    async fn update_awaited_action(&self, new_awaited_action: AwaitedAction) -> Result<(), Error> {
+        self.inner.update_awaited_action(new_awaited_action).await
+    }
+
+    async fn add_action(
+        &self,
+        client_operation_id: OperationId,
+        action_info: Arc<ActionInfo>,
+        no_event_action_timeout: Duration,
+    ) -> Result<Self::Subscriber, Error> {
+        self.inner
+            .add_action(client_operation_id, action_info, no_event_action_timeout)
+            .await
+    }
+
+    fn leader_lease(&self) -> Option<(Arc<Leadership>, Arc<dyn LeaderLease>)> {
+        self.inner.leader_lease()
+    }
+
+    fn state_replay(&self) -> Option<Arc<dyn StateReplay>> {
+        self.inner.state_replay()
+    }
+}
+
+/// A leasing scheduler on its own store on `fake`, and the count of the
+/// queue listings it makes.
+async fn counting_scheduler(
+    fake: &FakeRedisBackend<RedisSubscriptionManager>,
+) -> Result<(Arc<SimpleScheduler>, Arc<AtomicUsize>), Error> {
+    let port = fake.clone().run().await;
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{port}")],
+        experimental_pub_sub_channel: Some("sub_channel".to_string()),
+        ..Default::default()
+    })
+    .await?;
+    let listings = Arc::new(AtomicUsize::new(0));
+    let db = CountingDb {
+        inner: journaled_on(store, Leadership::shared(), true).await?,
+        listings: listings.clone(),
+    };
+    let spec = SimpleSpec {
+        worker_timeout_s: WORKER_TIMEOUT.as_secs(),
+        admin_address: format!("http://replica-{port}:9091"),
+        ..Default::default()
+    };
+    let (scheduler, _workers) = SimpleScheduler::new_with_callback(
+        &spec,
+        db,
+        || async move {},
+        Arc::new(Notify::new()),
+        MockInstantWrapped::default,
+        None,
+    );
+    Ok((scheduler, listings))
+}
+
+/// A standby runs no matching pass: it lists no queue, so it judges
+/// nothing unsatisfiable and holds no worker for anything. The leader's
+/// pass, counted the same way, lists its queue.
 #[nativelink_test]
 async fn a_standby_runs_no_matching_pass() -> Result<(), Error> {
     MockClock::set_time(Duration::from_secs(1_000));
     let fake = FakeRedisBackend::new();
     fake.set_clock(MockClock::time);
-    {
-        let leader = leasing_scheduler(&fake).await?;
-        until_role(&leader, Role::Leader).await?;
-        drop(
-            leader
-                .add_action(OperationId::from("queued"), action())
-                .await?,
-        );
-    }
-    // The lease the dropped leader held lasts until it expires.
-    let standby = leasing_scheduler(&fake).await?;
+    let (leader, leader_listings) = counting_scheduler(&fake).await?;
+    until_role(&leader, Role::Leader).await?;
+    drop(
+        leader
+            .add_action(OperationId::from("queued"), action())
+            .await?,
+    );
+    let (standby, standby_listings) = counting_scheduler(&fake).await?;
     until_role(&standby, Role::Standby).await?;
-    fake.reset_command_counts();
     standby.do_try_match_for_test().await?;
-    let queue_reads: u64 = fake
-        .command_counts()
-        .iter()
-        .filter(|(command, _)| command.starts_with("FT."))
-        .map(|(_, count)| count)
-        .sum();
-    assert_eq!(queue_reads, 0, "{:?}", fake.command_counts());
+    assert_eq!(
+        standby_listings.load(Ordering::Acquire),
+        0,
+        "the standby listed a queue"
+    );
+    let before = leader_listings.load(Ordering::Acquire);
+    leader.do_try_match_for_test().await?;
+    assert!(
+        leader_listings.load(Ordering::Acquire) > before,
+        "the leader's pass listed no queue"
+    );
     Ok(())
 }
 
@@ -1299,5 +1857,100 @@ async fn a_shutdown_requeues_what_workers_that_keep_nothing_run() -> Result<(), 
         ActionStage::Queued,
         "the action waited for the next leader's hold"
     );
+    Ok(())
+}
+
+/// A scheduler on Redis built as the server builds it, from config, on a
+/// store of its own on `fake`, the worker timeout short so the lease
+/// moves within a second.
+async fn configured_scheduler(
+    fake: &FakeRedisBackend<RedisSubscriptionManager>,
+) -> Result<(Arc<dyn ClientStateManager>, Arc<Leadership>), Error> {
+    let port = fake.clone().run().await;
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{port}")],
+        experimental_pub_sub_channel: Some("sub_channel".to_string()),
+        ..Default::default()
+    })
+    .await?;
+    let stores = StoreManager::new();
+    stores.add_store("scheduler", Store::new(store))?;
+    let spec = SchedulerSpec::Simple(SimpleSpec {
+        worker_timeout_s: 2,
+        experimental_backend: Some(ExperimentalSimpleSchedulerBackend::Redis(
+            ExperimentalRedisSchedulerBackend {
+                redis_store: "scheduler".to_string(),
+            },
+        )),
+        ..Default::default()
+    });
+    let (client, worker_scheduler, _) = scheduler_factory(&spec, &stores, None).await?;
+    let leadership = worker_scheduler
+        .expect("a simple scheduler serves workers")
+        .leadership()
+        .expect("a scheduler on Redis leases");
+    Ok((
+        client.expect("a simple scheduler serves clients"),
+        leadership,
+    ))
+}
+
+/// Waits for `leadership` to lead: within a few renewals of the lease
+/// coming free, on the real clock.
+async fn until_leading(leadership: &Leadership) -> Result<(), Error> {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        leadership
+            .watch_role()
+            .wait_for(|role| *role == Role::Leader),
+    )
+    .await
+    .map_err(|_| make_err!(Code::DeadlineExceeded, "never led"))?
+    .map(drop)
+    .map_err(|err| make_err!(Code::Internal, "{err}"))
+}
+
+/// What one configured leader was asked to run, the next one, taking over
+/// as the first steps down, finds under the client's id: the state is
+/// journaled to the store and replayed before the new leader opens.
+#[nativelink_test]
+async fn a_configured_leader_hands_its_state_to_the_next() -> Result<(), Error> {
+    let fake = FakeRedisBackend::new();
+    let (first, first_leadership) = configured_scheduler(&fake).await?;
+    until_leading(&first_leadership).await?;
+    let (second, second_leadership) = configured_scheduler(&fake).await?;
+    drop(
+        first
+            .add_action(OperationId::from("client-a"), action())
+            .await?,
+    );
+    first_leadership.stop();
+    until_leading(&second_leadership).await?;
+    let found = second
+        .filter_operations(OperationFilter {
+            client_operation_id: Some(OperationId::from("client-a")),
+            ..Default::default()
+        })
+        .await?
+        .count()
+        .await;
+    assert_eq!(found, 1, "the next leader does not know the operation");
+    Ok(())
+}
+
+/// A store that may evict keys, as the released chart's bundled Redis
+/// does, is warned of and alerted; the scheduler leads on it all the same.
+#[nativelink_test]
+async fn an_evicting_store_is_warned_of_and_runs() -> Result<(), Error> {
+    let fake = FakeRedisBackend::new();
+    fake.set_eviction_policy("allkeys-lru");
+    let (client, leadership) = configured_scheduler(&fake).await?;
+    until_leading(&leadership).await?;
+    drop(
+        client
+            .add_action(OperationId::from("client-a"), action())
+            .await?,
+    );
+    assert!(logs_contain("may evict keys"));
     Ok(())
 }

@@ -15,6 +15,7 @@
 use core::fmt::Write;
 use core::hash::BuildHasher;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use nativelink_util::background_spawn;
 use redis::Value;
@@ -159,6 +160,14 @@ pub fn fake_redis_stream() -> HashMap<String, String> {
         redis::cmd("SELECT").arg("3"),
         vec![Value::Okay, Value::Okay, Value::Okay],
     );
+    // A standard store asks the server's version as it connects.
+    add_to_response(
+        &mut responses,
+        redis::cmd("INFO").arg("server"),
+        vec![Value::BulkString(
+            b"# Server\r\nredis_version:7.4.0\r\n".to_vec(),
+        )],
+    );
     responses
 }
 
@@ -195,6 +204,11 @@ pub fn fake_redis_sentinel_stream(master_name: &str, redis_port: u16) -> HashMap
         &mut response,
         redis::cmd("SENTINEL").arg("MASTERS"),
         vec![Value::Array(vec![Value::Map(resp)])],
+    );
+    // No other sentinels, whatever master is asked about.
+    response.insert(
+        "*3\r\n$8\r\nSENTINEL\r\n$9\r\nSENTINELS\r\n".into(),
+        args_as_string(vec![Value::Array(vec![])]),
     );
     response
 }
@@ -267,7 +281,10 @@ async fn fake_redis<B>(
     fake_redis_internal(listener, listener_ready_tx, funcs).await;
 }
 
-async fn make_fake_redis_with_multiple_responses<B: BuildHasher + Clone + Send + 'static + Sync>(
+/// A fake whose `n`th connection answers from `responses[n % len]`.
+pub async fn make_fake_redis_with_multiple_responses<
+    B: BuildHasher + Clone + Send + 'static + Sync,
+>(
     responses: Vec<HashMap<String, String, B>>,
 ) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -291,4 +308,30 @@ pub async fn make_fake_redis_with_responses<B: BuildHasher + Clone + Send + 'sta
     responses: HashMap<String, String, B>,
 ) -> u16 {
     make_fake_redis_with_multiple_responses(vec![responses]).await
+}
+
+/// A fake that answers from `responses` as they stand when each command
+/// arrives, so a test can change its answers while it runs.
+pub async fn make_fake_redis_with_shared_responses<B: BuildHasher + Send + Sync + 'static>(
+    responses: Arc<Mutex<HashMap<String, String, B>>>,
+) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (listener_ready_tx, listener_ready_rx) = oneshot::channel::<()>();
+    let answer = move |buf: &[u8]| -> String {
+        let command = String::from_utf8_lossy(buf);
+        responses
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(key, _)| command.starts_with(key.as_str()))
+            .map_or_else(String::new, |(_, value)| value.clone())
+    };
+    background_spawn!("listener", async move {
+        fake_redis_internal(listener, listener_ready_tx, vec![answer]).await;
+    });
+    listener_ready_rx
+        .await
+        .expect("Expected successful listener boot");
+    port
 }

@@ -20,7 +20,6 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 
 use nativelink_error::Error;
-use nativelink_sim::Invariant::I11;
 use nativelink_sim::{Action, Backend, Scenario, Step, WorkerSpec, verdict};
 
 /// `burst` actions at zero workers, `workers` arriving at five seconds, and
@@ -56,22 +55,47 @@ fn burst_600_then_80_workers() -> Result<(), Error> {
         .map(drop)
 }
 
-/// The Redis backend reads the queue every pass (I11, S3); every client is
-/// answered.
+/// On Redis the state is in memory and a pass's changes reach the journal
+/// in one batch: the store commands between two passes stay within the
+/// bound, and every client is answered.
 #[test]
 #[ignore = "nightly: full size"]
 fn burst_600_then_80_workers_on_redis() -> Result<(), Error> {
     let report =
         burst_then_fleet("burst-600-then-80", 600, 80, 4_400).run_on(Backend::FakeRedis)?;
+    eprintln!(
+        "{} store commands at most between two passes",
+        report.facts.max_commands_per_pass
+    );
     assert_eq!(
         verdict(&report.violations),
-        BTreeSet::from([I11]),
+        BTreeSet::new(),
         "{:?}",
         report.violations
     );
     Ok(())
 }
 
+/// 200 workers take three waves of work, one after the other, on the
+/// journaled Redis backend as fast as in memory: a worker's result waits
+/// for its journal batch without holding up the next result, so freed
+/// slots are refilled at once.
+#[test]
+fn three_waves_on_200_workers_on_redis() -> Result<(), Error> {
+    let report = burst_then_fleet("three-waves-200", 1_200, 200, 0)
+        .settle(Duration::from_secs(10))
+        .run_on(Backend::FakeRedis)?;
+    assert_eq!(
+        verdict(&report.violations),
+        BTreeSet::new(),
+        "{:?}",
+        report.violations
+    );
+    Ok(())
+}
+
+/// Every client is answered in memory and on the journaled Redis backend,
+/// and no pass runs past the command bound on Redis.
 #[test]
 #[ignore = "nightly: 800 workers and 50,000 actions"]
 fn fleet_800() -> Result<(), Error> {
@@ -80,8 +104,9 @@ fn fleet_800() -> Result<(), Error> {
         .run()?;
     drop(reports);
     let redis = burst_then_fleet("fleet-800", 6_000, 800, 44_000).run_on(Backend::FakeRedis)?;
-    assert!(
-        verdict(&redis.violations).contains(&I11),
+    assert_eq!(
+        verdict(&redis.violations),
+        BTreeSet::new(),
         "{:?}",
         redis.violations
     );

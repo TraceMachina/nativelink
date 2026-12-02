@@ -35,6 +35,7 @@ use nativelink_scheduler::worker::{Worker, WorkerIdChosenBy};
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_util::background_spawn;
 use nativelink_util::action_messages::{OperationId, WorkerId};
+use nativelink_util::leadership::logged_status;
 use nativelink_util::operation_state_manager::UpdateOperationType;
 use nativelink_util::platform_properties::PlatformProperties;
 use rand::RngCore;
@@ -147,8 +148,11 @@ impl WorkerApiServer {
                             };
                             match weak_scheduler.upgrade() {
                                 Some(scheduler) => {
-                                    if let Err(err) =
-                                        scheduler.remove_timedout_workers(timestamp.as_secs()).await
+                                    if let Err(err) = while_leading(
+                                        &*scheduler,
+                                        scheduler.remove_timedout_workers(timestamp.as_secs()),
+                                    )
+                                    .await
                                     {
                                         error!(?err, "Failed to remove_timedout_workers",);
                                     }
@@ -160,7 +164,12 @@ impl WorkerApiServer {
                         _ = kill_ticker.tick(), if kill_revoked_enabled => {
                             match weak_scheduler.upgrade() {
                                 Some(scheduler) => {
-                                    if let Err(err) = scheduler.kill_revoked_operations().await {
+                                    if let Err(err) = while_leading(
+                                        &*scheduler,
+                                        scheduler.kill_revoked_operations(),
+                                    )
+                                    .await
+                                    {
                                         error!(?err, "Failed to kill_revoked_operations");
                                     }
                                 }
@@ -362,7 +371,6 @@ impl WorkerApi for WorkerApiServer {
     type ConnectWorkerStream = ConnectWorkerStream;
 
     #[instrument(
-        err,
         level = Level::ERROR,
         skip_all,
         fields(request = ?grpc_request.get_ref())
@@ -374,11 +382,23 @@ impl WorkerApi for WorkerApiServer {
         let resp = self
             .inner_connect_worker(grpc_request.into_inner())
             .await
-            .map_err(Into::into);
+            .map_err(logged_status);
         if resp.is_ok() {
             debug!(return = "Ok(<stream>)");
         }
         resp
+    }
+}
+
+/// Runs a timer's pass only while `scheduler` leads, ending it at a
+/// step-down: a scheduler that stood down acts on no worker.
+async fn while_leading(
+    scheduler: &dyn WorkerScheduler,
+    pass: impl Future<Output = Result<(), Error>>,
+) -> Result<(), Error> {
+    match scheduler.leadership() {
+        Some(leadership) => leadership.while_leading(pass).await.unwrap_or(Ok(())),
+        None => pass.await,
     }
 }
 

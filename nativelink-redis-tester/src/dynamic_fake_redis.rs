@@ -48,6 +48,9 @@ pub enum Fault {
     /// `-NOREPLICAS`, what a primary with `min-replicas-to-write` answers a
     /// write with once it has heard from too few replicas.
     NoReplicas,
+    /// The command runs and its reply waits this long (tokio time), with
+    /// the rest of what the connection was sent: a slow server.
+    Held(Duration),
 }
 
 impl Fault {
@@ -58,7 +61,7 @@ impl Fault {
             }
             Self::ReadOnly => "-READONLY You can't write against a read only replica.\r\n".into(),
             Self::Oom => "-OOM command not allowed when used memory > 'maxmemory'.\r\n".into(),
-            Self::AppliedThenDropped => String::new(),
+            Self::AppliedThenDropped | Self::Held(_) => String::new(),
             Self::NoReplicas => "-NOREPLICAS Not enough good replicas to write.\r\n".into(),
         }
     }
@@ -103,6 +106,19 @@ struct FaultPolicy {
     silent: HashSet<u16>,
     /// Ports whose connections read nothing; see `hold_listener`.
     held: HashSet<u16>,
+    /// What `INFO server` reports; 7.4.0 until set.
+    redis_version: Option<String>,
+    /// Past `maxmemory` with `noeviction`: a write that may grow memory is
+    /// refused, unless a script declaring `allow-oom` sends it.
+    out_of_memory: bool,
+    /// What `INFO memory` reports: `used_memory` and `maxmemory`.
+    memory: (u64, u64),
+    /// What `CONFIG GET maxmemory-policy` answers; `noeviction` until set.
+    eviction_policy: Option<String>,
+    /// The search indexes `FT._LIST` names.
+    search_indexes: Vec<String>,
+    /// How long the reply to the command just matched is held.
+    hold_reply: Option<Duration>,
 }
 
 impl FaultPolicy {
@@ -125,6 +141,16 @@ impl FaultPolicy {
                     .is_none_or(|prefix| key.is_some_and(|key| key.starts_with(prefix.as_str())))
         })?;
         let rule = &mut self.rules[index];
+        if let Fault::Held(hold) = rule.fault {
+            self.hold_reply = Some(hold);
+            if let Some(remaining) = &mut rule.remaining {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    self.rules.remove(index);
+                }
+            }
+            return None;
+        }
         let reply = (
             rule.fault.reply(),
             matches!(
@@ -252,6 +278,9 @@ enum ScriptKind {
     LeaseAcquire,
     LeaseRenew,
     LeaseRelease,
+    JournalAppend,
+    FencedStringSet,
+    FencedUnlink,
 }
 
 /// The scripts the fake has a stand-in for, by the SHA1 Redis knows each
@@ -279,7 +308,23 @@ const STAND_INS: &[(&str, ScriptKind)] = &[
         "06e5f00abca8e7157a89e90a4a656fd00ed55c78",
         ScriptKind::LeaseRelease,
     ),
+    (ACQUIRE_ALLOW_OOM_SHA, ScriptKind::LeaseAcquire),
+    (
+        "18652d4d7a84d0226b128c7e8a5267db4a3415e1",
+        ScriptKind::JournalAppend,
+    ),
+    (
+        "31a65c200cc5b966d45b8854a12ea6808beb8b17",
+        ScriptKind::FencedStringSet,
+    ),
+    (
+        "1072c2132ed614c6e3cef361d42be84e98d897c5",
+        ScriptKind::FencedUnlink,
+    ),
 ];
+
+/// The lease acquire as sent to Redis 7, declaring `allow-oom`.
+const ACQUIRE_ALLOW_OOM_SHA: &str = "9397a41ff440905afe467cf191f403f4d3da6823";
 
 impl ScriptKind {
     fn of_sha(sha: &str) -> Option<Self> {
@@ -402,6 +447,21 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
         self.strings.lock().unwrap().get(key).cloned()
     }
 
+    /// The string keys starting with `prefix`, sorted.
+    pub fn string_keys(&self, prefix: &str) -> Vec<String> {
+        self.remove_expired();
+        let mut keys: Vec<String> = self
+            .strings
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
     /// Sets the string `key` holds, with no expiry.
     pub fn set_string(&self, key: &str, value: &str) {
         self.strings
@@ -466,6 +526,75 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
             faults: self.faults.clone(),
             ..fork
         }
+    }
+
+    /// The version `INFO server` reports from now on. Below 7 a script
+    /// that declares flags does not compile, as on Redis 6.
+    pub fn set_redis_version(&self, version: &str) {
+        self.faults.lock().unwrap().redis_version = Some(version.to_string());
+    }
+
+    fn redis_major_version(&self) -> u32 {
+        self.faults
+            .lock()
+            .unwrap()
+            .redis_version
+            .as_deref()
+            .and_then(|version| version.split('.').next()?.parse().ok())
+            .unwrap_or(7)
+    }
+
+    /// Whether the server is past `maxmemory` from now on: a write that
+    /// may grow memory answers `OOM`, as on Redis 7 with `noeviction`.
+    pub fn set_out_of_memory(&self, out_of_memory: bool) {
+        self.faults.lock().unwrap().out_of_memory = out_of_memory;
+    }
+
+    /// Whether running `kind` now would send a command Redis refuses when
+    /// out of memory (`SET`, `INCR`, `HSET`; not `PEXPIRE`, `DEL`).
+    fn grows_memory(&self, kind: ScriptKind, keys: &[String], argv: &[OwnedFrame]) -> bool {
+        match kind {
+            ScriptKind::VersionSet
+            | ScriptKind::FencedVersionSet
+            | ScriptKind::FencedSet
+            | ScriptKind::JournalAppend
+            | ScriptKind::FencedStringSet => true,
+            ScriptKind::LeaseAcquire => {
+                let token = argv[0].as_bytes().unwrap_or_default();
+                !self
+                    .strings
+                    .lock()
+                    .unwrap()
+                    .get(&keys[0])
+                    .is_some_and(|held| {
+                        held.as_bytes().starts_with(token)
+                            && held.as_bytes().get(token.len()) == Some(&b' ')
+                    })
+            }
+            ScriptKind::LeaseRenew | ScriptKind::LeaseRelease | ScriptKind::FencedUnlink => false,
+        }
+    }
+
+    /// What `INFO memory` reports from now on: `used` bytes against a
+    /// `maxmemory` of `max` (0 is none).
+    pub fn set_memory(&self, used: u64, max: u64) {
+        self.faults.lock().unwrap().memory = (used, max);
+    }
+
+    /// The search indexes `FT._LIST` names from now on, as if created.
+    pub fn set_search_indexes(&self, names: &[&str]) {
+        self.faults.lock().unwrap().search_indexes =
+            names.iter().map(|name| (*name).to_string()).collect();
+    }
+
+    /// The search indexes left.
+    pub fn search_indexes(&self) -> Vec<String> {
+        self.faults.lock().unwrap().search_indexes.clone()
+    }
+
+    /// What `CONFIG GET maxmemory-policy` answers from now on.
+    pub fn set_eviction_policy(&self, policy: &str) {
+        self.faults.lock().unwrap().eviction_policy = Some(policy.to_string());
     }
 
     /// Whether `ROLE` reports this server a replica from now on.
@@ -665,6 +794,45 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                 self.remove_key(&keys[0]);
                 Value::Int(1)
             }
+            ScriptKind::JournalAppend => {
+                if !holds(&keys[1], &arg(0)) {
+                    self.faults.lock().unwrap().fence_refusals += 1;
+                    return Value::Int(-1);
+                }
+                let mut strings = self.strings.lock().unwrap();
+                strings.insert(keys[0].clone(), arg(2));
+                let head = strings
+                    .get(&keys[2])
+                    .map_or(0, |head| head.parse::<i64>().expect("Head not a number"));
+                if number(1) > head {
+                    strings.insert(keys[2].clone(), arg(1));
+                }
+                Value::Int(head)
+            }
+            ScriptKind::FencedStringSet => {
+                if !holds(&keys[1], &arg(0)) {
+                    self.faults.lock().unwrap().fence_refusals += 1;
+                    return Value::Int(-1);
+                }
+                self.set_string(&keys[0], &arg(1));
+                Value::Int(1)
+            }
+            ScriptKind::FencedUnlink => {
+                if !holds(&keys[0], &arg(0)) {
+                    self.faults.lock().unwrap().fence_refusals += 1;
+                    return Value::Int(-1);
+                }
+                let mut removed = 0;
+                for key in &keys[1..] {
+                    let present = self.strings.lock().unwrap().contains_key(key)
+                        || self.table.lock().unwrap().contains_key(key);
+                    if present {
+                        self.remove_key(key);
+                        removed += 1;
+                    }
+                }
+                Value::Int(removed)
+            }
         }
     }
 
@@ -770,9 +938,11 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
     /// Returns how many went.
     pub fn evict_prefix(&self, prefix: &str) -> usize {
         let mut table = self.table.lock().unwrap();
-        let before = table.len();
+        let mut strings = self.strings.lock().unwrap();
+        let before = table.len() + strings.len();
         table.retain(|key, _| !key.starts_with(prefix));
-        before - table.len()
+        strings.retain(|key, _| !key.starts_with(prefix));
+        before - table.len() - strings.len()
     }
 
     /// Commands received since the last reset, by upper-case name.
@@ -883,6 +1053,11 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                         .lock()
                         .unwrap()
                         .on_command(port, &cmd.to_ascii_uppercase(), key);
+                let slow_reply = self.faults.lock().unwrap().hold_reply.take();
+                if let Some(slow_reply) = slow_reply {
+                    hold =
+                        Some(hold.map_or(slow_reply, |longest: Duration| longest.max(slow_reply)));
+                }
                 if let Some((reply, false, _)) = &fault {
                     output.push_str(reply);
                     if buf_index == buf.len() {
@@ -907,6 +1082,13 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                             panic!("Script should be a bulkstring: {args:?}");
                         };
                         let body = str::from_utf8(script).expect("Script not UTF-8");
+                        if body.starts_with("#!") && self.redis_major_version() < 7 {
+                            output.push_str("-ERR Error compiling script (new function): user_script:1: unexpected symbol near '#'\r\n");
+                            if buf_index == buf.len() {
+                                break;
+                            }
+                            continue;
+                        }
                         let sha = redis::Script::new(body).get_hash().to_string();
                         let Some(kind) = ScriptKind::of_sha(&sha) else {
                             let first_line = body.lines().next().unwrap_or_default();
@@ -957,6 +1139,31 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                         Value::Array(Vec::new()),
                     ]),
 
+                    "INFO"
+                        if args.first().and_then(OwnedFrame::as_bytes)
+                            == Some(b"memory".as_slice()) =>
+                    {
+                        let (used, max) = self.faults.lock().unwrap().memory;
+                        Value::BulkString(
+                            format!("# Memory\r\nused_memory:{used}\r\nmaxmemory:{max}\r\n")
+                                .into_bytes(),
+                        )
+                    }
+                    "INFO"
+                        if args.first().and_then(OwnedFrame::as_bytes)
+                            == Some(b"server".as_slice()) =>
+                    {
+                        let version = self
+                            .faults
+                            .lock()
+                            .unwrap()
+                            .redis_version
+                            .clone()
+                            .unwrap_or_else(|| "7.4.0".to_string());
+                        Value::BulkString(
+                            format!("# Server\r\nredis_version:{version}\r\n").into_bytes(),
+                        )
+                    }
                     "INFO" => {
                         let connected = self.connected_replicas.load(Ordering::Acquire);
                         let min = self.min_replicas_to_write.load(Ordering::Acquire);
@@ -975,6 +1182,94 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                         )
                     }
 
+                    "GET" => self
+                        .strings
+                        .lock()
+                        .unwrap()
+                        .get(key.expect("GET names a key"))
+                        .map_or(Value::Nil, |value| {
+                            Value::BulkString(value.clone().into_bytes())
+                        }),
+                    "MGET" => {
+                        let strings = self.strings.lock().unwrap();
+                        Value::Array(
+                            args.iter()
+                                .map(|key| {
+                                    str::from_utf8(key.as_bytes().expect("Key not bytes"))
+                                        .ok()
+                                        .and_then(|key| strings.get(key))
+                                        .map_or(Value::Nil, |value| {
+                                            Value::BulkString(value.clone().into_bytes())
+                                        })
+                                })
+                                .collect(),
+                        )
+                    }
+                    "SCAN" => {
+                        let pattern = args
+                            .iter()
+                            .position(|arg| {
+                                arg.as_bytes()
+                                    .is_some_and(|arg| arg.eq_ignore_ascii_case(b"MATCH"))
+                            })
+                            .and_then(|at| args.get(at + 1)?.as_bytes())
+                            .and_then(|pattern| str::from_utf8(pattern).ok())
+                            .unwrap_or("*")
+                            .to_string();
+                        // Only the patterns the store sends: an escaped
+                        // prefix and a final `*`.
+                        let mut prefix = String::new();
+                        let mut chars = pattern.trim_end_matches('*').chars();
+                        while let Some(c) = chars.next() {
+                            prefix.push(if c == '\\' {
+                                chars.next().unwrap_or(c)
+                            } else {
+                                c
+                            });
+                        }
+                        let mut keys: Vec<Value> = self
+                            .strings
+                            .lock()
+                            .unwrap()
+                            .keys()
+                            .chain(self.table.lock().unwrap().keys())
+                            .filter(|key| key.starts_with(&prefix))
+                            .map(|key| Value::BulkString(key.clone().into_bytes()))
+                            .collect();
+                        keys.dedup();
+                        Value::Array(vec![Value::BulkString(b"0".to_vec()), Value::Array(keys)])
+                    }
+                    "CONFIG" => {
+                        let name = args
+                            .get(1)
+                            .and_then(OwnedFrame::as_bytes)
+                            .and_then(|name| str::from_utf8(name).ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        let value = match name.as_str() {
+                            "maxmemory-policy" => Some(
+                                self.faults
+                                    .lock()
+                                    .unwrap()
+                                    .eviction_policy
+                                    .clone()
+                                    .unwrap_or_else(|| "noeviction".to_string()),
+                            ),
+                            "maxmemory" => Some(self.faults.lock().unwrap().memory.1.to_string()),
+                            _ => None,
+                        };
+                        Value::Map(
+                            value
+                                .into_iter()
+                                .map(|value| {
+                                    (
+                                        Value::BulkString(name.clone().into_bytes()),
+                                        Value::BulkString(value.into_bytes()),
+                                    )
+                                })
+                                .collect(),
+                        )
+                    }
                     "PSUBSCRIBE" => {
                         // This does nothing at the moment, maybe we need to implement it later.
                         Value::Int(0)
@@ -1012,6 +1307,24 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                         Value::Int(i64::try_from(receivers.len()).unwrap_or(i64::MAX))
                     }
 
+                    "FT._LIST" => Value::Array(
+                        self.faults
+                            .lock()
+                            .unwrap()
+                            .search_indexes
+                            .iter()
+                            .map(|name| Value::BulkString(name.clone().into_bytes()))
+                            .collect(),
+                    ),
+                    "FT.DROPINDEX" => {
+                        let name = key.unwrap_or_default().to_string();
+                        self.faults
+                            .lock()
+                            .unwrap()
+                            .search_indexes
+                            .retain(|index| *index != name);
+                        Value::Okay
+                    }
                     "FT.AGGREGATE" => {
                         // The query is either "*" (match all) or @field:{ value }.
                         let OwnedFrame::BulkString(ref raw_query) = args[1] else {
@@ -1174,7 +1487,18 @@ impl<S: SubscriptionManagerNotify + Send + 'static + Sync> FakeRedisBackend<S> {
                                     .to_string()
                             })
                             .collect();
-                        self.run_script(kind, &keys, &args[2 + key_count..])
+                        let script_args = &args[2 + key_count..];
+                        if self.faults.lock().unwrap().out_of_memory
+                            && sha != ACQUIRE_ALLOW_OOM_SHA
+                            && self.grows_memory(kind, &keys, script_args)
+                        {
+                            output.push_str(&Fault::Oom.reply());
+                            if buf_index == buf.len() {
+                                break;
+                            }
+                            continue;
+                        }
+                        self.run_script(kind, &keys, script_args)
                     }
 
                     "HMSET" => {

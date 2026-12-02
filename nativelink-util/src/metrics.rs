@@ -1309,6 +1309,60 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("{renewal}")
             .build(),
 
+        journal_unjournaled_acks: meter
+            .u64_counter("scheduler.journal.unjournaled_acks")
+            .with_description(
+                "Scheduler transitions answered before their journal record was durable, past the reply bound or while the journal was degraded; a failover now runs them again",
+            )
+            .with_unit("{record}")
+            .build(),
+
+        journal_degraded: meter
+            .u64_gauge("scheduler.journal.degraded")
+            .with_description(
+                "1 while the scheduler's journal appends nothing because its store is full or too slow, 0 otherwise; scheduling goes on from memory",
+            )
+            .build(),
+
+        journal_missing_batches: meter
+            .u64_counter("scheduler.journal.missing_records")
+            .with_description(
+                "Journal batches a new leader found missing from the log it replayed; the operations they touched stay at their previous state",
+            )
+            .with_unit("{batch}")
+            .build(),
+
+        journal_skipped_records: meter
+            .u64_counter("scheduler.journal.skipped_records")
+            .with_description(
+                "Journal fact records of a kind this scheduler does not know, as a rollback from a newer image leaves; skipped, and nothing else depends on them",
+            )
+            .with_unit("{record}")
+            .build(),
+
+        journal_undecodable_records: meter
+            .u64_counter("scheduler.journal.undecodable_records")
+            .with_description(
+                "Journal records a new leader could not read; their operations are forgotten, so their clients are told NotFound and execute again",
+            )
+            .with_unit("{record}")
+            .build(),
+
+        journal_evicting_store: meter
+            .u64_gauge("scheduler.journal.evicting_store")
+            .with_description(
+                "1 when the scheduler's state store may evict keys (its maxmemory-policy is not noeviction), 0 when it may not",
+            )
+            .build(),
+
+        journal_import_skipped: meter
+            .u64_counter("scheduler.journal.import_skipped")
+            .with_description(
+                "Operations of the previous scheduler backend left out of the journal because importing them ran past its bound",
+            )
+            .with_unit("{operation}")
+            .build(),
+
         sweep_failures: meter
             .u64_counter("scheduler.sweep.failures")
             .with_description("Abandoned-queue sweeps that ended in an error before finishing")
@@ -1410,6 +1464,20 @@ pub struct SchedulerOtlpMetrics {
     pub awaited_action_orphans: metrics::Counter<u64>,
     /// Lease writes the primary applied and no replica acknowledged in time.
     pub lease_unreplicated_renewals: metrics::Counter<u64>,
+    /// Transitions answered before their journal record was durable.
+    pub journal_unjournaled_acks: metrics::Counter<u64>,
+    /// 1 while the journal appends nothing.
+    pub journal_degraded: metrics::Gauge<u64>,
+    /// Batches missing from a replayed log.
+    pub journal_missing_batches: metrics::Counter<u64>,
+    /// Fact records of a kind a replay does not know.
+    pub journal_skipped_records: metrics::Counter<u64>,
+    /// Records a replay could not read.
+    pub journal_undecodable_records: metrics::Counter<u64>,
+    /// 1 when the state store may evict keys.
+    pub journal_evicting_store: metrics::Gauge<u64>,
+    /// Operations of the previous backend not imported.
+    pub journal_import_skipped: metrics::Counter<u64>,
     /// Abandoned-queue sweeps that failed before finishing.
     pub sweep_failures: metrics::Counter<u64>,
     /// Actions sized by the historical resource scheduler, by source.
@@ -1631,6 +1699,47 @@ pub fn record_awaited_action_orphan(site: &'static str) {
 /// store acknowledged in time.
 pub fn record_unreplicated_lease_renewal() {
     SCHEDULER_METRICS.lease_unreplicated_renewals.add(1, &[]);
+}
+
+/// Records transitions answered before their journal records were durable.
+pub fn record_unjournaled_acks(records: u64) {
+    SCHEDULER_METRICS.journal_unjournaled_acks.add(records, &[]);
+}
+
+/// Whether the scheduler's journal is degraded, appending nothing.
+pub fn set_journal_degraded(degraded: bool) {
+    SCHEDULER_METRICS
+        .journal_degraded
+        .record(u64::from(degraded), &[]);
+}
+
+/// Records a batch missing from the log a new leader replayed.
+pub fn record_missing_journal_batch() {
+    SCHEDULER_METRICS.journal_missing_batches.add(1, &[]);
+}
+
+/// Records a journal record a new leader could not read.
+pub fn record_skipped_journal_record() {
+    SCHEDULER_METRICS.journal_skipped_records.add(1, &[]);
+}
+
+/// Records a journal record a replay could not read.
+pub fn record_undecodable_journal_record() {
+    SCHEDULER_METRICS.journal_undecodable_records.add(1, &[]);
+}
+
+/// Whether the scheduler's state store may evict keys.
+pub fn set_journal_store_evicts(evicts: bool) {
+    SCHEDULER_METRICS
+        .journal_evicting_store
+        .record(u64::from(evicts), &[]);
+}
+
+/// Records operations of the previous backend left out of the journal.
+pub fn record_import_skipped(operations: u64) {
+    SCHEDULER_METRICS
+        .journal_import_skipped
+        .add(operations, &[]);
 }
 
 /// Records an abandoned-queue sweep that failed before finishing.

@@ -31,6 +31,7 @@ use nativelink_util::action_messages::{
     LOST_RESULT_ERROR_TIP, OperationId, STORE_UNREACHABLE_ERROR_TIP, WorkerId,
 };
 use nativelink_util::instant_wrapper::InstantWrapper;
+use nativelink_util::leadership::is_not_leader;
 use nativelink_util::metrics::{
     AgeBuckets, EXECUTION_METRICS, EXECUTION_RESULT, EXECUTION_STAGE, ExecutionResult,
     ExecutionStage, record_awaited_action_orphan, record_dispatch_requeue, record_queue_retired,
@@ -2037,6 +2038,12 @@ where
                 // ceiling (found by the simulation harness, 2026-11-04). The
                 // same bounded budget and backoff cover both; a store that
                 // stays down fails the update as before.
+                // A refusal for the lease is not transient: this process no
+                // longer leads, and applying the change again would decide
+                // more than its one change.
+                if is_not_leader(&err) {
+                    return Err(err);
+                }
                 if is_transient_store_error(err.code) {
                     if err.code != Code::Aborted {
                         unknown_writes.push(now);

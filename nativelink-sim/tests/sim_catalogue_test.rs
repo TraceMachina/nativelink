@@ -23,9 +23,10 @@ use core::time::Duration;
 
 use nativelink_config::schedulers::PropertyType;
 use nativelink_error::{Code, Error};
-use nativelink_sim::Invariant::{I8, I11};
+use nativelink_sim::Invariant::I8;
 use nativelink_sim::{
-    Action, Backend, Event, Expect, Fault, Link, Outcome, Report, Run, Scenario, Step, WorkerSpec,
+    Action, Backend, Event, Expect, Fault, LEADER, Link, Outcome, Report, Run, Scenario, Step,
+    WorkerSpec,
 };
 
 fn report(reports: &[Report], backend: Backend) -> &Report {
@@ -75,11 +76,7 @@ fn queue_1k_behind_a_busy_worker() -> Result<(), Error> {
         .workers(1, WorkerSpec::default())
         .at(0, Step::execute("busy", Action::new(9_999).run_ms(30_000)))
         .command_bound(500)
-        .settle(Duration::from_mins(2))
-        .expect(
-            Backend::FakeRedis,
-            Expect::known_failure(&[I11], "S3: the queue read is O(queue) per pass"),
-        );
+        .settle(Duration::from_mins(2));
     for i in 0..1_000u32 {
         let op = format!("c{i}");
         scenario = scenario
@@ -473,22 +470,59 @@ fn ack_never_arrives() -> Result<(), Error> {
 #[test]
 fn evict_queued_record() -> Result<(), Error> {
     let mut scenario = Scenario::new("evict-queued-record", 19)
-        .at(2_000, Step::redis_evict("aa_"))
+        .at(2_000, Step::redis_evict("sj_"))
+        .at(2_000, Step::redis_evict("ss_"))
         .at(4_000, Step::add_workers(2, WorkerSpec::default()))
         .settle(Duration::from_mins(2));
     for i in 0..5u32 {
         scenario = scenario.at(0, Step::execute(&format!("c{i}"), Action::new(i)));
     }
-    // The review expected the clients to wait on records that are gone. They
-    // do not wait for long: the next keepalive reads NotFound, the clients
-    // execute again as Bazel would, and every action runs once.
+    // The leader keeps its state in memory: evicting the journal costs a
+    // successor what it would replay, never the leader what it runs. No
+    // client has to execute again, and every action runs once.
     let reports = scenario.run()?;
     let redis = report(&reports, Backend::FakeRedis);
     assert_eq!(
         redis.count(|e| matches!(e, Event::ClientResubmit { .. })),
-        5,
+        0,
         "{}",
         redis.trace()
+    );
+    Ok(())
+}
+
+/// The journal is evicted and then the leader dies, before any worker
+/// comes: the next leader replays nothing of the queue, so every client is
+/// told its operation is gone and executes again, and each action runs
+/// once. The loss costs a resubmission, never a wrong answer.
+#[test]
+fn evict_queued_record_then_fail_over() -> Result<(), Error> {
+    let mut scenario = Scenario::new("evict-queued-record-then-fail-over", 19)
+        .backends(&[Backend::Replicas(2)])
+        .at(2_000, Step::redis_evict("sj_"))
+        .at(2_000, Step::redis_evict("ss_"))
+        .at(3_000, Step::SchedulerDown.on(LEADER))
+        .at(4_000, Step::add_workers(2, WorkerSpec::default()))
+        .settle(Duration::from_mins(2));
+    for i in 0..5u32 {
+        scenario = scenario.at(0, Step::execute(&format!("c{i}"), Action::new(i)));
+    }
+    let report = scenario.run_on(Backend::Replicas(2))?;
+    assert_eq!(
+        report.count(|e| matches!(e, Event::ClientResubmit { .. })),
+        5,
+        "{}",
+        report.trace()
+    );
+    for i in 0..5u32 {
+        assert_eq!(executions(&report, &format!("a{i}")), 1, "a{i}");
+    }
+    let outcomes = report.outcomes();
+    assert!(
+        outcomes
+            .values()
+            .all(|outcome| *outcome == Some(Outcome::Exited(0))),
+        "{outcomes:?}"
     );
     Ok(())
 }

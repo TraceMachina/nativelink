@@ -29,7 +29,6 @@ use nativelink_proto::com::github::trace_machina::nativelink::events::{
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ActionAttemptEnded, AttemptEndReason, UpdateForWorker, update_for_worker,
 };
-use nativelink_redis_tester::Fault;
 use nativelink_scheduler::api_worker_scheduler::AVOID_FALLBACK_AFTER;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::Worker;
@@ -398,53 +397,6 @@ async fn with_the_sweep_off_a_waiting_client_stops_the_worker_before_the_action_
             "{case}: queued again once stopped"
         );
     }
-    Ok(())
-}
-
-/// With the executing sweep off, a waiting client's check also writes a
-/// result the store refused once the action is overdue: the action
-/// completes with it instead of waiting on a sweep that never runs.
-#[nativelink_test]
-async fn with_the_sweep_off_a_waiting_client_writes_a_held_result() -> Result<(), Error> {
-    MockClock::set_time(Duration::from_secs(NOW_TIME));
-    let BackendScheduler {
-        scheduler,
-        fake_redis,
-        ..
-    } = scheduler_on(Backend::FakeRedis, &spec()).await?;
-    let fake_redis = fake_redis.expect("a fake Redis");
-    let (worker_id, mut rx) = add_worker(&scheduler, "worker", 2).await?;
-    let (mut listener, operation_id) = running_on(&scheduler, &mut rx).await?;
-
-    // The store refuses every write of the result; it is held here.
-    let held = ActionStage::Completed(ActionResult {
-        exit_code: 7,
-        ..ActionResult::default()
-    });
-    fake_redis.fail_commands("EVALSHA", Some("aa_"), Fault::Error("refused".into()), None);
-    drop(
-        scheduler
-            .update_action(
-                &worker_id,
-                &OperationId::from(operation_id.as_str()),
-                UpdateOperationType::UpdateWithActionStage(held.clone()),
-            )
-            .await,
-    );
-    fake_redis.clear_faults();
-
-    let client = tokio::spawn(async move {
-        loop {
-            let (state, _origin_metadata) = listener.changed().await?;
-            if state.stage.is_finished() {
-                return Ok::<_, Error>(state.stage.clone());
-            }
-        }
-    });
-    wait_with_client(&scheduler, &worker_id, 2 * CEILING_S).await?;
-    assert!(client.is_finished(), "the client saw no result");
-    assert_eq!(client.await.expect("the client's task")?, held);
-    assert_eq!(sent(&mut rx), (vec![], vec![]), "not run again");
     Ok(())
 }
 

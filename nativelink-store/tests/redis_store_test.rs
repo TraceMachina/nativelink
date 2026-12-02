@@ -26,7 +26,8 @@ use nativelink_macro::nativelink_test;
 use nativelink_redis_tester::{
     FakeRedisBackend, Fault, ReadOnlyRedis, SubscriptionManagerNotify, add_lua_script,
     add_to_response, add_to_response_raw, fake_redis_sentinel_master_stream,
-    fake_redis_sentinel_stream, fake_redis_stream, make_fake_redis_with_responses,
+    fake_redis_sentinel_stream, fake_redis_stream, make_fake_redis_with_multiple_responses,
+    make_fake_redis_with_responses, make_fake_redis_with_shared_responses,
 };
 use nativelink_store::cas_utils::ZERO_BYTE_DIGESTS;
 use nativelink_store::existence_cache_store::ExistenceCacheStore;
@@ -46,7 +47,7 @@ use nativelink_util::store_trait::{
 use nativelink_util::telemetry_spool::{SegmentPointer, SegmentPointers};
 use pretty_assertions::assert_eq;
 use redis::{PushInfo, RedisError, Value, make_extension_error};
-use redis_test::{MockCmd, MockRedisConnection};
+use redis_test::{IntoRedisValue, MockCmd, MockRedisConnection};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{sleep, timeout};
 use tracing::{Instrument, info, info_span};
@@ -1319,6 +1320,315 @@ async fn test_sentinel_connect_other_db() {
         ..Default::default()
     };
     RedisStore::new_standard(spec).await.expect("Working spec");
+}
+
+/// A fake master whose `STRLEN key` answers `len`, so a test can tell which
+/// master a read reached.
+fn fake_master_answering(len: i64) -> HashMap<String, String> {
+    let mut responses = add_lua_version_script(fake_redis_sentinel_master_stream());
+    add_to_response(
+        &mut responses,
+        redis::cmd("STRLEN").arg("key"),
+        vec![Value::Int(len), Value::Boolean(true)],
+    );
+    responses
+}
+
+/// A fake sentinel whose configuration at `epoch` names the master on
+/// `master_port`, and which knows the sentinels on `peers`.
+async fn fake_sentinel(epoch: i64, master_port: u16, peers: &[u16]) -> u16 {
+    make_fake_redis_with_responses(sentinel_answering(epoch, master_port, peers)).await
+}
+
+fn sentinel_answering(epoch: i64, master_port: u16, peers: &[u16]) -> HashMap<String, String> {
+    let mut responses = fake_redis_sentinel_stream("master", master_port);
+    let master = vec![
+        ("name".into_redis_value(), "master".into_redis_value()),
+        ("ip".into_redis_value(), "127.0.0.1".into_redis_value()),
+        (
+            "port".into_redis_value(),
+            i64::from(master_port).into_redis_value(),
+        ),
+        ("flags".into_redis_value(), "master".into_redis_value()),
+        (
+            "config-epoch".into_redis_value(),
+            epoch.to_string().into_redis_value(),
+        ),
+    ];
+    add_to_response(
+        &mut responses,
+        redis::cmd("SENTINEL").arg("MASTERS"),
+        vec![Value::Array(vec![Value::Map(master)])],
+    );
+    responses.retain(|command, _| !command.contains("SENTINELS"));
+    let peers = peers
+        .iter()
+        .map(|port| {
+            Value::Map(vec![
+                ("ip".into_redis_value(), "127.0.0.1".into_redis_value()),
+                (
+                    "port".into_redis_value(),
+                    i64::from(*port).into_redis_value(),
+                ),
+            ])
+        })
+        .collect();
+    add_to_response(
+        &mut responses,
+        redis::cmd("SENTINEL").arg("SENTINELS").arg("master"),
+        vec![Value::Array(peers)],
+    );
+    responses
+}
+
+fn sentinel_spec(sentinel_port: u16) -> RedisSpec {
+    RedisSpec {
+        addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
+        mode: RedisMode::Sentinel,
+        connection_timeout_ms: 5_000,
+        health_check_timeout_ms: 200,
+        ..Default::default()
+    }
+}
+
+/// A store still connected to a master the sentinels have replaced, which
+/// still answers as a master, moves to the master of the newest
+/// configuration a sentinel reports. The first check learns the second
+/// sentinel from the first; the next one sees its newer configuration.
+#[nativelink_test]
+async fn a_sentinel_store_follows_the_newest_configuration() -> Result<(), Error> {
+    let old_master = make_fake_redis_with_responses(fake_master_answering(1)).await;
+    let new_master = make_fake_redis_with_responses(fake_master_answering(2)).await;
+    let promoting = fake_sentinel(2, new_master, &[]).await;
+    let stale = fake_sentinel(1, old_master, &[promoting]).await;
+    let store = RedisStore::new_standard(sentinel_spec(stale)).await?;
+    assert_eq!(store.has("key").await?, Some(1));
+
+    assert!(!store.check_master().await?);
+    assert!(store.check_master().await?);
+    assert_eq!(store.has("key").await?, Some(2));
+    assert!(!store.check_master().await?);
+    Ok(())
+}
+
+/// A master whose data connection stops answering, or answers `ROLE` as a
+/// replica, is resolved again through the sentinels. The first connection
+/// of each pair is the sentinel client's own role check, which answers.
+#[nativelink_test]
+async fn a_sentinel_master_that_stops_answering_or_steps_down_is_resolved_again()
+-> Result<(), Error> {
+    let mut replica = fake_redis_sentinel_master_stream();
+    add_to_response(
+        &mut replica,
+        &redis::cmd("ROLE"),
+        vec![Value::Array(vec![
+            "slave".into_redis_value(),
+            "127.0.0.1".into_redis_value(),
+            6379.into_redis_value(),
+            "connected".into_redis_value(),
+            0.into_redis_value(),
+        ])],
+    );
+    for data_connection in [fake_redis_stream(), replica] {
+        let master = make_fake_redis_with_multiple_responses(vec![
+            add_lua_version_script(fake_redis_sentinel_master_stream()),
+            add_lua_version_script(data_connection),
+        ])
+        .await;
+        let sentinel = fake_sentinel(1, master, &[]).await;
+        let store = RedisStore::new_standard(sentinel_spec(sentinel)).await?;
+        assert!(store.check_master().await?);
+    }
+    Ok(())
+}
+
+/// One address with sentinels of two configurations behind it, as a
+/// headless service has: each new connection may reach either. A
+/// re-resolution goes to the master of the newest configuration seen, not
+/// to whatever the next connection's sentinel names.
+#[nativelink_test]
+async fn a_re_resolution_reaches_the_newest_master_past_a_stale_sentinel() -> Result<(), Error> {
+    let old_master = make_fake_redis_with_responses(fake_master_answering(1)).await;
+    let new_master = make_fake_redis_with_responses(fake_master_answering(2)).await;
+    // Connections in turn: the store's first resolution, the check's own
+    // link, then the re-resolution.
+    let sentinels = make_fake_redis_with_multiple_responses(vec![
+        sentinel_answering(1, old_master, &[]),
+        sentinel_answering(2, new_master, &[]),
+    ])
+    .await;
+    let store = RedisStore::new_standard(sentinel_spec(sentinels)).await?;
+    assert_eq!(store.has("key").await?, Some(1));
+
+    assert!(store.check_master().await?);
+    assert_eq!(store.has("key").await?, Some(2));
+    Ok(())
+}
+
+/// Sentinels restarted without their saved state count epochs from zero
+/// again, so the epoch a store remembers can outrank every answer for good.
+/// The remembered master's own `ROLE` outranks the epoch: once it answers as
+/// a replica the store forgets it, follows the sentinels once, and settles.
+#[nativelink_test]
+async fn a_store_forgets_an_epoch_whose_master_answers_as_a_replica() -> Result<(), Error> {
+    let old_master = make_fake_redis_with_responses(fake_master_answering(1)).await;
+    let master = Arc::new(std::sync::Mutex::new(fake_master_answering(2)));
+    let master_port = make_fake_redis_with_shared_responses(master.clone()).await;
+    let sentinel = Arc::new(std::sync::Mutex::new(sentinel_answering(
+        3,
+        master_port,
+        &[],
+    )));
+    let sentinel_port = make_fake_redis_with_shared_responses(sentinel.clone()).await;
+    let store = RedisStore::new_standard(sentinel_spec(sentinel_port)).await?;
+    assert!(!store.check_master().await?);
+
+    // Restarted sentinels, at epoch 1, have failed over to the old master,
+    // and the master of epoch 3 now replicates from it.
+    *sentinel.lock().unwrap() = sentinel_answering(1, old_master, &[]);
+    add_to_response(
+        &mut master.lock().unwrap(),
+        &redis::cmd("ROLE"),
+        vec![Value::Array(vec![
+            "slave".into_redis_value(),
+            "127.0.0.1".into_redis_value(),
+            i64::from(old_master).into_redis_value(),
+            "connected".into_redis_value(),
+            0.into_redis_value(),
+        ])],
+    );
+    assert!(store.check_master().await?);
+    assert_eq!(store.has("key").await?, Some(1));
+    assert!(!store.check_master().await?);
+    assert!(!store.check_master().await?);
+    Ok(())
+}
+
+/// A re-resolution that reaches the new master but fails before the store
+/// uses it (here the new master never answers `SCRIPT LOAD`) leaves the
+/// store on the old master, and the next check tries again instead of
+/// taking the new master for the one in use.
+#[nativelink_test]
+async fn a_failed_re_resolution_is_tried_again() -> Result<(), Error> {
+    let old_master = make_fake_redis_with_responses(fake_master_answering(1)).await;
+    let mut no_script = fake_redis_sentinel_master_stream();
+    add_to_response(
+        &mut no_script,
+        redis::cmd("STRLEN").arg("key"),
+        vec![Value::Int(2), Value::Boolean(true)],
+    );
+    let new_master = make_fake_redis_with_responses(no_script).await;
+    let promoting = fake_sentinel(2, new_master, &[]).await;
+    let stale = fake_sentinel(1, old_master, &[promoting]).await;
+    let store = RedisStore::new_standard(RedisSpec {
+        command_timeout_ms: 300,
+        ..sentinel_spec(stale)
+    })
+    .await?;
+
+    assert!(!store.check_master().await?);
+    assert!(store.check_master().await.is_err());
+    assert!(store.check_master().await.is_err());
+    assert_eq!(store.has("key").await?, Some(1));
+    Ok(())
+}
+
+/// A sentinel that accepts connections and never answers, as one cut off
+/// by a partition does, holds up a check by a short bound of its own, not
+/// by the store's health-check timeout.
+#[nativelink_test]
+async fn a_silent_sentinel_does_not_hold_up_the_check() -> Result<(), Error> {
+    let master = make_fake_redis_with_responses(fake_master_answering(1)).await;
+    let silent = make_fake_redis_with_responses(HashMap::new()).await;
+    let sentinel = fake_sentinel(1, master, &[silent]).await;
+    let store = RedisStore::new_standard(RedisSpec {
+        health_check_timeout_ms: 5_000,
+        ..sentinel_spec(sentinel)
+    })
+    .await?;
+    assert!(!store.check_master().await?);
+
+    let check = timeout(Duration::from_secs(2), store.check_master()).await;
+    assert!(matches!(check, Ok(Ok(false))), "{check:?}");
+    Ok(())
+}
+
+/// A master that takes every step of an upload, `hello` in one-byte
+/// chunks, and the temp key's length and TTL as `staged`.
+fn fake_master_for_upload(len: i64, staged: (i64, i64)) -> HashMap<String, String> {
+    let temp_key = make_temp_key("key");
+    let mut responses = fake_master_answering(len);
+    add_to_response(
+        &mut responses,
+        redis::cmd("SET").arg(&temp_key).arg("").arg("EX").arg(3600),
+        vec![Value::Okay],
+    );
+    for (offset, byte) in b"hello".iter().enumerate() {
+        add_to_response(
+            &mut responses,
+            redis::cmd("SETRANGE")
+                .arg(&temp_key)
+                .arg(offset)
+                .arg(vec![*byte]),
+            vec![Value::Int(1), Value::Int(3600), Value::Int(1)],
+        );
+    }
+    add_to_response(
+        &mut responses,
+        redis::cmd("STRLEN").arg(&temp_key),
+        vec![Value::Int(staged.0), Value::Int(staged.1)],
+    );
+    add_to_response_raw(
+        &mut responses,
+        &redis::cmd("MULTI"),
+        "+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n+OK\r\n:1\r\n".to_string(),
+    );
+    add_to_response(
+        &mut responses,
+        redis::cmd("DEL").arg(&temp_key),
+        vec![Value::Int(1)],
+    );
+    responses
+}
+
+/// An upload under way when the store moves to a promoted master checks
+/// its length and publishes there, where its staged copy is not, and so
+/// fails; it does not publish on the replaced master, which still takes
+/// writes nobody will keep.
+#[nativelink_test]
+async fn an_upload_under_way_publishes_on_the_current_master() -> Result<(), Error> {
+    let old_master = make_fake_redis_with_responses(fake_master_for_upload(1, (5, 3600))).await;
+    let new_master = make_fake_redis_with_responses(fake_master_for_upload(2, (0, -2))).await;
+    let promoting = fake_sentinel(2, new_master, &[]).await;
+    let stale = fake_sentinel(1, old_master, &[promoting]).await;
+    let mut store = Arc::into_inner(
+        RedisStore::new_standard(RedisSpec {
+            max_chunk_uploads_per_update: 1,
+            ..sentinel_spec(stale)
+        })
+        .await?,
+    )
+    .unwrap();
+    store.replace_temp_name_generator(mock_uuid_generator);
+    assert!(!store.check_master().await?);
+
+    let (mut tx, rx) = make_buf_channel_pair();
+    let (upload, ()) = futures::join!(
+        Pin::new(&store).update("key".into(), rx, UploadSizeInfo::ExactSize(5)),
+        async {
+            tx.send(Bytes::from_static(b"h")).await.unwrap();
+            tx.send(Bytes::from_static(b"e")).await.unwrap();
+            // The channel holds two: this returns once the upload has
+            // staged its temp key on the old master and begun reading.
+            tx.send(Bytes::from_static(b"l")).await.unwrap();
+            assert!(store.check_master().await.unwrap());
+            tx.send(Bytes::from_static(b"l")).await.unwrap();
+            tx.send(Bytes::from_static(b"o")).await.unwrap();
+            tx.send_eof().unwrap();
+        },
+    );
+    assert!(upload.is_err(), "{upload:?}");
+    Ok(())
 }
 
 struct SearchByContentPrefix {
