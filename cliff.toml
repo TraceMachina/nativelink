@@ -78,6 +78,14 @@ commit_parsers = [
 
   # Custom rules for specific commits.
 
+  # v1.9.3: pinned by subject, since their bodies trip the generic word rules.
+  { message = "Fix a scheduler wedge behind an abandoned worker-pool lock wait", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Fix main's Buildkite asan and Integration failures", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Name the field in service entry errors and warn on unknown fields", group = "<!-- 1 -->⛰️  Features" },
+  { message = "Run CI / Fuzz on Buildkite", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run CI / Integration on Buildkite", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run the nightly jobs on Buildkite", group = "<!-- 4 -->🧪 Testing & CI" },
+
   # v1.9.2: pinned by subject, since their bodies trip the generic word rules.
   { message = "Add Buildkite steps for the nativelink-ci pipelines", group = "<!-- 4 -->🧪 Testing & CI" },
   { message = "Add the advanced version of the bazel retry script", group = "<!-- 4 -->🧪 Testing & CI" },
