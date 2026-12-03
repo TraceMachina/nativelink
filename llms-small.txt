@@ -3491,7 +3491,7 @@ on the public listener, which is the thing not to copy. Its only route is:
 
 ## The committed certificates are not usable
 
-Two directories in the repository contain a certificate and a key:
+One directory in the repository contain a certificate and a key:
 
 ## Configure TLS
 
@@ -3681,12 +3681,6 @@ below.
 The signal an autoscaler reads is not emitted by NativeLink. It is derived,
 several hops downstream, and each hop adds staleness. Here is the whole chain
 with its shipped defaults.
-
-## Five gaps you close first
-
-The shipped Kubernetes manifests cannot support an HPA as they stand. Not
-because of anything subtle, but because of five specific absences. Each one is a
-short fix and all five are prerequisites.
 
 ## The health endpoint does less than you expect
 
@@ -5260,8 +5254,7 @@ Six of these, and each one has cost somebody an afternoon.
 ## Directories that are not crates
 
 They are not alternative spellings of each other. `deploy/` is the
-  overlays, `deployment-examples/` is copyable manifests, and `kubernetes/`
-  is the building blocks the overlays compose.
+  overlays and `deployment-examples/` is copyable manifests
 
 ## Conventions you will notice immediately
 

@@ -24,7 +24,6 @@ const CONFIG_DIRS: &[&str] = &[
     "nativelink-config/examples",
     "deployment-examples",
     "integration_tests",
-    "kubernetes",
 ];
 
 /// Directories checked only when they are present. Bazel's `.bazelignore`
