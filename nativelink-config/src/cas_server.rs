@@ -39,7 +39,7 @@ pub type SchedulerRefName = String;
 /// Used when the config references `instance_name` in the protocol.
 pub type InstanceName = String;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub struct WithInstanceName<T> {
     /// Used when the config references `instance_name` in the protocol.
@@ -47,6 +47,240 @@ pub struct WithInstanceName<T> {
     pub instance_name: InstanceName,
     #[serde(flatten)]
     pub config: T,
+    /// Keys in this entry that neither `instance_name` nor `T` knows. They
+    /// are ignored currently and reported as warnings; in a future release
+    /// they will be an error. Always empty unless parsed from a config. It takes part in
+    /// `PartialEq`, so an entry with a stray key differs from one without.
+    #[serde(skip)]
+    #[cfg_attr(feature = "dev-schema", schemars(skip))]
+    pub unknown_fields: Vec<UnknownField>,
+}
+
+/// A key in a config entry that the entry's type does not declare.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownField {
+    /// The key as written.
+    pub key: String,
+    /// The declared field it is most likely a misspelling of, if any is
+    /// within two edits.
+    pub did_you_mean: Option<&'static str>,
+}
+
+impl core::fmt::Display for UnknownField {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "unknown field `{}`", self.key)?;
+        if let Some(field) = self.did_you_mean {
+            write!(f, " (did you mean `{field}`?)")?;
+        }
+        Ok(())
+    }
+}
+
+impl<T> WithInstanceName<T> {
+    /// An entry for `instance_name` with no unknown fields.
+    pub const fn new(instance_name: InstanceName, config: T) -> Self {
+        Self {
+            instance_name,
+            config,
+            unknown_fields: Vec::new(),
+        }
+    }
+}
+
+/// Deserialized by hand instead of with `#[serde(flatten)]`. Flatten buffers
+/// the entry first, which loses the position of an error and turns off
+/// `deny_unknown_fields` on `T`, so a misspelled optional field was accepted
+/// without a word. This streams the entry instead: it takes `instance_name`
+/// off the map, hands every key `T` declares straight to `T`, and records
+/// every other key in [`WithInstanceName::unknown_fields`]. The `flatten`
+/// and `default` attributes on the struct now only shape `Serialize` and the
+/// JSON schema.
+///
+/// `T` must be a struct. Its declared fields come from serde's `FIELDS`,
+/// which includes aliases; a `T` that flattens fields of its own would see
+/// every key passed through, with no unknown-field warnings.
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for WithInstanceName<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(with_instance_name::EntryVisitor(core::marker::PhantomData))
+    }
+}
+
+mod with_instance_name {
+    use core::fmt;
+    use core::marker::PhantomData;
+
+    use serde::Deserialize;
+    use serde::de::{
+        self, DeserializeSeed, Deserializer, IgnoredAny, IntoDeserializer, MapAccess, Visitor,
+    };
+
+    use super::{UnknownField, WithInstanceName};
+
+    pub(super) struct EntryVisitor<T>(pub(super) PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for EntryVisitor<T> {
+        type Value = WithInstanceName<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a service entry")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            let mut entry = Entry {
+                map,
+                fields: None,
+                instance_name: None,
+                unknown: Vec::new(),
+                exhausted: false,
+            };
+            let result = T::deserialize(&mut entry);
+            let Entry {
+                instance_name,
+                unknown,
+                exhausted,
+                ..
+            } = entry;
+            match result {
+                Ok(config) => Ok(WithInstanceName {
+                    instance_name: instance_name.unwrap_or_default(),
+                    config,
+                    unknown_fields: unknown,
+                }),
+                // `T` read the whole entry and then failed, so a required
+                // field is missing; a key nobody knows is most likely that
+                // field misspelled. An error mid-entry keeps its own position.
+                Err(err) if exhausted && !unknown.is_empty() => Err(de::Error::custom(format!(
+                    "{err}; {}",
+                    unknown
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))),
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    /// The declared field nearest to `key`, if it is within two edits.
+    fn closest(key: &str, fields: impl Iterator<Item = &'static str>) -> Option<&'static str> {
+        fields
+            .map(|field| (edit_distance(key, field), field))
+            .filter(|(distance, _)| *distance <= 2)
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, field)| field)
+    }
+
+    fn edit_distance(a: &str, b: &str) -> usize {
+        let b: Vec<char> = b.chars().collect();
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.chars().enumerate() {
+            let mut previous = row[0];
+            row[0] = i + 1;
+            for (j, cb) in b.iter().enumerate() {
+                let current = row[j + 1];
+                row[j + 1] = if ca == *cb {
+                    previous
+                } else {
+                    1 + previous.min(row[j]).min(row[j + 1])
+                };
+                previous = current;
+            }
+        }
+        row[b.len()]
+    }
+
+    /// The entry's map, seen by `T` as its own: `instance_name` and the keys
+    /// `T` does not declare are taken out before `T` sees them.
+    struct Entry<A> {
+        map: A,
+        /// The fields `T` declares, once `T` asks for a struct.
+        fields: Option<&'static [&'static str]>,
+        instance_name: Option<String>,
+        unknown: Vec<UnknownField>,
+        /// Whether `T` has read to the end of the entry.
+        exhausted: bool,
+    }
+
+    impl<'de, A: MapAccess<'de>> Deserializer<'de> for &mut Entry<A> {
+        type Error = A::Error;
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.fields = Some(fields);
+            visitor.visit_map(self)
+        }
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_map(self)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    impl<'de, A: MapAccess<'de>> MapAccess<'de> for &mut Entry<A> {
+        type Error = A::Error;
+
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            while let Some(key) = self.map.next_key::<String>()? {
+                if key == "instance_name" {
+                    if self.instance_name.is_some() {
+                        return Err(de::Error::duplicate_field("instance_name"));
+                    }
+                    self.instance_name = Some(self.map.next_value()?);
+                    continue;
+                }
+                if let Some(fields) = self.fields
+                    && !fields.contains(&key.as_str())
+                {
+                    self.map.next_value::<IgnoredAny>()?;
+                    let candidates = fields.iter().copied().chain(["instance_name"]);
+                    self.unknown.push(UnknownField {
+                        did_you_mean: closest(&key, candidates),
+                        key,
+                    });
+                    continue;
+                }
+                return seed.deserialize(key.into_deserializer()).map(Some);
+            }
+            self.exhausted = true;
+            Ok(None)
+        }
+
+        fn next_value_seed<V: DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            buffered(&mut self.map, seed)
+        }
+    }
+
+    /// Reads the next value into a [`serde_json::Value`] and deserializes
+    /// `seed` from that, instead of straight from the config parser.
+    ///
+    /// `#[serde(flatten)]` buffered values the same way, and `serde_json5`
+    /// is looser than a buffer when read directly: it reads an enum from the
+    /// first key of a map and drops the rest, casts `-5` or `1.7` to an
+    /// integer field, and panics on some values. The cost is that an error
+    /// inside a value is reported at the entry's position, as before.
+    pub(super) fn buffered<'de, A: MapAccess<'de>, V: DeserializeSeed<'de>>(
+        map: &mut A,
+        seed: V,
+    ) -> Result<V::Value, A::Error> {
+        let value: serde_json::Value = map.next_value()?;
+        seed.deserialize(value).map_err(de::Error::custom)
+    }
 }
 
 impl<T> core::ops::Deref for WithInstanceName<T> {
@@ -2542,6 +2776,48 @@ impl CasConfig {
             checker.store_internal_refs(&store.name, &store.spec);
         }
 
+        // A key no service entry declares is ignored today. Warn, so the
+        // person who wrote it learns the setting is not on.
+        for (server_idx, server) in self.servers.iter().enumerate() {
+            let Some(services) = &server.services else {
+                continue;
+            };
+            let prefix = format!("servers[{server_idx}].services");
+            // Every field is named, so a new list of entries is not missed.
+            let ServicesConfig {
+                cas,
+                ac,
+                capabilities,
+                execution,
+                bytestream,
+                fetch,
+                push,
+                worker_api: _,
+                experimental_bep: _,
+                admin: _,
+                health: _,
+            } = services;
+            let lists: [(&str, UnknownEntries); 7] = [
+                ("cas", unknown_in(cas.as_deref())),
+                ("ac", unknown_in(ac.as_deref())),
+                ("capabilities", unknown_in(capabilities.as_deref())),
+                ("execution", unknown_in(execution.as_deref())),
+                ("bytestream", unknown_in(bytestream.as_deref())),
+                ("fetch", unknown_in(fetch.as_deref())),
+                ("push", unknown_in(push.as_deref())),
+            ];
+            for (service, entries) in lists {
+                for (instance_name, unknown) in entries {
+                    for field in unknown {
+                        checker.problems.push(ConfigProblem::warning(
+                            format!("{prefix}.{service}[{}]", instance_label(instance_name)),
+                            format!("{field}: ignored currently, will be an error in the future"),
+                        ));
+                    }
+                }
+            }
+        }
+
         // Startup builds every declared scheduler and keeps them in maps
         // keyed by name, so a later definition replaces an earlier one for
         // each role it fills (action scheduler, worker scheduler). The
@@ -2641,6 +2917,24 @@ fn accepts_workers(spec: &SchedulerSpec) -> bool {
         SchedulerSpec::PropertyModifier(inner) => accepts_workers(&inner.scheduler),
         SchedulerSpec::HistoricalResource(inner) => accepts_workers(&inner.scheduler),
     }
+}
+
+/// Service entries that have unknown fields, each with its instance name.
+type UnknownEntries<'a> = Vec<(&'a str, &'a [UnknownField])>;
+
+/// Each entry in `entries` that has unknown fields, with its instance name.
+fn unknown_in<T>(entries: Option<&[WithInstanceName<T>]>) -> UnknownEntries<'_> {
+    entries
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| !entry.unknown_fields.is_empty())
+        .map(|entry| {
+            (
+                entry.instance_name.as_str(),
+                entry.unknown_fields.as_slice(),
+            )
+        })
+        .collect()
 }
 
 /// Recursively collects every `ref_store` name that appears anywhere inside a
@@ -3618,6 +3912,220 @@ mod tests {
                 "servers[0].services.ac[main].ac_store references undefined store 'AC'",
             ],
         );
+    }
+
+    /// A config with one server whose `services` block is `services`.
+    fn with_services(services: &str) -> String {
+        format!(
+            "{{\n  stores: [{{ name: \"CAS\", memory: {{}} }}],\n  servers: [{{\n    \
+             listener: {{ http: {{ socket_address: \"0.0.0.0:50051\" }} }},\n    \
+             services: {{\n{services}\n    }},\n  }}],\n}}"
+        )
+    }
+
+    fn parse_error(json: &str) -> String {
+        CasConfig::try_from_json5_str(json)
+            .expect_err("config must not parse")
+            .messages
+            .join(" | ")
+    }
+
+    #[test]
+    fn misspelled_required_service_field_is_named_with_its_position() {
+        // List form: the entry is read to the end before the missing field
+        // is known, so the position is the entry's opening brace, on the
+        // same line as the typo here.
+        assert_eq!(
+            parse_error(&with_services(r#"      cas: [{ cas_stor: "CAS" }],"#)),
+            "line 6, column 13 - missing field `cas_store`; unknown field `cas_stor` \
+             (did you mean `cas_store`?)"
+        );
+        // Map form: the entry type rejects the key itself, at its position.
+        assert_eq!(
+            parse_error(&with_services(
+                r#"      cas: { main: { cas_stor: "CAS" } },"#
+            )),
+            "line 6, column 22 - unknown field `cas_stor`, expected `cas_store` or \
+             `experimental_chunking`"
+        );
+    }
+
+    #[test]
+    fn wrong_type_in_a_service_field_names_the_problem() {
+        // This used to be "data did not match any variant of untagged enum".
+        // The position is the entry's, as it was under `flatten`.
+        assert_eq!(
+            parse_error(&with_services("      cas: [{ cas_store: 5 }],")),
+            "line 6, column 13 - invalid type: integer `5`, expected a string"
+        );
+    }
+
+    #[test]
+    fn unknown_service_field_is_a_warning_with_its_path() {
+        // List form: today this boots and ignores the key, so it stays
+        // accepted and becomes a warning, one per key.
+        let cfg = parse_cas_config(&with_services(
+            r#"      cas: [{ instance_name: "main", cas_store: "CAS", experimental_chunkin: {}, typo: 1 }],
+      bytestream: [{ cas_store: "CAS", max_bytes_per_streams: 1 }],"#,
+        ));
+        let lines: Vec<String> = cfg.problems().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            lines,
+            [
+                "servers[0].services.cas[main] unknown field `experimental_chunkin` (did you mean \
+                 `experimental_chunking`?): ignored currently, will be an error in the future",
+                "servers[0].services.cas[main] unknown field `typo`: ignored currently, will be \
+                 an error in the future",
+                "servers[0].services.bytestream[\"\"] unknown field `max_bytes_per_streams` (did \
+                 you mean `max_bytes_per_stream`?): ignored currently, will be an error in the \
+                 future",
+            ]
+        );
+        assert!(
+            cfg.validate_references().is_ok(),
+            "warnings do not fail startup"
+        );
+
+        // Map form: this was already rejected, now with the key named.
+        assert_eq!(
+            parse_error(&with_services(
+                r#"      cas: { main: { cas_store: "CAS", typo: 1 } },"#
+            )),
+            "line 6, column 40 - unknown field `typo`, expected `cas_store` or \
+             `experimental_chunking`"
+        );
+    }
+
+    #[test]
+    fn unknown_field_is_not_blamed_for_a_type_error() {
+        // The unknown key is only attached to an error found after the
+        // whole entry was read, such as a missing field.
+        assert_eq!(
+            parse_error(&with_services("      cas: [{ typo: 1, cas_store: 5 }],")),
+            "line 6, column 13 - invalid type: integer `5`, expected a string"
+        );
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Probe {
+        #[serde(default)]
+        count: u64,
+        #[serde(default)]
+        kind: Option<ProbeKind>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum ProbeKind {
+        First {},
+        Second {},
+    }
+
+    #[test]
+    fn values_in_an_entry_are_as_strict_as_under_flatten() {
+        // Read straight from serde_json5, these parse: the integer is cast,
+        // and the enum takes the first key and drops the second.
+        for (json, expected) in [
+            (
+                "[{ count: -5 }]",
+                "invalid value: integer `-5`, expected u64",
+            ),
+            (
+                "[{ count: 1.7 }]",
+                "invalid type: floating point `1.7`, expected u64",
+            ),
+            (
+                "[{ kind: { first: {}, second: {} } }]",
+                "invalid value: map, expected map with a single key",
+            ),
+        ] {
+            let err = serde_json5::from_str::<Vec<WithInstanceName<Probe>>>(json)
+                .expect_err(json)
+                .to_string();
+            assert!(err.contains(expected), "{json}: {err}");
+        }
+        let entries: Vec<WithInstanceName<Probe>> =
+            serde_json5::from_str("[{ count: 3, kind: { second: {} } }]").unwrap();
+        assert_eq!(entries[0].count, 3);
+        assert!(matches!(entries[0].kind, Some(ProbeKind::Second {})));
+    }
+
+    #[test]
+    fn duplicate_instance_name_is_rejected() {
+        let err = parse_error(&with_services(
+            r#"      cas: [{ instance_name: "a", instance_name: "b", cas_store: "CAS" }],"#,
+        ));
+        assert!(err.contains("duplicate field `instance_name`"), "{err}");
+    }
+
+    #[test]
+    fn misspelled_instance_name_is_suggested() {
+        let cfg = parse_cas_config(&with_services(
+            r#"      cas: [{ instance_names: "main", cas_store: "CAS" }],"#,
+        ));
+        let lines: Vec<String> = cfg.problems().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            lines,
+            [
+                "servers[0].services.cas[\"\"] unknown field `instance_names` (did you mean \
+                 `instance_name`?): ignored currently, will be an error in the future"
+            ]
+        );
+    }
+
+    #[test]
+    fn alias_in_list_form_is_a_known_field() {
+        // The declared fields come from serde's `FIELDS`, which lists
+        // aliases; if that ever changes, this value would be dropped.
+        let cfg = parse_cas_config(&with_services(
+            r#"      bytestream: [{ cas_store: "CAS", persist_stream_on_disconnect_timeout: 7 }],"#,
+        ));
+        let entry = &cfg.servers[0]
+            .services
+            .as_ref()
+            .unwrap()
+            .bytestream
+            .as_deref()
+            .unwrap()[0];
+        assert_eq!(entry.persist_stream_on_disconnect_timeout_s, 7);
+        assert_eq!(entry.unknown_fields, Vec::new());
+    }
+
+    #[test]
+    fn old_bytestream_form_rejects_a_typo_at_the_key() {
+        assert_eq!(
+            parse_error(&with_services(
+                r#"      bytestream: { cas_stores: { main: "CAS" }, typo: 1 },"#
+            )),
+            "line 6, column 50 - unknown field `typo`, expected one of `cas_stores`, \
+             `max_bytes_per_stream`, `max_decoding_message_size`, \
+             `persist_stream_on_disconnect_timeout`, `persist_stream_on_disconnect_timeout_s`"
+        );
+    }
+
+    #[test]
+    fn null_service_list_is_absent() {
+        let cfg = parse_cas_config(&with_services("      cas: null,"));
+        assert!(cfg.servers[0].services.as_ref().unwrap().cas.is_none());
+    }
+
+    #[test]
+    fn service_entries_without_unknown_fields_parse_as_before() {
+        let cfg = parse_cas_config(&with_services(
+            r#"      cas: [{ instance_name: "main", cas_store: "CAS" }],
+      bytestream: { cas_stores: { main: "CAS" } },"#,
+        ));
+        let services = cfg.servers[0].services.as_ref().unwrap();
+        let cas = &services.cas.as_deref().unwrap()[0];
+        assert_eq!(cas.instance_name, "main");
+        assert_eq!(cas.cas_store, "CAS");
+        assert_eq!(cas.unknown_fields, Vec::new());
+        assert_eq!(
+            services.bytestream.as_deref().unwrap()[0].instance_name,
+            "main"
+        );
+        assert_eq!(cfg.problems(), Vec::new());
     }
 
     #[test]

@@ -230,15 +230,15 @@ fn make_execution_server(
     scheduler: Arc<dyn KnownPlatformPropertyProvider>,
 ) -> Result<ExecutionServer, Error> {
     ExecutionServer::new(
-        &[WithInstanceName {
-            instance_name: INSTANCE_NAME.to_string(),
-            config: ExecutionConfig {
+        &[WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            ExecutionConfig {
                 experimental_buck2_invocation_isolation: false,
                 execute_stream_heartbeat_s: 0,
                 cas_store: "main_cas".to_string(),
                 scheduler: "scheduler".to_string(),
             },
-        }],
+        )],
         &HashMap::from([("scheduler".to_string(), scheduler)]),
         store_manager,
     )
