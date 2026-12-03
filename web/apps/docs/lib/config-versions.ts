@@ -28,11 +28,19 @@ export const CONFIG_VERSIONS: ConfigVersion[] = [
     isDev: true,
   },
   {
-    version: "v1.9.2",
-    label: "v1.9.2 (latest)",
+    version: "v1.9.3",
+    label: "v1.9.3 (latest)",
     href: "/reference/nativelink-config",
-    ref: "v1.9.2",
+    ref: "v1.9.3",
     isLatest: true,
+    isDev: false,
+  },
+  {
+    version: "v1.9.2",
+    label: "v1.9.2",
+    href: "/reference/nativelink-config/v1.9.2",
+    ref: "v1.9.2",
+    isLatest: false,
     isDev: false,
   },
   {
