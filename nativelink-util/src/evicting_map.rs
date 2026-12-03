@@ -1147,15 +1147,21 @@ where
     ) -> bool {
         let is_over_size = max_bytes != 0 && sum_store_size >= max_bytes;
 
-        let elapsed_seconds = self.elapsed_seconds();
-        let evict_older_than_seconds = elapsed_seconds.saturating_sub(self.max_seconds);
-        let old_item_exists =
-            self.max_seconds != 0 && peek_entry.seconds_since_anchor < evict_older_than_seconds;
-
         let is_over_count =
             self.max_count != 0 && u64::try_from(lru_len).unwrap_or(u64::MAX) > self.max_count;
 
-        is_over_size || old_item_exists || is_over_count
+        is_over_size || self.is_expired(peek_entry) || is_over_count
+    }
+
+    /// Whether `entry` has outlived `max_seconds`: the only reason a read
+    /// removes the entry it was asked for. The byte and count budgets are
+    /// trimmed by the writes that cross them, from the least recently used
+    /// end. A read that went by the count would take the key it was asked
+    /// for, and between an insert and its eviction the count is over, so that
+    /// is often the entry just inserted.
+    fn is_expired(&self, entry: &EvictionItem<T>) -> bool {
+        self.max_seconds != 0
+            && entry.seconds_since_anchor < self.elapsed_seconds().saturating_sub(self.max_seconds)
     }
 
     /// Where a sweep that `max_bytes` started stops. A budget lowered below
@@ -1236,7 +1242,7 @@ where
     /// The size is the entry's `content_len()`, not its eviction `len()`.
     /// If no key is found in the internal map, `None` is filled in its place.
     /// If `peek` is set to `true`, the items are not promoted to the front of the
-    /// LRU cache. Note: peek may still evict, but won't promote.
+    /// LRU cache. Note: peek may still reap an expired entry, but won't promote.
     pub async fn sizes_for_keys<It, R>(&self, keys: It, results: &mut [Option<u64>], peek: bool)
     where
         It: IntoIterator<Item = R> + Send,
@@ -1271,10 +1277,6 @@ where
                 } else {
                     state.touch_evictable(key)
                 };
-                // The resident count is read afresh for every key: reaping one
-                // entry lowers it, and a count read once for the batch would
-                // keep reporting over-count and reap every queried entry.
-                let lru_len = self.state.entries();
                 let maybe_entry = if peek {
                     state.lru.peek_mut(key)
                 } else {
@@ -1282,10 +1284,9 @@ where
                 };
                 match maybe_entry {
                     Some(entry) => {
-                        // Note: We need to check eviction because the item might be expired
-                        // based on the current time. In such case, we remove the item while
-                        // we are here.
-                        if !is_leased && self.should_evict(lru_len, entry, 0, u64::MAX) {
+                        // The item might be expired based on the current time. In
+                        // such case, we remove the item while we are here.
+                        if !is_leased && self.is_expired(entry) {
                             *result = None;
                             if let Some((key, eviction_item)) = state.lru.pop_entry(key) {
                                 info!(?key, "Item expired, evicting");
@@ -1328,8 +1329,8 @@ where
     }
 
     /// Returns the value for `key` if present and not expired, refreshing
-    /// its LRU/atime position. If the entry is present but TTL- or
-    /// count-expired, it is reaped and `None` is returned.
+    /// its LRU/atime position. If the entry is present but TTL-expired, it is
+    /// reaped and `None` is returned.
     ///
     /// A read never cascades into other entries — only the queried key is
     /// ever touched. Global eviction (size/count overflow trim) runs on
@@ -1341,13 +1342,10 @@ where
         // loop).
         let (data, expired_data, removal_futures) = {
             let mut state = self.shard(key).lock();
-            let lru_len = self.state.entries();
             let is_leased = state.touch_evictable(key);
             let entry = state.lru.get_mut(key)?;
-            // Pass `sum_store_size=0` and `max_bytes=u64::MAX` so we only
-            // consult TTL / count predicates — never the global byte budget.
             // Mirrors the per-key reap path in `sizes_for_keys`.
-            if !is_leased && self.should_evict(lru_len, entry, 0, u64::MAX) {
+            if !is_leased && self.is_expired(entry) {
                 let (popped_key, eviction_item) = state
                     .lru
                     .pop_entry(key)
@@ -1613,23 +1611,66 @@ mod tests {
         }
     }
 
+    /// An insert puts its entry under its shard's lock and evicts for the
+    /// budget after releasing it, so a read can land while the map is one
+    /// over `max_count`. A read of the key being inserted must find it, and
+    /// the insert's eviction must then take the least recently used entry.
+    #[nativelink_test("crate")]
+    async fn a_read_between_an_insert_and_its_eviction_keeps_the_new_entry() {
+        let map = EvictingMap::<String, String, TestEntry, MockInstantWrapped>::new(
+            &EvictionPolicy {
+                max_count: 2,
+                ..Default::default()
+            },
+            MockInstantWrapped::default(),
+        );
+        let [old, recent, new] = ["old", "recent", "new"].map(String::from);
+        map.insert(old.clone(), TestEntry(1)).await;
+        map.insert(recent.clone(), TestEntry(2)).await;
+
+        // The insert of `new` up to the point where it releases the lock.
+        {
+            let mut state = map.shard(&new).lock();
+            let replaced = state.put(
+                &new,
+                EvictionItem {
+                    seconds_since_anchor: 0,
+                    data: TestEntry(3),
+                },
+            );
+            assert!(replaced.is_none());
+        }
+        assert_eq!(map.len_for_test(), 3);
+
+        // Reads of the new key in that window, by `has()` and by `get()`.
+        assert_eq!(map.size_for_key(&new).await, Some(3));
+        assert_eq!(map.get(&new).await, Some(TestEntry(3)));
+        assert_eq!(map.len_for_test(), 3);
+
+        // The rest of the insert.
+        let (victims, removal_futures) = map.evict_items();
+        map.finish_eviction(victims, removal_futures).await;
+        assert_eq!(map.len_for_test(), 2);
+        assert_eq!(map.get(&old).await, None);
+        assert_eq!(map.get(&recent).await, Some(TestEntry(2)));
+        assert_eq!(map.get(&new).await, Some(TestEntry(3)));
+    }
+
     /// A batch existence check (`has()` → `sizes_for_keys`) over resident
     /// keys, run while the map is pinned one entry over `max_count` by a
-    /// leased entry, must evict at most the genuine overage — never every
-    /// queried key.
+    /// leased entry, must not evict the keys it asks about: a read only reaps
+    /// an entry past `max_seconds`. The overage is trimmed by the next write,
+    /// here the lease's release, from the least recently used end.
     ///
-    /// The bug: `sizes_for_keys` snapshotted `lru.len()` once for the whole
-    /// batch and re-used that stale value in `should_evict` for every key.
-    /// After the first queried entry was reaped (bringing the map back to
-    /// `max_count`), every remaining queried key still saw the stale
-    /// over-count and was popped too. A plain `has()` batch would then
-    /// destroy all N resident blobs and report them all missing.
+    /// An earlier bug read the count once for the whole batch and reaped
+    /// every queried key, so a plain `has()` batch reported every resident
+    /// blob missing.
     ///
     /// White-box: the pinning entry is planted with a raw leased `State::put`
     /// (no eviction pass), modeling the window in which an action-input lease
     /// holds the map over its count limit while unleased blobs stay resident.
     #[nativelink_test("crate")]
-    async fn size_check_batch_evicts_at_most_the_overage() {
+    async fn size_check_batch_leaves_the_overage_to_the_writes() {
         let map = EvictingMap::<String, String, TestEntry, MockInstantWrapped>::new(
             &EvictionPolicy {
                 max_bytes: 0,
@@ -1665,24 +1706,23 @@ mod tests {
         map.sizes_for_keys(keys.iter(), &mut results[..], false)
             .await;
 
-        // The overage is a single entry, so at most the first queried key may
-        // be reaped. The rest of the batch must stay resident and report size.
         assert_eq!(
-            results[1],
-            Some(20),
-            "k2 must survive a batch size check: {results:?}"
-        );
-        assert_eq!(
-            results[2],
-            Some(30),
-            "k3 must survive a batch size check: {results:?}"
+            results,
+            [Some(10), Some(20), Some(30)],
+            "every queried key must survive a batch size check"
         );
         assert_eq!(
             map.len_for_test(),
-            3,
-            "only the genuine overage may be evicted by a size query"
+            4,
+            "a size query must not evict by count"
         );
+
+        // Releasing the lease trims the overage: the least recently used key.
+        map.release_key(&"pinned".to_string()).await;
+        assert_eq!(map.len_for_test(), 3);
+        assert_eq!(map.size_for_key(&"k1".to_string()).await, None);
         assert_eq!(map.size_for_key(&"k2".to_string()).await, Some(20));
         assert_eq!(map.size_for_key(&"k3".to_string()).await, Some(30));
+        assert_eq!(map.size_for_key(&"pinned".to_string()).await, Some(1));
     }
 }
