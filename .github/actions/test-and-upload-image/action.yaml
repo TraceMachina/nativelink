@@ -23,11 +23,6 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: Upgrade registries config to v2
-      run: |
-        echo 'unqualified-search-registries = ["docker.io", "quay.io"]' | sudo tee /etc/containers/registries.conf
-      shell: bash -euo pipefail {0}
-
     # FIXME: merge the multi-arch and single-arch paths
     - name: Test multi-arch image
       if: ${{ inputs.multi-arch == 'true' && inputs.testing == 'true' }}
@@ -54,7 +49,8 @@ runs:
     - name: Test image
       if: ${{ inputs.multi-arch == 'false' && inputs.testing == 'true' }}
       run: |
-        nix run .#local-image-test ${{ inputs.image }}
+        # --impure is so we can pull in DOCKER_HOST for macs
+        nix run --fallback .#local-image-test ${{ inputs.image }} --impure
       shell: bash -euo pipefail {0}
 
     - name: Upload image
