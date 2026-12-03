@@ -84,6 +84,7 @@ rust_test_suite(
         "tests/directory_cache_stress_test.rs",
         "tests/directory_cache_test.rs",
         "tests/disk_test.rs",
+        "tests/input_fetch_bench_test.rs",
         "tests/liveness_test.rs",
         "tests/local_worker_test.rs",
         "tests/namespace_utils_test.rs",
