@@ -104,6 +104,7 @@ async fn inner_main(
 }
 
 fn main() -> Result<(), Box<dyn core::error::Error>> {
+    nativelink_util::abort::exit_on_abort();
     install_default_rustls_crypto_provider();
 
     let args = Args::parse();
