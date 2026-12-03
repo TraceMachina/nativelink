@@ -22,12 +22,16 @@ use tracing::debug;
 use walkdir::WalkDir;
 
 #[cfg(target_os = "linux")]
-pub use super::linux::{advise_dontneed, set_freebind};
+pub(crate) use super::linux::advise_dontneed;
+#[cfg(target_os = "linux")]
+pub use super::linux::set_freebind;
 #[cfg(target_os = "macos")]
-pub use super::macos::{clone_file_pristine, file_metadata_for_tests, try_clone_dir_tree};
+pub(crate) use super::macos::try_clone_dir_tree;
+#[cfg(target_os = "macos")]
+pub use super::macos::{clone_file_pristine, file_metadata_for_tests};
 
 #[cfg(not(target_os = "linux"))]
-pub const fn advise_dontneed(_file: &tokio::fs::File) {
+pub(crate) const fn advise_dontneed(_file: &tokio::fs::File) {
     // No-op: posix_fadvise is not available on non-Linux Unix targets.
 }
 
@@ -37,7 +41,8 @@ pub const fn set_freebind<F>(_socket: &F) -> Result<(), std::io::Error> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub async fn try_clone_dir_tree(_src_dir: &Path, _dst_dir: &Path) -> Result<bool, Error> {
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) async fn try_clone_dir_tree(_src_dir: &Path, _dst_dir: &Path) -> Result<bool, Error> {
     Ok(false)
 }
 
@@ -49,19 +54,19 @@ pub async fn clone_file_pristine(_src: &Path, _dst: &Path, _mode: u32) -> std::i
     ))
 }
 
-pub async fn create_symlink(target: &Path, dst: &Path) -> Result<(), Error> {
+pub(crate) async fn create_symlink(target: &Path, dst: &Path) -> Result<(), Error> {
     tokio::fs::symlink(target, dst).await.map_err(Into::into)
 }
 
 /// Sets `dir` to mode `0o755` so it is writable regardless of process umask.
-pub async fn ensure_dir_writable_mode(dir: &Path) -> Result<(), Error> {
+pub(crate) async fn ensure_dir_writable_mode(dir: &Path) -> Result<(), Error> {
     tokio::fs::set_permissions(dir, Permissions::from_mode(0o755))
         .await
         .err_tip(|| format!("Failed to set directory mode: {}", dir.display()))
 }
 
 /// Makes `path` (which must be a directory) writable (`0o755`).
-pub async fn set_dir_writable(path: &Path, metadata: &Metadata) -> Result<(), Error> {
+pub(crate) async fn set_dir_writable(path: &Path, metadata: &Metadata) -> Result<(), Error> {
     let mut perms = metadata.permissions();
     perms.set_mode(0o755);
     tokio::fs::set_permissions(path, perms)
@@ -71,7 +76,10 @@ pub async fn set_dir_writable(path: &Path, metadata: &Metadata) -> Result<(), Er
 
 /// Locks a cache-tree file read-only at `0o555` so the execute bit survives on
 /// cached executables while keeping the write bit cleared.
-pub async fn set_file_readonly_for_cache(path: &Path, metadata: &Metadata) -> Result<(), Error> {
+pub(crate) async fn set_file_readonly_for_cache(
+    path: &Path,
+    metadata: &Metadata,
+) -> Result<(), Error> {
     let mut perms = metadata.permissions();
     perms.set_mode(0o555);
     tokio::fs::set_permissions(path, perms)
@@ -98,7 +106,7 @@ pub(crate) async fn set_empty_input_file_mode(path: &Path, executable: bool) -> 
 }
 
 /// Sets a private file read-only: `0o555` if `executable`, else `0o444`.
-pub async fn set_file_mode_readonly(path: &Path, executable: bool) -> Result<(), Error> {
+pub(crate) async fn set_file_mode_readonly(path: &Path, executable: bool) -> Result<(), Error> {
     let mode = if executable { 0o555 } else { 0o444 };
     crate::fs::set_permissions(path, Permissions::from_mode(mode))
         .await
@@ -107,7 +115,7 @@ pub async fn set_file_mode_readonly(path: &Path, executable: bool) -> Result<(),
 
 /// Blocking counterpart to [`set_file_mode_readonly`] for `spawn_blocking`
 /// call sites.
-pub fn set_file_mode_readonly_sync(path: &Path, executable: bool) -> std::io::Result<()> {
+pub(crate) fn set_file_mode_readonly_sync(path: &Path, executable: bool) -> std::io::Result<()> {
     let mode = if executable { 0o555 } else { 0o444 };
     std::fs::set_permissions(path, Permissions::from_mode(mode))
 }
@@ -115,7 +123,7 @@ pub fn set_file_mode_readonly_sync(path: &Path, executable: bool) -> std::io::Re
 /// Removes `path` recursively, repairing read-only directory modes (`0o700`)
 /// without touching file permissions so shared CAS-hardlinked inodes are never
 /// mutated.
-pub fn remove_dir_all(path: &Path) -> Result<(), Error> {
+pub(crate) fn remove_dir_all(path: &Path) -> Result<(), Error> {
     for entry in WalkDir::new(path) {
         let Ok(entry) = &entry else {
             debug!(?entry, "Can't get entry, assuming already deleted");

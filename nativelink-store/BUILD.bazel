@@ -284,6 +284,8 @@ rust_test(
         "@crates//:redis",
         "@crates//:serde_json",
         "@crates//:sha2",
+        "@crates//:tempfile",
+        "@crates//:tracing-test",
     ],
 )
 
