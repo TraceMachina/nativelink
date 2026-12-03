@@ -14,14 +14,24 @@
 
 #![cfg(target_os = "linux")]
 
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Output};
+
+use nativelink_util::abort::CORE_DUMP_ON_ABORT;
 
 const CHILD: &str = "NATIVELINK_ABORT_TEST_CHILD";
 
-/// Runs `test` again in a child process, where it installs the handler and
-/// calls `crash`.
-fn crash_in_a_child(test: &str, crash: fn()) -> Output {
+/// Runs `test` again in a child process with `env` set, where it installs
+/// the handler and calls `crash`.
+fn crash_in_a_child(test: &str, env: &[(&str, &str)], crash: fn()) -> Output {
     if std::env::var_os(CHILD).is_some() {
+        // A child that keeps the default abort would leave a core file here.
+        let no_core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: setrlimit only reads the limit it is given.
+        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const no_core) };
         nativelink_util::abort::exit_on_abort();
         crash();
         unreachable!("the crash returned");
@@ -29,6 +39,8 @@ fn crash_in_a_child(test: &str, crash: fn()) -> Output {
     Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env(CHILD, "1")
+        .env_remove(CORE_DUMP_ON_ABORT)
+        .envs(env.iter().copied())
         .output()
         .unwrap()
 }
@@ -54,7 +66,7 @@ fn deeper(depth: u64) -> u64 {
 
 #[test]
 fn an_abort_exits_without_a_core_dump() {
-    let output = crash_in_a_child("an_abort_exits_without_a_core_dump", || {
+    let output = crash_in_a_child("an_abort_exits_without_a_core_dump", &[], || {
         std::process::abort();
     });
     assert_exited_without_a_core_dump(&output);
@@ -62,12 +74,30 @@ fn an_abort_exits_without_a_core_dump() {
 
 #[test]
 fn a_stack_overflow_exits_without_a_core_dump() {
-    let output = crash_in_a_child("a_stack_overflow_exits_without_a_core_dump", || {
+    let output = crash_in_a_child("a_stack_overflow_exits_without_a_core_dump", &[], || {
         core::hint::black_box(deeper(0));
     });
     assert_exited_without_a_core_dump(&output);
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("has overflowed its stack"),
+        "{output:?}"
+    );
+}
+
+/// With the opt-in the abort keeps its default: death by SIGABRT, whose
+/// default action dumps core.
+#[test]
+fn an_abort_keeps_its_core_dump_when_asked() {
+    let output = crash_in_a_child(
+        "an_abort_keeps_its_core_dump_when_asked",
+        &[(CORE_DUMP_ON_ABORT, "1")],
+        || {
+            std::process::abort();
+        },
+    );
+    assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{output:?}");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("exiting without a core dump"),
         "{output:?}"
     );
 }

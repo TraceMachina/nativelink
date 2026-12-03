@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/// The environment variable that leaves an abort to its default, which dumps
+/// core. Read once, by [`exit_on_abort`] at startup.
+pub const CORE_DUMP_ON_ABORT: &str = "NL_CORE_DUMP_ON_ABORT";
+
 /// Makes an abort (a stack overflow, a failed allocation, a panic while
 /// panicking) end the process at once with status 134, without a core dump.
 ///
@@ -22,6 +26,9 @@
 /// own 5 minute limit. As a container's PID 1 the process also cannot be
 /// killed by its own SIGABRT, so the C library falls back to a SIGSEGV, which
 /// dumps core the same way.
+///
+/// Set [`CORE_DUMP_ON_ABORT`] to `1` or `true` to keep the default abort and
+/// its core dump, for a debugging session.
 #[cfg(target_os = "linux")]
 pub fn exit_on_abort() {
     extern "C" fn exit_134(_signal: libc::c_int) {
@@ -31,6 +38,9 @@ pub fn exit_on_abort() {
             libc::write(libc::STDERR_FILENO, MESSAGE.as_ptr().cast(), MESSAGE.len());
             libc::_exit(134);
         }
+    }
+    if std::env::var(CORE_DUMP_ON_ABORT).is_ok_and(|value| value == "1" || value == "true") {
+        return;
     }
     // SAFETY: a zeroed sigaction is a valid empty mask and no flags; the
     // handler only calls async-signal-safe functions. SA_ONSTACK keeps it on

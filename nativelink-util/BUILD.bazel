@@ -164,6 +164,7 @@ rust_test_suite(
         "@crates//:hex",
         "@crates//:http-body-util",
         "@crates//:hyper",
+        "@crates//:libc",
         "@crates//:mock_instant",
         "@crates//:opentelemetry",
         "@crates//:opentelemetry-http",
