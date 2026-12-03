@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use core::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
 
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 #[cfg(feature = "dev-schema")]
@@ -20,7 +21,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::schedulers::SchedulerSpec;
+use crate::schedulers::{ExperimentalSimpleSchedulerBackend, SchedulerSpec};
 use crate::serde_utils::{
     convert_boolean_with_shellexpand, convert_data_size_with_shellexpand,
     convert_duration_with_shellexpand, convert_numeric_with_shellexpand,
@@ -38,7 +39,7 @@ pub type SchedulerRefName = String;
 /// Used when the config references `instance_name` in the protocol.
 pub type InstanceName = String;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub struct WithInstanceName<T> {
     /// Used when the config references `instance_name` in the protocol.
@@ -46,6 +47,240 @@ pub struct WithInstanceName<T> {
     pub instance_name: InstanceName,
     #[serde(flatten)]
     pub config: T,
+    /// Keys in this entry that neither `instance_name` nor `T` knows. They
+    /// are ignored currently and reported as warnings; in a future release
+    /// they will be an error. Always empty unless parsed from a config. It takes part in
+    /// `PartialEq`, so an entry with a stray key differs from one without.
+    #[serde(skip)]
+    #[cfg_attr(feature = "dev-schema", schemars(skip))]
+    pub unknown_fields: Vec<UnknownField>,
+}
+
+/// A key in a config entry that the entry's type does not declare.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownField {
+    /// The key as written.
+    pub key: String,
+    /// The declared field it is most likely a misspelling of, if any is
+    /// within two edits.
+    pub did_you_mean: Option<&'static str>,
+}
+
+impl core::fmt::Display for UnknownField {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "unknown field `{}`", self.key)?;
+        if let Some(field) = self.did_you_mean {
+            write!(f, " (did you mean `{field}`?)")?;
+        }
+        Ok(())
+    }
+}
+
+impl<T> WithInstanceName<T> {
+    /// An entry for `instance_name` with no unknown fields.
+    pub const fn new(instance_name: InstanceName, config: T) -> Self {
+        Self {
+            instance_name,
+            config,
+            unknown_fields: Vec::new(),
+        }
+    }
+}
+
+/// Deserialized by hand instead of with `#[serde(flatten)]`. Flatten buffers
+/// the entry first, which loses the position of an error and turns off
+/// `deny_unknown_fields` on `T`, so a misspelled optional field was accepted
+/// without a word. This streams the entry instead: it takes `instance_name`
+/// off the map, hands every key `T` declares straight to `T`, and records
+/// every other key in [`WithInstanceName::unknown_fields`]. The `flatten`
+/// and `default` attributes on the struct now only shape `Serialize` and the
+/// JSON schema.
+///
+/// `T` must be a struct. Its declared fields come from serde's `FIELDS`,
+/// which includes aliases; a `T` that flattens fields of its own would see
+/// every key passed through, with no unknown-field warnings.
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for WithInstanceName<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(with_instance_name::EntryVisitor(core::marker::PhantomData))
+    }
+}
+
+mod with_instance_name {
+    use core::fmt;
+    use core::marker::PhantomData;
+
+    use serde::Deserialize;
+    use serde::de::{
+        self, DeserializeSeed, Deserializer, IgnoredAny, IntoDeserializer, MapAccess, Visitor,
+    };
+
+    use super::{UnknownField, WithInstanceName};
+
+    pub(super) struct EntryVisitor<T>(pub(super) PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for EntryVisitor<T> {
+        type Value = WithInstanceName<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a service entry")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            let mut entry = Entry {
+                map,
+                fields: None,
+                instance_name: None,
+                unknown: Vec::new(),
+                exhausted: false,
+            };
+            let result = T::deserialize(&mut entry);
+            let Entry {
+                instance_name,
+                unknown,
+                exhausted,
+                ..
+            } = entry;
+            match result {
+                Ok(config) => Ok(WithInstanceName {
+                    instance_name: instance_name.unwrap_or_default(),
+                    config,
+                    unknown_fields: unknown,
+                }),
+                // `T` read the whole entry and then failed, so a required
+                // field is missing; a key nobody knows is most likely that
+                // field misspelled. An error mid-entry keeps its own position.
+                Err(err) if exhausted && !unknown.is_empty() => Err(de::Error::custom(format!(
+                    "{err}; {}",
+                    unknown
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))),
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    /// The declared field nearest to `key`, if it is within two edits.
+    fn closest(key: &str, fields: impl Iterator<Item = &'static str>) -> Option<&'static str> {
+        fields
+            .map(|field| (edit_distance(key, field), field))
+            .filter(|(distance, _)| *distance <= 2)
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, field)| field)
+    }
+
+    fn edit_distance(a: &str, b: &str) -> usize {
+        let b: Vec<char> = b.chars().collect();
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.chars().enumerate() {
+            let mut previous = row[0];
+            row[0] = i + 1;
+            for (j, cb) in b.iter().enumerate() {
+                let current = row[j + 1];
+                row[j + 1] = if ca == *cb {
+                    previous
+                } else {
+                    1 + previous.min(row[j]).min(row[j + 1])
+                };
+                previous = current;
+            }
+        }
+        row[b.len()]
+    }
+
+    /// The entry's map, seen by `T` as its own: `instance_name` and the keys
+    /// `T` does not declare are taken out before `T` sees them.
+    struct Entry<A> {
+        map: A,
+        /// The fields `T` declares, once `T` asks for a struct.
+        fields: Option<&'static [&'static str]>,
+        instance_name: Option<String>,
+        unknown: Vec<UnknownField>,
+        /// Whether `T` has read to the end of the entry.
+        exhausted: bool,
+    }
+
+    impl<'de, A: MapAccess<'de>> Deserializer<'de> for &mut Entry<A> {
+        type Error = A::Error;
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.fields = Some(fields);
+            visitor.visit_map(self)
+        }
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_map(self)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    impl<'de, A: MapAccess<'de>> MapAccess<'de> for &mut Entry<A> {
+        type Error = A::Error;
+
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            while let Some(key) = self.map.next_key::<String>()? {
+                if key == "instance_name" {
+                    if self.instance_name.is_some() {
+                        return Err(de::Error::duplicate_field("instance_name"));
+                    }
+                    self.instance_name = Some(self.map.next_value()?);
+                    continue;
+                }
+                if let Some(fields) = self.fields
+                    && !fields.contains(&key.as_str())
+                {
+                    self.map.next_value::<IgnoredAny>()?;
+                    let candidates = fields.iter().copied().chain(["instance_name"]);
+                    self.unknown.push(UnknownField {
+                        did_you_mean: closest(&key, candidates),
+                        key,
+                    });
+                    continue;
+                }
+                return seed.deserialize(key.into_deserializer()).map(Some);
+            }
+            self.exhausted = true;
+            Ok(None)
+        }
+
+        fn next_value_seed<V: DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            buffered(&mut self.map, seed)
+        }
+    }
+
+    /// Reads the next value into a [`serde_json::Value`] and deserializes
+    /// `seed` from that, instead of straight from the config parser.
+    ///
+    /// `#[serde(flatten)]` buffered values the same way, and `serde_json5`
+    /// is looser than a buffer when read directly: it reads an enum from the
+    /// first key of a map and drops the rest, casts `-5` or `1.7` to an
+    /// integer field, and panics on some values. The cost is that an error
+    /// inside a value is reported at the entry's position, as before.
+    pub(super) fn buffered<'de, A: MapAccess<'de>, V: DeserializeSeed<'de>>(
+        map: &mut A,
+        seed: V,
+    ) -> Result<V::Value, A::Error> {
+        let value: serde_json::Value = map.next_value()?;
+        seed.deserialize(value).map_err(de::Error::custom)
+    }
 }
 
 impl<T> core::ops::Deref for WithInstanceName<T> {
@@ -2257,6 +2492,577 @@ impl CasConfig {
         }
         Ok(())
     }
+
+    /// Structural validation of every store/scheduler name reference in this
+    /// config. This is a pure, read-only check: it constructs no stores, binds
+    /// no sockets, opens no connections, and creates no directories. It backs
+    /// `nativelink --check` and runs again at the start of normal startup, so
+    /// the two paths reject exactly the same configs.
+    ///
+    /// Every store name referenced by a worker, by a server service, or by a
+    /// scheduler, and every scheduler name referenced by a service, must
+    /// resolve to a store declared in `stores` / a scheduler declared in
+    /// `schedulers`. Store references made *inside* a declared store's spec
+    /// (the `ref_store` wrappers such as `fast_slow`, `dedup`,
+    /// `completeness_checking`, ...) are resolved for *every* declared store,
+    /// whether or not a consumer is wired to it, because startup constructs
+    /// every declared store and `RefStore::post_init` rejects a dangling name
+    /// regardless of use.
+    ///
+    /// An empty `stores` list or an absent `schedulers` list is not special:
+    /// a reference into an empty registry is unresolved, exactly as it is at
+    /// startup. Illustrative fragments that rely on definitions living
+    /// elsewhere are a test-fixture concern, not a deployment one.
+    ///
+    /// All problems are collected and reported together, each with a path
+    /// such as `servers[0].services.cas[main].cas_store references
+    /// undefined store 'CAS_STORE'`, rather than failing on the first one.
+    ///
+    /// Duplicate store names are also reported, because the store manager
+    /// refuses to register a second store under a name it already holds, so
+    /// startup rejects them too.
+    ///
+    /// Duplicate scheduler names are not an error here: startup accepts them
+    /// and the last definition wins. [`Self::problems`] reports them as
+    /// warnings.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(Code::InvalidArgument)` listing every error-severity
+    /// problem from [`Self::problems`], if there are any.
+    pub fn validate_references(&self) -> Result<(), Error> {
+        let errors: Vec<ConfigProblem> = self
+            .problems()
+            .into_iter()
+            .filter(|problem| problem.severity == Severity::Error)
+            .collect();
+        match errors.len() {
+            0 => Ok(()),
+            count => Err(make_err!(
+                Code::InvalidArgument,
+                "{count} configuration problem{}:\n  - {}",
+                if count == 1 { "" } else { "s" },
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n  - ")
+            )),
+        }
+    }
+
+    /// Every problem [`Self::validate_references`] checks for, in the order
+    /// the config is walked, followed by the warnings: things startup
+    /// accepts but that are probably a mistake.
+    ///
+    /// An error-severity problem means startup refuses the config. A
+    /// warning means it starts, so `--check` reports it and still passes.
+    #[must_use]
+    pub fn problems(&self) -> Vec<ConfigProblem> {
+        let mut problems: Vec<ConfigProblem> = Vec::new();
+
+        // Declared registries. Collision on insert is a duplicate name.
+        let mut store_names: HashSet<&str> = HashSet::new();
+        for store in &self.stores {
+            if !store_names.insert(store.name.as_str()) {
+                problems.push(ConfigProblem::error(
+                    "",
+                    format!("duplicate store name '{}'", store.name),
+                ));
+            }
+        }
+        let scheduler_names: HashSet<&str> = self
+            .schedulers
+            .iter()
+            .flatten()
+            .map(|scheduler| scheduler.name.as_str())
+            .collect();
+
+        let mut checker = ReferenceChecker {
+            store_names,
+            scheduler_names,
+            problems,
+        };
+
+        // Startup names an unnamed worker `worker_{index}` and refuses a name
+        // used twice.
+        let mut worker_names: HashMap<String, usize> = HashMap::new();
+        for (worker_idx, worker) in self.workers.iter().flatten().enumerate() {
+            let WorkerConfig::Local(local) = worker;
+            let worker_name = if local.name.is_empty() {
+                format!("worker_{worker_idx}")
+            } else {
+                local.name.clone()
+            };
+            if let Some(first_idx) = worker_names.get(&worker_name) {
+                checker.problems.push(ConfigProblem::error(
+                    format!("workers[{worker_idx}]"),
+                    format!("has the same name as workers[{first_idx}]: '{worker_name}'"),
+                ));
+            } else {
+                worker_names.insert(worker_name, worker_idx);
+            }
+            checker.store(
+                &format!("workers[{worker_idx}].local.cas_fast_slow_store"),
+                &local.cas_fast_slow_store,
+            );
+            if let Some(ac_store) = &local.upload_action_result.ac_store {
+                checker.store(
+                    &format!("workers[{worker_idx}].local.upload_action_result.ac_store"),
+                    ac_store,
+                );
+            }
+            if let Some(historical) = &local.upload_action_result.historical_results_store {
+                checker.store(
+                    &format!(
+                        "workers[{worker_idx}].local.upload_action_result.historical_results_store"
+                    ),
+                    historical,
+                );
+            }
+        }
+
+        if let Some(origin_events) = &self.experimental_origin_events {
+            checker.store(
+                "experimental_origin_events.publisher.store",
+                &origin_events.publisher.store,
+            );
+        }
+
+        // Startup binds every listener; an address that does not parse, or one
+        // two servers share, fails there. Port 0 asks the OS for a free port,
+        // so it can repeat.
+        let mut addresses: HashMap<SocketAddr, usize> = HashMap::new();
+        for (server_idx, server) in self.servers.iter().enumerate() {
+            let ListenerConfig::Http(http) = &server.listener;
+            let address = &http.socket_address;
+            match address.parse::<SocketAddr>() {
+                Err(_) => checker.problems.push(ConfigProblem::error(
+                    format!("servers[{server_idx}].listener.http.socket_address"),
+                    format!("is not a valid address: '{address}'"),
+                )),
+                Ok(parsed) if parsed.port() != 0 => {
+                    if let Some(first_idx) = addresses.get(&parsed) {
+                        checker.problems.push(ConfigProblem::error(
+                            format!("servers[{server_idx}]"),
+                            format!(
+                                "listens on the same address as servers[{first_idx}]: '{address}'"
+                            ),
+                        ));
+                    } else {
+                        addresses.insert(parsed, server_idx);
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+
+        for (server_idx, server) in self.servers.iter().enumerate() {
+            let prefix = format!("servers[{server_idx}].services");
+            let Some(services) = &server.services else {
+                // Startup refuses a server with nothing to serve.
+                checker.problems.push(ConfigProblem::error(
+                    format!("servers[{server_idx}]"),
+                    "has no 'services'",
+                ));
+                continue;
+            };
+            for entry in services.cas.iter().flatten() {
+                let name = instance_label(&entry.instance_name);
+                checker.store(&format!("{prefix}.cas[{name}].cas_store"), &entry.cas_store);
+                if let Some(index_store) = entry
+                    .experimental_chunking
+                    .as_ref()
+                    .and_then(|chunking| chunking.index_store.as_ref())
+                {
+                    checker.store(
+                        &format!("{prefix}.cas[{name}].experimental_chunking.index_store"),
+                        index_store,
+                    );
+                }
+            }
+            for entry in services.ac.iter().flatten() {
+                let name = instance_label(&entry.instance_name);
+                checker.store(&format!("{prefix}.ac[{name}].ac_store"), &entry.ac_store);
+            }
+            for entry in services.execution.iter().flatten() {
+                let name = instance_label(&entry.instance_name);
+                checker.store(
+                    &format!("{prefix}.execution[{name}].cas_store"),
+                    &entry.cas_store,
+                );
+                checker.scheduler(
+                    &format!("{prefix}.execution[{name}].scheduler"),
+                    &entry.scheduler,
+                );
+            }
+            for entry in services.capabilities.iter().flatten() {
+                if let Some(remote_execution) = &entry.remote_execution {
+                    let name = instance_label(&entry.instance_name);
+                    checker.scheduler(
+                        &format!("{prefix}.capabilities[{name}].remote_execution.scheduler"),
+                        &remote_execution.scheduler,
+                    );
+                }
+            }
+            for entry in services.bytestream.iter().flatten() {
+                let name = instance_label(&entry.instance_name);
+                checker.store(
+                    &format!("{prefix}.bytestream[{name}].cas_store"),
+                    &entry.cas_store,
+                );
+            }
+            for entry in services.fetch.iter().flatten() {
+                let name = instance_label(&entry.instance_name);
+                checker.store(
+                    &format!("{prefix}.fetch[{name}].fetch_store"),
+                    &entry.fetch_store,
+                );
+                if let Some(downloader) = &entry.downloader {
+                    checker.store(
+                        &format!("{prefix}.fetch[{name}].downloader.cas_store"),
+                        &downloader.cas_store,
+                    );
+                }
+            }
+            for entry in services.push.iter().flatten() {
+                let name = instance_label(&entry.instance_name);
+                checker.store(
+                    &format!("{prefix}.push[{name}].push_store"),
+                    &entry.push_store,
+                );
+            }
+            if let Some(worker_api) = &services.worker_api {
+                let path = format!("{prefix}.worker_api.scheduler");
+                checker.scheduler(&path, &worker_api.scheduler);
+                // Startup records a worker scheduler only for declarations
+                // that have one, so if a name is declared twice, any
+                // declaration that accepts workers is enough.
+                let mut declared = self
+                    .schedulers
+                    .iter()
+                    .flatten()
+                    .filter(|scheduler| scheduler.name == worker_api.scheduler)
+                    .peekable();
+                if declared.peek().is_some()
+                    && !declared.any(|scheduler| accepts_workers(&scheduler.spec))
+                {
+                    checker.problems.push(ConfigProblem::error(
+                        path,
+                        format!(
+                            "references scheduler '{}', which forwards to a remote \
+                             scheduler and cannot accept workers",
+                            worker_api.scheduler
+                        ),
+                    ));
+                }
+            }
+            if let Some(bep) = &services.experimental_bep {
+                checker.store(&format!("{prefix}.experimental_bep.store"), &bep.store);
+            }
+        }
+
+        // Scheduler specs themselves reference stores (and nest further
+        // schedulers); walk every declared scheduler so those references are
+        // resolved too.
+        for scheduler in self.schedulers.iter().flatten() {
+            checker.scheduler_spec(&format!("schedulers[{}]", scheduler.name), &scheduler.spec);
+        }
+
+        // Resolve the `ref_store` names nested inside every declared store.
+        // Startup constructs all of them and runs `post_init` on each, so an
+        // unused store with a dangling `ref_store` still fails to boot.
+        for store in &self.stores {
+            checker.store_internal_refs(&store.name, &store.spec);
+        }
+
+        // A key no service entry declares is ignored today. Warn, so the
+        // person who wrote it learns the setting is not on.
+        for (server_idx, server) in self.servers.iter().enumerate() {
+            let Some(services) = &server.services else {
+                continue;
+            };
+            let prefix = format!("servers[{server_idx}].services");
+            // Every field is named, so a new list of entries is not missed.
+            let ServicesConfig {
+                cas,
+                ac,
+                capabilities,
+                execution,
+                bytestream,
+                fetch,
+                push,
+                worker_api: _,
+                experimental_bep: _,
+                admin: _,
+                health: _,
+            } = services;
+            let lists: [(&str, UnknownEntries); 7] = [
+                ("cas", unknown_in(cas.as_deref())),
+                ("ac", unknown_in(ac.as_deref())),
+                ("capabilities", unknown_in(capabilities.as_deref())),
+                ("execution", unknown_in(execution.as_deref())),
+                ("bytestream", unknown_in(bytestream.as_deref())),
+                ("fetch", unknown_in(fetch.as_deref())),
+                ("push", unknown_in(push.as_deref())),
+            ];
+            for (service, entries) in lists {
+                for (instance_name, unknown) in entries {
+                    for field in unknown {
+                        checker.problems.push(ConfigProblem::warning(
+                            format!("{prefix}.{service}[{}]", instance_label(instance_name)),
+                            format!("{field}: ignored currently, will be an error in the future"),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Startup builds every declared scheduler and keeps them in maps
+        // keyed by name, so a later definition replaces an earlier one for
+        // each role it fills (action scheduler, worker scheduler). The
+        // earlier one is then partly or wholly unused. A warning, not an
+        // error, because such a config starts. Reported once per name.
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut duplicates: Vec<&str> = Vec::new();
+        for scheduler in self.schedulers.iter().flatten() {
+            let name = scheduler.name.as_str();
+            if !seen.insert(name) && !duplicates.contains(&name) {
+                duplicates.push(name);
+            }
+        }
+        for name in duplicates {
+            checker.problems.push(ConfigProblem::warning(
+                "",
+                format!(
+                    "scheduler name '{name}' is declared more than once; later \
+                     definitions replace earlier ones"
+                ),
+            ));
+        }
+
+        checker.problems
+    }
+}
+
+/// How serious a [`ConfigProblem`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    /// Startup refuses the config.
+    Error,
+    /// Startup accepts the config, but it is probably not what was meant.
+    Warning,
+}
+
+/// One problem [`CasConfig::problems`] found in a config.
+///
+/// Its `Display` form is the line `nativelink --check` and startup print:
+/// the path, a space and the message, or the message alone when the
+/// problem belongs to no single field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigProblem {
+    pub severity: Severity,
+    /// Where in the config the problem is, such as
+    /// `servers[0].services.cas[main].cas_store`. Empty when the problem
+    /// belongs to no single field, such as a name declared twice.
+    pub path: String,
+    /// What is wrong, such as `references undefined store 'CAS'`.
+    pub message: String,
+}
+
+impl ConfigProblem {
+    fn error(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Error,
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+
+    fn warning(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Warning,
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl core::fmt::Display for ConfigProblem {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.path.is_empty() {
+            f.write_str(&self.message)
+        } else {
+            write!(f, "{} {}", self.path, self.message)
+        }
+    }
+}
+
+/// How an instance name appears in a problem path: as written, or `""` when it
+/// is empty, so `cas[""]` does not read as a missing index.
+const fn instance_label(name: &str) -> &str {
+    if name.is_empty() { "\"\"" } else { name }
+}
+
+/// Whether startup builds a worker scheduler for `spec`, which the worker API
+/// service needs. Only a `simple` scheduler accepts workers; the wrapping
+/// schedulers pass through whatever their nested scheduler provides, and a
+/// `grpc` scheduler forwards actions to another server and has no workers.
+/// The match is exhaustive so a new scheduler kind forces a decision here.
+fn accepts_workers(spec: &SchedulerSpec) -> bool {
+    match spec {
+        SchedulerSpec::Simple(_) => true,
+        SchedulerSpec::Grpc(_) => false,
+        SchedulerSpec::CacheLookup(inner) => accepts_workers(&inner.scheduler),
+        SchedulerSpec::PropertyModifier(inner) => accepts_workers(&inner.scheduler),
+        SchedulerSpec::HistoricalResource(inner) => accepts_workers(&inner.scheduler),
+    }
+}
+
+/// Service entries that have unknown fields, each with its instance name.
+type UnknownEntries<'a> = Vec<(&'a str, &'a [UnknownField])>;
+
+/// Each entry in `entries` that has unknown fields, with its instance name.
+fn unknown_in<T>(entries: Option<&[WithInstanceName<T>]>) -> UnknownEntries<'_> {
+    entries
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| !entry.unknown_fields.is_empty())
+        .map(|entry| {
+            (
+                entry.instance_name.as_str(),
+                entry.unknown_fields.as_slice(),
+            )
+        })
+        .collect()
+}
+
+/// Recursively collects every `ref_store` name that appears anywhere inside a
+/// single [`StoreSpec`] tree (the wrapper stores nest other `StoreSpec`s). The
+/// match is exhaustive on purpose so a newly added wrapping store forces this
+/// to be revisited.
+fn collect_ref_store_names<'a>(spec: &'a StoreSpec, out: &mut Vec<&'a StoreRefName>) {
+    match spec {
+        StoreSpec::RefStore(ref_spec) => out.push(&ref_spec.name),
+        StoreSpec::CacheMetrics(inner) => collect_ref_store_names(&inner.backend, out),
+        StoreSpec::Verify(inner) => collect_ref_store_names(&inner.backend, out),
+        StoreSpec::CompletenessChecking(inner) => {
+            collect_ref_store_names(&inner.backend, out);
+            collect_ref_store_names(&inner.cas_store, out);
+        }
+        StoreSpec::Compression(inner) => collect_ref_store_names(&inner.backend, out),
+        StoreSpec::Dedup(inner) => {
+            collect_ref_store_names(&inner.index_store, out);
+            collect_ref_store_names(&inner.content_store, out);
+        }
+        StoreSpec::ExistenceCache(inner) => collect_ref_store_names(&inner.backend, out),
+        StoreSpec::FastSlow(inner) => {
+            collect_ref_store_names(&inner.fast, out);
+            collect_ref_store_names(&inner.slow, out);
+        }
+        StoreSpec::Shard(inner) => {
+            for shard in &inner.stores {
+                collect_ref_store_names(&shard.store, out);
+            }
+        }
+        StoreSpec::SizePartitioning(inner) => {
+            collect_ref_store_names(&inner.lower_store, out);
+            collect_ref_store_names(&inner.upper_store, out);
+        }
+        // Leaf stores and stores whose backends are concrete (non-`StoreSpec`)
+        // specs carry no nested `ref_store` names.
+        StoreSpec::Memory(_)
+        | StoreSpec::ExperimentalCloudObjectStore(_)
+        | StoreSpec::OntapS3ExistenceCache(_)
+        | StoreSpec::Filesystem(_)
+        | StoreSpec::Grpc(_)
+        | StoreSpec::RedisStore(_)
+        | StoreSpec::Noop(_)
+        | StoreSpec::ExperimentalMongo(_) => {}
+    }
+}
+
+/// Accumulates [`ConfigProblem`]s while walking a [`CasConfig`].
+struct ReferenceChecker<'a> {
+    store_names: HashSet<&'a str>,
+    scheduler_names: HashSet<&'a str>,
+    problems: Vec<ConfigProblem>,
+}
+
+impl<'a> ReferenceChecker<'a> {
+    /// Records that `name` (found at `path`) must resolve to a declared store.
+    fn store(&mut self, path: &str, name: &str) {
+        if !self.store_names.contains(name) {
+            self.problems.push(ConfigProblem::error(
+                path,
+                format!("references undefined store '{name}'"),
+            ));
+        }
+    }
+
+    /// Records that `name` (found at `path`) must resolve to a declared
+    /// scheduler.
+    fn scheduler(&mut self, path: &str, name: &str) {
+        if !self.scheduler_names.contains(name) {
+            self.problems.push(ConfigProblem::error(
+                path,
+                format!("references undefined scheduler '{name}'"),
+            ));
+        }
+    }
+
+    /// Walks a [`SchedulerSpec`] tree, resolving every store reference it
+    /// carries and descending into nested schedulers. The match is exhaustive
+    /// on purpose so a newly added scheduler variant forces this to be
+    /// revisited (same design as [`collect_ref_store_names`]).
+    fn scheduler_spec(&mut self, path: &str, spec: &'a SchedulerSpec) {
+        match spec {
+            SchedulerSpec::Simple(simple) => match &simple.experimental_backend {
+                Some(ExperimentalSimpleSchedulerBackend::Redis(redis)) => {
+                    self.store(
+                        &format!("{path}.simple.experimental_backend.redis.redis_store"),
+                        &redis.redis_store,
+                    );
+                }
+                Some(ExperimentalSimpleSchedulerBackend::Memory) | None => {}
+            },
+            SchedulerSpec::CacheLookup(inner) => {
+                self.store(&format!("{path}.cache_lookup.ac_store"), &inner.ac_store);
+                self.scheduler_spec(&format!("{path}.cache_lookup.scheduler"), &inner.scheduler);
+            }
+            SchedulerSpec::PropertyModifier(inner) => {
+                self.scheduler_spec(
+                    &format!("{path}.property_modifier.scheduler"),
+                    &inner.scheduler,
+                );
+            }
+            SchedulerSpec::HistoricalResource(inner) => {
+                // `snapshot_store` is deliberately not checked: by documented
+                // contract a missing name only logs a warning at startup and
+                // disables snapshot persistence, so flagging it here would
+                // make `--check` stricter than boot.
+                self.scheduler_spec(
+                    &format!("{path}.historical_resource.scheduler"),
+                    &inner.scheduler,
+                );
+            }
+            // Carries no store references and no nested scheduler.
+            SchedulerSpec::Grpc(_) => {}
+        }
+    }
+
+    /// Resolves every `ref_store` name nested anywhere inside the declared
+    /// store `name` against the declared store set. Each declared store is
+    /// walked exactly once by the caller, so no visited set is needed and a
+    /// `ref_store` cycle between declared stores is two resolved
+    /// references.
+    fn store_internal_refs(&mut self, name: &str, spec: &'a StoreSpec) {
+        let mut refs: Vec<&'a StoreRefName> = Vec::new();
+        collect_ref_store_names(spec, &mut refs);
+        for ref_name in refs {
+            self.store(&format!("stores[{name}]"), ref_name.as_str());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2593,5 +3399,868 @@ mod tests {
         let mut cache_only = config(false, false);
         cache_only.workers = None;
         assert!(!cache_only.shares_workers_with_writable_action_cache());
+    }
+
+    // ----------------------------------------------------------------------
+    // `validate_references` (offline `nativelink --check`) tests.
+    // ----------------------------------------------------------------------
+
+    fn parse_cas_config(json5: &str) -> CasConfig {
+        // The real load path, so the tests see the config startup would.
+        CasConfig::try_from_json5_str(json5).expect("valid CasConfig json5")
+    }
+
+    /// A fully-resolved config that exercises worker, service and nested
+    /// `ref_store` reference sites. `WRAPPED` wraps a `ref_store` to `CAS`,
+    /// which the walk over every declared store must resolve.
+    const VALID_CONFIG: &str = r#"{
+        stores: [
+            { name: "CAS", memory: {} },
+            { name: "AC", memory: {} },
+            { name: "WRAPPED", fast_slow: {
+                fast: { ref_store: { name: "CAS" } },
+                slow: { noop: {} },
+            } },
+        ],
+        schedulers: [{ name: "SCHED", simple: {} }],
+        workers: [{
+            local: {
+                worker_api_endpoint: { uri: "grpc://127.0.0.1:50061" },
+                cas_fast_slow_store: "WRAPPED",
+                upload_action_result: { ac_store: "AC" },
+                work_directory: "/tmp/work",
+                platform_properties: {},
+            },
+        }],
+        servers: [{
+            listener: { http: { socket_address: "0.0.0.0:50051" } },
+            services: {
+                cas: [{ instance_name: "main", cas_store: "CAS" }],
+                ac: [{ instance_name: "main", ac_store: "AC" }],
+                execution: [{ instance_name: "main", cas_store: "CAS", scheduler: "SCHED" }],
+                capabilities: [{ instance_name: "main", remote_execution: { scheduler: "SCHED" } }],
+                bytestream: [{ instance_name: "main", cas_store: "CAS" }],
+                worker_api: { scheduler: "SCHED" },
+            },
+        }],
+    }"#;
+
+    #[test]
+    fn validate_references_accepts_resolved_config() {
+        parse_cas_config(VALID_CONFIG)
+            .validate_references()
+            .expect("every reference resolves");
+    }
+
+    #[test]
+    fn validate_references_flags_undefined_service_store() {
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [{ name: "CAS", memory: {} }],
+                servers: [{
+                    listener: { http: { socket_address: "0.0.0.0:50051" } },
+                    services: { cas: [{ instance_name: "main", cas_store: "CAS_TYPO" }] },
+                }],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        assert_eq!(err.code, Code::InvalidArgument);
+        let message = err.messages.join("\n");
+        assert!(
+            message.contains("CAS_TYPO"),
+            "error must name the bad store ref: {message}"
+        );
+        assert!(
+            message.contains("servers[0].services.cas[main].cas_store"),
+            "error must name the reference site: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_references_flags_worker_api_on_grpc_scheduler() {
+        // A grpc scheduler, even behind a wrapper, builds no worker scheduler,
+        // so startup cannot serve the worker API from it.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [{ name: "CAS", memory: {} }],
+                schedulers: [
+                    { name: "REMOTE", grpc: { endpoint: { address: "grpc://127.0.0.1:50052" } } },
+                    { name: "WRAPPED", property_modifier: {
+                        modifications: [],
+                        scheduler: { grpc: { endpoint: { address: "grpc://127.0.0.1:50052" } } },
+                    } },
+                    { name: "LOCAL", simple: {} },
+                ],
+                servers: [
+                    {
+                        listener: { http: { socket_address: "0.0.0.0:50061" } },
+                        services: { worker_api: { scheduler: "REMOTE" } },
+                    },
+                    {
+                        listener: { http: { socket_address: "0.0.0.0:50062" } },
+                        services: { worker_api: { scheduler: "WRAPPED" } },
+                    },
+                    {
+                        listener: { http: { socket_address: "0.0.0.0:50063" } },
+                        services: { worker_api: { scheduler: "LOCAL" } },
+                    },
+                ],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        let message = err.messages.join("\n");
+        assert!(
+            message.contains("scheduler 'REMOTE', which forwards")
+                && message.contains("scheduler 'WRAPPED', which forwards"),
+            "error must name both schedulers that cannot accept workers: {message}"
+        );
+        assert!(
+            !message.contains("'LOCAL'"),
+            "a simple scheduler accepts workers: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_references_accepts_worker_api_when_any_declaration_has_workers() {
+        // Startup registers a worker scheduler only from declarations that
+        // build one, so `S` serves the worker API from its `simple` entry
+        // even though a later `grpc` entry reuses the name.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [],
+                schedulers: [
+                    { name: "S", simple: {} },
+                    { name: "S", grpc: { endpoint: { address: "grpc://127.0.0.1:50052" } } },
+                ],
+                servers: [{
+                    listener: { http: { socket_address: "0.0.0.0:50061" } },
+                    services: { worker_api: { scheduler: "S" } },
+                }],
+            }"#,
+        );
+        cfg.validate_references()
+            .expect("a simple declaration under the name accepts workers");
+    }
+
+    #[test]
+    fn validate_references_flags_server_without_services() {
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [],
+                servers: [{ listener: { http: { socket_address: "0.0.0.0:50061" } } }],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        let message = err.messages.join("\n");
+        assert!(
+            message.contains("servers[0] has no 'services'"),
+            "error must name the server: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_references_flags_duplicate_worker_name() {
+        // `worker_1` collides with the name startup gives the unnamed worker
+        // at index 1, and `w` is used twice outright.
+        let worker = |name: &str| {
+            format!(
+                r#"{{ local: {{ name: "{name}",
+                    worker_api_endpoint: {{ uri: "grpc://127.0.0.1:1" }},
+                    cas_fast_slow_store: "CAS", work_directory: "/tmp/w",
+                    platform_properties: {{}} }} }}"#
+            )
+        };
+        let cfg = parse_cas_config(&format!(
+            r#"{{ stores: [{{ name: "CAS", memory: {{}} }}],
+                workers: [{}, {}, {}, {}], servers: [] }}"#,
+            worker("w"),
+            worker(""),
+            worker("worker_1"),
+            worker("w"),
+        ));
+        let message = cfg.validate_references().unwrap_err().messages.join("\n");
+        assert!(
+            message.contains("workers[2] has the same name as workers[1]: 'worker_1'")
+                && message.contains("workers[3] has the same name as workers[0]: 'w'"),
+            "error must name both collisions: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_references_checks_listener_addresses() {
+        let server = |address: &str| {
+            format!(
+                r#"{{ listener: {{ http: {{ socket_address: "{address}" }} }},
+                    services: {{ health: {{}} }} }}"#
+            )
+        };
+        let cfg = parse_cas_config(&format!(
+            "{{ stores: [], servers: [{}, {}, {}, {}, {}] }}",
+            server("127.0.0.1:50051"),
+            server("127.0.0.1:50051"),
+            server("not-an-address"),
+            server("127.0.0.1:0"),
+            server("127.0.0.1:0"),
+        ));
+        let message = cfg.validate_references().unwrap_err().messages.join("\n");
+        assert!(
+            message.contains(
+                "servers[1] listens on the same address as servers[0]: '127.0.0.1:50051'"
+            ),
+            "error must report the shared address: {message}"
+        );
+        assert!(
+            message.contains("servers[2].listener.http.socket_address is not a valid address"),
+            "error must report the bad address: {message}"
+        );
+        assert!(
+            !message.contains("servers[4]"),
+            "port 0 picks a free port, so it can repeat: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_references_labels_empty_instance_name() {
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [],
+                servers: [{
+                    listener: { http: { socket_address: "0.0.0.0:50051" } },
+                    services: { cas: [{ cas_store: "MISSING" }] },
+                }],
+            }"#,
+        );
+        let message = cfg.validate_references().unwrap_err().messages.join("\n");
+        assert!(
+            message.contains(r#"servers[0].services.cas[""].cas_store"#),
+            "an empty instance name must render as \"\": {message}"
+        );
+    }
+
+    #[test]
+    fn validate_references_flags_undefined_scheduler() {
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [{ name: "CAS", memory: {} }],
+                schedulers: [{ name: "SCHED", simple: {} }],
+                servers: [{
+                    listener: { http: { socket_address: "0.0.0.0:50051" } },
+                    services: {
+                        execution: [{
+                            instance_name: "main",
+                            cas_store: "CAS",
+                            scheduler: "SCHED_TYPO",
+                        }],
+                    },
+                }],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        assert_eq!(err.code, Code::InvalidArgument);
+        let message = err.messages.join("\n");
+        assert!(
+            message.contains("SCHED_TYPO"),
+            "error must name the bad scheduler ref: {message}"
+        );
+        assert!(
+            message.contains("servers[0].services.execution[main].scheduler"),
+            "error must name the reference site: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_references_flags_undefined_worker_store() {
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [{ name: "CAS", memory: {} }],
+                workers: [{
+                    local: {
+                        worker_api_endpoint: { uri: "grpc://127.0.0.1:50061" },
+                        cas_fast_slow_store: "WORKER_TYPO",
+                        work_directory: "/tmp/work",
+                        platform_properties: {},
+                    },
+                }],
+                servers: [],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        let message = err.messages.join("\n");
+        assert!(
+            message.contains("WORKER_TYPO")
+                && message.contains("workers[0].local.cas_fast_slow_store"),
+            "error must name the bad worker store ref and site: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_references_flags_nested_ref_store_typo() {
+        // The walk over every declared store must find the `ref_store` typo
+        // nested inside `WRAPPED`.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [
+                    { name: "CAS", memory: {} },
+                    { name: "WRAPPED", fast_slow: {
+                        fast: { ref_store: { name: "CAS_TYPO" } },
+                        slow: { noop: {} },
+                    } },
+                ],
+                servers: [{
+                    listener: { http: { socket_address: "0.0.0.0:50051" } },
+                    services: { cas: [{ instance_name: "main", cas_store: "WRAPPED" }] },
+                }],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        let message = err.messages.join("\n");
+        assert!(
+            message.contains("CAS_TYPO") && message.contains("stores[WRAPPED]"),
+            "error must name the nested bad ref and its owning store: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_references_flags_undefined_scheduler_redis_store() {
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [{ name: "CAS", memory: {} }],
+                schedulers: [{
+                    name: "SCHED",
+                    simple: {
+                        experimental_backend: {
+                            redis: { redis_store: "REDIS_TYPO" },
+                        },
+                    },
+                }],
+                servers: [],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        let message = err.messages.join("\n");
+        assert!(
+            message.contains("REDIS_TYPO")
+                && message
+                    .contains("schedulers[SCHED].simple.experimental_backend.redis.redis_store"),
+            "error must name the bad redis store ref and its site: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_references_flags_undefined_cache_lookup_ac_store() {
+        // The nested scheduler inside `cache_lookup` must be walked too,
+        // and its `ac_store` reference resolved.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [{ name: "CAS", memory: {} }],
+                schedulers: [{
+                    name: "SCHED",
+                    property_modifier: {
+                        modifications: [],
+                        scheduler: {
+                            cache_lookup: {
+                                ac_store: "AC_TYPO",
+                                scheduler: { simple: {} },
+                            },
+                        },
+                    },
+                }],
+                servers: [],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        let message = err.messages.join("\n");
+        assert!(
+            message.contains("AC_TYPO")
+                && message.contains(
+                    "schedulers[SCHED].property_modifier.scheduler.cache_lookup.ac_store"
+                ),
+            "error must name the nested bad ac_store ref and its site: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_references_flags_undefined_chunking_index_store() {
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [{ name: "CAS", memory: {} }],
+                servers: [{
+                    listener: { http: { socket_address: "0.0.0.0:50051" } },
+                    services: {
+                        cas: [{
+                            instance_name: "main",
+                            cas_store: "CAS",
+                            experimental_chunking: { index_store: "INDEX_TYPO" },
+                        }],
+                    },
+                }],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        let message = err.messages.join("\n");
+        assert!(
+            message.contains("INDEX_TYPO")
+                && message
+                    .contains("servers[0].services.cas[main].experimental_chunking.index_store"),
+            "error must name the bad index store ref and its site: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_references_flags_undefined_fetch_downloader_cas_store() {
+        // The HTTP downloader of a fetch service writes into its own CAS
+        // reference, separate from `fetch_store`.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [{ name: "FETCH", memory: {} }],
+                servers: [{
+                    listener: { http: { socket_address: "0.0.0.0:50051" } },
+                    services: {
+                        fetch: [{
+                            instance_name: "main",
+                            fetch_store: "FETCH",
+                            downloader: { cas_store: "MISSING_CAS" },
+                        }],
+                    },
+                }],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        assert_eq!(err.code, Code::InvalidArgument);
+        assert!(
+            err.to_string().contains(
+                "servers[0].services.fetch[main].downloader.cas_store references undefined store 'MISSING_CAS'"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn validate_references_flags_duplicate_store_name() {
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [
+                    { name: "CAS", memory: {} },
+                    { name: "CAS", memory: {} },
+                ],
+                servers: [],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        let message = err.messages.join("\n");
+        assert!(
+            message.contains("duplicate store name 'CAS'"),
+            "error must report the duplicate store: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_references_accepts_duplicate_scheduler_name() {
+        // Startup accepts a repeated scheduler name (the last one wins), so
+        // validation must too; it is surfaced as a warning instead.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [{ name: "CAS", memory: {} }],
+                schedulers: [
+                    { name: "SCHED", simple: {} },
+                    { name: "OTHER", simple: {} },
+                    { name: "SCHED", simple: {} },
+                    { name: "SCHED", simple: {} },
+                ],
+                servers: [],
+            }"#,
+        );
+        cfg.validate_references()
+            .expect("duplicate scheduler names must not fail validation");
+        assert_eq!(
+            cfg.problems(),
+            vec![ConfigProblem::warning(
+                "",
+                "scheduler name 'SCHED' is declared more than once; later definitions \
+                 replace earlier ones",
+            )],
+        );
+    }
+
+    #[test]
+    fn problems_split_path_from_message() {
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [{ name: "CAS", memory: {} }, { name: "CAS", memory: {} }],
+                servers: [{
+                    listener: { http: { socket_address: "127.0.0.1:50051" } },
+                    services: { ac: [{ instance_name: "main", ac_store: "AC" }] },
+                }],
+            }"#,
+        );
+        let problems = cfg.problems();
+        assert_eq!(
+            problems,
+            vec![
+                ConfigProblem::error("", "duplicate store name 'CAS'"),
+                ConfigProblem::error(
+                    "servers[0].services.ac[main].ac_store",
+                    "references undefined store 'AC'",
+                ),
+            ],
+        );
+        let lines: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            lines,
+            [
+                "duplicate store name 'CAS'",
+                "servers[0].services.ac[main].ac_store references undefined store 'AC'",
+            ],
+        );
+    }
+
+    /// A config with one server whose `services` block is `services`.
+    fn with_services(services: &str) -> String {
+        format!(
+            "{{\n  stores: [{{ name: \"CAS\", memory: {{}} }}],\n  servers: [{{\n    \
+             listener: {{ http: {{ socket_address: \"0.0.0.0:50051\" }} }},\n    \
+             services: {{\n{services}\n    }},\n  }}],\n}}"
+        )
+    }
+
+    fn parse_error(json: &str) -> String {
+        CasConfig::try_from_json5_str(json)
+            .expect_err("config must not parse")
+            .messages
+            .join(" | ")
+    }
+
+    #[test]
+    fn misspelled_required_service_field_is_named_with_its_position() {
+        // List form: the entry is read to the end before the missing field
+        // is known, so the position is the entry's opening brace, on the
+        // same line as the typo here.
+        assert_eq!(
+            parse_error(&with_services(r#"      cas: [{ cas_stor: "CAS" }],"#)),
+            "line 6, column 13 - missing field `cas_store`; unknown field `cas_stor` \
+             (did you mean `cas_store`?)"
+        );
+        // Map form: the entry type rejects the key itself, at its position.
+        assert_eq!(
+            parse_error(&with_services(
+                r#"      cas: { main: { cas_stor: "CAS" } },"#
+            )),
+            "line 6, column 22 - unknown field `cas_stor`, expected `cas_store` or \
+             `experimental_chunking`"
+        );
+    }
+
+    #[test]
+    fn wrong_type_in_a_service_field_names_the_problem() {
+        // This used to be "data did not match any variant of untagged enum".
+        // The position is the entry's, as it was under `flatten`.
+        assert_eq!(
+            parse_error(&with_services("      cas: [{ cas_store: 5 }],")),
+            "line 6, column 13 - invalid type: integer `5`, expected a string"
+        );
+    }
+
+    #[test]
+    fn unknown_service_field_is_a_warning_with_its_path() {
+        // List form: today this boots and ignores the key, so it stays
+        // accepted and becomes a warning, one per key.
+        let cfg = parse_cas_config(&with_services(
+            r#"      cas: [{ instance_name: "main", cas_store: "CAS", experimental_chunkin: {}, typo: 1 }],
+      bytestream: [{ cas_store: "CAS", max_bytes_per_streams: 1 }],"#,
+        ));
+        let lines: Vec<String> = cfg.problems().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            lines,
+            [
+                "servers[0].services.cas[main] unknown field `experimental_chunkin` (did you mean \
+                 `experimental_chunking`?): ignored currently, will be an error in the future",
+                "servers[0].services.cas[main] unknown field `typo`: ignored currently, will be \
+                 an error in the future",
+                "servers[0].services.bytestream[\"\"] unknown field `max_bytes_per_streams` (did \
+                 you mean `max_bytes_per_stream`?): ignored currently, will be an error in the \
+                 future",
+            ]
+        );
+        assert!(
+            cfg.validate_references().is_ok(),
+            "warnings do not fail startup"
+        );
+
+        // Map form: this was already rejected, now with the key named.
+        assert_eq!(
+            parse_error(&with_services(
+                r#"      cas: { main: { cas_store: "CAS", typo: 1 } },"#
+            )),
+            "line 6, column 40 - unknown field `typo`, expected `cas_store` or \
+             `experimental_chunking`"
+        );
+    }
+
+    #[test]
+    fn unknown_field_is_not_blamed_for_a_type_error() {
+        // The unknown key is only attached to an error found after the
+        // whole entry was read, such as a missing field.
+        assert_eq!(
+            parse_error(&with_services("      cas: [{ typo: 1, cas_store: 5 }],")),
+            "line 6, column 13 - invalid type: integer `5`, expected a string"
+        );
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Probe {
+        #[serde(default)]
+        count: u64,
+        #[serde(default)]
+        kind: Option<ProbeKind>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum ProbeKind {
+        First {},
+        Second {},
+    }
+
+    #[test]
+    fn values_in_an_entry_are_as_strict_as_under_flatten() {
+        // Read straight from serde_json5, these parse: the integer is cast,
+        // and the enum takes the first key and drops the second.
+        for (json, expected) in [
+            (
+                "[{ count: -5 }]",
+                "invalid value: integer `-5`, expected u64",
+            ),
+            (
+                "[{ count: 1.7 }]",
+                "invalid type: floating point `1.7`, expected u64",
+            ),
+            (
+                "[{ kind: { first: {}, second: {} } }]",
+                "invalid value: map, expected map with a single key",
+            ),
+        ] {
+            let err = serde_json5::from_str::<Vec<WithInstanceName<Probe>>>(json)
+                .expect_err(json)
+                .to_string();
+            assert!(err.contains(expected), "{json}: {err}");
+        }
+        let entries: Vec<WithInstanceName<Probe>> =
+            serde_json5::from_str("[{ count: 3, kind: { second: {} } }]").unwrap();
+        assert_eq!(entries[0].count, 3);
+        assert!(matches!(entries[0].kind, Some(ProbeKind::Second {})));
+    }
+
+    #[test]
+    fn duplicate_instance_name_is_rejected() {
+        let err = parse_error(&with_services(
+            r#"      cas: [{ instance_name: "a", instance_name: "b", cas_store: "CAS" }],"#,
+        ));
+        assert!(err.contains("duplicate field `instance_name`"), "{err}");
+    }
+
+    #[test]
+    fn misspelled_instance_name_is_suggested() {
+        let cfg = parse_cas_config(&with_services(
+            r#"      cas: [{ instance_names: "main", cas_store: "CAS" }],"#,
+        ));
+        let lines: Vec<String> = cfg.problems().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            lines,
+            [
+                "servers[0].services.cas[\"\"] unknown field `instance_names` (did you mean \
+                 `instance_name`?): ignored currently, will be an error in the future"
+            ]
+        );
+    }
+
+    #[test]
+    fn alias_in_list_form_is_a_known_field() {
+        // The declared fields come from serde's `FIELDS`, which lists
+        // aliases; if that ever changes, this value would be dropped.
+        let cfg = parse_cas_config(&with_services(
+            r#"      bytestream: [{ cas_store: "CAS", persist_stream_on_disconnect_timeout: 7 }],"#,
+        ));
+        let entry = &cfg.servers[0]
+            .services
+            .as_ref()
+            .unwrap()
+            .bytestream
+            .as_deref()
+            .unwrap()[0];
+        assert_eq!(entry.persist_stream_on_disconnect_timeout_s, 7);
+        assert_eq!(entry.unknown_fields, Vec::new());
+    }
+
+    #[test]
+    fn old_bytestream_form_rejects_a_typo_at_the_key() {
+        assert_eq!(
+            parse_error(&with_services(
+                r#"      bytestream: { cas_stores: { main: "CAS" }, typo: 1 },"#
+            )),
+            "line 6, column 50 - unknown field `typo`, expected one of `cas_stores`, \
+             `max_bytes_per_stream`, `max_decoding_message_size`, \
+             `persist_stream_on_disconnect_timeout`, `persist_stream_on_disconnect_timeout_s`"
+        );
+    }
+
+    #[test]
+    fn null_service_list_is_absent() {
+        let cfg = parse_cas_config(&with_services("      cas: null,"));
+        assert!(cfg.servers[0].services.as_ref().unwrap().cas.is_none());
+    }
+
+    #[test]
+    fn service_entries_without_unknown_fields_parse_as_before() {
+        let cfg = parse_cas_config(&with_services(
+            r#"      cas: [{ instance_name: "main", cas_store: "CAS" }],
+      bytestream: { cas_stores: { main: "CAS" } },"#,
+        ));
+        let services = cfg.servers[0].services.as_ref().unwrap();
+        let cas = &services.cas.as_deref().unwrap()[0];
+        assert_eq!(cas.instance_name, "main");
+        assert_eq!(cas.cas_store, "CAS");
+        assert_eq!(cas.unknown_fields, Vec::new());
+        assert_eq!(
+            services.bytestream.as_deref().unwrap()[0].instance_name,
+            "main"
+        );
+        assert_eq!(cfg.problems(), Vec::new());
+    }
+
+    #[test]
+    fn problems_empty_without_duplicate_schedulers() {
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [{ name: "CAS", memory: {} }],
+                schedulers: [
+                    { name: "A", simple: {} },
+                    { name: "B", simple: {} },
+                ],
+                servers: [],
+            }"#,
+        );
+        assert_eq!(cfg.problems(), vec![]);
+    }
+
+    #[test]
+    fn validate_references_collects_all_problems() {
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [{ name: "CAS", memory: {} }],
+                schedulers: [{ name: "SCHED", simple: {} }],
+                servers: [{
+                    listener: { http: { socket_address: "0.0.0.0:50051" } },
+                    services: {
+                        cas: [{ instance_name: "main", cas_store: "BAD_CAS" }],
+                        ac: [{ instance_name: "main", ac_store: "BAD_AC" }],
+                    },
+                }],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        let message = err.messages.join("\n");
+        // Reporting is not fail-fast: both bad references appear together.
+        assert!(
+            message.contains("BAD_CAS") && message.contains("BAD_AC"),
+            "error must collect every unresolved reference: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_references_flags_references_into_empty_store_registry() {
+        // `stores: []` is a complete declaration of zero stores, not a
+        // fragment: startup has no other source of definitions, so every
+        // service reference below fails at boot and must fail here too.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [],
+                servers: [{
+                    listener: { http: { socket_address: "0.0.0.0:50051" } },
+                    services: {
+                        cas: [{ instance_name: "", cas_store: "CAS_MAIN_STORE" }],
+                        execution: [{
+                            instance_name: "",
+                            cas_store: "WORKER_STORE",
+                            scheduler: "MAIN_SCHEDULER",
+                        }],
+                    },
+                }],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        assert_eq!(err.code, Code::InvalidArgument);
+        let message = err.messages.join("\n");
+        assert!(message.contains(
+            r#"servers[0].services.cas[""].cas_store references undefined store 'CAS_MAIN_STORE'"#
+        ));
+        assert!(message.contains(
+            r#"servers[0].services.execution[""].cas_store references undefined store 'WORKER_STORE'"#
+        ));
+        // `schedulers` is absent entirely; that is an empty registry too.
+        assert!(message.contains(
+            r#"servers[0].services.execution[""].scheduler references undefined scheduler 'MAIN_SCHEDULER'"#
+        ));
+    }
+
+    #[test]
+    fn validate_references_flags_scheduler_reference_with_no_schedulers_declared() {
+        // A worker API service pointing at a scheduler when the config
+        // declares none fails at startup; `--check` must agree.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [{ name: "CAS", memory: {} }],
+                servers: [{
+                    listener: { http: { socket_address: "0.0.0.0:50061" } },
+                    services: { worker_api: { scheduler: "MISSING" } },
+                }],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        assert_eq!(err.code, Code::InvalidArgument);
+        assert!(err.to_string().contains(
+            "servers[0].services.worker_api.scheduler references undefined scheduler 'MISSING'"
+        ));
+    }
+
+    #[test]
+    fn validate_references_flags_unreferenced_store_internal_refs() {
+        // Startup constructs every declared store and runs `post_init` on
+        // all of them, so a dangling `ref_store` inside a store that no
+        // service or worker uses still fails to boot. The walker must cover
+        // every declared store, not just the reachable ones.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [
+                    { name: "REAL", memory: {} },
+                    { name: "UNUSED", ref_store: { name: "MISSING" } },
+                ],
+                servers: [],
+            }"#,
+        );
+        let err = cfg.validate_references().unwrap_err();
+        assert_eq!(err.code, Code::InvalidArgument);
+        assert!(
+            err.to_string()
+                .contains("stores[UNUSED] references undefined store 'MISSING'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn validate_references_accepts_ref_store_cycle_between_declared_stores() {
+        // Every declared store is walked once, so a cycle is two resolved
+        // references rather than an infinite walk.
+        let cfg = parse_cas_config(
+            r#"{
+                stores: [
+                    { name: "A", ref_store: { name: "B" } },
+                    { name: "B", ref_store: { name: "A" } },
+                ],
+                servers: [],
+            }"#,
+        );
+        cfg.validate_references()
+            .expect("a ref_store cycle resolves without looping");
     }
 }
