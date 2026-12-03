@@ -116,7 +116,6 @@ filegroup(
     name = "checked_configs",
     srcs = glob([
         "integration_tests/**/*.json5",
-        "kubernetes/**/*.json5",
     ]),
     visibility = ["//nativelink-config:__pkg__"],
 )
