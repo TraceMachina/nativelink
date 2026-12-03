@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::path::Path;
 
 use nativelink_error::{Error, ResultExt};
 
-pub const fn advise_dontneed(_file: &tokio::fs::File) {
+pub(crate) const fn advise_dontneed(_file: &tokio::fs::File) {
     // No-op: posix_fadvise is not available on Windows.
 }
 
@@ -26,7 +27,8 @@ pub const fn set_freebind<F>(_socket: &F) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-pub async fn try_clone_dir_tree(_src_dir: &Path, _dst_dir: &Path) -> Result<bool, Error> {
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) async fn try_clone_dir_tree(_src_dir: &Path, _dst_dir: &Path) -> Result<bool, Error> {
     Ok(false)
 }
 
@@ -37,8 +39,22 @@ pub async fn clone_file_pristine(_src: &Path, _dst: &Path, _mode: u32) -> std::i
     ))
 }
 
-pub async fn create_symlink(target: &Path, dst: &Path) -> Result<(), Error> {
-    if target.is_dir() {
+pub(crate) async fn create_symlink(target: &Path, dst: &Path) -> Result<(), Error> {
+    // Windows distinguishes directory symlinks from file symlinks at creation
+    // time. Resolve relative targets against `dst`'s parent rather than the
+    // process CWD; if the target does not exist yet (e.g. a dangling link),
+    // default to a file symlink.
+    let resolved = if !target.is_absolute()
+        && let Some(parent) = dst.parent()
+    {
+        Cow::Owned(parent.join(target))
+    } else {
+        Cow::Borrowed(target)
+    };
+    if tokio::fs::metadata(resolved.as_ref())
+        .await
+        .is_ok_and(|meta| meta.is_dir())
+    {
         tokio::fs::symlink_dir(target, dst)
             .await
             .err_tip(|| format!("Failed to create directory symlink: {}", dst.display()))
@@ -50,13 +66,14 @@ pub async fn create_symlink(target: &Path, dst: &Path) -> Result<(), Error> {
 }
 
 /// On Windows directories are already writable; no-op.
-pub async fn ensure_dir_writable_mode(_dir: &Path) -> Result<(), Error> {
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) async fn ensure_dir_writable_mode(_dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
 /// Clears `FILE_ATTRIBUTE_READONLY` on `path`.
 #[allow(clippy::permissions_set_readonly_false)]
-pub async fn set_dir_writable(path: &Path, metadata: &Metadata) -> Result<(), Error> {
+pub(crate) async fn set_dir_writable(path: &Path, metadata: &Metadata) -> Result<(), Error> {
     let mut perms = metadata.permissions();
     perms.set_readonly(false);
     tokio::fs::set_permissions(path, perms)
@@ -65,7 +82,10 @@ pub async fn set_dir_writable(path: &Path, metadata: &Metadata) -> Result<(), Er
 }
 
 /// Marks a cache-tree file read-only via `FILE_ATTRIBUTE_READONLY`.
-pub async fn set_file_readonly_for_cache(path: &Path, metadata: &Metadata) -> Result<(), Error> {
+pub(crate) async fn set_file_readonly_for_cache(
+    path: &Path,
+    metadata: &Metadata,
+) -> Result<(), Error> {
     let mut perms = metadata.permissions();
     perms.set_readonly(true);
     tokio::fs::set_permissions(path, perms)
@@ -81,17 +101,22 @@ pub(crate) async fn set_empty_input_file_mode(_path: &Path, _executable: bool) -
 
 /// Windows has no Unix execute/read-only permission bits to stamp on individual
 /// CAS blobs or private copies.
-pub async fn set_file_mode_readonly(_path: &Path, _executable: bool) -> Result<(), Error> {
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) async fn set_file_mode_readonly(_path: &Path, _executable: bool) -> Result<(), Error> {
     Ok(())
 }
 
 /// Blocking counterpart to [`set_file_mode_readonly`].
-pub const fn set_file_mode_readonly_sync(_path: &Path, _executable: bool) -> std::io::Result<()> {
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) const fn set_file_mode_readonly_sync(
+    _path: &Path,
+    _executable: bool,
+) -> std::io::Result<()> {
     Ok(())
 }
 
 /// Stock recursive removal on Windows.
-pub fn remove_dir_all(path: &Path) -> Result<(), Error> {
+pub(crate) fn remove_dir_all(path: &Path) -> Result<(), Error> {
     std::fs::remove_dir_all(path)?;
     Ok(())
 }

@@ -195,57 +195,315 @@ impl FlushCoalescer {
 
 #[cfg(test)]
 mod tests {
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use core::time::Duration;
-    use std::sync::Arc;
+    use std::sync::{Arc, mpsc};
 
     use futures::future::try_join_all;
     use nativelink_error::{Code, Error, make_err};
     use nativelink_macro::nativelink_test;
+    use nativelink_util::spawn;
 
     use super::FlushCoalescer;
 
-    /// Verifies on every platform (not just macOS) that concurrent committers
-    /// share a single blocking flush round.
+    /// Helper that waits until `coalescer`'s currently open round has at least
+    /// `expected` subscribed waiters.
+    async fn wait_for_waiters(coalescer: &FlushCoalescer, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while coalescer.current_round.lock().result_tx.receiver_count() < expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for committers to subscribe to round");
+    }
+
+    /// Deterministically verifies on every platform (not just macOS) that N
+    /// concurrent committers arriving while round 1 is executing all coalesce
+    /// into a single shared round 2 (exact flush count = 2, no sleeps).
     #[nativelink_test]
-    async fn coalesces_concurrent_commits_into_fewer_flushes() -> Result<(), Error> {
+    async fn coalesces_concurrent_commits_into_single_shared_round() -> Result<(), Error> {
+        const BURST_WRITERS: usize = 16;
+
         let calls = Arc::new(AtomicU64::new(0));
+        let round1_entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(parking_lot::Mutex::new(release_rx));
+
         let calls_clone = calls.clone();
+        let entered_clone = round1_entered.clone();
         let coalescer = FlushCoalescer::spawn(
             Arc::new(move || {
-                calls_clone.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(10));
+                let call_idx = calls_clone.fetch_add(1, Ordering::SeqCst);
+                if call_idx == 0 {
+                    entered_clone.notify_one();
+                    release_rx
+                        .lock()
+                        .recv()
+                        .expect("test dropped release channel");
+                }
                 Ok(())
             }),
-            Duration::from_millis(5),
+            Duration::ZERO,
         );
 
-        let commits = (0..16).map(|_| coalescer.commit());
-        try_join_all(commits).await?;
+        // Start round 1 and wait until it is inside `flush_fn` (so round 2 is
+        // now open and accepting waiters).
+        let c1 = coalescer.clone();
+        let first_writer = spawn!("coalescer_test_first", async move { c1.commit().await });
+        round1_entered.notified().await;
 
-        let count = coalescer.full_flush_count();
-        assert_eq!(count, calls.load(Ordering::SeqCst));
+        // Queue `BURST_WRITERS` concurrent commits into round 2 while round 1
+        // is still blocked.
+        let mut burst = Vec::with_capacity(BURST_WRITERS);
+        for _ in 0..BURST_WRITERS {
+            let c = coalescer.clone();
+            burst.push(spawn!(
+                "coalescer_test_burst",
+                async move { c.commit().await }
+            ));
+        }
+        wait_for_waiters(&coalescer, BURST_WRITERS).await;
+
+        // Release round 1; round 2 must serve all `BURST_WRITERS` in one flush.
+        release_tx.send(()).expect("release round 1");
+
+        first_writer
+            .await
+            .map_err(|e| Error::from_std_err(Code::Internal, &e))??;
+        for handle in burst {
+            handle
+                .await
+                .map_err(|e| Error::from_std_err(Code::Internal, &e))??;
+        }
+
+        assert_eq!(coalescer.full_flush_count(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    /// Durability invariant: a committer arriving after round 1 has already
+    /// started MUST wait for a subsequent round 2 rather than receiving round
+    /// 1's result.
+    #[nativelink_test]
+    async fn commit_after_round_starts_waits_for_next_round() -> Result<(), Error> {
+        let calls = Arc::new(AtomicU64::new(0));
+        let round1_entered = Arc::new(tokio::sync::Notify::new());
+        let round2_entered = Arc::new(tokio::sync::Notify::new());
+        let (r1_tx, r1_rx) = mpsc::channel::<()>();
+        let (r2_tx, r2_rx) = mpsc::channel::<()>();
+        let r1_rx = Arc::new(parking_lot::Mutex::new(r1_rx));
+        let r2_rx = Arc::new(parking_lot::Mutex::new(r2_rx));
+
+        let calls_clone = calls.clone();
+        let r1_entered_clone = round1_entered.clone();
+        let r2_entered_clone = round2_entered.clone();
+        let coalescer = FlushCoalescer::spawn(
+            Arc::new(move || {
+                let idx = calls_clone.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    r1_entered_clone.notify_one();
+                    r1_rx.lock().recv().expect("release round 1");
+                } else if idx == 1 {
+                    r2_entered_clone.notify_one();
+                    r2_rx.lock().recv().expect("release round 2");
+                }
+                Ok(())
+            }),
+            Duration::ZERO,
+        );
+
+        let c1 = coalescer.clone();
+        let writer1 = spawn!("coalescer_boundary_w1", async move { c1.commit().await });
+        round1_entered.notified().await;
+
+        let c2 = coalescer.clone();
+        let writer2_done = Arc::new(AtomicBool::new(false));
+        let writer2_done_clone = writer2_done.clone();
+        let writer2 = spawn!("coalescer_boundary_w2", async move {
+            let res = c2.commit().await;
+            writer2_done_clone.store(true, Ordering::SeqCst);
+            res
+        });
+        wait_for_waiters(&coalescer, 1).await;
+
+        // Finish round 1: writer 1 completes, and writer 2 must enter round 2.
+        r1_tx.send(()).expect("release round 1");
+        writer1
+            .await
+            .map_err(|e| Error::from_std_err(Code::Internal, &e))??;
+        round2_entered.notified().await;
         assert!(
-            count < 16,
-            "expected concurrent commits to coalesce, got {count} flushes for 16 commits"
+            !writer2_done.load(Ordering::SeqCst),
+            "writer arriving after round 1 started must not complete before round 2 finishes"
         );
+
+        r2_tx.send(()).expect("release round 2");
+        writer2
+            .await
+            .map_err(|e| Error::from_std_err(Code::Internal, &e))??;
+        assert_eq!(coalescer.full_flush_count(), 2);
+        Ok(())
+    }
+
+    /// A solo writer must bypass the accumulation window so uncontended
+    /// commits pay zero artificial delay.
+    #[nativelink_test]
+    async fn solo_writer_skips_accumulation_window() -> Result<(), Error> {
+        let coalescer = FlushCoalescer::spawn(Arc::new(|| Ok(())), Duration::from_mins(1));
+        tokio::time::timeout(Duration::from_secs(5), coalescer.commit())
+            .await
+            .expect("solo writer waited on accumulation window")?;
+        assert_eq!(coalescer.full_flush_count(), 1);
         Ok(())
     }
 
     #[nativelink_test]
-    async fn propagates_flush_errors_to_all_waiters() {
+    async fn propagates_flush_errors_to_all_waiters_and_recovers() -> Result<(), Error> {
+        let calls = Arc::new(AtomicU64::new(0));
+        let should_fail = Arc::new(AtomicBool::new(false));
+        let round1_entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(parking_lot::Mutex::new(release_rx));
+
+        let calls_clone = calls.clone();
+        let should_fail_clone = should_fail.clone();
+        let entered_clone = round1_entered.clone();
         let coalescer = FlushCoalescer::spawn(
-            Arc::new(|| Err(make_err!(Code::Internal, "simulated device flush failure"))),
-            Duration::from_millis(2),
+            Arc::new(move || {
+                let idx = calls_clone.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    entered_clone.notify_one();
+                    release_rx.lock().recv().expect("release round 1");
+                }
+                if should_fail_clone.load(Ordering::SeqCst) {
+                    return Err(make_err!(Code::Internal, "simulated device flush failure"));
+                }
+                Ok(())
+            }),
+            Duration::ZERO,
         );
 
-        let results = futures::future::join_all((0..4).map(|_| coalescer.commit())).await;
-        for result in results {
+        // Hold round 1 so all 4 waiters share round 2 deterministically.
+        let c1 = coalescer.clone();
+        let primer = spawn!("coalescer_err_primer", async move { c1.commit().await });
+        round1_entered.notified().await;
+
+        let mut waiters = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let c = coalescer.clone();
+            waiters.push(spawn!(
+                "coalescer_err_waiter",
+                async move { c.commit().await }
+            ));
+        }
+        wait_for_waiters(&coalescer, 4).await;
+
+        // Flip failure on before round 2 runs, then release round 1.
+        should_fail.store(true, Ordering::SeqCst);
+        release_tx.send(()).expect("release round 1");
+
+        // Round 1 saw `should_fail == true` only after recv, so primer also errors.
+        let _primer_res = primer
+            .await
+            .map_err(|e| Error::from_std_err(Code::Internal, &e))?;
+
+        for handle in waiters {
+            let result = handle
+                .await
+                .map_err(|e| Error::from_std_err(Code::Internal, &e))?;
             let err = result.expect_err("expected flush error to propagate");
             assert!(
                 err.to_string().contains("simulated device flush failure"),
                 "unexpected error: {err}"
             );
         }
+
+        // Subsequent round after transient error must succeed cleanly.
+        should_fail.store(false, Ordering::SeqCst);
+        try_join_all([coalescer.commit()]).await?;
+        assert_eq!(coalescer.full_flush_count(), 3);
+        Ok(())
+    }
+
+    #[nativelink_test]
+    async fn dropping_one_waiter_does_not_break_sibling_waiters() -> Result<(), Error> {
+        let calls = Arc::new(AtomicU64::new(0));
+        let round1_entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(parking_lot::Mutex::new(release_rx));
+
+        let calls_clone = calls.clone();
+        let entered_clone = round1_entered.clone();
+        let coalescer = FlushCoalescer::spawn(
+            Arc::new(move || {
+                if calls_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                    entered_clone.notify_one();
+                    release_rx.lock().recv().expect("release round 1");
+                }
+                Ok(())
+            }),
+            Duration::ZERO,
+        );
+
+        let c1 = coalescer.clone();
+        let first = spawn!("coalescer_cancel_first", async move { c1.commit().await });
+        round1_entered.notified().await;
+
+        let c_drop = coalescer.clone();
+        let dropped_waiter = spawn!(
+            "coalescer_cancel_drop",
+            async move { c_drop.commit().await }
+        );
+        let c_keep = coalescer.clone();
+        let kept_waiter = spawn!(
+            "coalescer_cancel_keep",
+            async move { c_keep.commit().await }
+        );
+        wait_for_waiters(&coalescer, 2).await;
+
+        // Dropping the JoinHandleDropGuard aborts the waiter before round 2
+        // runs; the sibling must still succeed.
+        drop(dropped_waiter);
+        release_tx.send(()).expect("release round 1");
+
+        first
+            .await
+            .map_err(|e| Error::from_std_err(Code::Internal, &e))??;
+        kept_waiter
+            .await
+            .map_err(|e| Error::from_std_err(Code::Internal, &e))??;
+        assert_eq!(coalescer.full_flush_count(), 2);
+        Ok(())
+    }
+
+    #[nativelink_test]
+    async fn dropping_coalescer_stops_background_task() -> Result<(), Error> {
+        struct DropSignal(Arc<tokio::sync::Notify>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let signal = DropSignal(dropped.clone());
+        let coalescer = FlushCoalescer::spawn(
+            Arc::new(move || {
+                let _keep = &signal;
+                Ok(())
+            }),
+            Duration::ZERO,
+        );
+
+        // Run one commit so the background task has entered its wait loop, then
+        // drop the last strong handle.
+        coalescer.commit().await?;
+        drop(coalescer);
+
+        tokio::time::timeout(Duration::from_secs(5), dropped.notified())
+            .await
+            .expect("background flusher task did not exit after FlushCoalescer drop");
+        Ok(())
     }
 }

@@ -233,3 +233,82 @@ fn read_dir_needs_only_one_blocking_thread() -> Result<(), Box<dyn core::error::
         Ok(())
     })
 }
+
+#[nativelink_test]
+async fn ensure_dir_writable_mode_repairs_readonly_dir() -> Result<(), Box<dyn core::error::Error>>
+{
+    let dir = env::temp_dir().join("ensure_dir_writable_mode_test");
+    drop(remove_dir_all(&dir).await);
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, Permissions::from_mode(0o500))?;
+
+    nativelink_util::fs::ensure_dir_writable_mode(&dir).await?;
+
+    assert_eq!(fs::metadata(&dir)?.permissions().mode() & 0o777, 0o755);
+    remove_dir_all(&dir).await?;
+    Ok(())
+}
+
+#[nativelink_test]
+async fn set_file_mode_readonly_async_and_sync_set_expected_modes()
+-> Result<(), Box<dyn core::error::Error>> {
+    let dir = env::temp_dir().join("set_file_mode_readonly_test");
+    drop(remove_dir_all(&dir).await);
+    fs::create_dir_all(&dir)?;
+
+    let async_ro = dir.join("async_ro");
+    let async_exec = dir.join("async_exec");
+    let sync_ro = dir.join("sync_ro");
+    let sync_exec = dir.join("sync_exec");
+    for path in [&async_ro, &async_exec, &sync_ro, &sync_exec] {
+        fs::write(path, "data")?;
+    }
+
+    nativelink_util::fs::set_file_mode_readonly(&async_ro, false).await?;
+    nativelink_util::fs::set_file_mode_readonly(&async_exec, true).await?;
+    nativelink_util::fs::set_file_mode_readonly_sync(&sync_ro, false)?;
+    nativelink_util::fs::set_file_mode_readonly_sync(&sync_exec, true)?;
+
+    assert_eq!(fs::metadata(&async_ro)?.permissions().mode() & 0o777, 0o444);
+    assert_eq!(
+        fs::metadata(&async_exec)?.permissions().mode() & 0o777,
+        0o555
+    );
+    assert_eq!(fs::metadata(&sync_ro)?.permissions().mode() & 0o777, 0o444);
+    assert_eq!(
+        fs::metadata(&sync_exec)?.permissions().mode() & 0o777,
+        0o555
+    );
+
+    // Exercise `FileSlot::advise_dontneed` (no-op on non-Linux, posix_fadvise on Linux).
+    let slot = nativelink_util::fs::open_file(&async_ro, 0, u64::MAX)
+        .await?
+        .into_inner();
+    slot.advise_dontneed();
+    drop(slot);
+
+    remove_dir_all(&dir).await?;
+    Ok(())
+}
+
+#[nativelink_test]
+async fn symlink_creates_file_and_dir_links() -> Result<(), Box<dyn core::error::Error>> {
+    let dir = env::temp_dir().join("fs_symlink_test");
+    drop(remove_dir_all(&dir).await);
+    fs::create_dir_all(dir.join("target_dir"))?;
+    let target_file = dir.join("target.txt");
+    fs::write(&target_file, "hello")?;
+
+    let file_link = dir.join("link_to_file");
+    let dir_link = dir.join("link_to_dir");
+    nativelink_util::fs::symlink("target.txt", &file_link).await?;
+    nativelink_util::fs::symlink("target_dir", &dir_link).await?;
+
+    assert_eq!(fs::read_to_string(&file_link)?, "hello");
+    assert!(fs::metadata(&dir_link)?.is_dir());
+    assert!(fs::symlink_metadata(&file_link)?.is_symlink());
+    assert!(fs::symlink_metadata(&dir_link)?.is_symlink());
+
+    remove_dir_all(&dir).await?;
+    Ok(())
+}
