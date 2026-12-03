@@ -5613,6 +5613,48 @@ exit 0
         Ok(())
     }
 
+    /// A tree the fast store already holds is read from disk, not fetched:
+    /// staging it takes no permit, so it is not held up while the other
+    /// actions' fetches have the whole pool.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn resident_tree_stages_while_the_pool_is_taken()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const FILES: u8 = 8;
+
+        let (fast_store, slow_store, cas_store) = metered_cas().await?;
+        let root_digest = seed_tree(&slow_store, 1, FILES).await?;
+        let downloads = Semaphore::new(1);
+        let first = make_temp_path("download_dir_first");
+        fs::create_dir_all(&first).await?;
+        download_to_directory_bounded(
+            cas_store.as_ref(),
+            fast_store.as_pin(),
+            &root_digest,
+            &first,
+            &downloads,
+        )
+        .await?;
+
+        let _taken = downloads.acquire().await?;
+        let second = make_temp_path("download_dir_second");
+        fs::create_dir_all(&second).await?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            download_to_directory_bounded(
+                cas_store.as_ref(),
+                fast_store.as_pin(),
+                &root_digest,
+                &second,
+                &downloads,
+            ),
+        )
+        .await
+        .map_err(|_| "staging a resident tree waited for a download permit")??;
+        assert_tree_downloaded(&second, 1, FILES).await?;
+        Ok(())
+    }
+
     /// `max_concurrent_input_downloads` of 0, the default, is a pool of 64
     /// that every action shares. Any other value is the size of that pool.
     #[nativelink_test]

@@ -2206,13 +2206,19 @@ fn collect_download_links<'a>(
         }
         // The permit covers the fetch alone, never the walk below it: a
         // parent holding one while its children wait for theirs would
-        // deadlock a tree deeper than the pool.
-        let directory = {
-            let _permit = acquire_download_permit(downloads).await?;
-            get_and_decode_digest::<ProtoDirectory>(cas_store, digest.into())
-                .await
-                .err_tip(|| "Converting digest to Directory")?
+        // deadlock a tree deeper than the pool. A directory the fast store
+        // already holds is a local read, not a fetch, and takes no permit,
+        // as a resident file takes none.
+        let resident = matches!(cas_store.fast_store().has(*digest).await, Ok(Some(_)));
+        let permit = if resident {
+            None
+        } else {
+            Some(acquire_download_permit(downloads).await?)
         };
+        let directory = get_and_decode_digest::<ProtoDirectory>(cas_store, digest.into())
+            .await
+            .err_tip(|| "Converting digest to Directory")?;
+        drop(permit);
         let mut futures = Vec::new();
         let mut pending_files = Vec::new();
         let mut inline_nodes = Vec::new();
