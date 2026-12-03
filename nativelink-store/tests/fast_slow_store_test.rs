@@ -2382,6 +2382,26 @@ async fn get_part_falls_through_to_slow_on_stale_fast_map_entry() -> Result<(), 
     Ok(())
 }
 
+/// Followers of a fill that still miss the fast store afterwards must not
+/// keep rejoining the finished fill: that re-enters `get_part` without
+/// yielding while another follower holds it, until the stack overflows.
+#[nativelink_test]
+async fn followers_of_a_fill_the_fast_store_lost_do_not_spin() -> Result<(), Error> {
+    let original_data = make_random_data(1024);
+    let digest = DigestInfo::try_new(VALID_HASH, original_data.len()).unwrap();
+    let (fast_slow_store, slow_store, _) =
+        make_stores_with_stale_fast(original_data.len() as u64, 0);
+    slow_store
+        .update_oneshot(digest, original_data.clone().into())
+        .await?;
+
+    let reads = (0..3).map(|_| fast_slow_store.get_part_unchunked(digest, 0, None));
+    for served in join_all(reads).await {
+        assert_eq!(served?, original_data);
+    }
+    Ok(())
+}
+
 /// `NotFound` after partial bytes of a digest is a resume: the bytes the
 /// fast store sent are a correct prefix of an immutable blob, so the slow
 /// store serves the rest from where the fast one stopped and the caller

@@ -437,12 +437,18 @@ impl FastSlowStore {
             .lock()
             .entry(key.borrow().into_owned())
         {
-            std::collections::hash_map::Entry::Occupied(occupied_entry) => {
+            // A finished fill stays here while its followers hold it. A reader
+            // that missed the fast store after it needs a new fill: joining the
+            // finished one returns at once, and `get_part` would re-enter and
+            // find it again without yielding until the stack overflows.
+            std::collections::hash_map::Entry::Occupied(occupied_entry)
+                if !occupied_entry.get().initialized() =>
+            {
                 occupied_entry.get().clone()
             }
-            std::collections::hash_map::Entry::Vacant(vacant_entry) => {
+            entry => {
                 is_leader = true;
-                vacant_entry.insert(Arc::new(OnceCell::new())).clone()
+                entry.insert_entry(Arc::new(OnceCell::new())).get().clone()
             }
         };
         LoaderGuard {
@@ -1697,10 +1703,9 @@ impl StoreDriver for FastSlowStore {
         }
 
         // If we didn't stream then re-enter which will stream from the fast
-        // store, or retry the download.  We should not get in a loop here
-        // because OnceCell has the good sense to retry for all callers so in
-        // order to get here the fast store will have been populated.  There's
-        // an outside chance it was evicted, but that's slim.
+        // store, or retry the download. If the fast store already lost the
+        // blob, the re-entry starts a new fill rather than rejoining this
+        // finished one (see `get_loader`), so this cannot spin.
         if let Some(writer) = writer.take() {
             self.get_part(key, writer, offset, length).await
         } else {
