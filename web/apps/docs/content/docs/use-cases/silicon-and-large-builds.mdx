@@ -175,13 +175,6 @@ See [scheduler internals](/explanations/scheduler-internals).
   trusts what workers advertise.
 </Callout>
 
-<Callout type="warn" title="One shipped example gets this wrong">
-  `kubernetes/nativelink/nativelink-config.json5` declares both `gpu_count` and
-  `gpu_model` as `priority`, which enforces nothing: an action asking for four GPUs
-  can land on a worker with none. If you started from that file, change both to
-  `minimum` and `exact`.
-</Callout>
-
 The same pattern covers everything else that varies. `os` and `arch` as `exact` give
 cross-platform pools from one scheduler. A key such as `vendor_tool` as `exact`
 keeps an action on workers that have that tool installed and can reach its licence
