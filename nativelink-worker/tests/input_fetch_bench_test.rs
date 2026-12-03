@@ -157,11 +157,6 @@ async fn input_fetch_of_concurrent_actions_over_a_warm_store() -> Result<(), Err
         Store::new(slow.clone()),
     );
     let shared = shared_tree(&slow, "src", 0).await?;
-    // A missing input's fill; held inline, it would be paid per input file.
-    eprintln!(
-        "populate_fast_store future: {} bytes",
-        size_of_val(&cas.populate_fast_store(shared.into()))
-    );
     let dirs: usize = FANOUT
         .iter()
         .scan(1, |n, f| {

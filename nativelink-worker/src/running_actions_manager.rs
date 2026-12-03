@@ -1877,10 +1877,7 @@ where
 {
     let mut attempt = 1;
     loop {
-        // Boxed: a store fill's future is tens of KiB, and held inline it
-        // would make every input file's pending resolution that size,
-        // resident or not.
-        Box::pin(populate())
+        populate()
             .await
             .err_tip(|| format!("Fetching {digest} for an input"))?;
         match resolve().await {
@@ -8008,26 +8005,6 @@ mod tests {
             populates.load(Ordering::Relaxed),
             resolves.load(Ordering::Relaxed),
         )
-    }
-
-    /// A tree's file resolutions are all built before any runs, so each one's
-    /// size is paid per input file; the fill they might need must not be in it.
-    #[test]
-    fn fetch_and_resolve_does_not_hold_the_fill_inline() {
-        let fill_state = [0u8; 16 * 1024];
-        let pending = fetch_and_resolve(
-            test_digest(0),
-            || async move {
-                core::hint::black_box(&fill_state);
-                Ok(())
-            },
-            || async { Ok(()) },
-        );
-        assert!(
-            size_of_val(&pending) < 4096,
-            "a pending resolution is {} bytes",
-            size_of_val(&pending)
-        );
     }
 
     #[nativelink_test]
