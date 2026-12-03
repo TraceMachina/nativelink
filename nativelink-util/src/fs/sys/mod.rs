@@ -27,10 +27,16 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(target_os = "macos")]
+pub use unix::file_metadata_for_tests;
 #[cfg(unix)]
-pub use unix::*;
+pub(crate) use unix::*;
+#[cfg(unix)]
+pub use unix::{clone_file_pristine, set_freebind};
 #[cfg(windows)]
-pub use windows::*;
+pub(crate) use windows::*;
+#[cfg(windows)]
+pub use windows::{clone_file_pristine, set_freebind};
 
 /// Whether the host platform supports copy-on-write cloning (`clonefile(2)` on
 /// APFS). Callers can gate startup probes and warnings on this constant instead

@@ -59,3 +59,71 @@ impl DurabilityBarrier {
         self.0.full_flush_count_for_test()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use nativelink_error::Error;
+    use nativelink_macro::nativelink_test;
+    use nativelink_util::fs;
+    use tokio::io::AsyncWriteExt;
+
+    use super::DurabilityBarrier;
+
+    #[nativelink_test]
+    async fn flush_file_and_sync_for_publish_succeed() -> Result<(), Error> {
+        let temp_dir = tempfile::tempdir()?;
+        let content_path = temp_dir.path().join("content");
+        fs::create_dir_all(&content_path).await?;
+
+        let barrier = DurabilityBarrier::for_content_path(
+            content_path
+                .to_str()
+                .expect("tempdir path should be valid UTF-8"),
+        )
+        .await;
+
+        let blob_path = content_path.join("blob.bin");
+        let mut file = fs::create_file(&blob_path).await?;
+        file.as_mut().write_all(b"durability test payload").await?;
+        barrier.flush_file(&file).await?;
+        drop(file);
+
+        #[cfg(target_os = "macos")]
+        assert!(
+            barrier
+                .full_flush_count_for_test()
+                .is_some_and(|count| count >= 1),
+            "expected macOS durability barrier to execute at least one coalesced flush"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(barrier.full_flush_count_for_test(), None);
+
+        // Open writable because Windows' `FlushFileBuffers` (`sync_all`)
+        // requires `GENERIC_WRITE` access on the handle.
+        let std_file = std::fs::OpenOptions::new().write(true).open(&blob_path)?;
+        DurabilityBarrier::sync_for_publish(&std_file)?;
+        Ok(())
+    }
+
+    #[nativelink_test]
+    async fn for_content_path_falls_back_when_sentinel_cannot_be_created() -> Result<(), Error> {
+        let temp_dir = tempfile::tempdir()?;
+        // Parent directory does not exist, so opening `{content_path}.flush_sentinel`
+        // fails on macOS and must degrade cleanly to per-file `sync_all`.
+        let missing_content_path = temp_dir.path().join("missing_parent").join("content");
+        let barrier = DurabilityBarrier::for_content_path(
+            missing_content_path
+                .to_str()
+                .expect("tempdir path should be valid UTF-8"),
+        )
+        .await;
+
+        assert_eq!(barrier.full_flush_count_for_test(), None);
+
+        let blob_path = temp_dir.path().join("fallback_blob.bin");
+        let mut file = fs::create_file(&blob_path).await?;
+        file.as_mut().write_all(b"fallback payload").await?;
+        barrier.flush_file(&file).await?;
+        Ok(())
+    }
+}

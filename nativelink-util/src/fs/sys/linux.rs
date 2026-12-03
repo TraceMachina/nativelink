@@ -16,7 +16,7 @@ use std::io;
 use std::os::unix::io::AsRawFd;
 
 /// Advise the kernel to drop page cache for this file's contents.
-pub fn advise_dontneed(file: &tokio::fs::File) {
+pub(crate) fn advise_dontneed(file: &tokio::fs::File) {
     let fd = file.as_raw_fd();
     // SAFETY: `fd` is an open descriptor owned by `file`; `posix_fadvise` has
     // no memory safety preconditions and ignores unsupported filesystems.

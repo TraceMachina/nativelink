@@ -28,7 +28,7 @@ use tracing::debug;
 /// Returns `Ok(true)` if `clonefile(2)` succeeded (with `dst_dir` root
 /// guaranteed writable at `0o755`), or `Ok(false)` if `clonefile(2)` failed
 /// and the caller should fall back to a per-file hardlink walk.
-pub async fn try_clone_dir_tree(src_dir: &Path, dst_dir: &Path) -> Result<bool, Error> {
+pub(crate) async fn try_clone_dir_tree(src_dir: &Path, dst_dir: &Path) -> Result<bool, Error> {
     // clonefile(2) requires dst's parent to exist but dst itself must NOT
     // exist. Make sure the parent is present without creating dst.
     if let Some(parent) = dst_dir.parent() {
