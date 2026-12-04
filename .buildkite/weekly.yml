@@ -6,8 +6,8 @@
 steps:
   # lychee comes from the dev shell. The generated config reference is skipped:
   # its links are the generator's output, and they'd dominate the report. Only
-  # http and https links are checked: root-relative links are site routes, not
-  # files, and docs lint checks them.
+  # http and https links are checked: --root-dir turns root-relative links
+  # (site routes, which docs lint checks) into file links that --scheme skips.
   - label: ":link: External links"
     key: external-links
     priority: -1
@@ -20,6 +20,7 @@ steps:
       --accept 200,206,429
       --scheme https
       --scheme http
+      --root-dir "$$PWD/web/apps/docs/content/docs"
       --exclude-path web/apps/docs/content/docs/reference/nativelink-config
       'web/apps/docs/content/docs/**/*.mdx'
     timeout_in_minutes: 30
