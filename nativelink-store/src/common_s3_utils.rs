@@ -269,6 +269,16 @@ impl<'a> RequestBuilder<'a> {
 /// count, so a slow consumer is never mistaken for a stalled peer.
 const STALL_TIMEOUT: Duration = Duration::from_mins(1);
 
+/// How long a small upload may wait with nothing moving, which once its
+/// body is sent is the wait for the answer. S3's guidance for requests under
+/// 512 KB is to retry one that has not returned in 2 s; this is five times
+/// that, and leaves room for two more attempts inside the CAS's 30 s
+/// per-blob deadline on `BatchUpdateBlobs`, which [`STALL_TIMEOUT`] does not.
+const SMALL_UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The largest upload [`SMALL_UPLOAD_STALL_TIMEOUT`] applies to.
+const SMALL_UPLOAD_BYTES: u64 = 512 * 1024;
+
 /// How long a request may wait for its connection to take any of it.
 const UNPOLLED_TIMEOUT: Duration = Duration::from_mins(3);
 
@@ -305,8 +315,8 @@ impl Progress {
         *self.0.lock() = Some(Instant::now());
     }
 
-    fn deadline(&self) -> Option<Instant> {
-        self.0.lock().map(|last| last + STALL_TIMEOUT)
+    fn deadline(&self, stall: Duration) -> Option<Instant> {
+        self.0.lock().map(|last| last + stall)
     }
 }
 
@@ -330,7 +340,7 @@ impl http_body::Body for ProgressBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let this = self.get_mut();
-        if this.progress.deadline().is_none() {
+        if this.progress.0.lock().is_none() {
             this.progress.touch();
         }
         if this.empty_frame_due {
@@ -415,9 +425,9 @@ impl http_body::Body for StallBody {
 mod execution {
     use super::conversions::ResponseExt;
     use super::{
-        Code, HttpsConnector, LegacyClient, LegacyHttpConnector, Progress, ProgressBody,
-        RequestBuilder, RequestComponents, Response, RetryResult, STALL_TIMEOUT, SdkBody,
-        UNPOLLED_TIMEOUT, fs, make_err,
+        Code, HttpsConnector, LegacyClient, LegacyHttpConnector, Method, Progress, ProgressBody,
+        RequestBuilder, RequestComponents, Response, RetryResult, SMALL_UPLOAD_BYTES,
+        SMALL_UPLOAD_STALL_TIMEOUT, STALL_TIMEOUT, SdkBody, UNPOLLED_TIMEOUT, fs, make_err,
     };
 
     #[inline]
@@ -445,6 +455,12 @@ mod execution {
             }
         };
 
+        let stall =
+            if components.method == Method::PUT && components.body_len() <= SMALL_UPLOAD_BYTES {
+                SMALL_UPLOAD_STALL_TIMEOUT
+            } else {
+                STALL_TIMEOUT
+            };
         let progress = Progress::default();
         // Until the connection first polls the body (a TLS handshake that
         // never ends, a stream slot that never frees) there is no stall
@@ -463,16 +479,16 @@ mod execution {
         let result = loop {
             tokio::select! {
                 result = &mut response => break result,
-                () = tokio::time::sleep_until(progress.deadline().unwrap_or_else(|| {
-                    unpolled_deadline.min(tokio::time::Instant::now() + STALL_TIMEOUT)
+                () = tokio::time::sleep_until(progress.deadline(stall).unwrap_or_else(|| {
+                    unpolled_deadline.min(tokio::time::Instant::now() + stall)
                 })) => {
-                    let deadline = progress.deadline();
+                    let deadline = progress.deadline(stall);
                     if deadline.unwrap_or(unpolled_deadline) <= tokio::time::Instant::now() {
                         return RetryResult::Err(if deadline.is_some() {
                             make_err!(
                                 Code::Unavailable,
                                 "No response from the object store {} s after the request's last byte",
-                                STALL_TIMEOUT.as_secs()
+                                stall.as_secs()
                             )
                         } else {
                             make_err!(
@@ -539,6 +555,16 @@ pub(crate) struct RequestComponents {
     version: hyper::Version,
     headers: hyper::HeaderMap,
     body_data: BufferedBodyState,
+}
+
+impl RequestComponents {
+    fn body_len(&self) -> u64 {
+        match &self.body_data {
+            BufferedBodyState::Cloneable(body) => body.content_length().unwrap_or(u64::MAX),
+            BufferedBodyState::Buffered(bytes) => bytes.len() as u64,
+            BufferedBodyState::Empty => 0,
+        }
+    }
 }
 
 mod conversions {
