@@ -3,10 +3,8 @@
 # Runs what GitHub runs only on its nightly schedule.
 # Every step has priority -1 and shares a limit of 3 running jobs with the
 # weekly steps, so pull request and merge queue jobs get the warm agents first.
-notify:
-  - slack: "#nightly-alerts"
-    if: build.state == "failed"
-
+# Failed builds on main post to #nightly-alerts through Buildkite's Slack
+# notification service, so there's no notify block here.
 steps:
   - label: ":rust: Cargo"
     key: cargo
