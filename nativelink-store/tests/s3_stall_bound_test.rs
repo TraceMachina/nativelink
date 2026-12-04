@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! An S3 store against an endpoint that speaks HTTP/2 over TLS, as AWS does:
-//! a request whose reader waits a minute on the endpoint with nothing moving
-//! fails, and only the store retries it; a reader or an endpoint that is
-//! slow but moving is never cut.
+//! An S3 store against an endpoint that speaks HTTP/2 over TLS, or HTTP/1.1
+//! through a hop that buffers, as AWS and a proxy do: a request whose reader
+//! waits a minute on the endpoint with nothing moving fails, and only the
+//! store retries it; a reader or an endpoint that is slow but moving is never
+//! cut.
 
 use core::convert::Infallible;
 use core::pin::Pin;
@@ -36,10 +37,11 @@ use nativelink_store::s3_store::S3Store;
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
-use nativelink_util::spawn;
 use nativelink_util::store_trait::StoreLike;
 use nativelink_util::task::JoinHandleDropGuard;
+use nativelink_util::{background_spawn, spawn};
 use parking_lot::Mutex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 const CHUNK: usize = 16 * 1024;
@@ -377,10 +379,9 @@ async fn a_slow_upload_is_not_cut() -> Result<(), Error> {
 }
 
 /// The endpoint takes an upload's body and never answers, as a request lost
-/// inside S3 would. The store gives up on that attempt and retries well
-/// inside the CAS's 30 s per-blob deadline on `BatchUpdateBlobs`, at any size
-/// that goes up in one request. On the real clock: a paused one runs ahead of
-/// the sockets here.
+/// inside S3 would. The store gives up on that attempt and retries inside
+/// 30 s, the CAS's per-blob deadline on `BatchUpdateBlobs` for a small blob.
+/// On the real clock: a paused one runs ahead of the sockets here.
 async fn upload_with_no_answer_is_retried_inside_the_batch_deadline(
     size: usize,
 ) -> Result<(), Error> {
@@ -407,8 +408,110 @@ async fn a_small_upload_with_no_answer_is_retried_inside_the_batch_deadline() ->
 }
 
 #[nativelink_test]
-async fn a_4_mib_upload_with_no_answer_is_retried_inside_the_batch_deadline() -> Result<(), Error> {
-    upload_with_no_answer_is_retried_inside_the_batch_deadline(4 * 1024 * 1024).await
+async fn a_512_kib_upload_with_no_answer_is_retried_inside_the_batch_deadline() -> Result<(), Error>
+{
+    upload_with_no_answer_is_retried_inside_the_batch_deadline(512 * 1024).await
+}
+
+/// A store over plain HTTP/1.1 to a hop that takes each upload's body at once
+/// and answers once it has sent it on at `bytes_per_s`, as a proxy in front
+/// of a slower link does: the client's last byte leaves long before the
+/// object store has it. Every request is a `PUT`.
+async fn store_behind_buffering_hop(
+    bytes_per_s: u32,
+) -> Result<
+    (
+        Arc<S3Store<fn() -> MockInstantWrapped>>,
+        Arc<AtomicUsize>,
+        JoinHandleDropGuard<()>,
+    ),
+    Error,
+> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let puts = Arc::new(AtomicUsize::new(0));
+    let counted = puts.clone();
+    let hop = spawn!("buffering_hop", async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let puts = counted.clone();
+            drop(background_spawn!("buffering_hop_connection", async move {
+                let mut buf = bytes::BytesMut::new();
+                loop {
+                    let end = loop {
+                        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                        if !matches!(socket.read_buf(&mut buf).await, Ok(n) if n > 0) {
+                            return;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0);
+                    puts.fetch_add(1, Ordering::SeqCst);
+                    while buf.len() < end + length {
+                        if !matches!(socket.read_buf(&mut buf).await, Ok(n) if n > 0) {
+                            return;
+                        }
+                    }
+                    drop(buf.split_to(end + length));
+                    tokio::time::sleep(Duration::from_secs(length as u64) / bytes_per_s).await;
+                    if socket
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }));
+        }
+    });
+    let common = CommonObjectSpec {
+        insecure_allow_http: true,
+        disable_http2: true,
+        ..Default::default()
+    };
+    let client = TlsClient::new(&common)?;
+    let now: fn() -> MockInstantWrapped = MockInstantWrapped::default;
+    let store = S3Store::new_with_http_clients(
+        &ExperimentalAwsSpec {
+            bucket: "bucket".to_string(),
+            region: "test".to_string(),
+            endpoint: Some(format!("http://{address}")),
+            force_path_style: true,
+            access_key_id: Some("id".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            common,
+        },
+        client.clone(),
+        client,
+        now,
+    )
+    .await?;
+    Ok((store, puts, hop))
+}
+
+/// A 4 MiB upload through a hop forwarding at 256 KiB/s is answered 16 s
+/// after its last byte left: healthy, above the floor, so it goes up on its
+/// first attempt. On the real clock, as the sockets are real.
+#[nativelink_test]
+async fn a_4_mib_upload_through_a_slow_buffering_hop_is_not_cut() -> Result<(), Error> {
+    let (store, puts, _hop) = store_behind_buffering_hop(256 * 1024).await?;
+    let blob = Bytes::from(vec![7u8; 4 * 1024 * 1024]);
+    let key = DigestInfo::try_new(&format!("{:064x}", 13), blob.len())?;
+    let start = Instant::now();
+    store.update_oneshot(key, blob).await?;
+    assert!(
+        start.elapsed() >= Duration::from_secs(16),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(puts.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 /// The endpoint allows one stream per connection, held for 160 s by a
@@ -502,14 +605,14 @@ async fn a_request_whose_connection_never_opens_fails_at_the_connect_timeout() -
     Ok(())
 }
 
-/// A small upload whose connection never opens gives up on each attempt at
-/// 10 s, so the store's retry also fits inside the CAS's 30 s per-blob
-/// deadline on `BatchUpdateBlobs`.
-#[nativelink_test]
-async fn a_small_upload_whose_connection_never_opens_is_retried_inside_the_batch_deadline()
--> Result<(), Error> {
+/// An upload whose connection never opens gives up on each attempt at 10 s,
+/// whatever its size, so the store's retry also fits inside the CAS's 30 s
+/// per-blob deadline on `BatchUpdateBlobs`.
+async fn upload_whose_connection_never_opens_is_retried_inside_the_batch_deadline(
+    size: usize,
+) -> Result<(), Error> {
     let (store, _endpoint) = store_at_silent_endpoint().await?;
-    let blob = Bytes::from(vec![7u8; 1351]);
+    let blob = Bytes::from(vec![7u8; size]);
     let key = DigestInfo::try_new(&format!("{:064x}", 11), blob.len())?;
     tokio::time::pause();
     let start = Instant::now();
@@ -523,4 +626,16 @@ async fn a_small_upload_whose_connection_never_opens_is_retried_inside_the_batch
         "waited {waited:?}"
     );
     Ok(())
+}
+
+#[nativelink_test]
+async fn a_small_upload_whose_connection_never_opens_is_retried_inside_the_batch_deadline()
+-> Result<(), Error> {
+    upload_whose_connection_never_opens_is_retried_inside_the_batch_deadline(1351).await
+}
+
+#[nativelink_test]
+async fn a_4_mib_upload_whose_connection_never_opens_is_retried_inside_the_batch_deadline()
+-> Result<(), Error> {
+    upload_whose_connection_never_opens_is_retried_inside_the_batch_deadline(4 * 1024 * 1024).await
 }
