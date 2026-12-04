@@ -607,19 +607,9 @@
               pkgs.dive
               pkgs.cosign
               pkgs.kubectl
-              pkgs.kubernetes-helm
-              pkgs.cilium-cli
               pkgs.vale
               pkgs.trivy
               pkgs.docker-client
-              pkgs.kind
-              pkgs.tektoncd-cli
-              pkgs.pulumi
-              pkgs.pulumiPackages.pulumi-go
-              pkgs.fluxcd
-              pkgs.go
-              pkgs.kustomize
-              pkgs.kubectx
 
               # Web
               pkgs.pnpm
@@ -672,7 +662,6 @@
               #                    this toolchain via nix for bitwise identical
               #                    binaries across machines.
               export CC=clang
-              export PULUMI_K8S_AWAIT_ALL=true
               export PLAYWRIGHT_BROWSERS_PATH=${pkgs.playwright-driver.browsers}
               export PLAYWRIGHT_NODEJS_PATH=${pkgs.nodejs}
             ''
