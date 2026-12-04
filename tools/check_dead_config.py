@@ -34,12 +34,20 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+from collections.abc import Iterable, Mapping
 from pathlib import Path
+
+# path -> file text. Callers may pass any mapping.
+Files = Mapping[str, str]
+# Nix attribute, command token a caller would write.
+PackageUse = tuple[str, str]
+# Kustomization path, resource entry as written.
+ResourceRef = tuple[str, str]
 
 ROOT = Path(__file__).resolve().parent.parent
 
 # Tools load these by convention and do not say the filename.
-CONVENTION_CONFIGS = {
+CONVENTION_CONFIGS: dict[str, str] = {
     ".bazelignore": "Bazel reads this from the workspace root.",
     ".bazelrc": "Bazel reads this from the workspace root.",
     ".bazelversion": "Bazelisk reads this from the workspace root.",
@@ -62,12 +70,12 @@ CONVENTION_CONFIGS = {
 }
 
 # On PATH for a person in the shell. Nothing in the repo invokes the command.
-PACKAGE_ALLOW = {
+PACKAGE_ALLOW: dict[str, str] = {
     "playwright-test": "The web tests depend on Playwright. The shell package runs them.",
 }
 
 # Nix attribute -> the command name a caller would write.
-PACKAGE_COMMAND = {
+PACKAGE_COMMAND: dict[str, str] = {
     "awscli2": "aws",
     "docker-client": "docker",
     "google-cloud-sdk": "gcloud",
@@ -76,29 +84,29 @@ PACKAGE_COMMAND = {
 
 # The shell inventory repeats the package list. It is not an independent use.
 PACKAGE_DOC = "web/apps/docs/content/docs/contribute/nix.mdx"
-SELF = {
+SELF: set[str] = {
     "tools/check_dead_config.py",
     "tools/test_check_dead_config.py",
 }
 
-ROOT_CONFIG = re.compile(
+ROOT_CONFIG: re.Pattern[str] = re.compile(
     r"^(?:[^/]+\.(?:toml|yaml|yml|ini|cfg|lock)|[^/]+\.bazelrc|\.[^/]+|MODULE\.bazel.*)$"
 )
-NESTED_CONFIG = re.compile(r"^\.config/[^/]+$")
-PACKAGE_ENTRY = re.compile(r"^\s*pkgs\.((?:[\w-]+\.)*[\w-]+)\s*(?:#.*)?$")
-RESOURCE_KEYS = {"resources", "bases", "components"}
-REMOTE_RESOURCE = re.compile(r"^[a-z][a-z0-9+.-]*://|^//")
+NESTED_CONFIG: re.Pattern[str] = re.compile(r"^\.config/[^/]+$")
+PACKAGE_ENTRY: re.Pattern[str] = re.compile(r"^\s*pkgs\.((?:[\w-]+\.)*[\w-]+)\s*(?:#.*)?$")
+RESOURCE_KEYS: set[str] = {"resources", "bases", "components"}
+REMOTE_RESOURCE: re.Pattern[str] = re.compile(r"^[a-z][a-z0-9+.-]*://|^//")
 
 
-def root_configs(paths):
-    found = []
+def root_configs(paths: Iterable[str]) -> list[str]:
+    found: list[str] = []
     for path in paths:
         if ROOT_CONFIG.match(path) or NESTED_CONFIG.match(path):
             found.append(path)
     return found
 
 
-def packages_block(flake):
+def packages_block(flake: str) -> str:
     marker = "devShells.default = pkgs.mkShell {"
     start = flake.find(marker)
     if start < 0:
@@ -113,9 +121,9 @@ def packages_block(flake):
     return section[packages:]
 
 
-def package_tokens(flake):
-    tokens = []
-    seen = set()
+def package_tokens(flake: str) -> list[PackageUse]:
+    tokens: list[PackageUse] = []
+    seen: set[str] = set()
     for line in packages_block(flake).splitlines():
         match = PACKAGE_ENTRY.match(line)
         if not match:
@@ -128,12 +136,12 @@ def package_tokens(flake):
     return tokens
 
 
-def mentioned(text, needle):
+def mentioned(text: str, needle: str) -> bool:
     return re.search(r"(?<![A-Za-z0-9_])" + re.escape(needle) + r"(?![A-Za-z0-9_])", text) is not None
 
 
-def unreferenced_configs(files):
-    missing = []
+def unreferenced_configs(files: Files) -> list[str]:
+    missing: list[str] = []
     for path in root_configs(files):
         if path in CONVENTION_CONFIGS:
             continue
@@ -144,7 +152,7 @@ def unreferenced_configs(files):
     return missing
 
 
-def unreferenced_packages(files):
+def unreferenced_packages(files: Files) -> list[PackageUse]:
     flake = files.get("flake.nix")
     if flake is None:
         return []
@@ -155,7 +163,7 @@ def unreferenced_packages(files):
     for path in SELF:
         searchable.pop(path, None)
     corpus = "\n".join(searchable.values())
-    missing = []
+    missing: list[PackageUse] = []
     for attr, token in package_tokens(flake):
         if attr in PACKAGE_ALLOW or token in PACKAGE_ALLOW:
             continue
@@ -164,8 +172,8 @@ def unreferenced_packages(files):
     return missing
 
 
-def normalize(path):
-    parts = []
+def normalize(path: str) -> str | None:
+    parts: list[str] = []
     for part in path.split("/"):
         if part in ("", "."):
             continue
@@ -178,9 +186,9 @@ def normalize(path):
     return "/".join(parts)
 
 
-def resource_entries(text):
-    key = None
-    entries = []
+def resource_entries(text: str) -> list[str]:
+    key: str | None = None
+    entries: list[str] = []
     for raw in text.splitlines():
         line = raw.split("#", 1)[0].rstrip()
         if not line.strip():
@@ -205,15 +213,15 @@ def resource_entries(text):
     return entries
 
 
-def path_exists(files, rel):
+def path_exists(files: Files, rel: str) -> bool:
     if rel in files:
         return True
     prefix = rel + "/"
     return any(path.startswith(prefix) for path in files)
 
 
-def missing_resources(files):
-    missing = []
+def missing_resources(files: Files) -> list[ResourceRef]:
+    missing: list[ResourceRef] = []
     for path, text in files.items():
         if path.rsplit("/", 1)[-1] not in ("kustomization.yaml", "kustomization.yml"):
             continue
@@ -227,9 +235,9 @@ def missing_resources(files):
     return missing
 
 
-def load_files(root):
+def load_files(root: Path) -> dict[str, str]:
     listed = subprocess.check_output(["git", "ls-files", "-z"], cwd=root)
-    files = {}
+    files: dict[str, str] = {}
     for raw in listed.split(b"\0"):
         if not raw:
             continue
@@ -244,7 +252,7 @@ def load_files(root):
     return files
 
 
-def report(configs, packages, resources):
+def report(configs: list[str], packages: list[PackageUse], resources: list[ResourceRef]) -> int:
     for path in configs:
         print(f"{path}: no other file names this config. "
               "A tool that loads it by convention belongs in CONVENTION_CONFIGS.",
@@ -258,7 +266,7 @@ def report(configs, packages, resources):
     return 1 if configs or packages or resources else 0
 
 
-def main():
+def main() -> int:
     files = load_files(ROOT)
     return report(
         unreferenced_configs(files),
