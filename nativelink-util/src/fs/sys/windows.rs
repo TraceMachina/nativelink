@@ -95,7 +95,10 @@ pub(crate) async fn set_file_readonly_for_cache(
 
 /// Windows has no Unix mode bits to apply to a zero-byte input file.
 #[allow(clippy::unnecessary_wraps)]
-pub(crate) async fn set_empty_input_file_mode(_path: &Path, _executable: bool) -> Result<(), Error> {
+pub(crate) async fn set_empty_input_file_mode(
+    _path: &Path,
+    _executable: bool,
+) -> Result<(), Error> {
     Ok(())
 }
 
