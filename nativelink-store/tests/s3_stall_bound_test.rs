@@ -420,15 +420,19 @@ async fn a_request_queued_for_a_stream_slot_is_not_cut() -> Result<(), Error> {
     Ok(())
 }
 
-/// An endpoint that takes the connection and never finishes TLS: the
-/// connection never polls the request, which fails three minutes after it
-/// was made, and the store's one retry fails the same way.
-#[nativelink_test]
-async fn a_request_whose_connection_never_opens_fails_after_three_minutes() -> Result<(), Error> {
+/// A store against an endpoint that takes the connection and never finishes
+/// TLS, so no request is ever made, with one retry.
+async fn store_at_silent_endpoint() -> Result<
+    (
+        Arc<S3Store<fn() -> MockInstantWrapped>>,
+        JoinHandleDropGuard<usize>,
+    ),
+    Error,
+> {
     drop(rustls::crypto::ring::default_provider().install_default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    let _endpoint = spawn!("endpoint_that_never_speaks", async move {
+    let endpoint = spawn!("endpoint_that_never_speaks", async move {
         let mut held = Vec::new();
         while let Ok((socket, _)) = listener.accept().await {
             held.push(socket);
@@ -461,18 +465,47 @@ async fn a_request_whose_connection_never_opens_fails_after_three_minutes() -> R
         now,
     )
     .await?;
+    Ok((store, endpoint))
+}
+
+/// A request whose connection never opens fails at the store's 15 s connect
+/// timeout, and the store's one retry fails the same way.
+#[nativelink_test]
+async fn a_request_whose_connection_never_opens_fails_at_the_connect_timeout() -> Result<(), Error>
+{
+    let (store, _endpoint) = store_at_silent_endpoint().await?;
     tokio::time::pause();
     let start = Instant::now();
     let err = within(Duration::from_secs(1_000), store.has(digest()))
         .await
         .unwrap_err();
-    assert!(
-        err.to_string().contains("took none of the request"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("No connection"), "{err}");
     let waited = start.elapsed();
     assert!(
-        waited >= Duration::from_mins(6) && waited < Duration::from_secs(370),
+        waited >= Duration::from_secs(30) && waited < Duration::from_secs(40),
+        "waited {waited:?}"
+    );
+    Ok(())
+}
+
+/// A small upload whose connection never opens gives up on each attempt at
+/// 10 s, so the store's retry also fits inside the CAS's 30 s per-blob
+/// deadline on `BatchUpdateBlobs`.
+#[nativelink_test]
+async fn a_small_upload_whose_connection_never_opens_is_retried_inside_the_batch_deadline()
+-> Result<(), Error> {
+    let (store, _endpoint) = store_at_silent_endpoint().await?;
+    let blob = Bytes::from(vec![7u8; 1351]);
+    let key = DigestInfo::try_new(&format!("{:064x}", 11), blob.len())?;
+    tokio::time::pause();
+    let start = Instant::now();
+    let err = within(Duration::from_secs(1_000), store.update_oneshot(key, blob))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("No connection"), "{err}");
+    let waited = start.elapsed();
+    assert!(
+        waited >= Duration::from_secs(20) && waited < Duration::from_secs(30),
         "waited {waited:?}"
     );
     Ok(())

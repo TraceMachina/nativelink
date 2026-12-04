@@ -149,6 +149,8 @@ pub(crate) fn install_default_rustls_crypto_provider() {
 #[derive(Clone)]
 pub struct TlsClient {
     client: LegacyClient<HttpsConnector<LegacyHttpConnector>, SdkBody>,
+    /// The SDK's connect timeout, from the settings it hands each request.
+    connect_timeout: Option<Duration>,
 }
 
 impl TlsClient {
@@ -209,7 +211,10 @@ impl TlsClient {
             .http2_max_send_buf_size(BODY_FRAME_BYTES)
             .build(connector);
 
-        Self { client }
+        Self {
+            client,
+            connect_timeout: None,
+        }
     }
 }
 
@@ -222,10 +227,13 @@ impl core::fmt::Debug for TlsClient {
 impl SmithyHttpClient for TlsClient {
     fn http_connector(
         &self,
-        _settings: &HttpConnectorSettings,
+        settings: &HttpConnectorSettings,
         _components: &RuntimeComponents,
     ) -> SharedHttpConnector {
-        SharedHttpConnector::new(self.clone())
+        SharedHttpConnector::new(Self {
+            client: self.client.clone(),
+            connect_timeout: settings.connect_timeout(),
+        })
     }
 }
 
@@ -269,11 +277,12 @@ impl<'a> RequestBuilder<'a> {
 /// count, so a slow consumer is never mistaken for a stalled peer.
 const STALL_TIMEOUT: Duration = Duration::from_mins(1);
 
-/// How long a small upload may wait with nothing moving, which once its
-/// body is sent is the wait for the answer. S3's guidance for requests under
-/// 512 KB is to retry one that has not returned in 2 s; this is five times
-/// that, and leaves room for two more attempts inside the CAS's 30 s
-/// per-blob deadline on `BatchUpdateBlobs`, which [`STALL_TIMEOUT`] does not.
+/// How long a small upload may wait with nothing moving, connecting included,
+/// which once its body is sent is the wait for the answer. S3's guidance for
+/// requests under 512 KB is to retry one that has not returned in 2 s; this
+/// is five times that, and leaves room for two more attempts inside the CAS's
+/// 30 s per-blob deadline on `BatchUpdateBlobs`, which [`STALL_TIMEOUT`] does
+/// not.
 const SMALL_UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The largest upload [`SMALL_UPLOAD_STALL_TIMEOUT`] applies to.
@@ -425,8 +434,8 @@ impl http_body::Body for StallBody {
 mod execution {
     use super::conversions::ResponseExt;
     use super::{
-        Code, HttpsConnector, LegacyClient, LegacyHttpConnector, Method, Progress, ProgressBody,
-        RequestBuilder, RequestComponents, Response, RetryResult, SMALL_UPLOAD_BYTES,
+        Code, Duration, HttpsConnector, LegacyClient, LegacyHttpConnector, Method, Progress,
+        ProgressBody, RequestBuilder, RequestComponents, Response, RetryResult, SMALL_UPLOAD_BYTES,
         SMALL_UPLOAD_STALL_TIMEOUT, STALL_TIMEOUT, SdkBody, UNPOLLED_TIMEOUT, fs, make_err,
     };
 
@@ -434,6 +443,7 @@ mod execution {
     pub(crate) async fn execute_request(
         client: LegacyClient<HttpsConnector<LegacyHttpConnector>, SdkBody>,
         components: &RequestComponents,
+        connect_timeout: Option<Duration>,
     ) -> RetryResult<Response<SdkBody>> {
         let _permit = match fs::get_permit().await {
             Ok(permit) => permit,
@@ -455,18 +465,22 @@ mod execution {
             }
         };
 
-        let stall =
+        let (stall, unpolled) =
             if components.method == Method::PUT && components.body_len() <= SMALL_UPLOAD_BYTES {
-                SMALL_UPLOAD_STALL_TIMEOUT
+                (SMALL_UPLOAD_STALL_TIMEOUT, SMALL_UPLOAD_STALL_TIMEOUT)
             } else {
-                STALL_TIMEOUT
+                (STALL_TIMEOUT, UNPOLLED_TIMEOUT)
             };
         let progress = Progress::default();
-        // Until the connection first polls the body (a TLS handshake that
-        // never ends, a stream slot that never frees) there is no stall
-        // clock, so the request gets this long from now.
-        let unpolled_deadline = tokio::time::Instant::now() + UNPOLLED_TIMEOUT;
-        let request = request.map(|body| {
+        // Until the connection first polls the body there is no stall clock:
+        // the request gets the connect timeout to get a connection (a TLS
+        // handshake that never ends) and `unpolled` in all (a stream slot that
+        // never frees).
+        let start = tokio::time::Instant::now();
+        let unpolled_deadline = start + unpolled;
+        let connect_deadline =
+            connect_timeout.map_or(unpolled_deadline, |t| unpolled_deadline.min(start + t));
+        let mut request = request.map(|body| {
             SdkBody::from_body_1_x(ProgressBody {
                 empty_frame_due: http_body::Body::is_end_stream(&body),
                 inner: body,
@@ -474,27 +488,43 @@ mod execution {
                 progress: progress.clone(),
             })
         });
+        let connection = hyper_util::client::legacy::connect::capture_connection(&mut request);
+        let is_connected = || connection.connection_metadata().is_some();
+        let waiting_deadline = |connected: bool| {
+            if connected {
+                unpolled_deadline
+            } else {
+                connect_deadline
+            }
+        };
         let response = client.request(request);
         tokio::pin!(response);
         let result = loop {
             tokio::select! {
                 result = &mut response => break result,
                 () = tokio::time::sleep_until(progress.deadline(stall).unwrap_or_else(|| {
-                    unpolled_deadline.min(tokio::time::Instant::now() + stall)
+                    waiting_deadline(is_connected()).min(tokio::time::Instant::now() + stall)
                 })) => {
                     let deadline = progress.deadline(stall);
-                    if deadline.unwrap_or(unpolled_deadline) <= tokio::time::Instant::now() {
+                    let connected = is_connected();
+                    if deadline.unwrap_or_else(|| waiting_deadline(connected)) <= tokio::time::Instant::now() {
                         return RetryResult::Err(if deadline.is_some() {
                             make_err!(
                                 Code::Unavailable,
                                 "No response from the object store {} s after the request's last byte",
                                 stall.as_secs()
                             )
-                        } else {
+                        } else if connected {
                             make_err!(
                                 Code::Unavailable,
                                 "The connection took none of the request within {} s",
-                                UNPOLLED_TIMEOUT.as_secs()
+                                unpolled.as_secs()
+                            )
+                        } else {
+                            make_err!(
+                                Code::Unavailable,
+                                "No connection to the object store within {} s",
+                                (connect_deadline - start).as_secs()
                             )
                         });
                     }
@@ -657,10 +687,11 @@ impl SmithyHttpConnector for TlsClient {
         use conversions::RequestExt;
 
         let client = self.client.clone();
+        let connect_timeout = self.connect_timeout;
 
         HttpConnectorFuture::new(Box::pin(async move {
             let components = req.into_components().await?;
-            match execution::execute_request(client, &components).await {
+            match execution::execute_request(client, &components, connect_timeout).await {
                 RetryResult::Ok(response) => Ok(response),
                 RetryResult::Retry(e) | RetryResult::RetryAfter(e, _) | RetryResult::Err(e) => {
                     Err(ConnectorError::other(
