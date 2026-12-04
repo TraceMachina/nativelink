@@ -94,15 +94,21 @@ pub(crate) async fn set_file_readonly_for_cache(
 /// set an executable one to `0o755` so an empty wrapper script can exec
 /// while staying owner-writable.
 pub(crate) async fn set_empty_input_file_mode(path: &Path, executable: bool) -> Result<(), Error> {
-    if super::LOCK_EMPTY_INPUT_FILES {
-        return set_file_mode_readonly(path, executable).await;
+    // `#[cfg]` rather than `if cfg!`: each branch is dead on the other OS, and
+    // `-Wunused` rejects that unreachable code.
+    #[cfg(target_os = "macos")]
+    {
+        set_file_mode_readonly(path, executable).await
     }
-    if executable {
-        crate::fs::set_permissions(path, Permissions::from_mode(0o755))
-            .await
-            .err_tip(|| format!("Failed to set permissions for: {}", path.display()))?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        if executable {
+            crate::fs::set_permissions(path, Permissions::from_mode(0o755))
+                .await
+                .err_tip(|| format!("Failed to set permissions for: {}", path.display()))?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Sets a private file read-only: `0o555` if `executable`, else `0o444`.
