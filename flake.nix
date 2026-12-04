@@ -607,16 +607,9 @@
               pkgs.dive
               pkgs.cosign
               pkgs.kubectl
-              pkgs.kubernetes-helm
-              pkgs.cilium-cli
               pkgs.vale
               pkgs.trivy
               pkgs.docker-client
-              pkgs.kind
-              pkgs.tektoncd-cli
-              pkgs.fluxcd
-              pkgs.kustomize
-              pkgs.kubectx
 
               # Web
               pkgs.pnpm
