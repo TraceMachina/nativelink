@@ -4707,11 +4707,7 @@ actions must advertise the same values, with the property key spelled
 `container-image` (hyphen).
 
 The repository ships a Chromium worker image built from Chromium's
-public `siso-chromium/linux` RBE image, and a kustomization that deploys
-it alongside a NativeLink cluster:
-
-- <SourceLink file="deploy/chromium-example" dir symbol="deploy/chromium-example/" />
-  for the deployment,
+public `siso-chromium/linux` RBE image.
 
 ## Troubleshooting [#troubleshooting]
 
@@ -15524,8 +15520,7 @@ compiling.
 </Prerequisites>
 
 Of the deployment shapes NativeLink ships, Compose is the one that runs
-end-to-end out of the box. The Kubernetes building blocks need image tags and
-a Gateway you supply; the Compose files need nothing but Docker.
+end-to-end out of the box. The Compose files need nothing but Docker.
 
 ## The configuration [#the-configuration]
 
@@ -18103,7 +18098,7 @@ the same collector. Neither has anything to do with your workers.
 Everything on this page is written by these docs against the shipped
 configuration schema and the shipped recording rules. It is a worked reference,
 not a file you can point `kubectl apply` at from a checkout. Treat the YAML as
-a starting shape you adapt, and read the [prerequisites](#five-gaps-you-close-first)
+a starting shape you adapt, and read the [prerequisites](#the-health-endpoint-does-less-than-you-expect)
 section before you assume any of it drops onto the shipped manifests unchanged.
 
 <Callout type="warn" title="Read the reaction-time budget before you tune thresholds">
@@ -23695,10 +23690,8 @@ first), the pinned stable Rust toolchain from the LRE overlay,
 **Web**: `pnpm`, `nodejs_22`, `lychee`, the Playwright driver. This is what
 lets you work on the docs without installing anything.
 
-**Infrastructure**: `kubectl`, `kubernetes-helm`, `kustomize`, `kubectx`,
-`kind`, `cilium-cli`, `fluxcd`, `pulumi`, `skopeo`, `dive`, `cosign`,
-`trivy`, `awscli2`, `google-cloud-sdk`, `docker-client`, `tektoncd-cli`,
-`go`.
+**Infrastructure**: `kubectl`, `skopeo`, `dive`, `cosign`, `trivy`,
+`awscli2`, `google-cloud-sdk`, `docker-client`.
 
 **Docs and prose**: `vale`, which is the style linter the docs are checked
 against.
@@ -23932,7 +23925,7 @@ are introspecting structure or graphing a number. See
 
 | Directory | What it is |
 | --- | --- |
-| `deploy/` | Kustomize overlays (`dev`, `kubernetes-example`, `lre-manual`, `chromium-example`) |
+| `deploy/` | Chromium checkout helper (`chromium-example/build_chromium_tests.sh`) |
 | `deployment-examples/` | Reference deployments you copy and adapt: `docker-compose`, `metrics`, `persistent-workers`, `rhel` |
 | `integration_tests/` | Shell-driven end-to-end suites plus BuildStream, Buck2 and Mongo harnesses |
 | `local-remote-execution/` | The Nix-based LRE toolchain generation; see [LRE](/explanations/lre) |
@@ -23942,8 +23935,9 @@ are introspecting structure or graphing a number. See
 | `assets/` | The logo SVGs |
 
 <Callout type="info" title="`deploy/` and `deployment-examples/` are two different things">
-  They are not alternative spellings of each other. `deploy/` is the
-  overlays and `deployment-examples/` is copyable manifests
+  They are not alternative spellings of each other. `deploy/` checks out
+  Chromium for a local build. `deployment-examples/` is the copyable
+  manifests.
 </Callout>
 
 ## Conventions you will notice immediately [#conventions-you-will-notice-immediately]
