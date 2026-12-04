@@ -62,7 +62,9 @@ fi
 } > "$work/ci-metadata.bazelrc"
 
 echo "--- :docker: Building the Compose image"
+# Plain lines, so Bazel's output and summary stay readable in the job log.
 docker build \
+    --progress=plain \
     --file deployment-examples/docker-compose/Dockerfile \
     --build-arg OPT_LEVEL=fastbuild \
     --build-arg ADDITIONAL_BAZEL_FLAGS=--extra_toolchains=@rust_toolchains//:all \

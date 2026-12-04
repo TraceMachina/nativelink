@@ -1786,60 +1786,69 @@ impl SimpleScheduler {
                             Some(scheduler) => scheduler.next_wake((scheduler.now_fn)()),
                             None => return,
                         };
-                        let last_full_fleet = last_full_fleet_pass;
-                        let task_change_fut = async {
-                            task_change_notify.notified().await;
-                            if let Some(last_full) = last_full_fleet
-                                && let Some(scheduler) = weak_inner.upgrade()
-                                && !scheduler
-                                    .worker_scheduler
-                                    .any_worker_can_accept_work()
-                                    .await
-                            {
-                                let remaining = FULL_FLEET_TASK_COALESCE.saturating_sub(
-                                    (scheduler.now_fn)()
-                                        .duration_since(last_full)
-                                        .unwrap_or_default(),
-                                );
-                                if !remaining.is_zero() {
-                                    tokio::time::sleep(remaining).await;
+                        // The wait is a scope of its own so that its futures are
+                        // dropped before the pass starts. `task_change_fut` can be
+                        // left waiting for the worker-pool mutex when the other arm
+                        // wins; alive but never polled again, it keeps its place in
+                        // the mutex's wait queue, takes the wake-up meant for the
+                        // next waiter, and the pass below then waits for that mutex
+                        // behind it for good.
+                        {
+                            let last_full_fleet = last_full_fleet_pass;
+                            let task_change_fut = async {
+                                task_change_notify.notified().await;
+                                if let Some(last_full) = last_full_fleet
+                                    && let Some(scheduler) = weak_inner.upgrade()
+                                    && !scheduler
+                                        .worker_scheduler
+                                        .any_worker_can_accept_work()
+                                        .await
+                                {
+                                    let remaining = FULL_FLEET_TASK_COALESCE.saturating_sub(
+                                        (scheduler.now_fn)()
+                                            .duration_since(last_full)
+                                            .unwrap_or_default(),
+                                    );
+                                    if !remaining.is_zero() {
+                                        tokio::time::sleep(remaining).await;
+                                    }
                                 }
+                            };
+                            let worker_change_fut = worker_change_notify.notified();
+                            tokio::pin!(task_change_fut);
+                            tokio::pin!(worker_change_fut);
+                            // Wait for either of these futures to be ready.
+                            let state_changed = future::select(task_change_fut, worker_change_fut);
+                            let max_wait = if last_match_successful {
+                                // Even on success, periodically re-run the match as a
+                                // fallback for missed notifications and eventually
+                                // consistent backends (e.g. a re-queued operation that
+                                // was not yet visible to the search triggered by its
+                                // own notification). Without this, such an operation
+                                // can stay queued until an unrelated event triggers
+                                // another matching pass.
+                                fallback_match_interval
+                            } else {
+                                // If the last match failed, then run again after a short sleep.
+                                // This resolves issues where we tried to re-schedule a job to
+                                // a disconnected worker.  The sleep ensures we don't enter a
+                                // hard loop if there's something wrong inside do_try_match.
+                                Some(Duration::from_millis(100))
+                            };
+                            // Wake in time to fail actions no worker can run,
+                            // and to offer an action back to the workers it
+                            // failed on, even when nothing else triggers a pass.
+                            let max_wait = match (max_wait, next_wake) {
+                                (Some(max_wait), Some(deadline)) => Some(max_wait.min(deadline)),
+                                (max_wait, deadline) => max_wait.or(deadline),
+                            };
+                            if let Some(max_wait) = max_wait {
+                                let sleep_fut = tokio::time::sleep(max_wait);
+                                tokio::pin!(sleep_fut);
+                                let _ = future::select(state_changed, sleep_fut).await;
+                            } else {
+                                let _ = state_changed.await;
                             }
-                        };
-                        let worker_change_fut = worker_change_notify.notified();
-                        tokio::pin!(task_change_fut);
-                        tokio::pin!(worker_change_fut);
-                        // Wait for either of these futures to be ready.
-                        let state_changed = future::select(task_change_fut, worker_change_fut);
-                        let max_wait = if last_match_successful {
-                            // Even on success, periodically re-run the match as a
-                            // fallback for missed notifications and eventually
-                            // consistent backends (e.g. a re-queued operation that
-                            // was not yet visible to the search triggered by its
-                            // own notification). Without this, such an operation
-                            // can stay queued until an unrelated event triggers
-                            // another matching pass.
-                            fallback_match_interval
-                        } else {
-                            // If the last match failed, then run again after a short sleep.
-                            // This resolves issues where we tried to re-schedule a job to
-                            // a disconnected worker.  The sleep ensures we don't enter a
-                            // hard loop if there's something wrong inside do_try_match.
-                            Some(Duration::from_millis(100))
-                        };
-                        // Wake in time to fail actions no worker can run,
-                        // and to offer an action back to the workers it
-                        // failed on, even when nothing else triggers a pass.
-                        let max_wait = match (max_wait, next_wake) {
-                            (Some(max_wait), Some(deadline)) => Some(max_wait.min(deadline)),
-                            (max_wait, deadline) => max_wait.or(deadline),
-                        };
-                        if let Some(max_wait) = max_wait {
-                            let sleep_fut = tokio::time::sleep(max_wait);
-                            tokio::pin!(sleep_fut);
-                            let _ = future::select(state_changed, sleep_fut).await;
-                        } else {
-                            let _ = state_changed.await;
                         }
 
                         let (result, full_fleet_now) = match weak_inner.upgrade() {

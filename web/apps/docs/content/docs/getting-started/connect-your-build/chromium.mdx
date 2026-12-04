@@ -94,16 +94,7 @@ actions must advertise the same values, with the property key spelled
 `container-image` (hyphen).
 
 The repository ships a Chromium worker image built from Chromium's
-public `siso-chromium/linux` RBE image, and a kustomization that deploys
-it alongside a NativeLink cluster:
-
-- <SourceLink file="deploy/chromium-example" dir symbol="deploy/chromium-example/" />
-  for the deployment,
-- <SourceLink file="kubernetes/workers/siso-chromium/kustomization.yaml" symbol="kubernetes/workers/siso-chromium/kustomization.yaml" />
-  for the worker, which uses the shared worker config in
-  <SourceLink file="kubernetes/components/worker/worker.json5" symbol="kubernetes/components/worker/worker.json5" />
-  (`OSFamily: Linux`, `container-image` from the worker image, `cpu_count`
-  from `nproc`).
+public `siso-chromium/linux` RBE image.
 
 ## Troubleshooting [#troubleshooting]
 

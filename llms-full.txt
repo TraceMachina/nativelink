@@ -3111,11 +3111,7 @@ Being direct, because this is the part most likely to be assumed:
 
 **The repository contains no autoscaling manifests for NativeLink.** The Helm
 charts for Kubernetes ship with [NativeLink Enterprise](https://enterprise.nativelink.com),
-not with this repository. The Kustomize building blocks under `kubernetes/`
-set fixed replica counts. No HorizontalPodAutoscaler for workers, no KEDA `ScaledObject`,
-no cluster-autoscaler or Karpenter configuration, and no node pools or
-tolerations for build workers. The one HPA in the tree scales the OpenTelemetry
-collector, not NativeLink.
+not with this repository.
 
 What the repository does give you is the harder half: a worker that is safe to
 kill, a scheduler that requeues what it loses, a drain hook for planned
@@ -3129,9 +3125,7 @@ concepts, which is the point: nothing here needs a bespoke controller.
 
 <Callout type="info" title="Where the manifests are">
   Kubernetes deployments, including the Helm charts, are part of
-  [NativeLink Enterprise](https://enterprise.nativelink.com). This repository ships
-  only the Kustomize building blocks under `kubernetes/` that its own examples
-  use, and no KEDA adapter.
+  [NativeLink Enterprise](https://enterprise.nativelink.com).
 </Callout>
 
 ## What "no human in the loop" actually means [#what-no-human-in-the-loop-actually-means]
@@ -3390,13 +3384,6 @@ See [scheduler internals](/explanations/scheduler-internals).
   device memory in worker configuration (a `query_cmd` can compute a value at
   startup), and whatever wraps your action reports device memory use. The scheduler
   trusts what workers advertise.
-</Callout>
-
-<Callout type="warn" title="One shipped example gets this wrong">
-  `kubernetes/nativelink/nativelink-config.json5` declares both `gpu_count` and
-  `gpu_model` as `priority`, which enforces nothing: an action asking for four GPUs
-  can land on a worker with none. If you started from that file, change both to
-  `minimum` and `exact`.
 </Callout>
 
 The same pattern covers everything else that varies. `os` and `arch` as `exact` give
@@ -4720,16 +4707,7 @@ actions must advertise the same values, with the property key spelled
 `container-image` (hyphen).
 
 The repository ships a Chromium worker image built from Chromium's
-public `siso-chromium/linux` RBE image, and a kustomization that deploys
-it alongside a NativeLink cluster:
-
-- <SourceLink file="deploy/chromium-example" dir symbol="deploy/chromium-example/" />
-  for the deployment,
-- <SourceLink file="kubernetes/workers/siso-chromium/kustomization.yaml" symbol="kubernetes/workers/siso-chromium/kustomization.yaml" />
-  for the worker, which uses the shared worker config in
-  <SourceLink file="kubernetes/components/worker/worker.json5" symbol="kubernetes/components/worker/worker.json5" />
-  (`OSFamily: Linux`, `container-image` from the worker image, `cpu_count`
-  from `nproc`).
+public `siso-chromium/linux` RBE image.
 
 ## Troubleshooting [#troubleshooting]
 
@@ -5292,9 +5270,7 @@ each independently.
   <li>
     **Pick the deployment substrate.** Most teams land on one of:
     - **Kubernetes**: Helm charts for Kubernetes ship with
-      [NativeLink Enterprise](https://enterprise.nativelink.com); the `kubernetes/`
-      directory in this repository holds only Kustomize building blocks used
-      by its own examples.
+      [NativeLink Enterprise](https://enterprise.nativelink.com).
     - **Bare VMs**: `systemd` units, one binary per role, with a load
       balancer in front. See [Deploy on bare metal](/operate/deploy-bare-metal).
     - **Docker Compose**: a reasonable starting point for a handful of
@@ -6819,7 +6795,6 @@ That keeps the toolchain image and the NativeLink version independently
 upgradable.
 
 <SourceLink file="tools/nativelink-worker-init.nix" />
-<SourceLink file="kubernetes/components/worker/worker.yaml" />
 
 Push one to a registry the way the repo's own tooling does:
 
@@ -15545,8 +15520,7 @@ compiling.
 </Prerequisites>
 
 Of the deployment shapes NativeLink ships, Compose is the one that runs
-end-to-end out of the box. The Kubernetes building blocks need image tags and
-a Gateway you supply; the Compose files need nothing but Docker.
+end-to-end out of the box. The Compose files need nothing but Docker.
 
 ## The configuration [#the-configuration]
 
@@ -16849,10 +16823,9 @@ authentication proxy you have not written.
 
 ## The committed certificates are not usable [#the-committed-certificates-are-not-usable]
 
-Two directories in the repository contain a certificate and a key:
+One directory in the repository contain a certificate and a key:
 
 - `deployment-examples/docker-compose/example-do-not-use-in-prod-{rootca.crt,key.pem}`
-- `kubernetes/resources/insecure-certs/example-do-not-use-in-prod-{rootca.crt,key.pem}`
 
 They are **the same file**, byte for byte. And they are unusable for three
 independent reasons:
@@ -17414,10 +17387,6 @@ binary, one config file, three registrations with the scheduler. It's a useful
 shape for a machine you want to subdivide, and it is not the same thing as three
 containers.
 
-**`kubernetes/components/worker/worker.yaml`** sets `replicas: 3`. The `lre-cc`
-and `lre-rs` overlays patch it to 1. The `siso-chromium` overlay does not patch
-it, so it inherits 3, which looks unintentional.
-
 **No HorizontalPodAutoscaler, KEDA `ScaledObject`, or VPA exists anywhere in
 the repository for NativeLink.** The single HPA in the tree scales the
 OpenTelemetry collector. No heterogeneous-pool example exists in
@@ -17970,13 +17939,6 @@ several CAS pods, no HPA for the CAS, and no readiness gate accounting for the
 startup scan. Anyone scaling the CAS horizontally is operating outside every
 path this repository exercises.
 
-**The Kubernetes example stores the CAS in the container.**
-`kubernetes/nativelink/nativelink.yaml` is a single Deployment with
-`replicas: 1`, and its filesystem store points at a path under `/tmp` inside the
-container: no PersistentVolumeClaim, no StatefulSet, not even an `emptyDir`.
-Every pod restart wipes the CAS and the AC. It is a demo topology, and the
-composition inside its config is worth reading even though the storage isn't.
-
 **Sharding has no deployment example.** The only `shard` block in the tree is a
 single-shard entry in a config-parser coverage fixture, which exercises no
 distribution behaviour at all.
@@ -18136,7 +18098,7 @@ the same collector. Neither has anything to do with your workers.
 Everything on this page is written by these docs against the shipped
 configuration schema and the shipped recording rules. It is a worked reference,
 not a file you can point `kubectl apply` at from a checkout. Treat the YAML as
-a starting shape you adapt, and read the [prerequisites](#five-gaps-you-close-first)
+a starting shape you adapt, and read the [prerequisites](#the-health-endpoint-does-less-than-you-expect)
 section before you assume any of it drops onto the shipped manifests unchanged.
 
 <Callout type="warn" title="Read the reaction-time budget before you tune thresholds">
@@ -18189,22 +18151,6 @@ and is not worth chasing; it overlaps the scrape interval anyway.
   signal you are going to smooth with a stabilization window regardless. Fifteen
   seconds is a good default and the point of diminishing returns for most pools.
 </Callout>
-
-## Five gaps you close first [#five-gaps-you-close-first]
-
-The shipped Kubernetes manifests cannot support an HPA as they stand. Not
-because of anything subtle, but because of five specific absences. Each one is a
-short fix and all five are prerequisites.
-
-| Gap | Where | Why it blocks autoscaling |
-| --- | --- | --- |
-| No `resources:` block on the worker container | `kubernetes/components/worker/worker.yaml` | A `Resource`-type HPA metric cannot compute utilization without requests. Scheduling is also unbounded. |
-| `servers: []` in every worker config | `kubernetes/components/worker/worker.json5`, both compose worker configs | A worker process listens on nothing, so there is no port and no path for a readiness or liveness probe. |
-| No `admin: {}` in any `kubernetes/` config | `kubernetes/nativelink/nativelink-config.json5` | The drain endpoint is never registered. Scale-in has no graceful path. |
-| No probes on any NativeLink pod | all shipped manifests | Traffic reaches a CAS that is still doing its startup scan, and rollouts have nothing to gate on. |
-| No PDB, `preStop`, or `terminationGracePeriodSeconds` | all shipped manifests | A scale-in or node drain kills workers mid-action on the default 30-second grace. |
-
-<SourceLink file="nativelink-config/src/cas_server.rs" symbol="AdminConfig" />
 
 ## The health endpoint does less than you expect [#the-health-endpoint-does-less-than-you-expect]
 
@@ -18437,8 +18383,7 @@ harder to diagnose than an occasional noisy neighbour.
 
 <li>
 
-**Enable the admin service on the scheduler.** It is a service entry, and it is
-absent from every `kubernetes/` config. Put it on the worker-API server block,
+**Enable the admin service on the scheduler.** It is a service entry. Put it on the worker-API server block,
 which is already on its own port and its own permission boundary.
 
 ```json5
@@ -22344,6 +22289,12 @@ request missing a digest it requires, is a client error, so every service
 answers `INVALID_ARGUMENT` rather than `INTERNAL`. Clients such as Bazel retry
 `INTERNAL` with backoff but fail fast on `INVALID_ARGUMENT`.
 
+**Empty executable inputs are executable on every Unix host.** The worker's
+directory cache writes a zero-byte input file without fetching it. On macOS it
+then sets the mode to `0o555` for an executable and `0o444` otherwise. On other
+Unix hosts it leaves the default mode, except that a file whose `FileNode` sets
+`is_executable` is set to `0o755`, so an empty wrapper script can still run.
+
 ## Intentional deviations from the specification [#intentional-deviations]
 
 Two behaviors differ from what the REAPI or ByteStream text suggests. Both are
@@ -23739,10 +23690,8 @@ first), the pinned stable Rust toolchain from the LRE overlay,
 **Web**: `pnpm`, `nodejs_22`, `lychee`, the Playwright driver. This is what
 lets you work on the docs without installing anything.
 
-**Infrastructure**: `kubectl`, `kubernetes-helm`, `kustomize`, `kubectx`,
-`kind`, `cilium-cli`, `fluxcd`, `pulumi`, `skopeo`, `dive`, `cosign`,
-`trivy`, `awscli2`, `google-cloud-sdk`, `docker-client`, `tektoncd-cli`,
-`go`.
+**Infrastructure**: `kubectl`, `skopeo`, `dive`, `cosign`, `trivy`,
+`awscli2`, `google-cloud-sdk`, `docker-client`.
 
 **Docs and prose**: `vale`, which is the style linter the docs are checked
 against.
@@ -23976,9 +23925,8 @@ are introspecting structure or graphing a number. See
 
 | Directory | What it is |
 | --- | --- |
-| `deploy/` | Kustomize overlays (`dev`, `kubernetes-example`, `lre-manual`, `chromium-example`) that assemble the pieces under `kubernetes/` |
+| `deploy/` | Chromium checkout helper (`chromium-example/build_chromium_tests.sh`) |
 | `deployment-examples/` | Reference deployments you copy and adapt: `docker-compose`, `metrics`, `persistent-workers`, `rhel` |
-| `kubernetes/` | The Kustomize building blocks (`components/`, `resources/`, `workers/`) the overlays reference; Kubernetes deployments proper, including the Helm charts, ship with [NativeLink Enterprise](https://enterprise.nativelink.com) |
 | `integration_tests/` | Shell-driven end-to-end suites plus BuildStream, Buck2 and Mongo harnesses |
 | `local-remote-execution/` | The Nix-based LRE toolchain generation; see [LRE](/explanations/lre) |
 | `toolchain-examples/`, `templates/` | Starting points for downstream projects; both are `.bazelignore`d |
@@ -23986,10 +23934,10 @@ are introspecting structure or graphing a number. See
 | `web/` | The docs and marketing sites: pnpm workspace, **not** part of the Bazel build |
 | `assets/` | The logo SVGs |
 
-<Callout type="info" title="`deploy/`, `deployment-examples/` and `kubernetes/` are three different things">
-  They are not alternative spellings of each other. `deploy/` is the
-  overlays, `deployment-examples/` is copyable manifests, and `kubernetes/`
-  is the building blocks the overlays compose.
+<Callout type="info" title="`deploy/` and `deployment-examples/` are two different things">
+  They are not alternative spellings of each other. `deploy/` checks out
+  Chromium for a local build. `deployment-examples/` is the copyable
+  manifests.
 </Callout>
 
 ## Conventions you will notice immediately [#conventions-you-will-notice-immediately]
