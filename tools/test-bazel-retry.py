@@ -77,13 +77,18 @@ class BazelRetryTest(unittest.TestCase):
         "ERROR: GoCompilePkg failed: Failed to fetch blobs because of a remote "
         "cache error.: Multiple errors during bulk transfer:"
     )
+    STALLED_DOWNLOAD = (
+        "ERROR: compiler-rt/BUILD.bazel:533:11: Compiling cmpdi2.c failed: (Exit 34): "
+        "io.grpc.StatusRuntimeException: DEADLINE_EXCEEDED: Remote download idle "
+        "timeout exceeded after PT1M for google.bytestream.ByteStream/Read"
+    )
 
     def test_unreachable_remote_gets_one_cached_retry_then_goes_local(self):
         # A generic blob-fetch failure is a transfer problem, not a missing
         # input: it takes the same cached retry as an unreachable remote.
         args = ["test", "//...", "--test_output=errors", "--lockfile_mode=error"]
         local_args = ["test", "--remote_cache=", "--remote_executor=", *args[1:]]
-        for error in (self.UNREACHABLE, self.MISSING_BLOBS):
+        for error in (self.UNREACHABLE, self.MISSING_BLOBS, self.STALLED_DOWNLOAD):
             for status in (0, 3):
                 with self.subTest(error=error[:40], status=status):
                     outcomes = [(1, error), (1, error), (status, "finished")]
