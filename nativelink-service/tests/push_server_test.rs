@@ -52,13 +52,13 @@ async fn test_push_blob() -> Result<(), Status> {
     let store_manager = make_store_manager().await?;
     let instance_name = "foo_instance_name".to_string();
     let ps = PushServer::new(
-        &[WithInstanceName {
-            instance_name: instance_name.clone(),
-            config: PushConfig {
+        &[WithInstanceName::new(
+            instance_name.clone(),
+            PushConfig {
                 push_store: String::from("test_push_store"),
                 read_only: false,
             },
-        }],
+        )],
         &store_manager,
     )
     .expect("PushServer config error");
