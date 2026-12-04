@@ -30,6 +30,9 @@ jobs:
       - name: Test CI metadata and dispatch
         run: python3 -m unittest discover -s .github/scripts -p 'test_ci*.py' -v
 
+      - name: Test the dead config check
+        run: python3 -m unittest discover -s tools -p 'test_check_dead_config.py' -v
+
       - name: Test the fork build-results replay
         env:
           BEP_REPLAY_TESTS_REQUIRED: "1"
