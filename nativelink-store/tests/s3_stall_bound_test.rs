@@ -55,7 +55,7 @@ enum Mode {
     StallBody,
     /// Downloads send a chunk every so often.
     Trickle(Duration),
-    /// The first upload's body is taken and never answered.
+    /// The first upload's body is taken at once and never answered.
     NoAnswerFirstPut,
 }
 
@@ -118,14 +118,16 @@ impl tonic::codegen::Service<http::Request<tonic::body::Body>> for Endpoint {
             }
             if method == http::Method::PUT {
                 let first = this.puts.fetch_add(1, Ordering::SeqCst) == 0;
-                // Takes the body at 16 KiB/s.
+                // Takes the body at 16 KiB/s, or at once in `NoAnswerFirstPut`.
                 let mut body = request.into_body();
                 while let Some(Ok(frame)) = body.frame().await {
                     let bytes = frame.data_ref().map_or(0, Bytes::len);
-                    tokio::time::sleep(
-                        Duration::from_secs(1) * u32::try_from(bytes).unwrap() / 16_384,
-                    )
-                    .await;
+                    if mode != Mode::NoAnswerFirstPut {
+                        tokio::time::sleep(
+                            Duration::from_secs(1) * u32::try_from(bytes).unwrap() / 16_384,
+                        )
+                        .await;
+                    }
                 }
                 if mode == Mode::NoAnswerFirstPut && first {
                     core::future::pending::<()>().await;
@@ -374,15 +376,17 @@ async fn a_slow_upload_is_not_cut() -> Result<(), Error> {
     Ok(())
 }
 
-/// The endpoint takes a small upload's body and never answers, as a request
-/// lost inside S3 would. The store gives up on that attempt and retries well
-/// inside the CAS's 30 s per-blob deadline on `BatchUpdateBlobs`. On the real
-/// clock: a paused one runs ahead of the sockets here.
-#[nativelink_test]
-async fn a_small_upload_with_no_answer_is_retried_inside_the_batch_deadline() -> Result<(), Error> {
+/// The endpoint takes an upload's body and never answers, as a request lost
+/// inside S3 would. The store gives up on that attempt and retries well
+/// inside the CAS's 30 s per-blob deadline on `BatchUpdateBlobs`, at any size
+/// that goes up in one request. On the real clock: a paused one runs ahead of
+/// the sockets here.
+async fn upload_with_no_answer_is_retried_inside_the_batch_deadline(
+    size: usize,
+) -> Result<(), Error> {
     let (store, endpoint, _server) = store_and_endpoint(2).await?;
     *endpoint.mode.lock() = Mode::NoAnswerFirstPut;
-    let blob = Bytes::from(vec![7u8; 1351]);
+    let blob = Bytes::from(vec![7u8; size]);
     let key = DigestInfo::try_new(&format!("{:064x}", 11), blob.len())?;
     let start = Instant::now();
     tokio::time::timeout(Duration::from_secs(30), store.update_oneshot(key, blob))
@@ -395,6 +399,16 @@ async fn a_small_upload_with_no_answer_is_retried_inside_the_batch_deadline() ->
     );
     assert_eq!(endpoint.puts.load(Ordering::SeqCst), 2);
     Ok(())
+}
+
+#[nativelink_test]
+async fn a_small_upload_with_no_answer_is_retried_inside_the_batch_deadline() -> Result<(), Error> {
+    upload_with_no_answer_is_retried_inside_the_batch_deadline(1351).await
+}
+
+#[nativelink_test]
+async fn a_4_mib_upload_with_no_answer_is_retried_inside_the_batch_deadline() -> Result<(), Error> {
+    upload_with_no_answer_is_retried_inside_the_batch_deadline(4 * 1024 * 1024).await
 }
 
 /// The endpoint allows one stream per connection, held for 160 s by a

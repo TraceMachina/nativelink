@@ -277,16 +277,15 @@ impl<'a> RequestBuilder<'a> {
 /// count, so a slow consumer is never mistaken for a stalled peer.
 const STALL_TIMEOUT: Duration = Duration::from_mins(1);
 
-/// How long a small upload may wait with nothing moving, connecting included,
-/// which once its body is sent is the wait for the answer. S3's guidance for
-/// requests under 512 KB is to retry one that has not returned in 2 s; this
-/// is five times that, and leaves room for two more attempts inside the CAS's
-/// 30 s per-blob deadline on `BatchUpdateBlobs`, which [`STALL_TIMEOUT`] does
-/// not.
-const SMALL_UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The largest upload [`SMALL_UPLOAD_STALL_TIMEOUT`] applies to.
-const SMALL_UPLOAD_BYTES: u64 = 512 * 1024;
+/// How long a single `PutObject` (every blob under the 5 MiB multipart
+/// threshold) may wait with nothing moving, connecting included, which once
+/// its body is sent is the wait for the answer. S3's guidance for requests
+/// under 512 KB is to retry one that has not returned in 2 s; this is five
+/// times that, and a stall does not grow with the body. It leaves room for
+/// two more attempts inside a 30 s deadline (the CAS's per-blob one on
+/// `BatchUpdateBlobs`, or a client's own on a `ByteStream` write), which
+/// [`STALL_TIMEOUT`], kept for downloads and multipart parts, does not.
+const SINGLE_PUT_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a request may wait for its connection to take any of it.
 const UNPOLLED_TIMEOUT: Duration = Duration::from_mins(3);
@@ -435,8 +434,8 @@ mod execution {
     use super::conversions::ResponseExt;
     use super::{
         Code, Duration, HttpsConnector, LegacyClient, LegacyHttpConnector, Method, Progress,
-        ProgressBody, RequestBuilder, RequestComponents, Response, RetryResult, SMALL_UPLOAD_BYTES,
-        SMALL_UPLOAD_STALL_TIMEOUT, STALL_TIMEOUT, SdkBody, UNPOLLED_TIMEOUT, fs, make_err,
+        ProgressBody, RequestBuilder, RequestComponents, Response, RetryResult,
+        SINGLE_PUT_STALL_TIMEOUT, STALL_TIMEOUT, SdkBody, UNPOLLED_TIMEOUT, fs, make_err,
     };
 
     #[inline]
@@ -466,8 +465,8 @@ mod execution {
         };
 
         let (stall, unpolled) =
-            if components.method == Method::PUT && components.body_len() <= SMALL_UPLOAD_BYTES {
-                (SMALL_UPLOAD_STALL_TIMEOUT, SMALL_UPLOAD_STALL_TIMEOUT)
+            if components.method == Method::PUT && !components.is_multipart_part() {
+                (SINGLE_PUT_STALL_TIMEOUT, SINGLE_PUT_STALL_TIMEOUT)
             } else {
                 (STALL_TIMEOUT, UNPOLLED_TIMEOUT)
             };
@@ -588,12 +587,11 @@ pub(crate) struct RequestComponents {
 }
 
 impl RequestComponents {
-    fn body_len(&self) -> u64 {
-        match &self.body_data {
-            BufferedBodyState::Cloneable(body) => body.content_length().unwrap_or(u64::MAX),
-            BufferedBodyState::Buffered(bytes) => bytes.len() as u64,
-            BufferedBodyState::Empty => 0,
-        }
+    /// An `UploadPart`, which carries `uploadId` in its query.
+    fn is_multipart_part(&self) -> bool {
+        self.uri
+            .query()
+            .is_some_and(|query| query.split('&').any(|pair| pair.starts_with("uploadId=")))
     }
 }
 
