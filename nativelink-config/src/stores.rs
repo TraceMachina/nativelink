@@ -21,6 +21,7 @@ use rand::Rng;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::cas_server::EndpointConfig;
 use crate::serde_utils::{
     convert_boolean_with_shellexpand, convert_data_size_with_shellexpand,
     convert_duration_with_shellexpand, convert_numeric_with_shellexpand,
@@ -1633,6 +1634,9 @@ pub struct CommonObjectSpec {
     /// Default: 0
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub max_concurrent_requests: usize,
+
+    // Optional connection to a deletion service server
+    pub deletion_service: Option<EndpointConfig>,
 }
 
 const fn default_min_concurrent_reads() -> usize {

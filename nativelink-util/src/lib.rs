@@ -20,6 +20,7 @@ pub mod chunked_stream;
 pub mod common;
 pub mod connection_manager;
 pub mod digest_hasher;
+pub mod endpoint;
 pub mod evicting_map;
 pub mod fastcdc;
 pub mod fs;

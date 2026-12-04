@@ -41,6 +41,7 @@ use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId};
 use nativelink_util::common::fs;
 use nativelink_util::digest_hasher::DigestHasherFunc;
+use nativelink_util::endpoint::DEFAULT_ENDPOINT_TIMEOUT_S;
 use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
 use nativelink_util::shutdown_guard::ShutdownGuard;
@@ -113,16 +114,6 @@ fn wall_clock_jitter() -> u32 {
 }
 
 type JitterFn = Box<dyn Fn() -> u32 + Send + Sync>;
-
-/// Default endpoint timeout. If this value gets modified the documentation in
-/// `cas_server.rs` must also be updated.
-const DEFAULT_ENDPOINT_TIMEOUT_S: f32 = 5.;
-
-/// Keepalive defaults for the scheduler connection, the same as a store's
-/// gRPC endpoint (`tls_utils::endpoint`).
-const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
-const DEFAULT_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
-const DEFAULT_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A configured number of seconds, or the default when unset (0).
 const fn seconds_or(configured: u64, default: Duration) -> Duration {
@@ -1410,42 +1401,7 @@ pub async fn new_local_worker(
 pub async fn connect_to_scheduler(
     config: &LocalWorkerConfig,
 ) -> Result<WorkerApiClientWrapper, Error> {
-    let timeout = config
-        .worker_api_endpoint
-        .timeout
-        .unwrap_or(DEFAULT_ENDPOINT_TIMEOUT_S);
-    let timeout_duration = Duration::from_secs_f32(timeout);
-    let tls_config = tls_utils::load_client_config(&config.worker_api_endpoint.tls_config)
-        .err_tip(|| "Parsing local worker TLS configuration")?;
-    let endpoint = tls_utils::endpoint_from(&config.worker_api_endpoint.uri, tls_config)
-        .map_err(|e| {
-            Error::from_std_err(Code::InvalidArgument, &e).append("Invalid URI for worker endpoint")
-        })?
-        .connect_timeout(timeout_duration)
-        .timeout(timeout_duration)
-        // Probes under and between the messages, so a
-        // connection that has gone dead underneath fails
-        // here instead of hanging every message on it.
-        .tcp_keepalive(Some(seconds_or(
-            config.worker_api_endpoint.tcp_keepalive_s,
-            DEFAULT_TCP_KEEPALIVE,
-        )))
-        .http2_keep_alive_interval(seconds_or(
-            config.worker_api_endpoint.http2_keepalive_interval_s,
-            DEFAULT_HTTP2_KEEPALIVE_INTERVAL,
-        ))
-        .keep_alive_timeout(seconds_or(
-            config.worker_api_endpoint.http2_keepalive_timeout_s,
-            DEFAULT_HTTP2_KEEPALIVE_TIMEOUT,
-        ))
-        .keep_alive_while_idle(true);
-
-    let transport = endpoint.connect().await.map_err(|e| {
-        Error::from_std_err(Code::Internal, &e).append(format!(
-            "Could not connect to endpoint {}",
-            config.worker_api_endpoint.uri
-        ))
-    })?;
+    let transport = connect_endpoint(&config.worker_api_endpoint).await?;
     Ok(WorkerApiClient::new(transport).into())
 }
 

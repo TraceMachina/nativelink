@@ -58,6 +58,9 @@ pub mod com {
     pub mod github {
         pub mod trace_machina {
             pub mod nativelink {
+                pub mod caches {
+                    include!("com.github.trace_machina.nativelink.caches.pb.rs");
+                }
                 pub mod remote_execution {
                     include!("com.github.trace_machina.nativelink.remote_execution.pb.rs");
                 }

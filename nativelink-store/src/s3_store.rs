@@ -187,6 +187,8 @@ where
         jitter_fn: Arc<dyn Fn(Duration) -> Duration + Send + Sync>,
         now_fn: NowFn,
     ) -> Result<Arc<Self>, Error> {
+        if let Some(deletion_service) = spec.common.deletion_service {}
+
         Ok(Arc::new(Self {
             s3_client: Arc::new(s3_client),
             now_fn,

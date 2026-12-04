@@ -1,0 +1,105 @@
+// Copyright 2026 Trace Machina, Inc. All rights reserved.
+//
+// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    See LICENSE file for details
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package com.github.trace_machina.nativelink.caches;
+import "google/protobuf/empty.proto";
+
+/// This API describes sending external deletion events to Nativelink
+///
+/// When a cloud object store (S3, GCS, etc) deletes an object, we can
+/// generally get events for that so we could tell Nativelink about that.
+/// However, the Nativelink services are often a dynamic count (e.g.
+/// HPA-configured CAS nodes, workers, etc) and the cloud event setup should
+///  be one queue per service (SQS, etc), which we can't do easily dynamically.
+/// To work around this, we can make an external service that will feed
+/// deletion events into Nativelink, while allowing Nativelink instances that
+/// need those events to register with the service.
+service DeletionService {
+    /// Registers this listener (CAS, worker, etc) and tells the deletion
+    /// service what store names this listener supports. The response must
+    /// be listened on the client
+    /// side for updates from the server. This is performed as a single
+    /// bi-directional call to make sure the deletion service gives all the events
+    /// correctly to the listener
+
+    /// The first message on the UpdateForDeletionService stream will be a
+    /// ConnectListenerRequest which will notify the deletion service of the wanted
+    /// store names.
+    rpc ConnectListener(stream UpdateForDeletionService) returns (stream UpdateForListener);
+}
+
+enum ErrorType {
+    // Anything else
+    OTHER = 0;
+    // listener asked for a store the deletion service doesn't know about,
+    // or the deletion service told the listener an event for a store it didn't ask for
+    UNKNOWN_STORE = 1;
+}
+
+message Error {
+    ErrorType type = 1;
+    string problem = 2;
+    reserved 3; // NextId
+}
+
+/// Represents the initial request sent to the deletion service informing it
+/// about this listener's id and required store names
+message ConnectListenerRequest {
+    /// The id the listener chose for itself, kept across reconnects for the
+    /// life of the process.
+    string listener_id = 1;
+
+    // List of stores this listener knows about
+    repeated string store_names = 2;
+
+    reserved 3; // NextId
+}
+
+message ObjectDeletion {
+    // Name of the store that deleted something
+    string store_name = 1;
+
+    // Key into the store.
+    string key = 2;
+
+    reserved 3; // NextId
+}
+
+message UpdateForListener {
+    oneof update {
+        // Making sure the connection is still alive
+        google.protobuf.Empty keep_alive = 1;
+
+        // Something was deleted
+        ObjectDeletion deleted = 2;
+
+        // Error
+        Error error = 3;
+    }
+
+    reserved 4; // NextId.
+}
+
+message UpdateForDeletionService {
+    oneof update {
+        ConnectListenerRequest listener_request = 1;
+
+        // Error
+        Error error = 2;
+    }
+
+    reserved 3; // NextId.
+}
