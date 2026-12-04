@@ -5253,8 +5253,9 @@ Six of these, and each one has cost somebody an afternoon.
 
 ## Directories that are not crates
 
-They are not alternative spellings of each other. `deploy/` is the
-  overlays and `deployment-examples/` is copyable manifests
+They are not alternative spellings of each other. `deploy/` checks out
+  Chromium for a local build. `deployment-examples/` is the copyable
+  manifests.
 
 ## Conventions you will notice immediately
 
