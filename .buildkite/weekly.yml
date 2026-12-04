@@ -2,13 +2,12 @@
 # nativelink-ci-nightly's weekly schedule on main. External checks that can
 # fail for reasons a pull request can't fix, so they don't run on pull requests.
 # Low priority and a shared limit, as in nightly.yml.
-notify:
-  - slack: "#nightly-alerts"
-    if: build.state == "failed"
-
+# Failures post to #nightly-alerts, as in nightly.yml.
 steps:
   # lychee comes from the dev shell. The generated config reference is skipped:
-  # its links are the generator's output, and they'd dominate the report.
+  # its links are the generator's output, and they'd dominate the report. Only
+  # http and https links are checked: --root-dir turns root-relative links
+  # (site routes, which docs lint checks) into file links that --scheme skips.
   - label: ":link: External links"
     key: external-links
     priority: -1
@@ -19,6 +18,9 @@ steps:
       --no-progress
       --max-concurrency 8
       --accept 200,206,429
+      --scheme https
+      --scheme http
+      --root-dir "$$PWD/web/apps/docs/content/docs"
       --exclude-path web/apps/docs/content/docs/reference/nativelink-config
       'web/apps/docs/content/docs/**/*.mdx'
     timeout_in_minutes: 30

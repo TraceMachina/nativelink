@@ -23,7 +23,7 @@ for attempt in 1 2 3; do
     # not generic warnings or connection failures from the application under
     # test.
     missing='^ERROR:.*lost input too many times'
-    unreachable='^ERROR:.*(Failed to query remote execution capabilities:.*(Connection refused|Connection reset|Connection timed out|UNAVAILABLE|DEADLINE_EXCEEDED|deadline exceeded)|Failed to fetch blobs because of a remote cache error)'
+    unreachable='^ERROR:.*(Failed to query remote execution capabilities:.*(Connection refused|Connection reset|Connection timed out|UNAVAILABLE|DEADLINE_EXCEEDED|deadline exceeded)|Failed to fetch blobs because of a remote cache error|Remote download idle timeout exceeded)'
     # Judged per attempt: THIS log's failure decides what happens next.
     # remote_retried only records that an earlier attempt already spent the
     # cached retry on an unreachable remote.
