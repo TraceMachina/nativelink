@@ -1500,6 +1500,23 @@ mod tests {
     }
 
     #[test]
+    fn check_config_warns_on_unknown_service_field_and_passes() {
+        let (code, _stdout, stderr) = run_check(
+            "unknown-field",
+            r#"{ stores: [{ name: "CAS", memory: {} }], servers: [{
+                listener: { http: { socket_address: "127.0.0.1:0" } },
+                services: { cas: [{ instance_name: "main", cas_store: "CAS", typo: 1 }] },
+            }] }"#,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(
+            stderr,
+            "WARN: servers[0].services.cas[main] unknown field `typo`: ignored currently, will \
+             be an error in the future\n"
+        );
+    }
+
+    #[test]
     fn check_config_reports_parse_failure_like_a_problem() {
         let (code, stdout, stderr) = run_check("unparsable", "{ stores: [");
         assert_eq!(code, 1);

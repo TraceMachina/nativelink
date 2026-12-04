@@ -5,10 +5,24 @@ steps:
     key: bazel
     command: .buildkite/test-bazel.sh
     timeout_in_minutes: 180
-    retry:
+    retry: &retry
       automatic:
-        # The agent was lost.
+        # The agent was lost, stopped or refused the job, or the job couldn't start.
+        # A timeout or cancel has signal_reason cancel, so it isn't retried.
         - exit_status: -1
+          signal_reason: none
+          limit: 2
+        - exit_status: "*"
+          signal_reason: agent_stop
+          limit: 2
+        - exit_status: "*"
+          signal_reason: agent_refused
+          limit: 2
+        - exit_status: "*"
+          signal_reason: process_run_error
+          limit: 2
+        - exit_status: "*"
+          signal_reason: stack_error
           limit: 2
 
   - label: ":nix: Nix build"
@@ -22,19 +36,13 @@ steps:
       # A fixed commit, so a new commit on the fork gets the Attic token only after review here.
       ATTIC_CLIENT: github:TraceMachina/attic/53ad4f0271b7b8cace13d22df314a78d8e64be09
     timeout_in_minutes: 120
-    retry:
-      automatic:
-        - exit_status: -1
-          limit: 2
+    retry: *retry
 
   - label: ":redis: Redis store tester"
     key: redis-store-tester
     command: .buildkite/redis-store-tester.sh
     timeout_in_minutes: 30
-    retry:
-      automatic:
-        - exit_status: -1
-          limit: 2
+    retry: *retry
 
   # CI / Cargo's Linux job. GitHub runs it on pull requests only when the nextest config changes.
   - label: ":rust: Cargo"
@@ -44,31 +52,51 @@ steps:
     if_changed:
       - .config/nextest.toml
       - .buildkite/cargo.sh
-    retry:
-      automatic:
-        - exit_status: -1
-          limit: 2
+    retry: *retry
 
-  # Expensive, so release pull requests only, as on GitHub. CI_FULL=1 runs it on any build.
+  # On main, the merge queue and release pull requests, not on every pull request.
+  # A fork's branch is named owner:branch, as in MarcusSorealheis:release/v1.9.2.
   - label: ":bazel: asan"
     key: asan
     if: >-
-      (build.pull_request.id != null && build.branch =~ /^release\//) || build.env("CI_FULL") == "1"
+      build.branch == "main" || build.branch =~ /^gh-readonly-queue\// || build.env("CI_FULL") == "1" ||
+      (build.pull_request.id != null && build.branch =~ /(^|:)release\//)
     command: .buildkite/test-bazel.sh test --config=asan //...
     timeout_in_minutes: 60
-    retry:
-      automatic:
-        - exit_status: -1
-          limit: 2
+    retry: *retry
+
+  # Needs the trusted warm agents' Docker daemon. Builds NativeLink, so like
+  # the Nix step it gates merges; release pull requests run it too, as on GitHub.
+  - label: ":docker: Integration"
+    key: integration
+    if: >-
+      pipeline.slug !~ /-forks$/ &&
+      (build.branch == "main" || build.branch =~ /^gh-readonly-queue\// || build.env("CI_FULL") == "1" ||
+       (build.pull_request.id != null && build.branch =~ /(^|:)release\//))
+    command: .buildkite/integration.sh
+    timeout_in_minutes: 60
+    retry: *retry
+
+  # Expensive and doesn't gate merges: release pull requests into main and
+  # CI_FULL=1; nightly.yml runs it daily. Needs the trusted Docker daemon, so a
+  # release pull request from a fork is fuzzed only if its owner is a trusted
+  # contributor (branch owner:release/...).
+  - label: ":bug: Fuzz"
+    key: fuzz
+    if: >-
+      pipeline.slug !~ /-forks$/ &&
+      (build.env("CI_FULL") == "1" ||
+       (build.pull_request.id != null && build.pull_request.base_branch == "main" &&
+        build.branch =~ /(^|:)release\//))
+    command: .buildkite/fuzz.sh
+    timeout_in_minutes: 45
+    retry: *retry
 
   - label: ":pre-commit: Pre-commit"
     key: pre-commit
     command: .buildkite/pre-commit.sh
     timeout_in_minutes: 30
-    retry:
-      automatic:
-        - exit_status: -1
-          limit: 2
+    retry: *retry
 
   # GitHub's Vale check never fails either.
   - label: ":memo: Vale"

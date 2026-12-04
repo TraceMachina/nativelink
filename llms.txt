@@ -64,6 +64,7 @@ The complete map is at https://docs.nativelink.com/llms.txt; the sections below 
 - [AI coding agents](https://docs.nativelink.com/use-cases/ai-coding-agents): An agent's edit-build-test loop runs far more often than a human's, so build time sets both its wall clock and a large part of its token bill, and a shared cache turns most of those iterations into downloads.
 - [Autonomous operation](https://docs.nativelink.com/use-cases/autonomous-operation): What it takes for a build farm to grow and shrink with demand without anyone watching it: which properties NativeLink gives you, which pieces you assemble yourself, and where the seams are.
 - [Silicon and large builds](https://docs.nativelink.com/use-cases/silicon-and-large-builds): For chip and EDA teams: regressions, licence-bound vendor tools, huge artifacts and a busy mixed grid. NativeLink caches what has already run, executes the rest on the right machines, and runs in your own infrastructure.
+- [Robotics, autonomy and simulation](https://docs.nativelink.com/use-cases/robotics-autonomy-and-simulation): For robotics and autonomous-vehicle teams: GPU-hungry simulation, synthetic data and evaluation runs that repeat the same work. NativeLink caches what has already run, routes the rest to the right GPU workers, and runs in your own infrastructure.
 
 ### Getting started
 

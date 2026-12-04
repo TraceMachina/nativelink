@@ -104,15 +104,15 @@ fn make_execution_server_inner(
         HashMap::new();
     action_schedulers.insert("main_scheduler".to_string(), mock_scheduler.clone());
     let server = ExecutionServer::new(
-        &[WithInstanceName {
-            instance_name: INSTANCE_NAME.to_string(),
-            config: ExecutionConfig {
+        &[WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            ExecutionConfig {
                 experimental_buck2_invocation_isolation: isolation,
                 execute_stream_heartbeat_s: heartbeat_s,
                 cas_store: "main_cas".to_string(),
                 scheduler: "main_scheduler".to_string(),
             },
-        }],
+        )],
         &action_schedulers,
         store_manager,
     )?;
