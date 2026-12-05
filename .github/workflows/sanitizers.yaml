@@ -12,9 +12,10 @@ on:
     types: [published]
   pull_request:
     branches: [main]
-    paths-ignore:
-      - "web/**"
-      - ".github/styles/**"
+    paths:
+      - ".github/workflows/sanitizers.yaml"
+      - "!web/**"
+      - "!.github/styles/**"
   workflow_dispatch:
 
 # Jobs without their own permissions block only need checkout. ci-metadata
@@ -39,10 +40,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04]
+        # GH's naming scheme for x64 and arm64 macOS runner immages:
+        # https://github.com/actions/runner-images#available-images
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, macos-latest-large]
         sanitizer: [asan]
     name: ${{ matrix.sanitizer }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    env:
+      ASAN_OPTIONS: detect_leaks=1
     timeout-minutes: 30
     steps:
       - name: Checkout
