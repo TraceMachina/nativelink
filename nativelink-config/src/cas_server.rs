@@ -3143,10 +3143,9 @@ mod tests {
             .unwrap()
         };
         assert_eq!(worker("").private_inode_libraries, ["libjvm.dylib"]);
-        assert!(
-            worker("private_inode_libraries: [],")
-                .private_inode_libraries
-                .is_empty()
+        assert_eq!(
+            worker("private_inode_libraries: [],").private_inode_libraries,
+            Vec::<String>::new()
         );
         assert_eq!(
             worker(r#"private_inode_libraries: ["libjvm.dylib", "libfoo.dylib"],"#)
