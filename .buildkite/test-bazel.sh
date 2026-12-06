@@ -19,7 +19,7 @@ flags=(
     --verbose_failures
     --build_metadata=ROLE=CI
     --build_metadata=ci=buildkite
-    --build_metadata=pipeline="$(python3 .github/scripts/ci_stage.py)"
+    --build_metadata=pipeline="$(python3 tools/ci/ci_stage.py)"
     --build_metadata=job="$BUILDKITE_BUILD_NUMBER"
     --build_metadata=stage="$BUILDKITE_STEP_KEY"
     --build_metadata=ci_url="$BUILDKITE_BUILD_URL"
@@ -43,7 +43,7 @@ cache_flags=(
     --config=nl-cache
     --remote_cache="$endpoint"
     --remote_instance_name=main
-    --credential_helper=ci.nativelink.com="$PWD/.github/scripts/benchmark_credentials.py"
+    --credential_helper=ci.nativelink.com="$PWD/tools/ci/benchmark_credentials.py"
     --remote_header=x-nativelink-project=nativelink-github-ci
 )
 NL_ENDPOINTS=$endpoint

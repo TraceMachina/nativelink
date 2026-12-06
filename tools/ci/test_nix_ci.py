@@ -14,7 +14,7 @@ import nix_ci
 
 class NixCITest(unittest.TestCase):
     def test_coverage_cache_failure_does_not_override_the_coverage_result(self):
-        workflow = (Path(__file__).parents[1] / 'workflows/coverage.yaml').read_text()
+        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/coverage.yaml').read_text()
         coverage = workflow.split('  coverage:', 1)[1].split('  deploy:', 1)[0]
         required, teardown = coverage.split('      - name: Teardown Worker', 1)
         # Generation and artifact publication must still fail the job normally.

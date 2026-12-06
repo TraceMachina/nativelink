@@ -649,7 +649,7 @@
               ${config.nativelink.installationScript}
 
               # Tag an engineer's own builds core-eng-individual. CI also enters
-              # this shell but tags its builds itself (.github/scripts/ci_stage.py),
+              # this shell but tags its builds itself (tools/ci/ci_stage.py),
               # so it gets no file.
               if NL_GIT_WC=$(${pkgs.git}/bin/git rev-parse --show-toplevel 2> /dev/null); then
                 if [ -z "''${CI:-}''${BUILDKITE:-}''${GITHUB_ACTIONS:-}" ]; then

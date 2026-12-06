@@ -97,4 +97,4 @@ jobs:
           CI_ALERT_EVENT: ${{ github.event_name }}
           CI_ALERT_SHA: ${{ github.sha }}
           CI_ALERT_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: python3 .github/scripts/ci_alert_issue.py
+        run: python3 tools/ci/ci_alert_issue.py

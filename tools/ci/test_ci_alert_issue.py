@@ -104,7 +104,7 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn('contains(fromJSON(\'["schedule", "release", "workflow_dispatch"]\')', job)
             self.assertNotIn('pull_request', job.split('steps:', 1)[0])
             self.assertIn('issues: write', job)
-            self.assertIn('python3 .github/scripts/ci_alert_issue.py', job)
+            self.assertIn('python3 tools/ci/ci_alert_issue.py', job)
             self.assertIn(f'CI_ALERT_LABEL: {label}', job)
 
 

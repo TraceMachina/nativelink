@@ -112,7 +112,7 @@ runs:
         write_ci_metadata() {
           {
             echo "common --build_metadata=ROLE=CI"
-            echo "common --build_metadata=pipeline=$(python3 "$GITHUB_ACTION_PATH/../../scripts/ci_stage.py")"
+            echo "common --build_metadata=pipeline=$(python3 "$GITHUB_ACTION_PATH/../../../tools/ci/ci_stage.py")"
             echo "common --build_metadata=GITHUB_REPOSITORY=${GITHUB_REPOSITORY:-unknown}"
             echo "common --build_metadata=GITHUB_SHA=${GITHUB_SHA:-unknown}"
             echo "common --build_metadata=GITHUB_RUN_ID=${GITHUB_RUN_ID:-unknown}"
