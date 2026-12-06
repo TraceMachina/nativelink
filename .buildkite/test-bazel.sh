@@ -59,6 +59,9 @@ if [[ $BUILDKITE_PIPELINE_SLUG == *-forks ]]; then
     fi
     # Set by nix develop's lre.bazelrc on trusted builds, and part of every cache key.
     flags+=(--action_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1)
+    # The pod requests 2 CPUs on a shared node; sized to the node, local tests
+    # starve each other past the 60 s short timeout.
+    flags+=(--local_resources=cpu=2)
     exec ./tools/bazel-retry.sh "$command" "${flags[@]}" "$@"
 fi
 

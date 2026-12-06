@@ -8,7 +8,8 @@ trap 'rm -f "${BAZEL_LOG}"' EXIT
 # connection-refused or UNAVAILABLE during the capabilities query fails the
 # build outright (2026-10-01: "Failed to query remote execution capabilities:
 # ... Connection refused: cas-*:443" turned an unrelated merge red), so those
-# ERROR patterns are retried too.
+# ERROR patterns are retried too, as is a remote action that gets UNAVAILABLE
+# (2026-12-03: an HTTP 502 from the endpoint failed build 188's Bazel test).
 delay=5
 remote_retried=0
 for attempt in 1 2 3; do
@@ -23,7 +24,7 @@ for attempt in 1 2 3; do
     # not generic warnings or connection failures from the application under
     # test.
     missing='^ERROR:.*lost input too many times'
-    unreachable='^ERROR:.*(Failed to query remote execution capabilities:.*(Connection refused|Connection reset|Connection timed out|UNAVAILABLE|DEADLINE_EXCEEDED|deadline exceeded)|Failed to fetch blobs because of a remote cache error)'
+    unreachable='^ERROR:.*(Failed to query remote execution capabilities:.*(Connection refused|Connection reset|Connection timed out|UNAVAILABLE|DEADLINE_EXCEEDED|deadline exceeded)|Failed to fetch blobs because of a remote cache error|Remote download idle timeout exceeded|\(Exit 34\): .*UNAVAILABLE)'
     # Judged per attempt: THIS log's failure decides what happens next.
     # remote_retried only records that an earlier attempt already spent the
     # cached retry on an unreachable remote.
