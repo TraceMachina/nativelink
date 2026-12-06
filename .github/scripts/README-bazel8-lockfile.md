@@ -1,6 +1,6 @@
 # Bazel 8 compatibility lockfile
 
-The Bazel 8.8.2 lane in `native-bazel.yaml` copies `MODULE.bazel8.lock` to
+The Bazel 8.8.2 lane in `.buildkite/bazel8.sh` copies `MODULE.bazel8.lock` to
 `MODULE.bazel.lock` in its disposable checkout and runs with
 `--lockfile_mode=error`. Other jobs keep the default lockfile for the version in
 `.bazelversion`. Remote cache and execution settings are independent of this
