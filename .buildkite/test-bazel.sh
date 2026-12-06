@@ -19,7 +19,7 @@ flags=(
     --verbose_failures
     --build_metadata=ROLE=CI
     --build_metadata=ci=buildkite
-    --build_metadata=pipeline="$BUILDKITE_PIPELINE_SLUG"
+    --build_metadata=pipeline="$(python3 .github/scripts/ci_stage.py)"
     --build_metadata=job="$BUILDKITE_BUILD_NUMBER"
     --build_metadata=stage="$BUILDKITE_STEP_KEY"
     --build_metadata=ci_url="$BUILDKITE_BUILD_URL"

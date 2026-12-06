@@ -1,5 +1,6 @@
 ---
-# Used by nativelink-ci and nativelink-ci-forks; the forks pipeline reads it from main.
+# Used by nativelink-pre-merge, -pre-merge-forks (which reads it from main),
+# -post-merge and -core-eng-individual.
 steps:
   - label: ":bazel: Bazel test"
     key: bazel
