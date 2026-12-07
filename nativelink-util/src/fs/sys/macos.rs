@@ -88,6 +88,20 @@ fn path_to_cstring(path: &Path) -> std::io::Result<std::ffi::CString> {
     })
 }
 
+/// Makes `dst` a new file with `src`'s bytes and its own inode: an APFS
+/// `clonefile(2)` with no flags, or a copy when the volume cannot clone
+/// (`ENOTSUP`). An existing `dst` is an error.
+pub(crate) fn clone_file_blocking(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_c = path_to_cstring(src)?;
+    let dst_c = path_to_cstring(dst)?;
+    match clonefile(&src_c, &dst_c, 0) {
+        Err(err) if err.raw_os_error() == Some(libc::ENOTSUP) => {
+            crate::fs::copy_to_new_file(src, dst)
+        }
+        result => result,
+    }
+}
+
 /// Blocking `clonefile(src, dst, CLONE_NOFOLLOW)`. `dst` must not exist; the
 /// call is atomic, so a failure leaves no `dst` behind.
 fn clonefile_nofollow(src: &core::ffi::CStr, dst: &core::ffi::CStr) -> std::io::Result<()> {
@@ -95,10 +109,13 @@ fn clonefile_nofollow(src: &core::ffi::CStr, dst: &core::ffi::CStr) -> std::io::
     // *within* the cloned tree are cloned as symlinks regardless. The `libc`
     // crate exposes `clonefile` but not this flag constant.
     const CLONE_NOFOLLOW: u32 = 0x0001;
+    clonefile(src, dst, CLONE_NOFOLLOW)
+}
 
-    // SAFETY: clonefile(2) takes two NUL-terminated C strings and a flag
-    // word, and both outlive the call.
-    let res = unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), CLONE_NOFOLLOW) };
+/// `clonefile(2)`, with `flags` from `<sys/clonefile.h>`.
+fn clonefile(src: &core::ffi::CStr, dst: &core::ffi::CStr, flags: u32) -> std::io::Result<()> {
+    // SAFETY: both arguments are NUL-terminated strings that outlive the call.
+    let res = unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), flags) };
     if res == 0 {
         Ok(())
     } else {

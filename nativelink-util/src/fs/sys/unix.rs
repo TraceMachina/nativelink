@@ -58,6 +58,39 @@ pub(crate) async fn create_symlink(target: &Path, dst: &Path) -> Result<(), Erro
     tokio::fs::symlink(target, dst).await.map_err(Into::into)
 }
 
+/// Whether `file` must be stored as its own inode rather than hardlinked.
+///
+/// macOS does this for a Mach-O main executable, which callers then clone per
+/// action. Every other file, and every other Unix host, shares one inode.
+#[cfg(target_os = "macos")]
+pub(crate) fn requires_private_executable_inode(
+    file: &mut (impl std::io::Read + std::io::Seek),
+) -> std::io::Result<bool> {
+    super::mach_o::is_main_executable(file)
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn requires_private_executable_inode(
+    _file: &mut (impl std::io::Read + std::io::Seek),
+) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// Makes `dst` a new file with `src`'s bytes and its own inode. On macOS that
+/// is an APFS clone, copied when the volume cannot clone. Elsewhere it is a
+/// copy.
+pub(crate) fn clone_file_blocking(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::clone_file_blocking(src, dst)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::fs::copy_to_new_file(src, dst)
+    }
+}
+
 /// Sets `dir` to mode `0o755` so it is writable regardless of process umask.
 pub(crate) async fn ensure_dir_writable_mode(dir: &Path) -> Result<(), Error> {
     tokio::fs::set_permissions(dir, Permissions::from_mode(0o755))

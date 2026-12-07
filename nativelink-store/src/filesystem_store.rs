@@ -44,8 +44,6 @@ use nativelink_util::evicting_map::{EvictingMap, EvictionSnapshot, LenEntry};
 use nativelink_util::fs::FileSlot;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
 #[cfg(unix)]
-use nativelink_util::mach_o;
-#[cfg(unix)]
 use nativelink_util::spawn_blocking;
 #[cfg(unix)]
 use nativelink_util::store_trait::RemoveItemCallback;
@@ -514,7 +512,7 @@ async fn prepare_executable_dir(content_path: &str) -> Result<bool, Error> {
 
     let executable_dir = format!("{content_path}{EXECUTABLE_DIR_SUFFIX}");
     let mut variant_dirs = vec![format!("{executable_dir}/{DIGEST_FOLDER_V2}")];
-    if cfg!(target_os = "macos") {
+    if fs::SEPARATES_MAIN_EXECUTABLES {
         variant_dirs.push(format!("{executable_dir}/{MAIN_EXECUTABLE_FOLDER}"));
     }
     spawn_blocking!("filesystem_store_prepare_executable_dir", move || {
@@ -1133,9 +1131,9 @@ impl RemoveItemCallback for ExecutableVariantRemover {
             let StoreKey::Digest(digest) = store_key else {
                 return;
             };
-            // A digest's variant is in one folder at most, and only macOS
-            // keeps main executables apart.
-            let folders: &[&str] = if cfg!(target_os = "macos") {
+            // A digest's variant is in one folder at most. macOS also keeps
+            // main executables in their own folder.
+            let folders: &[&str] = if fs::SEPARATES_MAIN_EXECUTABLES {
                 &[DIGEST_FOLDER_V2, MAIN_EXECUTABLE_FOLDER]
             } else {
                 &[DIGEST_FOLDER_V2]
@@ -1438,7 +1436,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             ExecutableSource::Shared,
         )
         .await;
-        if cfg!(target_os = "macos") {
+        if fs::SEPARATES_MAIN_EXECUTABLES {
             self.find_variants(
                 digests,
                 &mut found,
@@ -1651,8 +1649,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     .map_err(|e| make_err!(Code::Internal, "executable-variant reopen: {e:?}"))?;
                 // Decided before the variant is published, so it is only ever
                 // found in the folder that says how to materialize it.
-                let main_executable = cfg!(target_os = "macos")
-                    && mach_o::is_main_executable(&mut &f).map_err(|e| {
+                let main_executable =
+                    fs::requires_private_executable_inode(&mut &f).map_err(|e| {
                         make_err!(Code::Internal, "executable-variant header read: {e:?}")
                     })?;
                 // Plain `fsync` on macOS, `sync_all` elsewhere. The macOS

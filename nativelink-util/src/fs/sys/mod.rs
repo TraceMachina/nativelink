@@ -20,6 +20,7 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+pub(crate) mod mach_o;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(unix)]
@@ -48,3 +49,8 @@ pub const SUPPORTS_CLONEFILE: bool = cfg!(target_os = "macos");
 /// Other Unix hosts leave non-executable empty files at the mode from
 /// `fs::write` and only chmod an executable one to `0o755`.
 pub const LOCK_EMPTY_INPUT_FILES: bool = cfg!(target_os = "macos");
+
+/// Whether a Mach-O main executable is stored apart from the shared
+/// executable variant, because callers clone it per action instead of
+/// hardlinking one inode. Enabled on macOS only.
+pub const SEPARATES_MAIN_EXECUTABLES: bool = cfg!(target_os = "macos");

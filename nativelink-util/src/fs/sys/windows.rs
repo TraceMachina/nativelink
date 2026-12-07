@@ -65,6 +65,19 @@ pub(crate) async fn create_symlink(target: &Path, dst: &Path) -> Result<(), Erro
     }
 }
 
+/// Windows has no Mach-O main-executable inode split.
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn requires_private_executable_inode(
+    _file: &mut (impl std::io::Read + std::io::Seek),
+) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// Windows has no `clonefile(2)`. Copy the bytes into a new file.
+pub(crate) fn clone_file_blocking(src: &Path, dst: &Path) -> std::io::Result<()> {
+    crate::fs::copy_to_new_file(src, dst)
+}
+
 /// On Windows directories are already writable; no-op.
 #[allow(clippy::unnecessary_wraps)]
 pub(crate) async fn ensure_dir_writable_mode(_dir: &Path) -> Result<(), Error> {
