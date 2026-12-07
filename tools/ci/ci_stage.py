@@ -3,7 +3,7 @@
 
     pre-merge            pull requests, forks and the merge queue
     post-merge           pushes to main
-    post-merge-nightly   scheduled builds
+    post-merge-scheduled scheduled builds
     core-eng-individual  builds an engineer starts by hand
 
 On Buildkite each stage has its own pipeline, <prefix>-<stage>. Laptop builds
@@ -14,7 +14,7 @@ import os
 
 PRE_MERGE = 'pre-merge'
 POST_MERGE = 'post-merge'
-NIGHTLY = 'post-merge-nightly'
+SCHEDULED = 'post-merge-scheduled'
 INDIVIDUAL = 'core-eng-individual'
 
 
@@ -28,8 +28,8 @@ def buildkite_stage(environ):
     # Anything else built there by hand is an engineer's own build.
     if slug.endswith('-post-merge'):
         return POST_MERGE if on_main else INDIVIDUAL
-    if slug.endswith('-post-merge-nightly'):
-        return NIGHTLY if on_main else INDIVIDUAL
+    if slug.endswith('-post-merge-scheduled'):
+        return SCHEDULED if on_main else INDIVIDUAL
     return INDIVIDUAL
 
 
@@ -44,7 +44,7 @@ def github_stage(environ):
     if event == 'release':
         return POST_MERGE
     if event == 'schedule':
-        return NIGHTLY
+        return SCHEDULED
     return INDIVIDUAL
 
 

@@ -13,7 +13,7 @@ PR = {**BK, 'BUILDKITE_PIPELINE_SLUG': 'nativelink-pre-merge', 'BUILDKITE_BRANCH
       'BUILDKITE_PULL_REQUEST': '17'}
 MAIN = {**BK, 'BUILDKITE_PIPELINE_SLUG': 'nativelink-post-merge', 'BUILDKITE_BRANCH': 'main',
         'BUILDKITE_PULL_REQUEST': 'false'}
-NIGHTLY = {**MAIN, 'BUILDKITE_PIPELINE_SLUG': 'nativelink-post-merge-nightly', 'BUILDKITE_SOURCE': 'schedule'}
+SCHEDULED = {**MAIN, 'BUILDKITE_PIPELINE_SLUG': 'nativelink-post-merge-scheduled', 'BUILDKITE_SOURCE': 'schedule'}
 INDIVIDUAL = {**BK, 'BUILDKITE_PIPELINE_SLUG': 'nativelink-core-eng-individual', 'BUILDKITE_SOURCE': 'ui',
               'BUILDKITE_BRANCH': 'ci/x', 'BUILDKITE_PULL_REQUEST': 'false'}
 
@@ -30,8 +30,8 @@ class BuildkiteStageTest(unittest.TestCase):
     def test_each_pipeline_is_its_stage(self):
         self.assertStage(PR, 'pre-merge')
         self.assertStage(MAIN, 'post-merge')
-        self.assertStage(NIGHTLY, 'post-merge-nightly')
-        self.assertStage({**NIGHTLY, 'STEPS': 'weekly'}, 'post-merge-nightly')
+        self.assertStage(SCHEDULED, 'post-merge-scheduled')
+        self.assertStage({**SCHEDULED, 'STEPS': 'weekly'}, 'post-merge-scheduled')
         self.assertStage(INDIVIDUAL, 'core-eng-individual')
         self.assertStage({**INDIVIDUAL, 'BUILDKITE_BRANCH': 'main', 'CI_FULL': '1'}, 'core-eng-individual')
 
@@ -49,12 +49,12 @@ class BuildkiteStageTest(unittest.TestCase):
 
     def test_other_branches_on_main_pipelines_are_individual(self):
         self.assertStage({**MAIN, 'BUILDKITE_SOURCE': 'ui', 'BUILDKITE_BRANCH': 'ci/x'}, 'core-eng-individual')
-        self.assertStage({**NIGHTLY, 'BUILDKITE_SOURCE': 'api', 'BUILDKITE_BRANCH': 'ci/x'}, 'core-eng-individual')
+        self.assertStage({**SCHEDULED, 'BUILDKITE_SOURCE': 'api', 'BUILDKITE_BRANCH': 'ci/x'}, 'core-eng-individual')
         # A pull request whose head branch is called main is not main.
         self.assertStage({**MAIN, 'BUILDKITE_PULL_REQUEST': '17'}, 'core-eng-individual')
 
     def test_rebuild_keeps_the_original_stage(self):
-        for env, expected in ((PR, 'pre-merge'), (MAIN, 'post-merge'), (NIGHTLY, 'post-merge-nightly'),
+        for env, expected in ((PR, 'pre-merge'), (MAIN, 'post-merge'), (SCHEDULED, 'post-merge-scheduled'),
                               (INDIVIDUAL, 'core-eng-individual')):
             with self.subTest(expected=expected):
                 self.assertStage(rebuild(env), expected)
@@ -75,7 +75,7 @@ class GithubStageTest(unittest.TestCase):
                  ('push', 'refs/tags/v1.9.0', 'post-merge'),
                  ('push', 'refs/heads/feature/x', 'pre-merge'),
                  ('release', 'refs/tags/v1.9.0', 'post-merge'),
-                 ('schedule', 'refs/heads/main', 'post-merge-nightly'),
+                 ('schedule', 'refs/heads/main', 'post-merge-scheduled'),
                  ('workflow_dispatch', 'refs/heads/main', 'core-eng-individual'),
                  ('issue_comment', 'refs/heads/main', 'core-eng-individual')]
         for event, ref, expected in cases:

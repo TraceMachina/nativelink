@@ -1,5 +1,5 @@
 ---
-# nativelink-post-merge-nightly's weekly schedule on main. External checks that can
+# nativelink-post-merge-scheduled's weekly schedule on main. External checks that can
 # fail for reasons a pull request can't fix, so they don't run on pull requests.
 # Low priority and a shared limit, as in nightly.yml.
 # Failures post to #nightly-alerts, as in nightly.yml.
