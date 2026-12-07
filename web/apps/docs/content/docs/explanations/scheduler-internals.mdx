@@ -200,8 +200,8 @@ which the pass order gives it, and gets no hold while turns are given. That
 stops being true when the completion it waits on is scarce: while one large
 action runs anywhere, one completion would make room for every queued action
 of that size, on that one worker, and the rest of the fleet goes on handing
-its room out a small action at a time. So such an action is held for as well
-once some worker that could run it has, since the action had waited
+its room out a small action at a time. Such an action is therefore held for
+as well, once some worker that could run it has, since the action had waited
 `hold_after_s`, given actions that joined the queue later and are no more
 urgent enough room to have held it. A queue served in turn never shows that,
 because what runs joined the queue before what waits, and neither does a more
