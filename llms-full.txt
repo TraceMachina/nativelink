@@ -73,7 +73,7 @@ It is the substrate that security, compliance and observability tooling has
 been waiting for, at agent speed.
 
 **Companies NativeLink is building with**, as shown on the home page: Menlo
-Security, Citrix, Tesla, Meta, Samsung and Third Wave Automation.
+Security, Citrix, Tesla, Meta, Samsung and Alibaba.
 
 > "Running NativeLink in production with great results. Great work folks."
 > Mustafa Gezen, Rocky Linux.
