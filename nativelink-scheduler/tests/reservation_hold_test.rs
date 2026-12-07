@@ -683,6 +683,107 @@ async fn more_urgent_newer_actions_do_not_pass_one_over() -> Result<(), Error> {
     Ok(())
 }
 
+/// Room a worker has free but the action cannot use there is not room
+/// given away: a worker that reports too little memory free for a heavy
+/// action is vetoed for it, whatever the ledger says is left. A small
+/// action placed there later took nothing the heavy one was waiting for,
+/// so no worker is held.
+#[nativelink_test]
+async fn room_an_action_cannot_use_is_not_its_being_passed_over() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options {
+        live_memory_veto: true,
+        ..Options::default()
+    });
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    report_free(&scheduler, "a", 2 * SMALL_KB).await?;
+    add_action(&scheduler, &mut listeners, 1, HEAVY_KB).await?;
+    assert_eq!(
+        dispatches(&mut a).len(),
+        0,
+        "the worker reports too little free for the heavy action"
+    );
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    assert_eq!(held(&scheduler).await, Vec::<String>::new());
+
+    add_action(&scheduler, &mut listeners, 2, SMALL_KB).await?;
+    assert_eq!(memory_of(&dispatches(&mut a)), vec![SMALL_KB]);
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "the ledger had room for the heavy action all along; the small one took none of it"
+    );
+    Ok(())
+}
+
+/// An action that ran and comes back to the queue keeps the time it first
+/// joined. What was placed while it ran did not pass it over: it was not
+/// waiting. It is passed over only by what joins the queue after it has
+/// waited `hold_after_s` since it was queued again.
+#[nativelink_test]
+async fn a_requeued_action_is_not_passed_over_by_what_ran_meanwhile() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options::default());
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    add_action(&scheduler, &mut listeners, 1, HEAVY_KB).await?;
+    let (on_a, on_b) = (dispatches(&mut a), dispatches(&mut b));
+    let (heavy_worker, other) = match (on_a.len(), on_b.len()) {
+        (1, 0) => ("a", "b"),
+        (0, 1) => ("b", "a"),
+        got => panic!("the heavy action runs on one worker, got {got:?}"),
+    };
+    let (heavy_rx, other_rx) = if heavy_worker == "a" {
+        (&mut a, &mut b)
+    } else {
+        (&mut b, &mut a)
+    };
+
+    // While the heavy action runs, and long after it first joined the
+    // queue, medium actions arrive. Leave two on the other worker and none
+    // beside the heavy action.
+    MockClock::advance(Duration::from_secs(HOLD_AFTER_S + 10));
+    for digest in 2..5 {
+        add_action(&scheduler, &mut listeners, digest, MEDIUM_KB).await?;
+    }
+    for (operation_id, _) in dispatches(heavy_rx) {
+        complete(&scheduler, heavy_worker, &operation_id).await?;
+    }
+    let mut medium_on_other: Vec<String> =
+        dispatches(other_rx).into_iter().map(|(id, _)| id).collect();
+    while medium_on_other.len() > 2 {
+        let operation_id = medium_on_other.remove(0);
+        complete(&scheduler, other, &operation_id).await?;
+    }
+    assert_eq!(medium_on_other.len(), 2);
+
+    // The heavy action's worker is lost and the action queues again. The
+    // other worker has half its room free: one medium action finishing
+    // would make room. Past the wait for a worker it did not fail on,
+    // nothing has been placed since it queued again, so nothing is held.
+    scheduler.remove_worker(&worker_id(heavy_worker)).await?;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        dispatches(other_rx).len(),
+        0,
+        "the heavy action does not fit yet"
+    );
+    pass_after(&scheduler, HOLD_AFTER_S + 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "what was placed while the action ran did not pass it over"
+    );
+
+    // It was only waiting its turn: one medium action finishes and it runs.
+    complete(&scheduler, other, &medium_on_other[0]).await?;
+    scheduler.do_try_match_for_test().await?;
+    tokio::task::yield_now().await;
+    assert_eq!(memory_of(&dispatches(other_rx)), vec![HEAVY_KB]);
+    Ok(())
+}
+
 /// A full fleet served in turn holds nothing: as actions finish the oldest
 /// queued action takes the room, so what runs never joined the queue long
 /// after what still waits.

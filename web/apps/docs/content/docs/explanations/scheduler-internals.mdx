@@ -205,7 +205,12 @@ as well, once some worker that could run it has, since the action had waited
 `hold_after_s`, given actions that joined the queue later and are no more
 urgent enough room to have held it. A queue served in turn never shows that,
 because what runs joined the queue before what waits, and neither does a more
-urgent arrival placed first. `scheduler.hold.waiting_turn` is how many queued
+urgent arrival placed first. Room the worker has but the action can't use
+there (a dispatch already on its way, the worker's own report of free memory)
+is not room given away, and an action that ran and was queued again counts its
+wait from when it was queued again. Each replica judges this on its own
+workers, so with several replicas the one whose turn it is to hold does so
+only when its own workers show it. `scheduler.hold.waiting_turn` is how many queued
 actions the last pass left waiting their turn this way, by how long they have
 waited; a count that stays in the older buckets is a size whose turn is not
 coming. The worker held is one that would fit the action idle (fewest actions
