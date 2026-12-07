@@ -243,6 +243,21 @@ in {
     pass_filenames = false;
   };
 
+  # Root configs, dev-shell packages, and kustomization resources.
+  check-dead-config = {
+    description = "Check for unreferenced configs and dev-shell packages";
+    enable = true;
+    entry = let
+      script = pkgs.writeShellScriptBin "check-dead-config" ''
+        set -eu
+        export PATH=${pkgs.git}/bin:$PATH
+
+        ${pkgs.python3}/bin/python $(${flake-root}/bin/flake-root)/tools/check_dead_config.py
+      '';
+    in "${script}/bin/check-dead-config";
+    pass_filenames = false;
+  };
+
   # Check Github actions for hashes
   check-hashes = {
     description = "Check Github action hashes";
