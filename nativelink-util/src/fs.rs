@@ -426,6 +426,9 @@ pub async fn ensure_dir_writable_mode(dir: impl AsRef<Path>) -> Result<(), Error
 ///
 /// macOS returns true for a Mach-O main executable. Every other file, and
 /// every other host, shares one inode.
+///
+/// Not `const`: the macOS implementation reads `file`.
+#[allow(clippy::missing_const_for_fn)]
 pub fn requires_private_executable_inode(file: &mut (impl io::Read + Seek)) -> io::Result<bool> {
     sys::requires_private_executable_inode(file)
 }
