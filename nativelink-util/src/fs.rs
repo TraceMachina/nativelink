@@ -16,7 +16,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use std::fs::{Metadata, Permissions};
-use std::io::{IoSlice, Seek};
+use std::io::{self, IoSlice, Seek};
 use std::path::{Path, PathBuf};
 
 pub(crate) mod sys;
