@@ -71,7 +71,7 @@ pub(crate) fn requires_private_executable_inode(
 
 #[cfg(not(target_os = "macos"))]
 #[allow(clippy::unnecessary_wraps)]
-pub(crate) fn requires_private_executable_inode(
+pub(crate) const fn requires_private_executable_inode(
     _file: &mut (impl std::io::Read + std::io::Seek),
 ) -> std::io::Result<bool> {
     Ok(false)

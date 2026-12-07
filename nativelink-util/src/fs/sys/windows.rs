@@ -67,7 +67,7 @@ pub(crate) async fn create_symlink(target: &Path, dst: &Path) -> Result<(), Erro
 
 /// Windows has no Mach-O main-executable inode split.
 #[allow(clippy::unnecessary_wraps)]
-pub(crate) fn requires_private_executable_inode(
+pub(crate) const fn requires_private_executable_inode(
     _file: &mut (impl std::io::Read + std::io::Seek),
 ) -> std::io::Result<bool> {
     Ok(false)
