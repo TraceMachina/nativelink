@@ -1343,6 +1343,13 @@ impl StoreDriver for FastSlowStore {
         // because OnceCell has the good sense to retry for all callers so in
         // order to get here the fast store will have been populated.  There's
         // an outside chance it was evicted, but that's slim.
+        //
+        // This re-entry is recursive. A streak of evictions — the
+        // directory-cache clone race is one — keeps a frame per attempt and
+        // can overflow the stack (`test_executable_clone_races_cas_eviction`
+        // on the macOS CI runner). An iterative retry would not. A cap on
+        // that retry would also be a new failure for any reader that used to
+        // succeed on a later attempt, so it needs its own decision.
         if let Some(writer) = writer.take() {
             // TODO(matdexir): retry iteratively. A recursive `get_part` keeps a
             // frame per eviction and can overflow the stack.
