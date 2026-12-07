@@ -1,0 +1,185 @@
+"""Regress duplicate package builds and fail closed on unusable shared outputs."""
+import copy
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import nix_ci
+
+
+class NixCITest(unittest.TestCase):
+    def test_coverage_cache_failure_does_not_override_the_coverage_result(self):
+        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/coverage.yaml').read_text()
+        coverage = workflow.split('  coverage:', 1)[1].split('  deploy:', 1)[0]
+        required, teardown = coverage.split('      - name: Teardown Worker', 1)
+        # Generation and artifact publication must still fail the job normally.
+        self.assertIn('nix build -L .#nativelinkCoverageForHost', required)
+        self.assertIn('actions/upload-pages-artifact@', required)
+        self.assertNotIn('continue-on-error:', required)
+        self.assertEqual(coverage.count('continue-on-error:'), 1)
+        self.assertIn('continue-on-error: true', teardown)
+        self.assertIn('timeout-minutes: 10', teardown)
+        self.assertIn('id: cache-upload', teardown)
+        # Uploads are still attempted, and exhaustion remains visible.
+        self.assertIn('uses: ./.github/actions/end-nix', teardown)
+        self.assertIn('nix_name: .#nativelinkCoverageForHost', teardown)
+        self.assertIn("steps.cache-upload.outcome == 'failure'", teardown)
+        self.assertIn('::warning::Nix cache upload failed', teardown)
+        self.assertIn('needs: coverage', workflow.split('  deploy:', 1)[1])
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.directory = self.root / 'artifact'
+        self.revision = 'a' * 40
+        self.paths = {name: '/nix/store/' + 'b' * 32 + '-' + attribute
+                      for name, attribute in nix_ci.TARGETS.items()}
+        tools = self.root / 'bin'
+        tools.mkdir()
+        (tools / 'nix').write_text('''#!/usr/bin/env python3
+import json,os,sys
+from pathlib import Path
+root=Path(os.environ['FAKE_ROOT'])
+with (root/'calls').open('a') as trace:trace.write('nix '+sys.argv[1]+'\\n')
+if sys.argv[1]=='eval':print(os.environ['FAKE_OUTPUTS'])
+elif sys.argv[1]=='build':sys.exit(int(os.environ.get('FAKE_BUILD_FAILURE','0')))
+elif sys.argv[1]=='path-info':sys.exit(0 if (root/'imported').exists() else 21)
+else:sys.exit(22)
+''')
+        (tools / 'nix-store').write_text('''#!/usr/bin/env python3
+import json,os,sys
+from pathlib import Path
+root=Path(os.environ['FAKE_ROOT'])
+with (root/'calls').open('a') as trace:trace.write('store '+sys.argv[1]+'\\n')
+if sys.argv[1]=='--query':print('\\n'.join(json.loads(os.environ['FAKE_OUTPUTS']).values()))
+elif sys.argv[1]=='--export':
+ sys.stdout.buffer.write(b'test Nix closure')
+ sys.exit(int(os.environ.get('FAKE_EXPORT_FAILURE','0')))
+elif sys.argv[1]=='--import':
+ assert sys.stdin.buffer.read()==b'test Nix closure'
+ if os.environ.get('FAKE_IMPORT_FAILURE'):sys.exit(19)
+ (root/'imported').touch()
+else:sys.exit(23)
+''')
+        (tools / 'nix-collect-garbage').write_text('''#!/usr/bin/env python3
+import os,sys,time
+from pathlib import Path
+with (Path(os.environ['FAKE_ROOT'])/'calls').open('a') as trace:trace.write('gc\\n')
+if os.environ.get('FAKE_GC_HANG'):time.sleep(30)
+sys.exit(int(os.environ.get('FAKE_GC_FAILURE','0')))
+''')
+        for path in tools.iterdir():
+            path.chmod(0o755)
+        self.environment = patch.dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
+                                      FAKE_ROOT=str(self.root), FAKE_OUTPUTS=json.dumps(self.paths))
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        real_check_output = subprocess.check_output
+        def commands(command, **kwargs):
+            if command[0].endswith('/bin/rbe-toolchain-list'):
+                return '["python", "java"]'
+            return real_check_output(command, **kwargs)
+        helper = patch.object(nix_ci.subprocess, 'check_output', side_effect=commands)
+        helper.start()
+        self.addCleanup(helper.stop)
+
+    def calls(self):
+        return (self.root / 'calls').read_text().splitlines() if (self.root / 'calls').exists() else []
+
+    def test_one_build_serves_multiple_consumers_without_rebuilding(self):
+        nix_ci.build(self.directory, self.revision)
+        for _ in range(3):
+            report = nix_ci.import_closure(self.directory, self.revision)
+            self.assertEqual(report['outputs'], self.paths)
+        self.assertEqual(self.calls().count('nix build'), 1)
+        self.assertEqual(self.calls().count('store --import'), 3)
+        self.assertEqual(self.calls().count('nix path-info'), 3)
+
+    def test_build_prunes_older_runs_and_every_stale_archive_before_building(self):
+        closure = self.root / 'closure'
+        closure.mkdir()
+        results = self.root / 'ci-results'
+        runs = []
+        for age, name in enumerate(['run-1', 'run-2', 'run-3', 'run-4']):
+            run = results / name
+            run.mkdir(parents=True)
+            (run / 'result').symlink_to(closure)
+            (run / 'closure.nar.gz').write_bytes(b'archived closure')
+            (run / 'nix.json').write_text('{}')
+            os.utime(run, (1_000 + age, 1_000 + age))
+            runs.append(run)
+
+        nix_ci.build(results / 'current', self.revision)
+
+        removed = [run.name for run in runs if not run.exists()]
+        self.assertEqual(removed, ['run-1', 'run-2'])
+        for kept in (runs[2], runs[3]):
+            self.assertTrue((kept / 'result').is_symlink(),
+                            'retained result roots keep recent closures warm')
+            self.assertFalse((kept / 'closure.nar.gz').exists(),
+                             'archives are only read from the uploaded artifact')
+        self.assertTrue((results / 'current' / 'closure.nar.gz').exists())
+        self.assertLess(self.calls().index('gc'), self.calls().index('nix build'))
+
+    def test_failed_store_collection_does_not_block_the_build(self):
+        with patch.dict(os.environ, FAKE_GC_FAILURE='1'):
+            report = nix_ci.build(self.directory, self.revision)
+        self.assertEqual(report['outputs'], self.paths)
+        self.assertEqual(self.calls().count('nix build'), 1)
+
+    def test_hung_store_collection_does_not_consume_the_build_budget(self):
+        # A collector stuck behind another process's store lock is killed
+        # after the bounded wait and the build still runs.
+        with patch.object(nix_ci, 'GC_TIMEOUT_SECONDS', 0.2), \
+                patch.dict(os.environ, FAKE_GC_HANG='1'):
+            report = nix_ci.build(self.directory, self.revision)
+        self.assertEqual(report['outputs'], self.paths)
+        self.assertEqual(self.calls().count('nix build'), 1)
+
+    def test_bad_revision_checksum_and_package_definition_stop_before_import(self):
+        report = nix_ci.build(self.directory, self.revision)
+        for problem in ('revision', 'checksum', 'definitions'):
+            with self.subTest(problem=problem):
+                invalid = copy.deepcopy(report)
+                if problem == 'revision':
+                    invalid['revision'] = 'c' * 40
+                if problem == 'checksum':
+                    invalid['sha256'] = '0' * 64
+                if problem == 'definitions':
+                    invalid['outputs']['nativelink'] = '/nix/store/' + 'd' * 32 + '-different-package'
+                (self.directory / 'nix.json').write_text(json.dumps(invalid))
+                with self.assertRaises(ValueError):
+                    nix_ci.import_closure(self.directory, self.revision)
+                self.assertNotIn('store --import', self.calls())
+        self.assertEqual(self.calls().count('nix build'), 1)
+
+    def test_failed_import_never_falls_back_to_a_runner_build(self):
+        nix_ci.build(self.directory, self.revision)
+        with patch.dict(os.environ, FAKE_IMPORT_FAILURE='1'), self.assertRaises(RuntimeError):
+            nix_ci.import_closure(self.directory, self.revision)
+        self.assertEqual(self.calls().count('nix build'), 1)
+        self.assertNotIn('nix path-info', self.calls())
+
+    def test_failed_build_and_export_cannot_publish_a_stale_success(self):
+        for variable in ('FAKE_BUILD_FAILURE', 'FAKE_EXPORT_FAILURE'):
+            with self.subTest(variable=variable):
+                nix_ci.build(self.directory, self.revision)
+                with patch.dict(os.environ, **{variable: '17'}), self.assertRaises(
+                        (subprocess.CalledProcessError, RuntimeError)):
+                    nix_ci.build(self.directory, self.revision)
+                self.assertFalse((self.directory / 'nix.json').exists())
+
+    def test_missing_artifact_fails_without_starting_nix(self):
+        with self.assertRaises(FileNotFoundError):
+            nix_ci.import_closure(self.directory, self.revision)
+        self.assertEqual(self.calls(), [])
+
+
+if __name__ == '__main__':
+    unittest.main()

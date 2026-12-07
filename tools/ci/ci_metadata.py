@@ -10,8 +10,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import ci_stage
+
 FILENAME = 'ci-metadata.bazelrc'
-KEYS = ('pipeline', 'job', 'runner', 'job_created', 'job_started', 'commit', 'branch')
+KEYS = ('pipeline', 'workflow', 'job', 'runner', 'job_created', 'job_started', 'commit', 'branch')
 
 
 def safe_values(values):
@@ -86,7 +88,8 @@ def timestamp(value):
 
 
 def collect(environ, revision, request=request_json):
-    values = {'pipeline': environ.get('GITHUB_WORKFLOW'), 'job': environ.get('GITHUB_JOB'),
+    values = {'pipeline': ci_stage.stage(environ), 'workflow': environ.get('GITHUB_WORKFLOW'),
+              'job': environ.get('GITHUB_JOB'),
               'runner': '/'.join(environ.get(k, '') for k in
                                  ('RUNNER_ENVIRONMENT', 'RUNNER_OS', 'RUNNER_ARCH')),
               'commit': revision,

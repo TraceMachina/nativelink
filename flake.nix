@@ -648,6 +648,18 @@
               # to NativeLink's read-only cache.
               ${config.nativelink.installationScript}
 
+              # Tag an engineer's own builds core-eng-individual. CI also enters
+              # this shell but tags its builds itself (tools/ci/ci_stage.py),
+              # so it gets no file.
+              if NL_GIT_WC=$(${pkgs.git}/bin/git rev-parse --show-toplevel 2> /dev/null); then
+                if [ -z "''${CI:-}''${BUILDKITE:-}''${GITHUB_ACTIONS:-}" ]; then
+                  echo 'build --build_metadata=pipeline=core-eng-individual' > "$NL_GIT_WC/local-metadata.bazelrc"
+                else
+                  rm -f "$NL_GIT_WC/local-metadata.bazelrc"
+                fi
+              fi
+              unset NL_GIT_WC
+
               # If on NixOS, generate nixos.bazelrc, which adds the required
               # NixOS binary paths to the bazel environment.
               ${config.nixos.installationScript}
