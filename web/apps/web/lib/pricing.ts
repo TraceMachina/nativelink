@@ -1,4 +1,4 @@
-/** The self-serve licence portal, which carries the Enterprise prices. nativelink.com does not. */
+/** The self-serve licence portal for NativeLink Enterprise. */
 export const ENTERPRISE_URL = "https://enterprise.nativelink.com";
 
 /** A table cell that links somewhere, such as the Enterprise hosting entry. */
@@ -46,7 +46,7 @@ export const comparison: ComparisonGroup[] = [
         t2: inYourInfrastructure,
       },
       {
-        label: "Unlimited cores, machines and users",
+        label: "Unlimited cores and machines",
         oss: true,
         t1: true,
         t2: true,
