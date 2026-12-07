@@ -12095,6 +12095,11 @@ done
             "the action should end soon after its wrapper"
         );
         let job_pid = read_job_pid(&pid_file).await;
+        // SIGKILL delivery does not wait for the orphan to finish exiting.
+        let started = std::time::Instant::now();
+        while process_running(job_pid) && started.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let survived = process_running(job_pid);
         if survived {
             info!(job_pid, "Process survived, killing");
