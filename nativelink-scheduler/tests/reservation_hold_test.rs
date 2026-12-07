@@ -159,18 +159,32 @@ async fn add_worker(
     add_worker_with(scheduler, name, false).await
 }
 
+/// The priority `make_base_action_info` gives an action.
+const DEFAULT_PRIORITY: i32 = 0;
+
 async fn add_action(
     scheduler: &SimpleScheduler,
     listeners: &mut Listeners,
     digest_byte: u8,
     kb: u64,
 ) -> Result<ActionUniqueQualifier, Error> {
+    add_action_with_priority(scheduler, listeners, digest_byte, kb, DEFAULT_PRIORITY).await
+}
+
+async fn add_action_with_priority(
+    scheduler: &SimpleScheduler,
+    listeners: &mut Listeners,
+    digest_byte: u8,
+    kb: u64,
+    priority: i32,
+) -> Result<ActionUniqueQualifier, Error> {
     let mut action_info = make_base_action_info(
         UNIX_EPOCH + MockClock::time(),
         DigestInfo::new([digest_byte; 32], 512),
     );
-    Arc::make_mut(&mut action_info).platform_properties =
-        HashMap::from([("memory_kb".to_string(), kb.to_string())]);
+    let info = Arc::make_mut(&mut action_info);
+    info.platform_properties = HashMap::from([("memory_kb".to_string(), kb.to_string())]);
+    info.priority = priority;
     let unique_qualifier = action_info.unique_qualifier.clone();
     let listener = scheduler
         .add_action(OperationId::default(), action_info)
@@ -435,6 +449,274 @@ async fn an_action_one_completion_makes_room_for_gets_no_hold() -> Result<(), Er
     add_action(&scheduler, &mut listeners, 12, WORKER_KB - 3 * SMALL_KB).await?;
     pass_after(&scheduler, HOLD_AFTER_S).await?;
     assert_eq!(held(&scheduler).await, Vec::<String>::new());
+    Ok(())
+}
+
+/// Fills a worker four at a time, so room on a worker of these opens a
+/// quarter at a time.
+const MEDIUM_KB: u64 = 25_000;
+/// Fits a worker beside one medium action and no more: beside another
+/// heavy action there is room for it once that one finishes.
+const HEAVY_KB: u64 = 60_000;
+
+/// One heavy action running beside a medium one on one worker, four medium
+/// ones filling the other, and two heavy actions queued: one completion
+/// (the running heavy one) would make room for either, on that worker
+/// only. Returns the worker running the heavy action and the other one,
+/// with the operation ids of the medium actions on the other.
+async fn a_heavy_action_running_and_two_queued(
+    scheduler: &SimpleScheduler,
+    listeners: &mut Listeners,
+    a: &mut mpsc::Receiver<UpdateForWorker>,
+    b: &mut mpsc::Receiver<UpdateForWorker>,
+) -> Result<(&'static str, &'static str, Vec<String>), Error> {
+    add_action(scheduler, listeners, 1, HEAVY_KB).await?;
+    let (on_a, on_b) = (dispatches(a), dispatches(b));
+    let (heavy_worker, other) = match (on_a.len(), on_b.len()) {
+        (1, 0) => ("a", "b"),
+        (0, 1) => ("b", "a"),
+        got => panic!("the first heavy action runs on one worker, got {got:?}"),
+    };
+    for digest in 2..7 {
+        add_action(scheduler, listeners, digest, MEDIUM_KB).await?;
+    }
+    let (on_a, on_b) = (dispatches(a), dispatches(b));
+    let (beside_heavy, on_other) = if heavy_worker == "a" {
+        (on_a, on_b)
+    } else {
+        (on_b, on_a)
+    };
+    assert_eq!(
+        (beside_heavy.len(), on_other.len()),
+        (1, 4),
+        "one medium action beside the heavy one, four on the other worker"
+    );
+    add_action(scheduler, listeners, 7, HEAVY_KB).await?;
+    add_action(scheduler, listeners, 8, HEAVY_KB).await?;
+    assert_eq!(
+        (dispatches(a).len(), dispatches(b).len()),
+        (0, 0),
+        "the queued heavy actions fit neither worker"
+    );
+    Ok((
+        heavy_worker,
+        other,
+        on_other.into_iter().map(|(id, _)| id).collect(),
+    ))
+}
+
+/// One medium action on `worker` finishes and a medium action that joins
+/// the queue now takes the quarter that opened, with `priority`: too small
+/// a piece for a heavy action. Returns the newer action's operation id.
+async fn a_newer_medium_action_takes_a_quarter(
+    scheduler: &SimpleScheduler,
+    listeners: &mut Listeners,
+    worker: &str,
+    rx: &mut mpsc::Receiver<UpdateForWorker>,
+    finishing: &str,
+    digest_byte: u8,
+    priority: i32,
+) -> Result<String, Error> {
+    complete(scheduler, worker, finishing).await?;
+    add_action_with_priority(scheduler, listeners, digest_byte, MEDIUM_KB, priority).await?;
+    let newer = dispatches(rx);
+    assert_eq!(
+        memory_of(&newer),
+        vec![MEDIUM_KB],
+        "the newer medium action takes the room a heavy one cannot use"
+    );
+    Ok(newer[0].0.clone())
+}
+
+/// Heavy actions queue while one of their size runs: one completion would
+/// make room for one of them, and until anything newer is placed that is a
+/// turn to wait for. But the other worker hands its room out a quarter at
+/// a time to medium actions that joined the queue after the heavy ones had
+/// waited `hold_after_s`. Once what it has given those, with what it has
+/// free, would have held a heavy action, the turn is not coming on its
+/// own, and each heavy action gets a worker held, however many of them the
+/// one running heavy action would make room for.
+#[nativelink_test]
+async fn actions_passed_over_while_one_completion_would_fit_them_are_held() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options {
+        max_held_workers: 2,
+        ..Options::default()
+    });
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    let (heavy_worker, other, medium_on_other) =
+        a_heavy_action_running_and_two_queued(&scheduler, &mut listeners, &mut a, &mut b).await?;
+    let (heavy_rx, other_rx) = if heavy_worker == "a" {
+        (&mut a, &mut b)
+    } else {
+        (&mut b, &mut a)
+    };
+
+    // Waited long enough, but nothing newer has been given room.
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "nothing has passed the heavy actions over yet"
+    );
+
+    // One newer medium action, then two: room that would not have held a
+    // heavy action even if the worker had kept all of it.
+    let mut newer = Vec::new();
+    for (index, digest) in [(0, 9), (1, 10)] {
+        newer.push(
+            a_newer_medium_action_takes_a_quarter(
+                &scheduler,
+                &mut listeners,
+                other,
+                other_rx,
+                &medium_on_other[index],
+                digest,
+                DEFAULT_PRIORITY,
+            )
+            .await?,
+        );
+        pass_after(&scheduler, 1).await?;
+        assert_eq!(
+            held(&scheduler).await,
+            Vec::<String>::new(),
+            "{} of the worker given to newer actions is less than a heavy action needs",
+            (index + 1) * 25_000
+        );
+    }
+
+    // A third quarter opens: with the half given to newer actions that
+    // is three quarters of the worker, more than a heavy action needs.
+    // Both heavy actions are held for, though the one running heavy action
+    // would make room for only one.
+    complete(&scheduler, other, &medium_on_other[2]).await?;
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        vec!["a".to_string(), "b".to_string()],
+        "a worker is held for each heavy action passed over"
+    );
+
+    // The room on a held worker is kept: a medium action queued now gets
+    // none of it, and once the worker has drained the heavy action it is
+    // held for runs there.
+    add_action(&scheduler, &mut listeners, 11, MEDIUM_KB).await?;
+    assert_eq!(
+        (dispatches(heavy_rx).len(), dispatches(other_rx).len()),
+        (0, 0),
+        "held workers take nothing but their actions"
+    );
+    complete(&scheduler, other, &medium_on_other[3]).await?;
+    for operation_id in &newer {
+        complete(&scheduler, other, operation_id).await?;
+    }
+    scheduler.do_try_match_for_test().await?;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        memory_of(&dispatches(other_rx)),
+        vec![HEAVY_KB],
+        "the drained worker runs the heavy action it was held for"
+    );
+    Ok(())
+}
+
+/// Newer actions that are more urgent are placed first by the order of the
+/// queue, which is not the heavy actions being passed over: no worker is
+/// held until actions no more urgent than they are have taken that room.
+#[nativelink_test]
+async fn more_urgent_newer_actions_do_not_pass_one_over() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options {
+        max_held_workers: 2,
+        ..Options::default()
+    });
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    let (heavy_worker, other, medium_on_other) =
+        a_heavy_action_running_and_two_queued(&scheduler, &mut listeners, &mut a, &mut b).await?;
+    let other_rx = if heavy_worker == "a" { &mut b } else { &mut a };
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+
+    let mut urgent = Vec::new();
+    for (index, digest) in [(0, 9), (1, 10), (2, 11)] {
+        urgent.push(
+            a_newer_medium_action_takes_a_quarter(
+                &scheduler,
+                &mut listeners,
+                other,
+                other_rx,
+                &medium_on_other[index],
+                digest,
+                DEFAULT_PRIORITY + 1,
+            )
+            .await?,
+        );
+    }
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "more urgent actions placed first are the queue's order"
+    );
+
+    // The same room given to newer actions no more urgent than the heavy
+    // ones is their being passed over.
+    for (index, digest) in [(0, 12), (1, 13)] {
+        a_newer_medium_action_takes_a_quarter(
+            &scheduler,
+            &mut listeners,
+            other,
+            other_rx,
+            &urgent[index],
+            digest,
+            DEFAULT_PRIORITY,
+        )
+        .await?;
+    }
+    complete(&scheduler, other, &urgent[2]).await?;
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        vec!["a".to_string(), "b".to_string()]
+    );
+    Ok(())
+}
+
+/// A full fleet served in turn holds nothing: as actions finish the oldest
+/// queued action takes the room, so what runs never joined the queue long
+/// after what still waits.
+#[nativelink_test]
+async fn a_queue_served_in_turn_gets_no_hold() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options {
+        max_held_workers: 2,
+        ..Options::default()
+    });
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    for digest in 1..9 {
+        add_action(&scheduler, &mut listeners, digest, SMALL_KB).await?;
+    }
+    let mut running: Vec<(&str, String)> = Vec::new();
+    running.extend(dispatches(&mut a).into_iter().map(|(id, _)| ("a", id)));
+    running.extend(dispatches(&mut b).into_iter().map(|(id, _)| ("b", id)));
+    assert_eq!(running.len(), 8);
+    // A backlog that arrives over several times `hold_after_s`, and is
+    // served one completion at a time, oldest first.
+    for digest in 9..15 {
+        add_action(&scheduler, &mut listeners, digest, SMALL_KB).await?;
+        pass_after(&scheduler, HOLD_AFTER_S / 2).await?;
+    }
+    for _ in 0..6 {
+        let (worker, operation_id) = running.remove(0);
+        complete(&scheduler, worker, &operation_id).await?;
+        pass_after(&scheduler, HOLD_AFTER_S).await?;
+        running.extend(dispatches(&mut a).into_iter().map(|(id, _)| ("a", id)));
+        running.extend(dispatches(&mut b).into_iter().map(|(id, _)| ("b", id)));
+        assert_eq!(running.len(), 8, "the room went to a queued action");
+        assert_eq!(held(&scheduler).await, Vec::<String>::new());
+    }
     Ok(())
 }
 

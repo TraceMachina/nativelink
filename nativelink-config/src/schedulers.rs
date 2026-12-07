@@ -365,16 +365,22 @@ pub struct SimpleSpec {
     /// then fills the room that opens with newer, smaller actions, so no
     /// worker ever drains for it. With this set, once such an action has
     /// waited `hold_after_s` and fits no busy worker until more than one
-    /// of that worker's actions finish (one finishing would make room for
-    /// an action that is only waiting its turn), the scheduler picks a
-    /// worker that would fit it idle and offers it nothing else until a
-    /// worker takes the action, it leaves the queue, or `max_hold_s`
-    /// passes. An action no connected worker would fit even idle gets no
-    /// hold. Each scheduler replica holds only workers connected to it;
-    /// replicas sharing a queue take turns per action, by a hash of the
-    /// action over the replicas whose workers would fit it as the fleet
-    /// census last read them, so one worker is held for it fleet-wide.
-    /// While a replica cannot read the census it holds on its own.
+    /// of that worker's actions finish, the scheduler picks a worker that
+    /// would fit it idle and offers it nothing else until a worker takes
+    /// the action, it leaves the queue, or `max_hold_s` passes. An action
+    /// one completion would make room for is waiting its turn and gets no
+    /// hold while turns are given. It gets one once the turn is not
+    /// coming: some worker that could run it has, since the action had
+    /// waited `hold_after_s`, given actions that joined the queue later
+    /// and are no more urgent enough room to have held it. That is the
+    /// case for every queued action of a size while one of that size
+    /// still runs somewhere. An action no connected worker would fit even
+    /// idle gets no hold. Each scheduler replica holds only workers
+    /// connected to it; replicas sharing a queue take turns per action,
+    /// by a hash of the action over the replicas whose workers would fit
+    /// it as the fleet census last read them, so one worker is held for
+    /// it fleet-wide. While a replica cannot read the census it holds on
+    /// its own.
     /// Default: unset (off)
     #[serde(default)]
     pub reservation_hold: Option<ReservationHoldSpec>,

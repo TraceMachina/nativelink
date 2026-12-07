@@ -44,10 +44,11 @@ use nativelink_util::action_messages::{
     STORE_UNREACHABLE_ERROR_TIP, WorkerId,
 };
 use nativelink_util::metrics::{
-    WorkerDisconnectReason, record_dispatch_requeue, record_execution_cpu_time,
-    record_execution_peak_memory, record_held_workers, record_worker_connected,
-    record_worker_disconnected, record_worker_hold, record_worker_keepalive,
-    record_worker_keepalive_gap, record_worker_state, record_worker_tripwire,
+    AgeBuckets, WorkerDisconnectReason, record_dispatch_requeue, record_execution_cpu_time,
+    record_execution_peak_memory, record_held_workers, record_hold_waiting_turn,
+    record_worker_connected, record_worker_disconnected, record_worker_hold,
+    record_worker_keepalive, record_worker_keepalive_gap, record_worker_state,
+    record_worker_tripwire,
 };
 use nativelink_util::operation_state_manager::{
     Decline, Escalation, LossEscalation, UpdateOperationType, WorkerStateManager,
@@ -685,6 +686,8 @@ pub struct QueuedAction<'a> {
     pub unique_qualifier: &'a ActionUniqueQualifier,
     pub operation_id: Option<&'a OperationId>,
     pub insert_timestamp: SystemTime,
+    /// The action's priority; a higher value runs sooner.
+    pub priority: i32,
     /// Workers this action failed or timed out on: any other worker that
     /// can run it is preferred, and these only when none other has taken
     /// it within `AVOID_FALLBACK_AFTER` of its last requeue.
@@ -774,6 +777,65 @@ fn fits_after_one_finishes(platform_properties: &PlatformProperties, worker: &Wo
     })
 }
 
+/// Whether `worker` would have room for `platform_properties` now had it
+/// kept the room it has since given to actions that joined the queue at
+/// or after `due`, the moment the asking action had waited `hold_after_s`,
+/// and that are no more urgent than `priority`: every `Minimum` the action
+/// asks is within what the worker has left plus what those later arrivals
+/// reserved there. A hold placed on this worker when the action was due
+/// one would have run it by now.
+fn gave_its_room_to_later_arrivals(
+    platform_properties: &PlatformProperties,
+    worker: &Worker,
+    due: SystemTime,
+    priority: i32,
+) -> bool {
+    let later = || {
+        worker.running_action_infos.values().filter(|pending| {
+            let action = &pending.action_info.inner;
+            action.insert_timestamp >= due && action.priority <= priority
+        })
+    };
+    if later().next().is_none() {
+        return false;
+    }
+    platform_properties.properties.iter().all(|(name, value)| {
+        let PlatformPropertyValue::Minimum(needed) = value else {
+            return true;
+        };
+        let left = match worker.platform_properties.properties.get(name) {
+            Some(PlatformPropertyValue::Minimum(left)) => *left,
+            _ => 0,
+        };
+        let given = later()
+            .filter_map(|pending| {
+                match pending.action_info.platform_properties.properties.get(name) {
+                    Some(PlatformPropertyValue::Minimum(reserved)) => Some(*reserved),
+                    _ => None,
+                }
+            })
+            .fold(0u64, u64::saturating_add);
+        *needed <= left.saturating_add(given)
+    })
+}
+
+/// What a matching pass has worked out about the actions it left waiting
+/// their turn; see `ApiWorkerSchedulerImpl::passed_over`.
+#[derive(Debug, Default)]
+struct TurnWatch {
+    /// The pass `newest_running` was read in; it is read once a pass, so
+    /// an action placed later in the same pass counts from the next one.
+    read_in: Option<u64>,
+    /// Per worker that is not draining and has an action running, when
+    /// the newest of its running actions joined the queue, newest first.
+    newest_running: Vec<(SystemTime, WorkerId)>,
+    /// The actions this pass left waiting their turn, by a hash of the
+    /// action, so one met twice in a pass is counted once.
+    waiting: HashSet<u64>,
+    /// The same actions by how long they have waited.
+    waiting_ages: AgeBuckets,
+}
+
 /// A collection of workers that are available to run tasks.
 #[derive(MetricsComponent)]
 struct ApiWorkerSchedulerImpl {
@@ -812,6 +874,8 @@ struct ApiWorkerSchedulerImpl {
     /// Counts matching passes, so a hold can record the last pass that
     /// met its action; see `Hold::seen_in`.
     pass_generation: u64,
+    /// The actions the pass under way left waiting their turn.
+    turn_watch: TurnWatch,
     /// A channel to notify the matching engine that the worker pool has changed.
     worker_change_notify: Arc<Notify>,
     /// Bumped with every notification, under the same lock as placement, so
@@ -1336,8 +1400,10 @@ impl ApiWorkerSchedulerImpl {
 
     /// A queued action found no room. Once it has waited `hold_after_s`,
     /// if it fits no busy worker until more than one of that worker's
-    /// actions finish, and it is this scheduler's turn to hold for it, a
-    /// worker is held for it here, under the lock the match ran under.
+    /// actions finish, or one completion would make room for it but later
+    /// arrivals have been given the room meanwhile (`passed_over`), and it
+    /// is this scheduler's turn to hold for it, a worker is held for it
+    /// here, under the lock the match ran under.
     fn consider_hold(
         &mut self,
         asking: Option<QueuedAction<'_>>,
@@ -1373,9 +1439,14 @@ impl ApiWorkerSchedulerImpl {
         if self.holds.len() >= cap {
             return;
         }
-        if !self.only_an_idle_worker_fits(platform_properties) {
+        if !self.only_an_idle_worker_fits(platform_properties)
+            && !self.passed_over(&asking, platform_properties, now, spec)
+        {
+            self.note_waiting_turn(action, waited);
             if full_worker_logging {
-                info!("No hold: one action finishing on some worker would make room for this one");
+                info!(
+                    "No hold: one action finishing on some worker would make room for this one, and no worker has given its room to later arrivals"
+                );
             }
             return;
         }
@@ -1411,6 +1482,90 @@ impl ApiWorkerSchedulerImpl {
             }
         }
         any_busy
+    }
+
+    /// Whether an action one completion would make room for is not getting
+    /// that turn: some worker that could run it has, since the action had
+    /// waited `hold_after_s`, given later arrivals no more urgent than it
+    /// room that would have held it (`gave_its_room_to_later_arrivals`).
+    ///
+    /// "One completion would make room" is one turn, on the worker running
+    /// that action, however many queued actions it is true for at once:
+    /// while one large action runs anywhere it is true for every queued
+    /// action of that size, and the rest of the fleet goes on handing its
+    /// room out a small action at a time. A queue served in turn never
+    /// shows this, since what runs joined the queue before what waits; nor
+    /// does a more urgent arrival placed first, which is the queue's
+    /// order; nor one small action slipped into a gap, which a hold would
+    /// not have turned into room for this one.
+    ///
+    /// A requeued action still keeping off the workers it failed on is
+    /// waiting for another worker, not for room, and is left to that.
+    fn passed_over(
+        &mut self,
+        asking: &QueuedAction<'_>,
+        platform_properties: &PlatformProperties,
+        now: SystemTime,
+        spec: ReservationHoldSpec,
+    ) -> bool {
+        let keeping_off = !(asking.avoid.is_empty() && asking.avoid_nodes.is_empty())
+            && now
+                .duration_since(asking.queued_since)
+                .is_ok_and(|waited| waited < AVOID_FALLBACK_AFTER);
+        if keeping_off {
+            return false;
+        }
+        let Some(due) = asking
+            .insert_timestamp
+            .checked_add(Duration::from_secs(spec.hold_after_s))
+        else {
+            return false;
+        };
+        if self.turn_watch.read_in != Some(self.pass_generation) {
+            let mut newest_running: Vec<(SystemTime, WorkerId)> = self
+                .workers
+                .iter()
+                .filter(|(_, worker)| !worker.is_draining)
+                .filter_map(|(worker_id, worker)| {
+                    worker
+                        .running_action_infos
+                        .values()
+                        .map(|pending| pending.action_info.inner.insert_timestamp)
+                        .max()
+                        .map(|newest| (newest, worker_id.clone()))
+                })
+                .collect();
+            newest_running.sort_unstable_by_key(|(newest, _)| Reverse(*newest));
+            self.turn_watch.newest_running = newest_running;
+            self.turn_watch.read_in = Some(self.pass_generation);
+        }
+        // Newest first, so a queue served in turn ends this at the first
+        // worker: nothing running anywhere joined after the action was due.
+        self.turn_watch
+            .newest_running
+            .iter()
+            .take_while(|(newest, _)| *newest >= due)
+            .filter_map(|(_, worker_id)| self.workers.peek(worker_id))
+            .any(|worker| {
+                !worker.is_draining
+                    && platform_properties.is_satisfied_by(&worker.total_platform_properties, false)
+                    && gave_its_room_to_later_arrivals(
+                        platform_properties,
+                        worker,
+                        due,
+                        asking.priority,
+                    )
+            })
+    }
+
+    /// Counts `action`, which has waited `waited`, among the actions the
+    /// pass under way left waiting their turn.
+    fn note_waiting_turn(&mut self, action: &ActionUniqueQualifier, waited: Duration) {
+        let mut hasher = DefaultHasher::new();
+        action.hash(&mut hasher);
+        if self.turn_watch.waiting.insert(hasher.finish()) {
+            self.turn_watch.waiting_ages.observe(waited);
+        }
     }
 
     /// Whether `action`, which found no room, is this scheduler's to hold a
@@ -1514,7 +1669,7 @@ impl ApiWorkerSchedulerImpl {
             ?worker_id,
             ?action,
             max_hold_s = spec.max_hold_s,
-            "Holding a worker for a queued action that fits only an idle one"
+            "Holding a worker for a queued action that keeps finding no room"
         );
         self.holds.insert(
             worker_id.clone(),
@@ -1533,8 +1688,10 @@ impl ApiWorkerSchedulerImpl {
 
     /// A matching pass begins; returns its generation, which the holds it
     /// meets record and `end_pass_holds` compares against.
-    const fn begin_pass_holds(&mut self) -> u64 {
+    fn begin_pass_holds(&mut self) -> u64 {
         self.pass_generation += 1;
+        self.turn_watch.waiting.clear();
+        self.turn_watch.waiting_ages = AgeBuckets::default();
         self.pass_generation
     }
 
@@ -1614,6 +1771,9 @@ impl ApiWorkerSchedulerImpl {
                     .unwrap_or(now);
             }
             self.end_hold(&worker_id, outcome);
+        }
+        if self.reservation_hold.is_some() {
+            record_hold_waiting_turn(&self.turn_watch.waiting_ages);
         }
         if listing_complete {
             self.hold_cooldowns
@@ -3152,6 +3312,7 @@ impl ApiWorkerScheduler {
                 lost_results: LostResults::default(),
                 holds: HashMap::new(),
                 holds_by_action: HashMap::new(),
+                turn_watch: TurnWatch::default(),
                 hold_cooldowns: HashMap::new(),
                 pass_generation: 0,
                 worker_change_notify,
