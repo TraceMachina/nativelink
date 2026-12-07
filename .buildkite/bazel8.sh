@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CI / Bazel's nightly compatibility lane: the test suite on Bazel 8 with its
-# own lockfile (.github/scripts/README-bazel8-lockfile.md).
+# own lockfile (tools/ci/README-bazel8-lockfile.md).
 set -euo pipefail
 
 cp MODULE.bazel8.lock MODULE.bazel.lock

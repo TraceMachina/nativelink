@@ -22,7 +22,6 @@ in {
       ++ [
         # Integration testfiles not intended for production.
         "deployment-examples/docker-compose/example-do-not-use-in-prod-key.pem"
-        "kubernetes/resources/insecure-certs/example-do-not-use-in-prod-key.pem"
       ];
     types = ["text"];
   };
@@ -241,6 +240,21 @@ in {
       '';
     in "${script}/bin/check-test-sleeps";
     files = "^(nativelink-scheduler|nativelink-sim)/tests/.*\\.rs$|^tools/test-sleeps-baseline\\.json$";
+    pass_filenames = false;
+  };
+
+  # Root configs, dev-shell packages, and kustomization resources.
+  check-dead-config = {
+    description = "Check for unreferenced configs and dev-shell packages";
+    enable = true;
+    entry = let
+      script = pkgs.writeShellScriptBin "check-dead-config" ''
+        set -eu
+        export PATH=${pkgs.git}/bin:$PATH
+
+        ${pkgs.python3}/bin/python $(${flake-root}/bin/flake-root)/tools/check_dead_config.py
+      '';
+    in "${script}/bin/check-dead-config";
     pass_filenames = false;
   };
 

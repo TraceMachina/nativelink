@@ -51,7 +51,7 @@ fi
 {
     echo "common --build_metadata=ROLE=CI"
     echo "common --build_metadata=ci=buildkite"
-    echo "common --build_metadata=pipeline=$BUILDKITE_PIPELINE_SLUG"
+    echo "common --build_metadata=pipeline=$(python3 tools/ci/ci_stage.py)"
     echo "common --build_metadata=job=$BUILDKITE_BUILD_NUMBER"
     echo "common --build_metadata=stage=$BUILDKITE_STEP_KEY"
     echo "common --build_metadata=ci_url=$BUILDKITE_BUILD_URL"
@@ -62,7 +62,9 @@ fi
 } > "$work/ci-metadata.bazelrc"
 
 echo "--- :docker: Building the Compose image"
+# Plain lines, so Bazel's output and summary stay readable in the job log.
 docker build \
+    --progress=plain \
     --file deployment-examples/docker-compose/Dockerfile \
     --build-arg OPT_LEVEL=fastbuild \
     --build-arg ADDITIONAL_BAZEL_FLAGS=--extra_toolchains=@rust_toolchains//:all \

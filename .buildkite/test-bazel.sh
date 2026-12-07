@@ -19,7 +19,7 @@ flags=(
     --verbose_failures
     --build_metadata=ROLE=CI
     --build_metadata=ci=buildkite
-    --build_metadata=pipeline="$BUILDKITE_PIPELINE_SLUG"
+    --build_metadata=pipeline="$(python3 tools/ci/ci_stage.py)"
     --build_metadata=job="$BUILDKITE_BUILD_NUMBER"
     --build_metadata=stage="$BUILDKITE_STEP_KEY"
     --build_metadata=ci_url="$BUILDKITE_BUILD_URL"
@@ -43,7 +43,7 @@ cache_flags=(
     --config=nl-cache
     --remote_cache="$endpoint"
     --remote_instance_name=main
-    --credential_helper=ci.nativelink.com="$PWD/.github/scripts/benchmark_credentials.py"
+    --credential_helper=ci.nativelink.com="$PWD/tools/ci/benchmark_credentials.py"
     --remote_header=x-nativelink-project=nativelink-github-ci
 )
 NL_ENDPOINTS=$endpoint
@@ -59,6 +59,9 @@ if [[ $BUILDKITE_PIPELINE_SLUG == *-forks ]]; then
     fi
     # Set by nix develop's lre.bazelrc on trusted builds, and part of every cache key.
     flags+=(--action_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1)
+    # The pod requests 2 CPUs on a shared node; sized to the node, local tests
+    # starve each other past the 60 s short timeout.
+    flags+=(--local_resources=cpu=2)
     exec ./tools/bazel-retry.sh "$command" "${flags[@]}" "$@"
 fi
 
