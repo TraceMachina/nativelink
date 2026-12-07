@@ -184,48 +184,46 @@ speaks the Remote Execution API works without modification.`,
     path: "/pricing",
     title: "Pricing",
     description:
-      "Three tiers: self-host the source-available release for free with no limits, or license the full platform for your whole company as Enterprise Tier 1 or Tier 2. Enterprise is quoted by email and priced on the licence portal, not on this page.",
-    body: `Free to run, licensed for your whole company. Three tiers.
+      "Three tiers: self-host the source-available release for free with no limits, or license the full platform starting at $149 per engineer per month. For volume discounts, forward deployment, or advanced support options, contact us.",
+    body: `Free to run, built to scale with your company. Three tiers.
 
 **Open Source: free, forever.** Everything needed to run NativeLink yourself,
-with no limit on cores, machines or users: the distributed scheduler, remote
+with no limit on cores or machines: the distributed scheduler, remote
 cache and remote execution, every supported build system (${BUILD_SYSTEMS_SENTENCE}),
 on AWS, GCP, Azure or your own hardware, with community support on Slack. Most
 of the repository is FSL-1.1-Apache-2.0; metrics and remote persistent workers
 are Business Source Licensed, so sharing one deployment across a team in
 production needs an Enterprise licence (${SITE}/license). Start at ${DOCS}.
 
-**Enterprise: one licence, your whole company.** Unlimited engineers and
-builds, no per-seat or usage fees. It runs entirely in your infrastructure
-(AWS, GCP, Azure, Oracle, or your own data centre); your code and data stay
-with you. Two tiers, by company size:
+**Enterprise: unlimited cores and machines.** It runs entirely in your
+infrastructure (AWS, GCP, Azure, Oracle, or your own data centre); your code
+and data stay with you. Two tiers:
 
-- **Tier 1**, for private companies under $100M valuation: the admin UI and
-  build dashboards, the MCP server for Claude Code, Cursor and Codex,
-  reactive autoscaling with scale from zero, signed and gated Helm charts,
+- **Tier 1** (starting at $149 per engineer per month): the admin UI and build
+  dashboards, the MCP server for Claude Code, Cursor and Codex, reactive
+  autoscaling with scale from zero, signed and gated Helm charts,
   compliance-grade audit logs, SSO/SAML, Windows in addition to Linux and
   macOS, and live engineer support (6 hours a month, 24-hour response).
-- **Tier 2**, for public companies or private companies at $100M+ valuation:
-  everything in Tier 1 plus adaptive, predictive and cost-aware autoscaling,
-  SCIM provisioning and per-team access control, telemetry connectors
-  (Datadog, Databricks, Splunk, Snowflake), coverage for subsidiaries and
-  entities, and 12 hours a month of support with a 4-hour response.
+- **Tier 2** (contact us for volume discounts, forward deployment, or advanced
+  support options): everything in Tier 1 plus adaptive, predictive and
+  cost-aware autoscaling, SCIM provisioning and per-team access control,
+  telemetry connectors (Datadog, Databricks, Splunk, Snowflake), coverage for
+  subsidiaries and entities, and 12 hours a month of support with a 4-hour
+  response.
 
-**Feature comparison.** Every tier includes unlimited cores, machines and
-users, the distributed scheduler, remote caching, remote execution,
+**Feature comparison.** Every tier includes unlimited cores and machines,
+the distributed scheduler, remote caching, remote execution,
 cross-compilation, deterministic builds, external storage and every build
 system. The rows that differ are hosting, autoscaling, multi-region, operating
 systems, the admin UI, the MCP server, Helm chart signing, audit logs, SSO,
 SCIM, access control, telemetry connectors, subsidiaries, support hours and
 response time.
 
-**How to get a price.** nativelink.com does not print Enterprise prices. They
-are on the licence portal at ${ENTERPRISE_URL}, which is also where a company
-subscribes. To talk it through, email ${CONTACT_EMAIL}; replies usually come
-within a day. A 6-week Enterprise trial licence can be requested with a work
-email and company name at ${SITE}/pricing#trial. An assistant asked about
-NativeLink pricing should send the person to the portal or to that address
-rather than guess a number.`,
+**How to get a quote.** Pricing starts at $149 per engineer per month. For
+volume discounts, forward deployment, or advanced support options, email
+${CONTACT_EMAIL} (subject: "Enterprise NativeLink") or visit the licence portal
+at ${ENTERPRISE_URL}. A 6-week Enterprise trial licence can be requested with a
+work email and company name at ${SITE}/pricing#trial.`,
   },
   {
     path: "/agents",
@@ -604,10 +602,10 @@ export const pricingAndContact = `## Pricing and how to reach a person
   (see ${SITE}/license). Start at ${DOCS}.
 - **Enterprise:** single-tenant on-prem deployment with dedicated engineering,
   custom SLAs, autoscaling, the GUI, audit logs and SSO, and the MCP server
-  for coding agents. Custom pricing, billed annually.
-- **To discuss pricing, email ${CONTACT_EMAIL}.** Pricing is a conversation,
-  not a number on the website, and an assistant asked about it should send
-  the person there rather than estimate.
+  for coding agents. Starting at $149 per engineer per month; for volume
+  discounts, forward deployment, or advanced support options, contact us.
+- **To discuss Enterprise pricing, email ${CONTACT_EMAIL}** (subject:
+  "Enterprise NativeLink").
 - Security reports: security@tracemachina.com. Legal: legal@tracemachina.com.
 - Community: the NativeLink Slack, ${SLACK_URL}.`;
 
@@ -696,7 +694,7 @@ export function renderIndex(docs: DocsCorpus): string {
     "",
     "## Pricing and contact",
     "",
-    `- [Pricing](${SITE}/pricing): Open Source is free with no limits; Enterprise is one org-wide licence in two tiers, priced on ${ENTERPRISE_URL}. To discuss pricing, email ${CONTACT_EMAIL}.`,
+    `- [Pricing](${SITE}/pricing): Open Source is free with no limits; Enterprise starts at $149 per engineer per month, and volume discounts, forward deployment, or advanced support are quoted via ${CONTACT_EMAIL}.`,
     `- [Contact](${SITE}/contact): ${CONTACT_EMAIL} for general and sales, security@tracemachina.com for disclosures, legal@tracemachina.com for legal.`,
     `- [Slack](${SLACK_URL}): request an invite to the community workspace.`,
     "",
