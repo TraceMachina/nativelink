@@ -477,7 +477,7 @@ pub async fn set_file_mode_readonly(path: impl AsRef<Path>, executable: bool) ->
 pub fn set_file_mode_readonly_sync(
     path: impl AsRef<Path>,
     executable: bool,
-) -> std::io::Result<()> {
+) -> io::Result<()> {
     sys::set_file_mode_readonly_sync(path.as_ref(), executable)
 }
 
