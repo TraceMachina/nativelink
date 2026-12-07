@@ -534,8 +534,15 @@ async fn a_newer_medium_action_takes_a_quarter(
 /// a time to medium actions that joined the queue after the heavy ones had
 /// waited `hold_after_s`. Once what it has given those, with what it has
 /// free, would have held a heavy action, the turn is not coming on its
-/// own, and each heavy action gets a worker held, however many of them the
-/// one running heavy action would make room for.
+/// own, and that worker is held for a heavy action though one completion
+/// elsewhere would make room for it.
+///
+/// The worker held is the one that gave its room away, whose room is known
+/// to come free. The worker running the first heavy action has the fewest
+/// actions and is not held: a hold there would wait on that one action,
+/// which is the turn the other queued heavy action already has. Each
+/// further hold takes another worker that is giving its room away, as
+/// `hold_many_queued_test` shows on a fleet.
 #[nativelink_test]
 async fn actions_passed_over_while_one_completion_would_fit_them_are_held() -> Result<(), Error> {
     let scheduler = make_scheduler(Options {
@@ -588,24 +595,24 @@ async fn actions_passed_over_while_one_completion_would_fit_them_are_held() -> R
 
     // A third quarter opens: with the half given to newer actions that
     // is three quarters of the worker, more than a heavy action needs.
-    // Both heavy actions are held for, though the one running heavy action
-    // would make room for only one.
+    // That worker is held; the one running the first heavy action, which
+    // gave nothing away, is not, though a second hold is allowed.
     complete(&scheduler, other, &medium_on_other[2]).await?;
     pass_after(&scheduler, 1).await?;
     assert_eq!(
         held(&scheduler).await,
-        vec!["a".to_string(), "b".to_string()],
-        "a worker is held for each heavy action passed over"
+        vec![other.to_string()],
+        "the worker that gave its room away is held, and only it"
     );
 
-    // The room on a held worker is kept: a medium action queued now gets
-    // none of it, and once the worker has drained the heavy action it is
-    // held for runs there.
+    // The room on the held worker is kept: a medium action queued now gets
+    // none of it, and once the worker has drained a queued heavy action
+    // runs there, while the first heavy action is still running.
     add_action(&scheduler, &mut listeners, 11, MEDIUM_KB).await?;
     assert_eq!(
         (dispatches(heavy_rx).len(), dispatches(other_rx).len()),
         (0, 0),
-        "held workers take nothing but their actions"
+        "the held worker takes nothing but its action"
     );
     complete(&scheduler, other, &medium_on_other[3]).await?;
     for operation_id in &newer {
@@ -676,10 +683,7 @@ async fn more_urgent_newer_actions_do_not_pass_one_over() -> Result<(), Error> {
     }
     complete(&scheduler, other, &urgent[2]).await?;
     pass_after(&scheduler, 1).await?;
-    assert_eq!(
-        held(&scheduler).await,
-        vec!["a".to_string(), "b".to_string()]
-    );
+    assert_eq!(held(&scheduler).await, vec![other.to_string()]);
     Ok(())
 }
 

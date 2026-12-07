@@ -1457,6 +1457,8 @@ impl ApiWorkerSchedulerImpl {
         // Judged before the cooldown and the cap, which are reasons not to
         // hold yet for an action that is due a hold: an action waiting its
         // turn is counted as that whether or not a hold was to be had.
+        // Set when the hold is for an action passed over since then.
+        let mut passed_over_since = None;
         match self.room_on_busy_workers(platform_properties) {
             // The idle workers refuse it for a reason a hold does not
             // change.
@@ -1473,7 +1475,11 @@ impl ApiWorkerSchedulerImpl {
                 if avoids && !fallback_ok {
                     return;
                 }
-                if !self.passed_over(&asking, platform_properties, spec) {
+                let due = asking
+                    .insert_timestamp
+                    .max(asking.queued_since)
+                    .checked_add(Duration::from_secs(spec.hold_after_s));
+                if !due.is_some_and(|due| self.passed_over(&asking, platform_properties, due)) {
                     self.note_waiting_turn(action, waited);
                     if full_worker_logging {
                         info!(
@@ -1482,6 +1488,7 @@ impl ApiWorkerSchedulerImpl {
                     }
                     return;
                 }
+                passed_over_since = due.map(|due| (due, asking.priority));
             }
         }
         if self
@@ -1505,7 +1512,14 @@ impl ApiWorkerSchedulerImpl {
             }
             return;
         }
-        self.hold_worker_for(action, asking.operation_id, platform_properties, now, spec);
+        self.hold_worker_for(
+            action,
+            asking.operation_id,
+            platform_properties,
+            now,
+            spec,
+            passed_over_since,
+        );
     }
 
     /// Where `platform_properties` stands with the matching workers that
@@ -1540,9 +1554,10 @@ impl ApiWorkerSchedulerImpl {
     /// that turn: some worker that could run it, and is free to, has given
     /// later arrivals no more urgent than it room that would have held it
     /// (`gave_its_room_to_later_arrivals`). Later means joined the queue
-    /// once the action had waited `hold_after_s` since it was last queued:
-    /// an action that ran and came back was not waiting while it ran, and
-    /// what was placed then did not pass it over.
+    /// at or after `due`, when the action had waited `hold_after_s` since
+    /// it was last queued: an action that ran and came back was not
+    /// waiting while it ran, and what was placed then did not pass it
+    /// over.
     ///
     /// "One completion would make room" is one turn, on the worker running
     /// that action, however many queued actions it is true for at once:
@@ -1554,6 +1569,11 @@ impl ApiWorkerSchedulerImpl {
     /// order; nor one small action slipped into a gap, which a hold would
     /// not have turned into room for this one.
     ///
+    /// A worker already held for another action is not read: its room is
+    /// spoken for, and the worker to hold for this one is one still giving
+    /// its room away. With none left, the workers this action could be
+    /// held on are running actions it is waiting its turn behind.
+    ///
     /// Only this scheduler's workers are read, so with several replicas the
     /// one whose turn it is to hold (`owns_hold`) holds on what its own
     /// workers show.
@@ -1561,15 +1581,8 @@ impl ApiWorkerSchedulerImpl {
         &mut self,
         asking: &QueuedAction<'_>,
         platform_properties: &PlatformProperties,
-        spec: ReservationHoldSpec,
+        due: SystemTime,
     ) -> bool {
-        let Some(due) = asking
-            .insert_timestamp
-            .max(asking.queued_since)
-            .checked_add(Duration::from_secs(spec.hold_after_s))
-        else {
-            return false;
-        };
         let read_at = (
             self.pass_generation,
             self.capacity_generation.load(Ordering::Relaxed),
@@ -1681,6 +1694,15 @@ impl ApiWorkerSchedulerImpl {
     /// memory free, as last reported or else as the ledger has it. Nothing
     /// is held when no connected worker would fit the action even idle,
     /// which is not a matter of waiting.
+    ///
+    /// For an action passed over since `passed_over_since` (that moment and
+    /// the action's priority), a worker that has been giving its room to
+    /// later arrivals comes first. Its room is known to come free: it has
+    /// turned over that much since the action was due. The worker with the
+    /// fewest actions running is otherwise the one running an action as
+    /// large as this one, which holds few and may hold them long; a hold
+    /// there waits on that one action and keeps the rest of the worker
+    /// idle meanwhile.
     fn hold_worker_for(
         &mut self,
         action: &ActionUniqueQualifier,
@@ -1688,6 +1710,7 @@ impl ApiWorkerSchedulerImpl {
         platform_properties: &PlatformProperties,
         now: SystemTime,
         spec: ReservationHoldSpec,
+        passed_over_since: Option<(SystemTime, i32)>,
     ) {
         let needed_kb = self.live_memory_veto_kb(platform_properties);
         let memory_property = self.live_memory_veto.as_deref();
@@ -1723,7 +1746,17 @@ impl ApiWorkerSchedulerImpl {
                 )
             })
             .min_by_key(|(_, worker)| {
+                let gave_room = passed_over_since.is_some_and(|(due, priority)| {
+                    !worker.is_paused
+                        && gave_its_room_to_later_arrivals(
+                            platform_properties,
+                            worker,
+                            due,
+                            priority,
+                        )
+                });
                 (
+                    !gave_room,
                     worker.running_action_infos.len(),
                     Reverse(memory_free(worker)),
                 )
