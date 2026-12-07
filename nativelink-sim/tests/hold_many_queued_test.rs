@@ -61,7 +61,7 @@ fn scenario() -> Scenario {
                 .max_inflight(6)
                 .property("memory_kb", &WORKER_KB.to_string()),
         )
-        .settle(Duration::from_mins(60));
+        .settle(Duration::from_mins(30));
     let big = |seed: u32| {
         Action::new(seed)
             .run_ms(BIG_RUN_MS)
