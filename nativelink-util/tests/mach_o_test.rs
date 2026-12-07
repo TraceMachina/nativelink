@@ -14,7 +14,7 @@
 
 use std::io::Cursor;
 
-use nativelink_util::mach_o::is_main_executable;
+use nativelink_util::fs::mach_o::is_main_executable;
 
 const MH_MAGIC: u32 = 0xfeed_face;
 const MH_MAGIC_64: u32 = 0xfeed_facf;

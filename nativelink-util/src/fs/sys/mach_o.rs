@@ -13,6 +13,9 @@
 // limitations under the License.
 
 //! Recognizes Mach-O main executables by their header.
+//!
+//! This parser compiles on every host. Whether such a file is stored as its
+//! own inode is [`super::SEPARATES_MAIN_EXECUTABLES`].
 
 use std::io::{self, Read, Seek, SeekFrom};
 

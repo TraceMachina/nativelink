@@ -23,7 +23,16 @@ pub(crate) mod sys;
 
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use rlimit::increase_nofile_limit;
-pub use sys::{LOCK_EMPTY_INPUT_FILES, SUPPORTS_CLONEFILE, set_freebind};
+pub use sys::{
+    LOCK_EMPTY_INPUT_FILES, SEPARATES_MAIN_EXECUTABLES, SUPPORTS_CLONEFILE, set_freebind,
+};
+
+/// Mach-O header recognition. The inode policy that uses it is
+/// [`SEPARATES_MAIN_EXECUTABLES`] and [`requires_private_executable_inode`].
+pub mod mach_o {
+    pub use super::sys::mach_o::is_main_executable;
+}
+
 /// We wrap all `tokio::fs` items in our own wrapper so we can limit the number of outstanding
 /// open files at any given time. This will greatly reduce the chance we'll hit open file limit
 /// issues.
@@ -341,7 +350,8 @@ pub async fn hard_link_many(
 pub async fn clone_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<(), Error> {
     let src = src.as_ref().to_owned();
     let dst = dst.as_ref().to_owned();
-    call_with_permit(move |_| clone_file_blocking(&src, &dst).map_err(Into::<Error>::into)).await
+    call_with_permit(move |_| sys::clone_file_blocking(&src, &dst).map_err(Into::<Error>::into))
+        .await
 }
 
 /// [`clone_file`] for many files under a single permit and a single
@@ -353,27 +363,14 @@ pub async fn clone_file_many(
     call_with_permit(move |_| {
         Ok(files
             .into_iter()
-            .map(|(src, dst)| clone_file_blocking(&src, &dst).map_err(Into::<Error>::into))
+            .map(|(src, dst)| sys::clone_file_blocking(&src, &dst).map_err(Into::<Error>::into))
             .collect())
     })
     .await
 }
 
-#[cfg(target_os = "macos")]
-fn clone_file_blocking(src: &Path, dst: &Path) -> io::Result<()> {
-    match clonefile(src, dst, 0) {
-        Err(err) if err.raw_os_error() == Some(libc::ENOTSUP) => copy_to_new_file(src, dst),
-        result => result,
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn clone_file_blocking(src: &Path, dst: &Path) -> io::Result<()> {
-    copy_to_new_file(src, dst)
-}
-
 /// Copies `src` into `dst`, which must not exist yet, and gives it `src`'s mode.
-fn copy_to_new_file(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn copy_to_new_file(src: &Path, dst: &Path) -> io::Result<()> {
     let mut reader = std::fs::File::open(src)?;
     let permissions = reader.metadata()?.permissions();
     let mut writer = std::fs::OpenOptions::new()
@@ -382,22 +379,6 @@ fn copy_to_new_file(src: &Path, dst: &Path) -> io::Result<()> {
         .open(dst)?;
     io::copy(&mut reader, &mut writer)?;
     writer.set_permissions(permissions)
-}
-
-/// `clonefile(2)`, with `flags` from `<sys/clonefile.h>`.
-#[cfg(target_os = "macos")]
-pub(crate) fn clonefile(src: &Path, dst: &Path, flags: u32) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let src = CString::new(src.as_os_str().as_bytes())?;
-    let dst = CString::new(dst.as_os_str().as_bytes())?;
-    // SAFETY: both are NUL-terminated strings that outlive the call.
-    if unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), flags) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
 }
 
 pub async fn set_permissions(src: impl AsRef<Path>, perm: Permissions) -> Result<(), Error> {
@@ -453,6 +434,14 @@ pub async fn ensure_dir_writable_mode(dir: impl AsRef<Path>) -> Result<(), Error
     sys::ensure_dir_writable_mode(dir.as_ref()).await
 }
 
+/// Whether `file`'s executable variant must be a private inode.
+///
+/// macOS returns true for a Mach-O main executable. Every other file, and
+/// every other host, shares one inode.
+pub fn requires_private_executable_inode(file: &mut (impl io::Read + Seek)) -> io::Result<bool> {
+    sys::requires_private_executable_inode(file)
+}
+
 /// Applies the platform mode for a newly written zero-byte input file.
 ///
 /// macOS locks it read-only (`0o555` if `executable`, else `0o444`). Other
@@ -474,10 +463,7 @@ pub async fn set_file_mode_readonly(path: impl AsRef<Path>, executable: bool) ->
 
 /// Blocking counterpart to [`set_file_mode_readonly`] for `spawn_blocking` call sites.
 #[allow(clippy::missing_const_for_fn)]
-pub fn set_file_mode_readonly_sync(
-    path: impl AsRef<Path>,
-    executable: bool,
-) -> io::Result<()> {
+pub fn set_file_mode_readonly_sync(path: impl AsRef<Path>, executable: bool) -> io::Result<()> {
     sys::set_file_mode_readonly_sync(path.as_ref(), executable)
 }
 
