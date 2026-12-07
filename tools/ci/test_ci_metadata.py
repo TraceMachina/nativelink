@@ -15,7 +15,8 @@ import ci_metadata
 
 class MetadataTest(unittest.TestCase):
     def setUp(self):
-        self.env = {'GITHUB_WORKFLOW': 'Build and test', 'GITHUB_JOB': 'test',
+        self.env = {'GITHUB_ACTIONS': 'true', 'GITHUB_EVENT_NAME': 'pull_request',
+                    'GITHUB_WORKFLOW': 'Build and test', 'GITHUB_JOB': 'test',
                     'GITHUB_REPOSITORY': 'example/project', 'GITHUB_RUN_ID': '123',
                     'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_HEAD_REF': 'feature/example',
                     'GITHUB_REF_NAME': '17/merge', 'RUNNER_NAME': 'private-machine',
@@ -33,7 +34,8 @@ class MetadataTest(unittest.TestCase):
             self.assertEqual(token, self.env['GITHUB_TOKEN'])
             return {'jobs': [self.job], 'total_count': 1}
         values = ci_metadata.collect(self.env, 'a' * 40, request)
-        self.assertEqual(values, {'pipeline': 'Build and test', 'job': 'Tests / Linux',
+        self.assertEqual(values, {'pipeline': 'pre-merge', 'workflow': 'Build and test',
+                                 'job': 'Tests / Linux',
                                  'runner': 'github-hosted/Linux/X64',
                                  'commit': 'a' * 40, 'branch': 'feature/example',
                                  'job_created': '2026-10-27T12:00:00Z',

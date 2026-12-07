@@ -97,15 +97,14 @@ class ReportTest(unittest.TestCase):
 class WorkflowTest(unittest.TestCase):
     def test_nightly_and_release_runs_report_an_issue(self):
         for workflow, label in (
-            ('sanitizers.yaml', 'ci-asan'),
-            ('clusterfuzzlite.yaml', 'ci-fuzz'),
+            ('native-cargo.yaml', 'ci-cargo-windows'),
         ):
             text = Path('.github/workflows', workflow).read_text()
             job = text.split('  report-failure:\n', 1)[1]
             self.assertIn('contains(fromJSON(\'["schedule", "release", "workflow_dispatch"]\')', job)
             self.assertNotIn('pull_request', job.split('steps:', 1)[0])
             self.assertIn('issues: write', job)
-            self.assertIn('python3 .github/scripts/ci_alert_issue.py', job)
+            self.assertIn('python3 tools/ci/ci_alert_issue.py', job)
             self.assertIn(f'CI_ALERT_LABEL: {label}', job)
 
 

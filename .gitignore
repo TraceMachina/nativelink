@@ -33,3 +33,4 @@ nativelink_config.schema.json
 node_modules/
 
 /ci-metadata.bazelrc
+/local-metadata.bazelrc
