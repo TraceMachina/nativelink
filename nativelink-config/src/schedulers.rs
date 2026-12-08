@@ -372,15 +372,18 @@ pub struct SimpleSpec {
     /// hold while turns are given. It gets one once the turn is not
     /// coming: some worker that could run it has, since the action had
     /// waited `hold_after_s`, given actions that joined the queue later
-    /// and are no more urgent enough room to have held it. That is the
-    /// case for every queued action of a size while one of that size
-    /// still runs somewhere. An action no connected worker would fit even
-    /// idle gets no hold. Each scheduler replica holds only workers
-    /// connected to it; replicas sharing a queue take turns per action,
-    /// by a hash of the action over the replicas whose workers would fit
-    /// it as the fleet census last read them, so one worker is held for
-    /// it fleet-wide. While a replica cannot read the census it holds on
-    /// its own.
+    /// and are no more urgent enough room to have held it, whether they
+    /// joined before that moment or after. That is the case for every
+    /// queued action of a size while one of that size still runs
+    /// somewhere. An action no connected worker would fit even idle gets
+    /// no hold. Each scheduler replica holds only workers connected to
+    /// it; replicas sharing a queue take turns per action, by a hash of
+    /// the action over the replicas whose workers would fit it as the
+    /// fleet census last read them, so one worker is held for it
+    /// fleet-wide. A replica whose own workers go on giving such room
+    /// away while the turn is another's holds for the action itself once
+    /// that replica has had `max_hold_s` to. While a replica cannot read
+    /// the census it holds on its own.
     /// Default: unset (off)
     #[serde(default)]
     pub reservation_hold: Option<ReservationHoldSpec>,

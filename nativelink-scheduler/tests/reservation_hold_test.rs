@@ -42,6 +42,7 @@ use nativelink_util::action_messages::{
 };
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
+use nativelink_util::metrics::AgeBuckets;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ClientStateManager, UpdateOperationType,
 };
@@ -460,16 +461,26 @@ const MEDIUM_KB: u64 = 25_000;
 const HEAVY_KB: u64 = 60_000;
 
 /// One heavy action running beside a medium one on one worker, four medium
-/// ones filling the other, and two heavy actions queued: one completion
-/// (the running heavy one) would make room for either, on that worker
-/// only. Returns the worker running the heavy action and the other one,
-/// with the operation ids of the medium actions on the other.
-async fn a_heavy_action_running_and_two_queued(
+/// ones filling the other, and a heavy action queued for each of `queued`
+/// (their digest bytes): one completion (the running heavy one) would make
+/// room for any of them, on that worker only. Returns the worker running
+/// the heavy action and the other one, the operation ids of the medium
+/// actions on the other, and the queued heavy actions.
+async fn a_heavy_action_running_and_queued(
     scheduler: &SimpleScheduler,
     listeners: &mut Listeners,
     a: &mut mpsc::Receiver<UpdateForWorker>,
     b: &mut mpsc::Receiver<UpdateForWorker>,
-) -> Result<(&'static str, &'static str, Vec<String>), Error> {
+    queued: &[u8],
+) -> Result<
+    (
+        &'static str,
+        &'static str,
+        Vec<String>,
+        Vec<ActionUniqueQualifier>,
+    ),
+    Error,
+> {
     add_action(scheduler, listeners, 1, HEAVY_KB).await?;
     let (on_a, on_b) = (dispatches(a), dispatches(b));
     let (heavy_worker, other) = match (on_a.len(), on_b.len()) {
@@ -491,8 +502,10 @@ async fn a_heavy_action_running_and_two_queued(
         (1, 4),
         "one medium action beside the heavy one, four on the other worker"
     );
-    add_action(scheduler, listeners, 7, HEAVY_KB).await?;
-    add_action(scheduler, listeners, 8, HEAVY_KB).await?;
+    let mut heavy = Vec::new();
+    for digest in queued {
+        heavy.push(add_action(scheduler, listeners, *digest, HEAVY_KB).await?);
+    }
     assert_eq!(
         (dispatches(a).len(), dispatches(b).len()),
         (0, 0),
@@ -502,7 +515,20 @@ async fn a_heavy_action_running_and_two_queued(
         heavy_worker,
         other,
         on_other.into_iter().map(|(id, _)| id).collect(),
+        heavy,
     ))
+}
+
+/// `a_heavy_action_running_and_queued` with two heavy actions queued.
+async fn a_heavy_action_running_and_two_queued(
+    scheduler: &SimpleScheduler,
+    listeners: &mut Listeners,
+    a: &mut mpsc::Receiver<UpdateForWorker>,
+    b: &mut mpsc::Receiver<UpdateForWorker>,
+) -> Result<(&'static str, &'static str, Vec<String>), Error> {
+    let (heavy_worker, other, medium_on_other, _) =
+        a_heavy_action_running_and_queued(scheduler, listeners, a, b, &[7, 8]).await?;
+    Ok((heavy_worker, other, medium_on_other))
 }
 
 /// One medium action on `worker` finishes and a medium action that joins
@@ -624,6 +650,221 @@ async fn actions_passed_over_while_one_completion_would_fit_them_are_held() -> R
         memory_of(&dispatches(other_rx)),
         vec![HEAVY_KB],
         "the drained worker runs the heavy action it was held for"
+    );
+    Ok(())
+}
+
+/// A build queues its actions in a burst: the medium actions join the
+/// queue a moment after the heavy ones, long before those have waited
+/// `hold_after_s`, and are still being placed long after. They are behind
+/// the heavy actions in the queue all the same, and each one placed once
+/// the heavy actions were due a hold is room given away. One placed before
+/// that is not: no hold was due then.
+#[nativelink_test]
+async fn actions_queued_in_a_burst_pass_one_over_once_it_is_due() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options {
+        max_held_workers: 2,
+        ..Options::default()
+    });
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    let (heavy_worker, other, medium_on_other) =
+        a_heavy_action_running_and_two_queued(&scheduler, &mut listeners, &mut a, &mut b).await?;
+    let other_rx = if heavy_worker == "a" { &mut b } else { &mut a };
+
+    // The burst, a second behind the heavy actions: no worker has a
+    // quarter free, so all of it waits.
+    MockClock::advance(Duration::from_secs(1));
+    for digest in 9..14 {
+        add_action(&scheduler, &mut listeners, digest, MEDIUM_KB).await?;
+    }
+    assert_eq!(dispatches(other_rx).len(), 0);
+
+    // A quarter opens before the heavy actions are due a hold, and the
+    // first of the burst takes it.
+    let mut burst_running = Vec::new();
+    complete(&scheduler, other, &medium_on_other[0]).await?;
+    scheduler.do_try_match_for_test().await?;
+    tokio::task::yield_now().await;
+    let placed = dispatches(other_rx);
+    assert_eq!(memory_of(&placed), vec![MEDIUM_KB]);
+    burst_running.push(placed[0].0.clone());
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    assert_eq!(held(&scheduler).await, Vec::<String>::new());
+
+    // Two more quarters go to the burst once the heavy actions are due.
+    // With the one given before, that is three quarters of the worker,
+    // but only two count: less than a heavy action needs.
+    for index in [1, 2] {
+        complete(&scheduler, other, &medium_on_other[index]).await?;
+        pass_after(&scheduler, 1).await?;
+        let placed = dispatches(other_rx);
+        assert_eq!(memory_of(&placed), vec![MEDIUM_KB]);
+        burst_running.push(placed[0].0.clone());
+        assert_eq!(
+            held(&scheduler).await,
+            Vec::<String>::new(),
+            "{index} of the burst placed since the heavy actions were due is not enough room"
+        );
+    }
+
+    // A fourth quarter opens: with the two given since the heavy actions
+    // were due, the worker would have held one. It is held, and the next
+    // of the burst does not get the quarter.
+    complete(&scheduler, other, &medium_on_other[3]).await?;
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        vec![other.to_string()],
+        "actions that joined before the heavy ones were due still pass them over"
+    );
+    assert_eq!(dispatches(other_rx).len(), 0);
+
+    for operation_id in &burst_running {
+        complete(&scheduler, other, operation_id).await?;
+    }
+    scheduler.do_try_match_for_test().await?;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        memory_of(&dispatches(other_rx)),
+        vec![HEAVY_KB],
+        "the drained worker runs the heavy action it was held for"
+    );
+    Ok(())
+}
+
+/// Fits a worker alone, and beside another of its size once that one
+/// finishes.
+const HEAVIER_KB: u64 = 80_000;
+
+/// A worker that declined a heavy action while idle is not offered that
+/// much again until it reports it free, so it is not a worker the action
+/// can be held on, and room it gives to later arrivals is not room the
+/// action was passed over for. The only other worker is running the action
+/// it waits its turn behind: nothing is held, least of all that one.
+#[nativelink_test]
+async fn room_on_a_worker_that_declined_idle_is_not_room_given_away() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options {
+        live_memory_veto: true,
+        max_held_workers: 2,
+        ..Options::default()
+    });
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    add_action(&scheduler, &mut listeners, 1, HEAVIER_KB).await?;
+    let (on_a, on_b) = (dispatches(&mut a), dispatches(&mut b));
+    let (declining, declining_rx) = match (on_a.len(), on_b.len()) {
+        (1, 0) => ("b", &mut b),
+        (0, 1) => ("a", &mut a),
+        got => panic!("the first heavy action runs on one worker, got {got:?}"),
+    };
+
+    // The second goes to the idle worker, which declines it and then
+    // reports less free than it asks.
+    add_action(&scheduler, &mut listeners, 2, HEAVIER_KB).await?;
+    let sent = dispatches(declining_rx);
+    assert_eq!(memory_of(&sent), vec![HEAVIER_KB]);
+    scheduler
+        .worker_dispatch_declined(
+            &worker_id(declining),
+            &OperationId::from(sent[0].0.as_str()),
+            "load".to_string(),
+            Some(HEAVIER_KB),
+        )
+        .await?;
+    tokio::task::yield_now().await;
+    report_free(&scheduler, declining, HEAVIER_KB - 5_000).await?;
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    assert_eq!(dispatches(declining_rx).len(), 0, "not offered it again");
+    assert_eq!(held(&scheduler).await, Vec::<String>::new());
+
+    // A medium action that joins now runs on the worker that declined.
+    MockClock::advance(Duration::from_secs(1));
+    add_action(&scheduler, &mut listeners, 3, MEDIUM_KB).await?;
+    assert_eq!(memory_of(&dispatches(declining_rx)), vec![MEDIUM_KB]);
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "the heavy action could not be held on the worker that gave the room"
+    );
+    Ok(())
+}
+
+/// With replicas sharing a queue, the one the hash names holds for an
+/// action. For an action passed over it does so only when its own workers
+/// show it, and the workers giving their room away may all be connected to
+/// another replica. That replica leaves the owner its turn, as long as a
+/// hold may last, and then holds for the action itself.
+#[nativelink_test]
+async fn an_action_passed_over_here_is_held_for_once_its_owner_had_its_turn() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options::default());
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    let (heavy_worker, other, medium_on_other, heavy) =
+        a_heavy_action_running_and_queued(&scheduler, &mut listeners, &mut a, &mut b, &[7]).await?;
+    let other_rx = if heavy_worker == "a" { &mut b } else { &mut a };
+
+    // A peer whose workers would fit the heavy action, under whichever
+    // name makes the hash give the action to it.
+    let local = scheduler.scheduler_id_for_test().to_string();
+    let peer = ["!peer", "~peer"]
+        .into_iter()
+        .find(|peer| {
+            let mut owners = vec![local.as_str(), *peer];
+            owners.sort_unstable();
+            hold_owner(&heavy[0], &owners) == *peer
+        })
+        .expect("one of the names sorts where the hash points");
+    scheduler
+        .set_peer_schedulers_for_test(vec![PeerScheduler {
+            scheduler_id: peer.to_string(),
+            workers: vec![PlatformProperties::new(HashMap::from([(
+                "memory_kb".to_string(),
+                PlatformPropertyValue::Minimum(WORKER_KB),
+            )]))],
+            renews_worker_leases: true,
+        }])
+        .await;
+
+    // The heavy action is passed over on this scheduler's workers.
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    for (index, digest) in [(0, 9), (1, 10)] {
+        a_newer_medium_action_takes_a_quarter(
+            &scheduler,
+            &mut listeners,
+            other,
+            other_rx,
+            &medium_on_other[index],
+            digest,
+            DEFAULT_PRIORITY,
+        )
+        .await?;
+        pass_after(&scheduler, 1).await?;
+    }
+    complete(&scheduler, other, &medium_on_other[2]).await?;
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "the peer's turn to hold for it"
+    );
+
+    // The clock is three seconds past when the action was due a hold.
+    pass_after(&scheduler, MAX_HOLD_S - 4).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "the peer's turn lasts as long as a hold may"
+    );
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        vec![other.to_string()],
+        "still passed over here after the peer's turn: held for here"
     );
     Ok(())
 }
@@ -773,12 +1014,25 @@ async fn a_requeued_action_is_not_passed_over_by_what_ran_meanwhile() -> Result<
         0,
         "the heavy action does not fit yet"
     );
-    pass_after(&scheduler, HOLD_AFTER_S + 1).await?;
+    // Five seconds back in the queue it is not yet due a hold, though it
+    // first joined the queue long ago, and is not counted as left waiting
+    // its turn for one.
+    pass_after(&scheduler, 5).await?;
+    assert_eq!(
+        scheduler.waiting_turn_for_test().await,
+        AgeBuckets::default(),
+        "an action just queued again has not waited `hold_after_s`"
+    );
+    pass_after(&scheduler, HOLD_AFTER_S - 4).await?;
     assert_eq!(
         held(&scheduler).await,
         Vec::<String>::new(),
         "what was placed while the action ran did not pass it over"
     );
+    // Now it is, by how long it has waited since it was queued again.
+    let waiting = scheduler.waiting_turn_for_test().await;
+    assert_eq!(waiting.counts().iter().sum::<u64>(), 1);
+    assert_eq!(waiting.oldest(), Duration::from_secs(HOLD_AFTER_S + 1));
 
     // It was only waiting its turn: one medium action finishes and it runs.
     complete(&scheduler, other, &medium_on_other[0]).await?;

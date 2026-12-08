@@ -1309,7 +1309,7 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
         hold_waiting_turn: meter
             .u64_gauge("scheduler.hold.waiting_turn")
             .with_description(
-                "Queued actions the last matching pass considered holding a worker for and left waiting their turn, by how long they have waited: one action finishing on some worker would make room for them, and no worker has given later arrivals room that would have held them",
+                "Queued actions the last matching pass could have held a worker for and left waiting their turn, by how long they have waited since they were last queued: one action finishing on some worker would make room for them, and no worker has given actions behind them in the queue room that would have held them. Nothing is counted while as many workers are held as may be, nor an action whose last hold expired and is not yet due another",
             )
             .with_unit("{action}")
             .build(),

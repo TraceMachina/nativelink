@@ -462,6 +462,12 @@ impl SimpleScheduler {
         self.worker_scheduler.held_workers_for_test().await
     }
 
+    /// The actions the last pass left waiting their turn, by how long they
+    /// have waited since they were last queued.
+    pub async fn waiting_turn_for_test(&self) -> AgeBuckets {
+        self.worker_scheduler.waiting_turn_for_test().await
+    }
+
     /// Number of actions successfully sent to workers.
     pub fn actions_dispatched_for_test(&self) -> u64 {
         self.worker_scheduler
@@ -962,6 +968,7 @@ impl SimpleScheduler {
             full_worker_logging: bool,
             now: SystemTime,
             now_fn: &'a (dyn Fn() -> SystemTime + Send + Sync),
+            hold_pass: u64,
         ) -> Result<(), Error> {
             let mut result = Ok(());
             let mut blocked: HashSet<PropertyShape> = HashSet::new();
@@ -984,6 +991,7 @@ impl SimpleScheduler {
                             avoid: &loaded.avoid,
                             avoid_nodes: &loaded.avoid_nodes,
                             queued_since: loaded.queued_since,
+                            pass: hold_pass,
                         }),
                     ))
                     .await;
@@ -1139,6 +1147,7 @@ impl SimpleScheduler {
                             avoid: &loaded.avoid,
                             avoid_nodes: &loaded.avoid_nodes,
                             queued_since: loaded.queued_since,
+                            pass: hold_pass,
                         }),
                     ))
                     .await;
@@ -1160,6 +1169,7 @@ impl SimpleScheduler {
                         full_worker_logging,
                         unsatisfiable_pass.now,
                         self.now_fn.as_ref(),
+                        hold_pass,
                     )
                     .await,
                 );
@@ -1237,6 +1247,7 @@ impl SimpleScheduler {
                     full_worker_logging,
                     unsatisfiable_pass.now,
                     self.now_fn.as_ref(),
+                    hold_pass,
                 )
                 .await,
             );
