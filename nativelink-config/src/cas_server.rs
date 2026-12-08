@@ -110,8 +110,10 @@ mod with_instance_name {
     use core::marker::PhantomData;
 
     use serde::Deserialize;
+    use serde::de::value::{self, MapAccessDeserializer, MapDeserializer, SeqDeserializer};
     use serde::de::{
-        self, DeserializeSeed, Deserializer, IgnoredAny, IntoDeserializer, MapAccess, Visitor,
+        self, DeserializeSeed, Deserializer, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess,
+        Unexpected, Visitor,
     };
 
     use super::{UnknownField, WithInstanceName};
@@ -266,8 +268,8 @@ mod with_instance_name {
         }
     }
 
-    /// Reads the next value into a [`serde_json::Value`] and deserializes
-    /// `seed` from that, instead of straight from the config parser.
+    /// Reads the next value into a [`Buffer`] and deserializes `seed` from
+    /// that, instead of straight from the config parser.
     ///
     /// `#[serde(flatten)]` buffered values the same way, and `serde_json5`
     /// is looser than a buffer when read directly: it reads an enum from the
@@ -278,8 +280,195 @@ mod with_instance_name {
         map: &mut A,
         seed: V,
     ) -> Result<V::Value, A::Error> {
-        let value: serde_json::Value = map.next_value()?;
+        let value: Buffer = map.next_value()?;
         seed.deserialize(value).map_err(de::Error::custom)
+    }
+
+    /// A parsed value, kept the way `#[serde(flatten)]` keeps one. Not
+    /// `serde_json::Value`: that turns `Infinity` and `NaN` into `null`, and
+    /// keeps only the last of two equal keys, so a duplicate key that the
+    /// derived code rejects would be accepted.
+    #[derive(Debug)]
+    pub(super) enum Buffer {
+        Null,
+        Bool(bool),
+        I64(i64),
+        U64(u64),
+        F64(f64),
+        String(String),
+        Seq(Vec<Self>),
+        Map(Vec<(Self, Self)>),
+    }
+
+    impl<'de> Deserialize<'de> for Buffer {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(BufferVisitor)
+        }
+    }
+
+    struct BufferVisitor;
+
+    impl<'de> Visitor<'de> for BufferVisitor {
+        type Value = Buffer;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("any value")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Buffer, E> {
+            Ok(Buffer::Bool(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Buffer, E> {
+            Ok(Buffer::I64(v))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Buffer, E> {
+            Ok(Buffer::U64(v))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Buffer, E> {
+            Ok(Buffer::F64(v))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Buffer, E> {
+            Ok(Buffer::String(v.to_owned()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Buffer, E> {
+            Ok(Buffer::String(v))
+        }
+
+        fn visit_unit<E>(self) -> Result<Buffer, E> {
+            Ok(Buffer::Null)
+        }
+
+        fn visit_none<E>(self) -> Result<Buffer, E> {
+            Ok(Buffer::Null)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Buffer, D::Error> {
+            Buffer::deserialize(deserializer)
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Buffer, S::Error> {
+            let mut items = Vec::new();
+            while let Some(item) = seq.next_element()? {
+                items.push(item);
+            }
+            Ok(Buffer::Seq(items))
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Buffer, M::Error> {
+            let mut entries = Vec::new();
+            while let Some(entry) = map.next_entry()? {
+                entries.push(entry);
+            }
+            Ok(Buffer::Map(entries))
+        }
+    }
+
+    impl IntoDeserializer<'_, value::Error> for Buffer {
+        type Deserializer = Self;
+
+        fn into_deserializer(self) -> Self {
+            self
+        }
+    }
+
+    impl<'de> Deserializer<'de> for Buffer {
+        type Error = value::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, value::Error> {
+            match self {
+                Self::Null => visitor.visit_unit(),
+                Self::Bool(v) => visitor.visit_bool(v),
+                Self::I64(v) => visitor.visit_i64(v),
+                Self::U64(v) => visitor.visit_u64(v),
+                Self::F64(v) => visitor.visit_f64(v),
+                Self::String(v) => visitor.visit_string(v),
+                Self::Seq(items) => {
+                    let mut seq = SeqDeserializer::new(items.into_iter());
+                    let value = visitor.visit_seq(&mut seq)?;
+                    seq.end()?;
+                    Ok(value)
+                }
+                Self::Map(entries) => {
+                    let mut map = MapDeserializer::new(entries.into_iter());
+                    let value = visitor.visit_map(&mut map)?;
+                    map.end()?;
+                    Ok(value)
+                }
+            }
+        }
+
+        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, value::Error> {
+            match self {
+                Self::Null => visitor.visit_none(),
+                other => visitor.visit_some(other),
+            }
+        }
+
+        fn deserialize_newtype_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            visitor: V,
+        ) -> Result<V::Value, value::Error> {
+            visitor.visit_newtype_struct(self)
+        }
+
+        fn deserialize_enum<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            _variants: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, value::Error> {
+            match self {
+                Self::String(variant) => visitor.visit_enum(variant.into_deserializer()),
+                Self::Map(mut entries) if entries.len() == 1 => {
+                    let (variant, value) = entries.pop().expect("one entry");
+                    visitor.visit_enum(MapAccessDeserializer::new(MapDeserializer::new(
+                        core::iter::once((variant, value)),
+                    )))
+                }
+                // The same errors as serde's own buffer gives.
+                Self::Map(_) => Err(de::Error::invalid_value(
+                    Unexpected::Map,
+                    &"map with a single key",
+                )),
+                other => Err(de::Error::invalid_type(
+                    other.unexpected(),
+                    &"string or map",
+                )),
+            }
+        }
+
+        fn deserialize_ignored_any<V: Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, value::Error> {
+            visitor.visit_unit()
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf unit unit_struct seq tuple tuple_struct map struct identifier
+        }
+    }
+
+    impl Buffer {
+        fn unexpected(&self) -> Unexpected<'_> {
+            match self {
+                Self::Null => Unexpected::Unit,
+                Self::Bool(v) => Unexpected::Bool(*v),
+                Self::I64(v) => Unexpected::Signed(*v),
+                Self::U64(v) => Unexpected::Unsigned(*v),
+                Self::F64(v) => Unexpected::Float(*v),
+                Self::String(v) => Unexpected::Str(v),
+                Self::Seq(_) => Unexpected::Seq,
+                Self::Map(_) => Unexpected::Map,
+            }
+        }
     }
 }
 
@@ -4068,6 +4257,15 @@ mod tests {
         count: u64,
         #[serde(default)]
         kind: Option<ProbeKind>,
+        #[serde(default)]
+        ratio: f32,
+        #[serde(default)]
+        inner: Option<ProbeInner>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ProbeInner {
+        a: u64,
     }
 
     #[derive(Debug, Deserialize)]
@@ -4094,6 +4292,9 @@ mod tests {
                 "[{ kind: { first: {}, second: {} } }]",
                 "invalid value: map, expected map with a single key",
             ),
+            // A key given twice inside a value, which serde_json::Value
+            // would collapse to the last one.
+            ("[{ inner: { a: 1, a: 2 } }]", "duplicate field `a`"),
         ] {
             let err = serde_json5::from_str::<Vec<WithInstanceName<Probe>>>(json)
                 .expect_err(json)
@@ -4104,6 +4305,34 @@ mod tests {
             serde_json5::from_str("[{ count: 3, kind: { second: {} } }]").unwrap();
         assert_eq!(entries[0].count, 3);
         assert!(matches!(entries[0].kind, Some(ProbeKind::Second {})));
+
+        // JSON5 allows Infinity and NaN, which serde_json::Value would turn
+        // into null.
+        let entries: Vec<WithInstanceName<Probe>> =
+            serde_json5::from_str("[{ ratio: Infinity }, { ratio: NaN }]").unwrap();
+        assert!(entries[0].ratio.is_infinite());
+        assert!(entries[1].ratio.is_nan());
+
+        let entries: Vec<WithInstanceName<Probe>> =
+            serde_json5::from_str("[{ inner: { a: 4 } }]").unwrap();
+        assert_eq!(entries[0].inner.as_ref().map(|inner| inner.a), Some(4));
+    }
+
+    #[test]
+    fn duplicate_key_in_a_nested_service_value_is_rejected() {
+        let err = CasConfig::try_from_json5_str(
+            r#"{ stores: [], servers: [{
+                listener: { http: { socket_address: "0.0.0.0:50051" } },
+                services: { capabilities: [{
+                    remote_execution: { scheduler: "A", scheduler: "B" },
+                }] },
+            }] }"#,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate field `scheduler`"),
+            "{err}"
+        );
     }
 
     #[test]
