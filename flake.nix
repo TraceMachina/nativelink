@@ -257,11 +257,6 @@
 
         generate-toolchains = pkgs.callPackage ./tools/generate-toolchains.nix {};
 
-        build-chromium-tests =
-          pkgs.writeShellScriptBin
-          "build-chromium-tests"
-          ./deploy/chromium-example/build_chromium_tests.sh;
-
         docs = pkgs.callPackage ./tools/docs.nix {rust = pkgs.lre.stable-rust;};
 
         bazel = pkgs.writeShellScriptBin "bazel" ''
@@ -619,7 +614,6 @@
               pkgs.playwright-test
 
               # Additional tools from within our development environment.
-              build-chromium-tests
               docs
               generate-toolchains
               pkgs.lre.clang
