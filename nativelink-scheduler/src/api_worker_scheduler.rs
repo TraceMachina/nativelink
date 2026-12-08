@@ -1729,7 +1729,11 @@ impl ApiWorkerSchedulerImpl {
             .turn_watch
             .newest_running
             .range(..=turn.priority)
-            .flat_map(|(_, newest)| newest.iter().take_while(|newest| newest.joined > turn.insert_timestamp))
+            .flat_map(|(_, newest)| {
+                newest
+                    .iter()
+                    .take_while(|newest| newest.joined > turn.insert_timestamp)
+            })
             .filter(|newest| newest.dispatched_at >= due_s)
             .filter(|newest| !holds.contains_key(&newest.worker_id))
             .filter_map(|newest| workers.peek(&newest.worker_id))
