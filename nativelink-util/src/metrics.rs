@@ -1306,6 +1306,14 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("{worker}")
             .build(),
 
+        hold_waiting_turn: meter
+            .u64_gauge("scheduler.hold.waiting_turn")
+            .with_description(
+                "Queued actions the last matching pass could have held a worker for and left waiting their turn, by how long they have waited since they were last queued: one action finishing on some worker would make room for them, and no worker has given actions behind them in the queue room that would have held them. Nothing is counted while as many workers are held as may be, nor an action whose last hold expired and is not yet due another",
+            )
+            .with_unit("{action}")
+            .build(),
+
         awaited_action_orphans: meter
             .u64_counter("scheduler.awaited_action.orphans")
             .with_description(
@@ -1416,6 +1424,9 @@ pub struct SchedulerOtlpMetrics {
     pub worker_holds: metrics::Counter<u64>,
     /// Workers held for such an action right now.
     pub held_workers: metrics::Gauge<u64>,
+    /// Queued actions the last pass left waiting their turn rather than
+    /// hold a worker for, by age bucket.
+    pub hold_waiting_turn: metrics::Gauge<u64>,
     /// Listed operations whose record was gone on read, by site.
     pub awaited_action_orphans: metrics::Counter<u64>,
     /// Abandoned-queue sweeps that failed before finishing.
@@ -1625,6 +1636,18 @@ pub fn record_held_workers(count: usize) {
     SCHEDULER_METRICS
         .held_workers
         .record(u64::try_from(count).unwrap_or(u64::MAX), &[]);
+}
+
+/// Records the queued actions a matching pass considered holding a worker
+/// for and left waiting their turn, by how long they have waited. Every
+/// bucket is written, empty ones as zero. A count that stays in the older
+/// buckets is a size of action whose turn is not coming.
+pub fn record_hold_waiting_turn(ages: &AgeBuckets) {
+    for (label, count) in AGE_BUCKET_LABELS.iter().zip(ages.counts()) {
+        SCHEDULER_METRICS
+            .hold_waiting_turn
+            .record(count, &[KeyValue::new(SCHEDULER_ACTION_AGE, *label)]);
+    }
 }
 
 /// Records an operation state re-sent on an idle `Execute`/`WaitExecution`

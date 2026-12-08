@@ -194,11 +194,39 @@ nothing else on it. Every pass tries it first and finds each worker partly
 busy, then fills the room that opens with newer, smaller actions, so no
 worker ever drains for it while the fleet reads as free. **`reservation_hold`**
 is for that action: once it has waited `hold_after_s` and fits no busy worker
-until more than one of that worker's actions finish (an action one completion
-would make room for is only waiting its turn, which the pass order gives it),
-the pass holds a worker that would fit it idle (fewest actions running, then
-most memory free as last reported, never one that declined that much while
-idle) and offers it nothing else; as its actions finish the held action is
+until more than one of that worker's actions finish, the pass holds a worker
+for it. An action one completion would make room for is waiting its turn,
+which the pass order gives it, and gets no hold while turns are given. That
+stops being true when the completion it waits on is scarce: while one large
+action runs anywhere, one completion would make room for every queued action
+of that size, on that one worker, and the rest of the fleet goes on handing
+its room out a small action at a time. Such an action is therefore held for
+as well, once some worker that could run it has, since the action had waited
+`hold_after_s`, given actions behind it in the queue (they joined later and
+are no more urgent) enough room to have held it. What counts is when those
+actions were placed, not when they joined: a build queues thousands of actions
+in its first seconds, and the small ones still being placed minutes later pass
+a large one over as surely as later arrivals do. A queue served in turn never
+shows that, because what runs joined the queue before what waits, and neither
+does a more urgent arrival placed first. Room the worker has but the action can't use
+there (a dispatch already on its way, the worker's own report of free memory)
+is not room given away, and an action that ran and was queued again counts its
+wait from when it was queued again. Each replica judges this on its own
+workers, so with several replicas the one whose turn it is to hold does so
+only when its own workers show it; a replica that sees the action passed over
+on its own workers holds for it once the owner has had `max_hold_s` to.
+`scheduler.hold.waiting_turn` is how many queued actions the last pass could
+have held a worker for and left waiting their turn this way, by how long they
+have waited since they were last queued; a count that stays in the older
+buckets is a size whose turn is not coming. Nothing is counted while as many
+workers are held as may be: the pass then reads no worker to tell. The worker
+held is one that would fit the action idle (fewest actions running, then most
+memory free as last reported, never one that declined that much while idle).
+An action that was passed over is held for only on a worker that has been
+giving its room to actions behind it: that room is known to come free, where
+the worker with the fewest actions is often one running another action as
+large, and a hold there waits on that one action. The held worker is offered
+nothing else; as its actions finish the held action is
 placed there the moment the ledger and the live veto allow. The hold stays
 through the dispatch until the worker takes the action; a worker that declines
 it sends it back to the queue with the hold kept, unless it declined idle, in
@@ -212,7 +240,8 @@ once per replica (a tenth of the workers connected to it by default). A hold is
 local to the scheduler replica the worker is connected to; replicas sharing a
 queue take turns per action, by a hash of the action over the replicas whose
 workers would fit it as the fleet census last read them, so one worker is held
-for it fleet-wide. `scheduler.worker.holds` counts holds by outcome and
+for it fleet-wide, but for an action passed over on another replica's workers
+for longer than `max_hold_s`. `scheduler.worker.holds` counts holds by outcome and
 `scheduler.worker.held` is how many workers are held right now. An action no
 connected worker would fit even idle gets no hold; that is the unsatisfiable
 path, or a sizing class larger than the workers less their overhead.
