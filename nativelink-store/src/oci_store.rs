@@ -122,7 +122,7 @@ impl OciStore {
 
         let s3_client = Client::from_conf(config_builder.build());
 
-        S3Store::new_with_client_and_jitter(&aws_spec, s3_client, jitter_fn, now_fn)
+        S3Store::new_with_client_and_jitter(&aws_spec, s3_client, jitter_fn, now_fn).await
     }
 
     /// Derives the OCI Object Storage path-style S3-compatibility endpoint from

@@ -53,8 +53,8 @@ fn spec() -> ExperimentalOssSpec {
     }
 }
 
-fn store(mock: StaticReplayClient) -> Result<Arc<TestStore>, Error> {
-    OssStore::new_with_http_client(&spec(), mock, NOW)
+async fn store(mock: StaticReplayClient) -> Result<Arc<TestStore>, Error> {
+    OssStore::new_with_http_client(&spec(), mock, NOW).await
 }
 
 fn cname_spec() -> ExperimentalOssSpec {
@@ -174,7 +174,7 @@ async fn cname_reads_and_writes_use_bound_host_and_valid_signatures() -> Result<
         event(StatusCode::PARTIAL_CONTENT, "ell"),
         event(StatusCode::OK, ""),
     ]);
-    let store = OssStore::new_with_http_client(&cname_spec(), mock.clone(), NOW)?;
+    let store = OssStore::new_with_http_client(&cname_spec(), mock.clone(), NOW).await?;
     let key = StoreKey::new_str("a b%?c");
     assert_eq!(store.has(key.clone()).await?, Some(5));
     assert_eq!(
@@ -223,7 +223,7 @@ async fn cname_multipart_completion_and_abort_keep_bound_host() -> Result<(), Er
                 "<CompleteMultipartUploadResult><ETag>object-etag</ETag></CompleteMultipartUploadResult>",
             ),
         ]);
-        let store = OssStore::new_with_http_client(&cname_spec(), mock.clone(), NOW)?;
+        let store = OssStore::new_with_http_client(&cname_spec(), mock.clone(), NOW).await?;
         let (mut tx, rx) = make_buf_channel_pair();
         let upload = store.update(
             StoreKey::new_str("key"),
@@ -357,7 +357,10 @@ async fn head_uses_virtual_host_prefix_and_signing_region() -> Result<(), Error>
             .unwrap(),
     )]);
     assert_eq!(
-        store(mock.clone())?.has(StoreKey::new_str("key")).await?,
+        store(mock.clone())
+            .await?
+            .has(StoreKey::new_str("key"))
+            .await?,
         Some(17)
     );
     let requests: Vec<_> = mock.actual_requests().collect();
@@ -377,7 +380,10 @@ async fn head_uses_virtual_host_prefix_and_signing_region() -> Result<(), Error>
 #[nativelink_test]
 async fn head_missing_is_a_cache_miss() -> Result<(), Error> {
     let mock = StaticReplayClient::new(vec![event(StatusCode::NOT_FOUND, "")]);
-    assert_eq!(store(mock)?.has(StoreKey::new_str("missing")).await?, None);
+    assert_eq!(
+        store(mock).await?.has(StoreKey::new_str("missing")).await?,
+        None
+    );
     Ok(())
 }
 
@@ -387,7 +393,8 @@ async fn get_missing_reports_not_found() -> Result<(), Error> {
         StatusCode::NOT_FOUND,
         "<Error><Code>NoSuchKey</Code></Error>",
     )]);
-    let err = store(mock)?
+    let err = store(mock)
+        .await?
         .get_part_unchunked(StoreKey::new_str("missing"), 0, None)
         .await
         .unwrap_err();
@@ -398,7 +405,8 @@ async fn get_missing_reports_not_found() -> Result<(), Error> {
 #[nativelink_test]
 async fn ranged_get_and_encoded_key_use_oss_endpoint() -> Result<(), Error> {
     let mock = StaticReplayClient::new(vec![event(StatusCode::PARTIAL_CONTENT, "bcd")]);
-    let bytes = store(mock.clone())?
+    let bytes = store(mock.clone())
+        .await?
         .get_part_unchunked(StoreKey::new_str("a b?c"), 1, Some(3))
         .await?;
     assert_eq!(bytes, "bcd");
@@ -415,7 +423,8 @@ async fn ranged_get_and_encoded_key_use_oss_endpoint() -> Result<(), Error> {
 #[nativelink_test]
 async fn single_put_does_not_enable_aws_chunked_encoding() -> Result<(), Error> {
     let mock = StaticReplayClient::new(vec![event(StatusCode::OK, "")]);
-    store(mock.clone())?
+    store(mock.clone())
+        .await?
         .update_oneshot(StoreKey::new_str("key"), "hello".into())
         .await?;
     let requests: Vec<_> = mock.actual_requests().collect();
@@ -469,7 +478,7 @@ async fn multipart_upload_initiates_uploads_and_completes() -> Result<(), Error>
             "<CompleteMultipartUploadResult><ETag>object-etag</ETag></CompleteMultipartUploadResult>",
         ),
     ]);
-    let store = store(mock.clone())?;
+    let store = store(mock.clone()).await?;
     let (mut tx, rx) = make_buf_channel_pair();
     let upload = store.update(StoreKey::new_str("key"), rx, UploadSizeInfo::MaxSize(10));
     let send = async {
@@ -510,7 +519,7 @@ async fn multipart_size_error_aborts_without_publishing() -> Result<(), Error> {
         ),
         event(StatusCode::NO_CONTENT, ""),
     ]);
-    let store = store(mock.clone())?;
+    let store = store(mock.clone()).await?;
     let (mut tx, rx) = make_buf_channel_pair();
     let upload = store.update(StoreKey::new_str("key"), rx, UploadSizeInfo::MaxSize(2));
     let send = async {
@@ -543,7 +552,10 @@ async fn transient_head_retries_through_shared_store() -> Result<(), Error> {
         ),
     ]);
     assert_eq!(
-        store(mock.clone())?.has(StoreKey::new_str("key")).await?,
+        store(mock.clone())
+            .await?
+            .has(StoreKey::new_str("key"))
+            .await?,
         Some(5)
     );
     assert_eq!(mock.actual_requests().count(), 2);
@@ -553,7 +565,7 @@ async fn transient_head_retries_through_shared_store() -> Result<(), Error> {
 #[nativelink_test]
 async fn streaming_read_requests_exact_inclusive_range() -> Result<(), Error> {
     let mock = StaticReplayClient::new(vec![event(StatusCode::PARTIAL_CONTENT, "bcd")]);
-    let store = store(mock.clone())?;
+    let store = store(mock.clone()).await?;
     let (mut tx, mut rx) = make_buf_channel_pair();
     let read = store.get_part(StoreKey::new_str("key"), &mut tx, 1, Some(3));
     let ((), bytes) = futures::try_join!(read, rx.consume(None))?;
@@ -566,7 +578,8 @@ async fn streaming_read_requests_exact_inclusive_range() -> Result<(), Error> {
 #[nativelink_test]
 async fn zero_length_read_makes_no_request() -> Result<(), Error> {
     let mock = StaticReplayClient::new(vec![]);
-    let bytes = store(mock.clone())?
+    let bytes = store(mock.clone())
+        .await?
         .get_part_unchunked(StoreKey::new_str("key"), 1, Some(0))
         .await?;
     assert!(bytes.is_empty());
@@ -582,7 +595,7 @@ async fn endpoint_override_and_temporary_credentials_reach_the_wire() -> Result<
         session_token: Some("TESTTOKEN".into()),
         ..spec()
     };
-    let store = OssStore::new_with_http_client(&spec, mock.clone(), NOW)?;
+    let store = OssStore::new_with_http_client(&spec, mock.clone(), NOW).await?;
     assert_eq!(store.has(StoreKey::new_str("key")).await?, None);
     let requests: Vec<_> = mock.actual_requests().collect();
     assert_eq!(
@@ -599,7 +612,7 @@ async fn endpoint_override_and_temporary_credentials_reach_the_wire() -> Result<
 #[nativelink_test]
 async fn exact_size_error_does_not_publish_an_object() -> Result<(), Error> {
     let mock = StaticReplayClient::new(vec![]);
-    let store = store(mock.clone())?;
+    let store = store(mock.clone()).await?;
     let (mut tx, rx) = make_buf_channel_pair();
     let upload = store.update(StoreKey::new_str("key"), rx, UploadSizeInfo::ExactSize(4));
     let send = async {
@@ -673,7 +686,7 @@ async fn slow_backend_bounds_in_flight_multipart_requests() -> Result<(), Error>
         peak: Arc::new(AtomicUsize::new(0)),
         parts: Arc::new(AtomicUsize::new(0)),
     };
-    let store = OssStore::new_with_http_client(&spec(), client.clone(), NOW)?;
+    let store = OssStore::new_with_http_client(&spec(), client.clone(), NOW).await?;
     let (mut tx, rx) = make_buf_channel_pair();
     let upload = spawn!("oss_multipart_upload", async move {
         store
@@ -736,7 +749,8 @@ async fn configured_credentials_are_isolated_between_stores() -> Result<(), Erro
         },
         mock.clone(),
         NOW,
-    )?;
+    )
+    .await?;
     let second = OssStore::new_with_http_client(
         &ExperimentalOssSpec {
             access_key_id: "OSS_SECOND_KEY".into(),
@@ -745,7 +759,8 @@ async fn configured_credentials_are_isolated_between_stores() -> Result<(), Erro
         },
         mock.clone(),
         NOW,
-    )?;
+    )
+    .await?;
     assert_eq!(first.has(StoreKey::new_str("key")).await?, None);
     assert_eq!(second.has(StoreKey::new_str("key")).await?, None);
     let requests: Vec<_> = mock.actual_requests().collect();

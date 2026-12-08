@@ -1672,6 +1672,7 @@ impl Default for CommonObjectSpec {
             adaptive_read_concurrency: false,
             min_concurrent_reads: default_min_concurrent_reads(),
             max_concurrent_requests: 0,
+            deletion_service: None,
         }
     }
 }

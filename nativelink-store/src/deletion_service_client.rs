@@ -12,19 +12,89 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use futures::stream::unfold;
+use futures::{StreamExt, select};
 use nativelink_config::cas_server::EndpointConfig;
-use nativelink_config::stores::DeletionService;
-use nativelink_proto::com::github::trace_machina::nativelink::caches::DeletionServiceClient as ProtoDeletionServiceClient;
+use nativelink_error::{Error, ResultExt};
+use nativelink_proto::com::github::trace_machina::nativelink::caches::deletion_service_client::DeletionServiceClient as ProtoDeletionServiceClient;
+use nativelink_proto::com::github::trace_machina::nativelink::caches::update_for_deletion_service::Update as ServiceUpdate;
+use nativelink_proto::com::github::trace_machina::nativelink::caches::update_for_listener::Update as ListenerUpdate;
+use nativelink_proto::com::github::trace_machina::nativelink::caches::{
+    ConnectListenerRequest, UpdateForDeletionService,
+};
+use nativelink_util::endpoint::connect_endpoint;
+use nativelink_util::spawn;
+use nativelink_util::task::JoinHandleDropGuard;
+use tonic::Status;
+use tonic::transport::Channel;
 
-struct DeletionServiceClient {
-    client: ProtoDeletionServiceClient,
+#[derive(Debug)]
+#[allow(dead_code)] // items are here to avoid dropping them
+pub struct DeletionServiceClient {
+    client: ProtoDeletionServiceClient<Channel>,
+    listener: JoinHandleDropGuard<Result<(), Error>>,
 }
 
 impl DeletionServiceClient {
-    async fn new(cfg: &EndpointConfig) -> Result<Self, Error> {
+    pub async fn new(
+        cfg: &EndpointConfig,
+        store_kind: &str,
+        store_key: &str,
+    ) -> Result<Self, Error> {
         let transport = connect_endpoint(&cfg).await?;
-        Self {
-            client: ProtoDeletionServiceClient::new(transport),
+        let mut client = ProtoDeletionServiceClient::new(transport);
+        let connect_listener_request = ConnectListenerRequest {
+            listener_id: uuid::Uuid::new_v4().to_string(),
+            store_kind: store_kind.to_string(),
+            store_key: store_key.to_string(),
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        if tx
+            .send(ServiceUpdate::ListenerRequest(connect_listener_request))
+            .await
+            .is_err()
+        {
+            return Err(Status::data_loss("Unable to push to newly created channel").into());
         }
+        let update_for_listener_stream = client
+            .connect_listener(unfold(rx, |mut rx| async move {
+                let update = rx.recv().await?;
+                Some((
+                    UpdateForDeletionService {
+                        update: Some(update),
+                    },
+                    rx,
+                ))
+            }))
+            .await
+            .err_tip(|| "Could not call connect_listener() in worker")?
+            .into_inner();
+
+        let run = || async {
+            let mut update_for_listener_stream_fused = update_for_listener_stream.fuse();
+            loop {
+                select! {
+                    maybe_update = update_for_listener_stream_fused.next() => if maybe_update.is_some() {
+                        match maybe_update.err_tip(|| "UpdateForListener stream closed early")?
+                            .err_tip(|| "Got error in UpdateForListener stream")?
+                            .update
+                            .err_tip(|| "Expected update to exist in UpdateForListener")? {
+                                ListenerUpdate::KeepAlive(()) => {},
+                                ListenerUpdate::Deleted(item) => {todo!("Implement for {item:?}");}
+                                ListenerUpdate::Error(err) => {todo!("Implement for {err:?}");}
+                        }
+                    }
+                }
+                break;
+            }
+            Ok::<(), Error>(())
+        };
+
+        let listener = spawn!("deletion_client", async {
+            run().await?;
+            Ok::<(), Error>(())
+        });
+
+        Ok(Self { client, listener })
     }
 }

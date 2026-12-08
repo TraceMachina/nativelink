@@ -62,10 +62,13 @@ message ConnectListenerRequest {
     /// life of the process.
     string listener_id = 1;
 
-    // List of stores this listener knows about
-    repeated string store_names = 2;
+    // Store kind e.g. s3, r2, etc
+    string store_kind = 2;
 
-    reserved 3; // NextId
+    // Identifier for the underlying store e.g. s3 bucket name
+    string store_key = 3;
+
+    reserved 4; // NextId
 }
 
 message ObjectDeletion {

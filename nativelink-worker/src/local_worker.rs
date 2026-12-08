@@ -41,12 +41,12 @@ use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId};
 use nativelink_util::common::fs;
 use nativelink_util::digest_hasher::DigestHasherFunc;
-use nativelink_util::endpoint::DEFAULT_ENDPOINT_TIMEOUT_S;
+use nativelink_util::endpoint::{DEFAULT_ENDPOINT_TIMEOUT_S, connect_endpoint};
 use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::store_trait::Store;
-use nativelink_util::{background_spawn, spawn, spawn_blocking, tls_utils};
+use nativelink_util::{background_spawn, spawn, spawn_blocking};
 use opentelemetry::context::Context;
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, mpsc};
@@ -114,15 +114,6 @@ fn wall_clock_jitter() -> u32 {
 }
 
 type JitterFn = Box<dyn Fn() -> u32 + Send + Sync>;
-
-/// A configured number of seconds, or the default when unset (0).
-const fn seconds_or(configured: u64, default: Duration) -> Duration {
-    if configured > 0 {
-        Duration::from_secs(configured)
-    } else {
-        default
-    }
-}
 
 /// Sends `GoingAway` within `deadline`. Logged rather than fatal: the stream
 /// close that follows is what removes the worker, this only says why.

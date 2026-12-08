@@ -57,6 +57,7 @@ use tracing::{error, info};
 
 use crate::cas_utils::is_zero_digest;
 use crate::common_s3_utils::{BodyWrapper, TlsClient};
+use crate::deletion_service_client::DeletionServiceClient;
 
 // S3 object cannot be larger than this number. See:
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html
@@ -100,6 +101,9 @@ pub struct S3Store<NowFn> {
     multipart_max_concurrent_uploads: usize,
 
     remove_callbacks: Mutex<Vec<RemoveCallback>>,
+
+    #[allow(dead_code)] // here to keep it from being dropped
+    deletion_client: Option<DeletionServiceClient>,
 }
 
 impl<I, NowFn> S3Store<NowFn>
@@ -178,16 +182,20 @@ where
 
             Client::from_conf(config_builder.build())
         };
-        Self::new_with_client_and_jitter(spec, s3_client, jitter_fn, now_fn)
+        Self::new_with_client_and_jitter(spec, s3_client, jitter_fn, now_fn).await
     }
 
-    pub fn new_with_client_and_jitter(
+    pub async fn new_with_client_and_jitter(
         spec: &ExperimentalAwsSpec,
         s3_client: Client,
         jitter_fn: Arc<dyn Fn(Duration) -> Duration + Send + Sync>,
         now_fn: NowFn,
     ) -> Result<Arc<Self>, Error> {
-        if let Some(deletion_service) = spec.common.deletion_service {}
+        let deletion_client = if let Some(deletion_service) = &spec.common.deletion_service {
+            Some(DeletionServiceClient::new(deletion_service, "s3", &spec.bucket).await?)
+        } else {
+            None
+        };
 
         Ok(Arc::new(Self {
             s3_client: Arc::new(s3_client),
@@ -215,6 +223,7 @@ where
                 .multipart_max_concurrent_uploads
                 .unwrap_or(DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS),
             remove_callbacks: Mutex::new(Vec::new()),
+            deletion_client,
         }))
     }
 

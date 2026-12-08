@@ -12,7 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use nativelink_error::Error;
+use core::time::Duration;
+
+use nativelink_config::cas_server::EndpointConfig;
+use nativelink_error::{Code, Error, ResultExt};
+use tonic::transport::Channel;
+
+use crate::tls_utils;
 
 /// Default endpoint timeout. If this value gets modified the documentation in
 /// `cas_server.rs` must also be updated.
@@ -24,12 +30,21 @@ pub const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 pub const DEFAULT_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 pub const DEFAULT_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
-async fn connect_endpoint(endpoint: &EndpointConfig) -> Result<(), Error> {
+/// A configured number of seconds, or the default when unset (0).
+const fn seconds_or(configured: u64, default: Duration) -> Duration {
+    if configured > 0 {
+        Duration::from_secs(configured)
+    } else {
+        default
+    }
+}
+
+pub async fn connect_endpoint(endpoint: &EndpointConfig) -> Result<Channel, Error> {
     let timeout = endpoint.timeout.unwrap_or(DEFAULT_ENDPOINT_TIMEOUT_S);
     let timeout_duration = Duration::from_secs_f32(timeout);
     let tls_config = tls_utils::load_client_config(&endpoint.tls_config)
         .err_tip(|| "Parsing local worker TLS configuration")?;
-    let endpoint = tls_utils::endpoint_from(&endpoint.uri, tls_config)
+    let channel = tls_utils::endpoint_from(&endpoint.uri, tls_config)
         .map_err(|e| {
             Error::from_std_err(Code::InvalidArgument, &e).append("Invalid URI for worker endpoint")
         })?
@@ -52,7 +67,7 @@ async fn connect_endpoint(endpoint: &EndpointConfig) -> Result<(), Error> {
         ))
         .keep_alive_while_idle(true);
 
-    endpoint.connect().await.map_err(|e| {
+    channel.connect().await.map_err(|e| {
         Error::from_std_err(Code::Internal, &e)
             .append(format!("Could not connect to endpoint {}", endpoint.uri))
     })

@@ -28,9 +28,12 @@ pub struct ConnectListenerRequest {
     /// / life of the process.
     #[prost(string, tag = "1")]
     pub listener_id: ::prost::alloc::string::String,
-    /// List of stores this listener knows about
-    #[prost(string, repeated, tag = "2")]
-    pub store_names: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Store kind e.g. s3, r2, etc
+    #[prost(string, tag = "2")]
+    pub store_kind: ::prost::alloc::string::String,
+    /// Identifier for the underlying store e.g. s3 bucket name
+    #[prost(string, tag = "3")]
+    pub store_key: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ObjectDeletion {
