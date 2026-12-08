@@ -109,6 +109,7 @@ mod tests {
     #[cfg(target_family = "unix")]
     use tokio::sync::watch;
     use tokio::sync::{Semaphore, oneshot};
+    #[cfg(target_os = "linux")]
     use tracing::info;
 
     const DEFAULT_MAX_UPLOAD_TIMEOUT: u64 = 600;
@@ -11607,47 +11608,29 @@ done
             )
             .await?;
 
-        let mut bash_path = which::which("bash")
-            .map_err(|e| Error::from_std_err(Code::Internal, &e))
-            .err_tip(|| "Getting bash path")?;
-        while let Ok(ref new_path) = std::fs::read_link(&bash_path) {
-            bash_path = new_path
-                .to_owned()
-                .canonicalize()
-                .err_tip(|| format!("Canonicalising {}", new_path.display()))?;
-        }
-        let cwd: PathBuf = env::current_dir()?;
-        let relative_bash = pathdiff::diff_paths(&bash_path, &cwd).ok_or_else(|| {
-            Error::new(
-                Code::Internal,
-                format!(
-                    "Getting diff for {} and {}",
-                    bash_path.display(),
-                    cwd.display()
-                ),
-            )
-        })?;
-        info!(?relative_bash, ?cwd, "Canonicalise input");
-        let canonical_path = running_action_impl
-            .canonicalise_path(relative_bash.as_os_str(), &cwd.to_string_lossy().into())
-            .err_tip(|| {
-                format!(
-                    "Canonicalising with {} and {}",
-                    relative_bash.display(),
-                    cwd.display()
-                )
-            })?;
+        // Homebrew's bash is `bin/bash` -> `../Cellar/bash/<version>/bin/bash`.
+        // Canonicalizing that relative target from the process cwd fails even
+        // though the file exists beside the link. The path passed to
+        // `canonicalise_path` is the link, resolved from the layout root.
+        let layout = make_temp_path("canonical_bash_layout");
+        let real_bash = Path::new(&layout).join("opt/homebrew/Cellar/bash/5.3.20/bin/bash");
+        fs::create_dir_all(real_bash.parent().unwrap()).await?;
+        tokio::fs::write(&real_bash, b"").await?;
+        let link_dir = Path::new(&layout).join("opt/homebrew/bin");
+        fs::create_dir_all(&link_dir).await?;
+        let link = link_dir.join("bash");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../Cellar/bash/5.3.20/bin/bash", &link)
+            .err_tip(|| format!("Creating symlink {}", link.display()))?;
+        #[cfg(not(unix))]
+        tokio::fs::write(&link, b"").await?;
 
-        // Because of how pathdiff works, we get a relative_bash starting with
-        // ../../../bin/bash in many test cases, so /usr/bin/bash is a good answer
-        // But the initial bash path may well be /bin/bash, so permit this case
-        // Note the canonicalisation like this only happens if both paths exist
-        if canonical_path.to_str().unwrap() != "/usr/bin/bash"
-            || bash_path.to_str().unwrap() != "/bin/bash"
-        {
-            // If it's anything else, check
-            assert_eq!(canonical_path, bash_path);
-        }
+        let canonical_path = running_action_impl
+            .canonicalise_path(std::ffi::OsStr::new("opt/homebrew/bin/bash"), &layout)
+            .err_tip(|| "Canonicalising opt/homebrew/bin/bash")?;
+        let expected = std::fs::canonicalize(&link)
+            .err_tip(|| format!("Canonicalising {}", link.display()))?;
+        assert_eq!(canonical_path, expected);
         Ok(())
     }
 

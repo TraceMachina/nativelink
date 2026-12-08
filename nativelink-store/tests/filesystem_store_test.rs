@@ -2767,6 +2767,21 @@ async fn unref_does_not_orphan_content_file_when_temp_dir_missing() -> Result<()
 #[nativelink_test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_upload_burst_round_trip_test() -> Result<(), Error> {
     const NUM_BLOBS: u64 = 200;
+    // Each in-flight upload holds its file and, on macOS, a duplicate
+    // descriptor for `fsync`. Two hundred of those exceed the usual soft
+    // limit of 256, so raise this process before the burst.
+    #[cfg(unix)]
+    {
+        const OPEN_FILES: u64 = 4096;
+        let limit = rlimit::increase_nofile_limit(OPEN_FILES)
+            .err_tip(|| "Raising the open-file limit for the upload burst")?;
+        if limit < OPEN_FILES {
+            return Err(make_err!(
+                Code::Internal,
+                "open-file hard limit is {limit}; {NUM_BLOBS} concurrent uploads need {OPEN_FILES}"
+            ));
+        }
+    }
     let content_path = make_temp_path("content_path_burst");
     let temp_path = make_temp_path("temp_path_burst");
     let spec = FilesystemSpec {
