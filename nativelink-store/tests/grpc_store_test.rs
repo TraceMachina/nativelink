@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,34 +22,43 @@ use async_lock::Mutex;
 use bytes::Bytes;
 use futures::stream::{self, unfold};
 use futures::{Stream, StreamExt};
-use nativelink_config::stores::{GrpcEndpoint, GrpcSpec, Retry, StoreType};
+use nativelink_config::stores::{
+    EvictionPolicy, FastSlowSpec, GrpcEndpoint, GrpcSpec, MemorySpec, Retry, StoreDirection,
+    StoreSpec, StoreType,
+};
 use nativelink_error::{Error, ResultExt};
 use nativelink_macro::nativelink_test;
+use nativelink_proto::build::bazel::remote::execution::v2::action_cache_server::{
+    ActionCache, ActionCacheServer,
+};
 use nativelink_proto::build::bazel::remote::execution::v2::content_addressable_storage_server::{
     ContentAddressableStorage, ContentAddressableStorageServer,
 };
 use nativelink_proto::build::bazel::remote::execution::v2::{
-    BatchReadBlobsRequest, BatchReadBlobsResponse, BatchUpdateBlobsRequest,
+    ActionResult, BatchReadBlobsRequest, BatchReadBlobsResponse, BatchUpdateBlobsRequest,
     BatchUpdateBlobsResponse, Digest, FindMissingBlobsRequest, FindMissingBlobsResponse,
-    GetTreeRequest, GetTreeResponse, SpliceBlobRequest, SpliceBlobResponse, SplitBlobRequest,
-    SplitBlobResponse, batch_update_blobs_request, batch_update_blobs_response, chunking_function,
-    compressor, digest_function,
+    GetActionResultRequest, GetTreeRequest, GetTreeResponse, SpliceBlobRequest, SpliceBlobResponse,
+    SplitBlobRequest, SplitBlobResponse, UpdateActionResultRequest, batch_update_blobs_request,
+    batch_update_blobs_response, chunking_function, compressor, digest_function,
 };
 use nativelink_proto::google::bytestream::byte_stream_server::{ByteStream, ByteStreamServer};
 use nativelink_proto::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
     WriteResponse,
 };
+use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_store::grpc_store::GrpcStore;
+use nativelink_store::memory_store::MemoryStore;
 use nativelink_util::background_spawn;
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::proto_stream_utils::{
     MAX_WRITE_REQUEST_DATA_BYTES, WriteRequestStreamWrapper,
 };
-use nativelink_util::store_trait::{StoreKey, StoreLike, UploadSizeInfo};
+use nativelink_util::store_trait::{Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo};
 use nativelink_util::telemetry::ClientHeaders;
 use opentelemetry::Context;
+use prost::Message;
 use regex::Regex;
 use tokio::time::timeout;
 use tonic::metadata::KeyAndValueRef;
@@ -1108,5 +1118,212 @@ async fn incomplete_oneshot_cas_upload_never_sends_remote_write() -> Result<(), 
         );
     }
     assert!(server.write_requests.lock().await.is_empty());
+    Ok(())
+}
+
+#[derive(Debug, Default, Clone)]
+struct FakeActionCacheServer {
+    entries: Arc<Mutex<HashMap<DigestInfo, ActionResult>>>,
+    get_count: Arc<AtomicU64>,
+    fail_with: Arc<Mutex<Option<tonic::Code>>>,
+}
+
+#[tonic::async_trait]
+impl ActionCache for FakeActionCacheServer {
+    async fn get_action_result(
+        &self,
+        request: Request<GetActionResultRequest>,
+    ) -> Result<Response<ActionResult>, Status> {
+        self.get_count.fetch_add(1, Ordering::Relaxed);
+        let fail_code = *self.fail_with.lock().await;
+        if let Some(code) = fail_code {
+            return Err(Status::new(code, "injected action cache failure"));
+        }
+        let digest = request
+            .into_inner()
+            .action_digest
+            .ok_or_else(|| Status::invalid_argument("missing action_digest"))
+            .and_then(|d| {
+                DigestInfo::try_from(d).map_err(|e| Status::invalid_argument(e.to_string()))
+            })?;
+        self.entries
+            .lock()
+            .await
+            .get(&digest)
+            .cloned()
+            .map(Response::new)
+            .ok_or_else(|| Status::not_found("action result not found"))
+    }
+
+    async fn update_action_result(
+        &self,
+        request: Request<UpdateActionResultRequest>,
+    ) -> Result<Response<ActionResult>, Status> {
+        let req = request.into_inner();
+        let digest = req
+            .action_digest
+            .ok_or_else(|| Status::invalid_argument("missing action_digest"))
+            .and_then(|d| {
+                DigestInfo::try_from(d).map_err(|e| Status::invalid_argument(e.to_string()))
+            })?;
+        let action_result = req
+            .action_result
+            .ok_or_else(|| Status::invalid_argument("missing action_result"))?;
+        self.entries
+            .lock()
+            .await
+            .insert(digest, action_result.clone());
+        Ok(Response::new(action_result))
+    }
+}
+
+async fn start_fake_ac_server() -> Result<(FakeActionCacheServer, String), Error> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let incoming = TcpIncoming::from(listener);
+    let server = FakeActionCacheServer::default();
+    let server_clone = server.clone();
+    background_spawn!("fake_ac_server", async move {
+        drop(
+            Server::builder()
+                .add_service(ActionCacheServer::new(server_clone))
+                .serve_with_incoming(incoming)
+                .await,
+        );
+    });
+    Ok((server, format!("http://{addr}")))
+}
+
+fn ac_spec(endpoint: String) -> GrpcSpec {
+    let mut spec = test_spec(endpoint, false);
+    spec.store_type = StoreType::Ac;
+    spec
+}
+
+#[nativelink_test]
+async fn ac_has_returns_encoded_len_and_maps_not_found_to_none() -> Result<(), Error> {
+    let (server, endpoint) = start_fake_ac_server().await?;
+    let store = GrpcStore::new(&ac_spec(endpoint))?;
+
+    let present = DigestInfo::try_new(VALID_HASH, 128)?;
+    let missing = DigestInfo::try_new(
+        "fedcba9876543210000000000000000000010000000000000123456789abcdef",
+        64,
+    )?;
+    let action_result = ActionResult {
+        exit_code: 42,
+        stdout_raw: Bytes::from_static(b"hello action cache"),
+        ..Default::default()
+    };
+    let expected_len = u64::try_from(action_result.encoded_len())?;
+    assert!(expected_len > 0);
+    server.entries.lock().await.insert(present, action_result);
+
+    let keys = [StoreKey::Digest(present), StoreKey::Digest(missing)];
+    let mut results = [None, None];
+    Pin::new(store.as_ref())
+        .has_with_results(&keys, &mut results)
+        .await?;
+    assert_eq!(results, [Some(expected_len), None]);
+
+    // Non-NotFound upstream errors must still propagate rather than masquerading as misses.
+    *server.fail_with.lock().await = Some(tonic::Code::PermissionDenied);
+    let err = store.has(present).await.unwrap_err();
+    assert_eq!(err.code, tonic::Code::PermissionDenied);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn fast_slow_over_grpc_ac_populates_fast_tier_in_one_rpc() -> Result<(), Error> {
+    for slow_direction in [StoreDirection::Both, StoreDirection::ReadOnly] {
+        let (server, endpoint) = start_fake_ac_server().await?;
+        let upstream = GrpcStore::new(&ac_spec(endpoint))?;
+
+        let action_digest = DigestInfo::try_new(VALID_HASH, 256)?;
+        let action_result = ActionResult {
+            exit_code: 7,
+            stdout_raw: Bytes::from_static(b"cached stdout payload"),
+            ..Default::default()
+        };
+        let encoded = Bytes::from(action_result.encode_to_vec());
+        server
+            .entries
+            .lock()
+            .await
+            .insert(action_digest, action_result);
+
+        // Use a bounded MemoryStore (max_bytes > 0) so the oversized-entry check is exercised too.
+        let fast = MemoryStore::new(&MemorySpec {
+            eviction_policy: Some(EvictionPolicy {
+                max_bytes: 1024 * 1024,
+                ..Default::default()
+            }),
+        });
+        let fast_slow = FastSlowStore::new(
+            &FastSlowSpec {
+                fast: StoreSpec::Memory(MemorySpec::default()),
+                fast_direction: StoreDirection::Both,
+                slow: StoreSpec::Memory(MemorySpec::default()),
+                slow_direction,
+                bypass_dedup_threshold_bytes: 0,
+                has_slow_write_wait_timeout_s: 0,
+                leader_inactivity_timeout_s: 0,
+            },
+            Store::new(fast.clone()),
+            Store::new(upstream),
+        );
+
+        // First read misses fast tier, fetches upstream in a single GetActionResult RPC
+        // (LazyExistenceOnSync skips the sizing has()), and populates fast tier.
+        let fetched = fast_slow.get_part_unchunked(action_digest, 0, None).await?;
+        assert_eq!(fetched, encoded);
+        assert_eq!(
+            server.get_count.load(Ordering::Relaxed),
+            1,
+            "LazyExistenceOnSync should avoid a duplicate sizing GetActionResult RPC"
+        );
+        assert_eq!(
+            fast.has(action_digest).await?,
+            Some(u64::try_from(encoded.len())?)
+        );
+
+        // Second read is served strictly from the local fast tier with zero upstream RPCs.
+        let fetched_again = fast_slow.get_part_unchunked(action_digest, 0, None).await?;
+        assert_eq!(fetched_again, encoded);
+        assert_eq!(server.get_count.load(Ordering::Relaxed), 1);
+
+        // Missing entry surfaces cleanly as NotFound without poisoning fast tier.
+        let missing = DigestInfo::try_new(
+            "fedcba9876543210000000000000000000010000000000000123456789abcdef",
+            128,
+        )?;
+        let err = fast_slow
+            .get_part_unchunked(missing, 0, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, tonic::Code::NotFound);
+        assert_eq!(fast.has(missing).await?, None);
+
+        // Write through FastSlowStore respects slow_direction.
+        let written_digest = DigestInfo::try_new(
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            64,
+        )?;
+        let written_ar = ActionResult {
+            exit_code: 0,
+            stderr_raw: Bytes::from_static(b"written via secondary"),
+            ..Default::default()
+        };
+        let written_bytes = Bytes::from(written_ar.encode_to_vec());
+        fast_slow
+            .update_oneshot(written_digest, written_bytes.clone())
+            .await?;
+        assert_eq!(
+            fast.has(written_digest).await?,
+            Some(u64::try_from(written_bytes.len())?)
+        );
+        let in_upstream = server.entries.lock().await.contains_key(&written_digest);
+        assert_eq!(in_upstream, slow_direction == StoreDirection::Both);
+    }
     Ok(())
 }
