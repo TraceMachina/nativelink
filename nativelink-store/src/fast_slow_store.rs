@@ -1344,6 +1344,8 @@ impl StoreDriver for FastSlowStore {
         // order to get here the fast store will have been populated.  There's
         // an outside chance it was evicted, but that's slim.
         if let Some(writer) = writer.take() {
+            // TODO(matdexir): retry iteratively. A recursive `get_part` keeps a
+            // frame per eviction and can overflow the stack.
             self.get_part(key, writer, offset, length).await
         } else {
             // This was the thread that did the streaming already, lucky duck.
