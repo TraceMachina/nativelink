@@ -22,7 +22,7 @@ at https://docs.nativelink.com/llms.txt, https://docs.nativelink.com/llms-small.
 
 - [NativeLink: build infrastructure for the agentic era](https://nativelink.com/): When agents write your code, your build system is the bottleneck. NativeLink is the high-performance remote build cache and remote execution platform for Bazel and beyond.
 - [Product](https://nativelink.com/product): One platform: remote caching, remote execution and observability in a single Rust-native binary, for codebases that grow faster than they can be provisioned.
-- [Pricing](https://nativelink.com/pricing): Three tiers: self-host the source-available release for free with no limits, or license the full platform for your whole company as Enterprise Tier 1 or Tier 2. Enterprise is quoted by email and priced on the licence portal, not on this page.
+- [Pricing](https://nativelink.com/pricing): Three tiers: self-host the source-available release for free with no limits, or license the full platform starting at $149 per engineer per month. For volume discounts, forward deployment, or advanced support options, contact us.
 - [For agents](https://nativelink.com/agents): What NativeLink is and how to read about it as a machine: the fetch order for the three llms files, the MCP server's five tools, skills for Claude Code, Codex and Cursor, and the rules for contributing with an agent.
 - [Company](https://nativelink.com/company): NativeLink is built by Trace Machina, whose mission is to accelerate the progress of humanity in the machine age.
 - [Community](https://nativelink.com/community): Where to read, ask and contribute: the docs, the NativeLink Slack, and the GitHub repository with its contributors.
@@ -64,6 +64,7 @@ The complete map is at https://docs.nativelink.com/llms.txt; the sections below 
 - [AI coding agents](https://docs.nativelink.com/use-cases/ai-coding-agents): An agent's edit-build-test loop runs far more often than a human's, so build time sets both its wall clock and a large part of its token bill, and a shared cache turns most of those iterations into downloads.
 - [Autonomous operation](https://docs.nativelink.com/use-cases/autonomous-operation): What it takes for a build farm to grow and shrink with demand without anyone watching it: which properties NativeLink gives you, which pieces you assemble yourself, and where the seams are.
 - [Silicon and large builds](https://docs.nativelink.com/use-cases/silicon-and-large-builds): For chip and EDA teams: regressions, licence-bound vendor tools, huge artifacts and a busy mixed grid. NativeLink caches what has already run, executes the rest on the right machines, and runs in your own infrastructure.
+- [Robotics, autonomy and simulation](https://docs.nativelink.com/use-cases/robotics-autonomy-and-simulation): For robotics and autonomous-vehicle teams: GPU-hungry simulation, synthetic data and evaluation runs that repeat the same work. NativeLink caches what has already run, routes the rest to the right GPU workers, and runs in your own infrastructure.
 
 ### Getting started
 
@@ -190,7 +191,7 @@ The complete map is at https://docs.nativelink.com/llms.txt; the sections below 
 
 ## Pricing and contact
 
-- [Pricing](https://nativelink.com/pricing): Open Source is free with no limits; Enterprise is one org-wide licence in two tiers, priced on https://enterprise.nativelink.com. To discuss pricing, email contact@tracemachina.com.
+- [Pricing](https://nativelink.com/pricing): Open Source is free with no limits; Enterprise starts at $149 per engineer per month, and volume discounts, forward deployment, or advanced support are quoted via contact@tracemachina.com.
 - [Contact](https://nativelink.com/contact): contact@tracemachina.com for general and sales, security@tracemachina.com for disclosures, legal@tracemachina.com for legal.
 - [Slack](https://nativelink.com/community#slack): request an invite to the community workspace.
 

@@ -78,6 +78,25 @@ commit_parsers = [
 
   # Custom rules for specific commits.
 
+  # v1.9.4: pinned by subject, since their bodies trip the generic word rules.
+  { message = "Fix the nightly Simulation pin, weekly link sweep, and duplicate Slack alerts", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Give macOS main executables and listed libraries their own inode", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Keep Bazelisk's download across RBE toolchain runs", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Keep the executable bit on empty executable inputs on Linux", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Remove kubernetes folder", group = "<!-- 6 -->⚙️ Miscellaneous" },
+  { message = "Remove leftover Pulumi tooling and broken kustomizations", group = "<!-- 6 -->⚙️ Miscellaneous" },
+  { message = "Require PR screenshots for website and docs changes", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run Vale, Web and Release references on branch builds of pull requests", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "hold a worker for a queued action that is passed over", group = "<!-- 2 -->🐛 Bug Fixes" },
+
+  # v1.9.3: pinned by subject, since their bodies trip the generic word rules.
+  { message = "Fix a scheduler wedge behind an abandoned worker-pool lock wait", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Fix main's Buildkite asan and Integration failures", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Name the field in service entry errors and warn on unknown fields", group = "<!-- 1 -->⛰️  Features" },
+  { message = "Run CI / Fuzz on Buildkite", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run CI / Integration on Buildkite", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run the nightly jobs on Buildkite", group = "<!-- 4 -->🧪 Testing & CI" },
+
   # v1.9.2: pinned by subject, since their bodies trip the generic word rules.
   { message = "Add Buildkite steps for the nativelink-ci pipelines", group = "<!-- 4 -->🧪 Testing & CI" },
   { message = "Add the advanced version of the bazel retry script", group = "<!-- 4 -->🧪 Testing & CI" },

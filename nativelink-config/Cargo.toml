@@ -4,7 +4,7 @@ lints.workspace = true
 [package]
 edition = "2024"
 name = "nativelink-config"
-version = "1.9.2"
+version = "1.9.4"
 
 [dependencies]
 nativelink-error = { path = "../nativelink-error" }
@@ -19,7 +19,7 @@ schemars = { version = "1.2.1", default-features = false, features = [
   "std",
 ], optional = true }
 serde = { version = "1.0.219", default-features = false, features = ["derive"] }
-serde_json = { version = "1.0.140", default-features = false, features = [
+serde_json = { version = "1.0.157", default-features = false, features = [
   "std",
 ] }
 serde_json5 = { version = "0.2.1", default-features = false }

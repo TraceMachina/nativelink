@@ -24,8 +24,12 @@ const CONFIG_DIRS: &[&str] = &[
     "nativelink-config/examples",
     "deployment-examples",
     "integration_tests",
-    "kubernetes",
 ];
+
+/// Directories checked only when they are present. Bazel's `.bazelignore`
+/// keeps `toolchain-examples` (a workspace of its own) out of the test's
+/// runfiles, so only the Cargo run of this test sees it.
+const OPTIONAL_CONFIG_DIRS: &[&str] = &["toolchain-examples"];
 
 /// Configs that are deliberately incomplete and only need to *parse*.
 ///
@@ -86,6 +90,11 @@ fn test_all_configs() {
     let root = repo_root();
     let configs: Vec<PathBuf> = CONFIG_DIRS
         .iter()
+        .chain(
+            OPTIONAL_CONFIG_DIRS
+                .iter()
+                .filter(|dir| root.join(dir).is_dir()),
+        )
         .flat_map(|dir| json5_files(&root.join(dir)))
         .collect();
     assert!(
@@ -122,6 +131,14 @@ fn test_all_configs() {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
+        let unknown: Vec<String> = config
+            .problems()
+            .iter()
+            .filter(|problem| problem.message.starts_with("unknown field `"))
+            .map(ToString::to_string)
+            .collect();
+        assert!(unknown.is_empty(), "{name} has unknown fields: {unknown:?}");
+
         if PARSE_ONLY_FRAGMENTS.contains(&file_name) {
             assert!(
                 config.validate_references().is_err(),

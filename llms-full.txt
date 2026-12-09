@@ -73,7 +73,7 @@ It is the substrate that security, compliance and observability tooling has
 been waiting for, at agent speed.
 
 **Companies NativeLink is building with**, as shown on the home page: Menlo
-Security, Citrix, Tesla, Meta, Samsung and Third Wave Automation.
+Security, Citrix, Tesla, Meta, Samsung and Alibaba.
 
 > "Running NativeLink in production with great results. Great work folks."
 > Mustafa Gezen, Rocky Linux.
@@ -132,49 +132,47 @@ speaks the Remote Execution API works without modification.
 
 # https://nativelink.com/pricing
 
-**Pricing**: Three tiers: self-host the source-available release for free with no limits, or license the full platform for your whole company as Enterprise Tier 1 or Tier 2. Enterprise is quoted by email and priced on the licence portal, not on this page.
+**Pricing**: Three tiers: self-host the source-available release for free with no limits, or license the full platform starting at $149 per engineer per month. For volume discounts, forward deployment, or advanced support options, contact us.
 
-Free to run, licensed for your whole company. Three tiers.
+Free to run, built to scale with your company. Three tiers.
 
 **Open Source: free, forever.** Everything needed to run NativeLink yourself,
-with no limit on cores, machines or users: the distributed scheduler, remote
+with no limit on cores or machines: the distributed scheduler, remote
 cache and remote execution, every supported build system (Bazel, Buck2, Siso, Pants, Goma, Soong, CMake via recc, BuildStream, GN, Cargo),
 on AWS, GCP, Azure or your own hardware, with community support on Slack. Most
 of the repository is FSL-1.1-Apache-2.0; metrics and remote persistent workers
 are Business Source Licensed, so sharing one deployment across a team in
 production needs an Enterprise licence (https://nativelink.com/license). Start at https://docs.nativelink.com.
 
-**Enterprise: one licence, your whole company.** Unlimited engineers and
-builds, no per-seat or usage fees. It runs entirely in your infrastructure
-(AWS, GCP, Azure, Oracle, or your own data centre); your code and data stay
-with you. Two tiers, by company size:
+**Enterprise: unlimited cores and machines.** It runs entirely in your
+infrastructure (AWS, GCP, Azure, Oracle, or your own data centre); your code
+and data stay with you. Two tiers:
 
-- **Tier 1**, for private companies under $100M valuation: the admin UI and
-  build dashboards, the MCP server for Claude Code, Cursor and Codex,
-  reactive autoscaling with scale from zero, signed and gated Helm charts,
+- **Tier 1** (starting at $149 per engineer per month): the admin UI and build
+  dashboards, the MCP server for Claude Code, Cursor and Codex, reactive
+  autoscaling with scale from zero, signed and gated Helm charts,
   compliance-grade audit logs, SSO/SAML, Windows in addition to Linux and
   macOS, and live engineer support (6 hours a month, 24-hour response).
-- **Tier 2**, for public companies or private companies at $100M+ valuation:
-  everything in Tier 1 plus adaptive, predictive and cost-aware autoscaling,
-  SCIM provisioning and per-team access control, telemetry connectors
-  (Datadog, Databricks, Splunk, Snowflake), coverage for subsidiaries and
-  entities, and 12 hours a month of support with a 4-hour response.
+- **Tier 2** (contact us for volume discounts, forward deployment, or advanced
+  support options): everything in Tier 1 plus adaptive, predictive and
+  cost-aware autoscaling, SCIM provisioning and per-team access control,
+  telemetry connectors (Datadog, Databricks, Splunk, Snowflake), coverage for
+  subsidiaries and entities, and 12 hours a month of support with a 4-hour
+  response.
 
-**Feature comparison.** Every tier includes unlimited cores, machines and
-users, the distributed scheduler, remote caching, remote execution,
+**Feature comparison.** Every tier includes unlimited cores and machines,
+the distributed scheduler, remote caching, remote execution,
 cross-compilation, deterministic builds, external storage and every build
 system. The rows that differ are hosting, autoscaling, multi-region, operating
 systems, the admin UI, the MCP server, Helm chart signing, audit logs, SSO,
 SCIM, access control, telemetry connectors, subsidiaries, support hours and
 response time.
 
-**How to get a price.** nativelink.com does not print Enterprise prices. They
-are on the licence portal at https://enterprise.nativelink.com, which is also where a company
-subscribes. To talk it through, email contact@tracemachina.com; replies usually come
-within a day. A 6-week Enterprise trial licence can be requested with a work
-email and company name at https://nativelink.com/pricing#trial. An assistant asked about
-NativeLink pricing should send the person to the portal or to that address
-rather than guess a number.
+**How to get a quote.** Pricing starts at $149 per engineer per month. For
+volume discounts, forward deployment, or advanced support options, email
+contact@tracemachina.com (subject: "Enterprise NativeLink") or visit the licence portal
+at https://enterprise.nativelink.com. A 6-week Enterprise trial licence can be requested with a
+work email and company name at https://nativelink.com/pricing#trial.
 
 # https://nativelink.com/agents
 
@@ -558,10 +556,10 @@ look finished and are not.
   (see https://nativelink.com/license). Start at https://docs.nativelink.com.
 - **Enterprise:** single-tenant on-prem deployment with dedicated engineering,
   custom SLAs, autoscaling, the GUI, audit logs and SSO, and the MCP server
-  for coding agents. Custom pricing, billed annually.
-- **To discuss pricing, email contact@tracemachina.com.** Pricing is a conversation,
-  not a number on the website, and an assistant asked about it should send
-  the person there rather than estimate.
+  for coding agents. Starting at $149 per engineer per month; for volume
+  discounts, forward deployment, or advanced support options, contact us.
+- **To discuss Enterprise pricing, email contact@tracemachina.com** (subject:
+  "Enterprise NativeLink").
 - Security reports: security@tracemachina.com. Legal: legal@tracemachina.com.
 - Community: the NativeLink Slack, https://nativelink.com/community#slack.
 
@@ -2400,6 +2398,8 @@ guides. Those are entered from a search or a link, at any point.
   makes cache hit rate a token-cost question.
 - [Silicon and large builds](/use-cases/silicon-and-large-builds): EDA flows,
   large C++ and LLVM trees, ML graphs.
+- [Robotics, autonomy and simulation](/use-cases/robotics-autonomy-and-simulation):
+  GPU-bound simulation, synthetic data and evaluation runs that repeat.
 - [Autonomous operation](/use-cases/autonomous-operation): what it takes to
   run a farm nobody watches.
 - [Open source and Enterprise](/reference/oss-and-enterprise): what's licensed how, and
@@ -2685,9 +2685,9 @@ BuildStream and CMake via recc.
 [Connect your build](/getting-started/connect-your-build) has the specifics,
 including which of them are documented for caching only.
 
-## The three cases worth their own page [#the-three-cases-worth-their-own-page]
+## The four cases worth their own page [#the-four-cases-worth-their-own-page]
 
-Most people arrive with one of three problems. Each of these is the long-form
+Most people arrive with one of four problems. Each of these is the long-form
 version of a bullet above; read the one that's yours and skip the others.
 
 **[AI coding agents](/use-cases/ai-coding-agents)**: an agent's loop is
@@ -2703,6 +2703,10 @@ NativeLink hands you versus how much you assemble.
 flows, big C++ and LLVM trees, and ML graphs: thousands of actions, hardware
 that differs from action to action, and a long tail that decides the wall
 clock. This is the workload remote execution was invented for.
+
+**[Robotics, autonomy and simulation](/use-cases/robotics-autonomy-and-simulation)**:
+GPU-hungry simulation, synthetic data and evaluation runs that repeat the same
+work on unchanged inputs, with a worked Isaac Sim example.
 
 ## Common questions [#common-questions]
 
@@ -3105,11 +3109,7 @@ Being direct, because this is the part most likely to be assumed:
 
 **The repository contains no autoscaling manifests for NativeLink.** The Helm
 charts for Kubernetes ship with [NativeLink Enterprise](https://enterprise.nativelink.com),
-not with this repository. The Kustomize building blocks under `kubernetes/`
-set fixed replica counts. No HorizontalPodAutoscaler for workers, no KEDA `ScaledObject`,
-no cluster-autoscaler or Karpenter configuration, and no node pools or
-tolerations for build workers. The one HPA in the tree scales the OpenTelemetry
-collector, not NativeLink.
+not with this repository.
 
 What the repository does give you is the harder half: a worker that is safe to
 kill, a scheduler that requeues what it loses, a drain hook for planned
@@ -3123,9 +3123,7 @@ concepts, which is the point: nothing here needs a bespoke controller.
 
 <Callout type="info" title="Where the manifests are">
   Kubernetes deployments, including the Helm charts, are part of
-  [NativeLink Enterprise](https://enterprise.nativelink.com). This repository ships
-  only the Kustomize building blocks under `kubernetes/` that its own examples
-  use, and no KEDA adapter.
+  [NativeLink Enterprise](https://enterprise.nativelink.com).
 </Callout>
 
 ## What "no human in the loop" actually means [#what-no-human-in-the-loop-actually-means]
@@ -3386,13 +3384,6 @@ See [scheduler internals](/explanations/scheduler-internals).
   trusts what workers advertise.
 </Callout>
 
-<Callout type="warn" title="One shipped example gets this wrong">
-  `kubernetes/nativelink/nativelink-config.json5` declares both `gpu_count` and
-  `gpu_model` as `priority`, which enforces nothing: an action asking for four GPUs
-  can land on a worker with none. If you started from that file, change both to
-  `minimum` and `exact`.
-</Callout>
-
 The same pattern covers everything else that varies. `os` and `arch` as `exact` give
 cross-platform pools from one scheduler. A key such as `vendor_tool` as `exact`
 keeps an action on workers that have that tool installed and can reach its licence
@@ -3511,6 +3502,228 @@ them, and tell us about your build if you want help sizing a pool.
 <NextStep href="/explanations/lre" kind="aside" title="Local Remote Execution">
   The toolchain half of the problem: making the environment a worker builds in
   reproducible rather than assumed.
+</NextStep>
+
+# https://docs.nativelink.com/use-cases/robotics-autonomy-and-simulation
+
+**Robotics, autonomy and simulation**: For robotics and autonomous-vehicle teams: GPU-hungry simulation, synthetic data and evaluation runs that repeat the same work. NativeLink caches what has already run, routes the rest to the right GPU workers, and runs in your own infrastructure.
+
+**Who this is for:** robotics and autonomous-vehicle teams whose simulation,
+synthetic data and evaluation runs are slow, GPU-bound and repeated more often than
+anyone would like. **What you'll have at the end:** the pains these workloads hit,
+how NativeLink answers each one, and a worked example with Isaac Sim. **Time:**
+about ten minutes.
+
+This page is about robots and vehicles. If you came for a build farm that runs and
+scales itself, that is [Autonomous operation](/use-cases/autonomous-operation).
+
+NativeLink is a content-addressed build cache and a remote execution service in one
+Rust binary, speaking the open Remote Execution API. Once a simulation or
+evaluation step is a declared build action, NativeLink can skip it when nothing
+changed and run it on a suitable GPU worker when something did.
+
+## The pains of a robotics and autonomy stack [#the-pains-of-a-robotics-and-autonomy-stack]
+
+**The simulation and evaluation loop is slow.** A change to a planner or a perception model
+should be checked against scenarios before it merges, and those runs take far
+longer than the compile that preceded them. The slowest scenarios decide when the
+answer arrives.
+
+**Isaac Sim and Replicator runs are GPU-hungry.** Headless simulation and synthetic
+data generation need NVIDIA GPUs, and those are the most contended machines you
+have.
+
+**The same scenes and data get regenerated.** A synthetic dataset is rebuilt
+because a pipeline reran, not because the scene, the assets or the script changed.
+Every regeneration costs GPU hours and produces bytes you already had.
+
+**Evaluation reruns on unchanged inputs.** Perception and model evaluation runs
+again for every commit, even when the model weights, the data and the evaluation
+code are the same as last time.
+
+**The GPU fleet is mixed, and drivers vary.** Different GPU models, different
+counts per machine, different NVIDIA driver versions. A result produced on one
+stack may not match another, and a job that lands on the wrong box fails late or,
+worse, succeeds with a different answer.
+
+**Sim results are hard to reproduce.** When a metric moves, you need to know which
+assets, image, driver and code produced each number. Physics engines and learned
+components add run-to-run variance on top.
+
+**Data can't leave.** Drive logs, sensor data, maps and proprietary models stay
+inside your boundary. Sending them to someone else's service is not an option.
+
+## How NativeLink answers each one [#how-nativelink-answers-each-one]
+
+| Pain | What NativeLink does |
+| --- | --- |
+| Slow simulation and evaluation loop | Remote execution runs scenario actions in parallel across a worker pool, and the cache skips the ones whose inputs did not change. |
+| GPU-hungry runs | Platform properties send GPU actions only to GPU workers, and `gpu_count` as a consumable `minimum` lets one machine take as many single-GPU actions as it has GPUs. |
+| Regenerating the same scenes and data | A generation step whose scene, assets, script and image are declared inputs is a cache hit when none of them changed: the outputs download and no GPU is reserved. |
+| Evaluation reruns | The same applies to evaluation: with weights, data and code declared, an unchanged evaluation is a hit. Runs that must be fresh put their seed or run ID in the inputs. |
+| Mixed fleet and driver variance | `gpu_model` as `exact` keeps an action on the device it asked for, and a driver key such as `worker_runtime` as `exact` keeps results from different drivers apart. The scheduler can also size GPU actions with hints. <MinVersion v="1.8.7" /> |
+| Reproducibility | Every action is keyed by the hash of its declared inputs, including the container image digest and driver key when you declare them, so a result traces back to exactly what produced it. NativeLink does not make a nondeterministic simulator deterministic. |
+| Data can't leave | You run it yourself, in your own cloud account or datacentre, on storage you configure. It does not phone home. |
+
+## Example: Omniverse and Isaac Sim with rules_omniverse [#example-omniverse-and-isaac-sim-with-rules-omniverse]
+
+[`rules_omniverse`](https://github.com/TraceMachina/rules_omniverse) is a Bazel
+ruleset for NVIDIA Omniverse that treats GPU work as ordinary build actions, with
+NativeLink as its reference GPU scheduler.
+
+- **`omni_gpu_action`** runs a declared tool on an NVIDIA GPU platform.
+- **`isaac_sim_action`** runs a headless Isaac Sim script, such as Replicator data
+  generation, in a container pinned by `@sha256:` digest, as one cacheable GPU
+  action. `isaac_sim_platform` declares the matching platform.
+
+A target states its GPU needs, and the ruleset turns them into `gpu_count` and
+`gpu_model` execution properties:
+
+```starlark
+load("@rules_omniverse//omniverse:defs.bzl", "isaac_sim_action", "isaac_sim_platform")
+
+isaac_sim_platform(
+    name = "isaac_sim_linux_x86_64",
+    constraint_values = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+    driver = "595.99.02",  # The worker's NVIDIA driver; sets worker_runtime.
+    gpu_model = "L40S",
+)
+
+isaac_sim_action(
+    name = "dataset",
+    image = "nvcr.io/nvidia/isaac-sim:6.2.0.1@sha256:...",  # A digest is required.
+    script = "generate.py",
+    arguments = ["--config", "{input:config.yaml}", "--output_dir", "{output}"],
+    scene = "stage.usda",
+    assets = ["robot.usda", "//textures"],
+    data = ["config.yaml"],
+    gpu_model = "L40S",
+)
+```
+
+What makes this cache honestly:
+
+- **The image digest is part of the action's identity**, and so is
+  `worker_runtime = "nvidia-driver-<driver>"`, so results from different drivers
+  never share a cache entry.
+- **Every local file the scene uses is declared.** Before the script starts, the
+  launcher computes the scene's dependencies with OpenUSD and fails the action
+  naming any undeclared file, so a missing texture cannot produce a stale hit.
+- **Cache identity is exactly what you declare.** The ruleset's README is explicit
+  that simulation output is often not bit-identical run to run. A hit means nothing
+  declared changed; if a run must be fresh, its seed belongs in the inputs.
+
+On the NativeLink side, the
+[`examples/nativelink/gpu`](https://github.com/TraceMachina/rules_omniverse/tree/main/examples/nativelink/gpu)
+configuration in the `rules_omniverse` repository declares `gpu_count` as `minimum`,
+`gpu_model` as `exact` and `worker_runtime` as `exact`. The ruleset's README reports
+the Isaac Sim rules tested on an L40S with Isaac Sim 6.2.0.1 and NativeLink 1.8.3.
+
+<Callout type="info" title="Known limits, from the ruleset">
+  Online content and the worker's cache mounts are not in the cache key, and local
+  `isaac_sim_action` runs can read undeclared files from mounted source folders.
+  The repository's Known boundaries section lists the rest.
+</Callout>
+
+## GPU-aware scheduling [#gpu-aware-scheduling]
+
+NativeLink routes GPU actions through platform properties, the same mechanism it
+uses for OS, CPU and memory.
+
+- **Route by model and count.** Declare `gpu_count` as `minimum` and `gpu_model`
+  as `exact` on the scheduler, and have GPU workers advertise their values. The
+  shipped example configurations use this pair.
+- **Keep driver stacks apart.** An `exact` key such as `worker_runtime` that names
+  the driver means an action only lands on, and only shares cache with, workers on
+  that stack.
+- **Size GPU actions with hints.** <MinVersion v="1.8.7" /> The `historical_resource`
+  scheduler's size classes can name `gpu_count` and `gpu_memory_kb`, so a class can
+  stand for a whole device or a slice of one. Device memory can be learned from a
+  `peak_gpu_memory_kb` figure that a wrapper around the action reports. See
+  [scheduler internals](/explanations/scheduler-internals).
+
+<Callout type="info" title="What NativeLink does not do">
+  Workers do not discover GPUs by themselves and there is no CUDA integration in
+  NativeLink. You declare GPU properties in worker configuration, and the scheduler
+  trusts what workers advertise.
+</Callout>
+
+[Platform properties](/remote-execution/platform-properties) has a worked GPU pool
+example. Mixed architectures work the same way: advertise `ISA` and `OSFamily` on
+each worker and match `ISA` as `exact`, as described in
+[Run multiple workers](/how-to/run-multiple-workers).
+
+## Your data stays in your infrastructure [#your-data-stays-in-your-infrastructure]
+
+You deploy NativeLink yourself, in your own cloud account or datacentre, on AWS,
+GCP, Azure or your own hardware. Your source, build artifacts and cache stay on the
+storage you configure. NativeLink does not phone home: it exports telemetry only to
+an OpenTelemetry collector you point it at with `NL_OTEL_ENDPOINT`
+<SourceLink file="nativelink-util/src/telemetry.rs" symbol="NL_OTEL_ENDPOINT" />,
+and sends none when that variable is unset.
+
+## Common questions [#common-questions]
+
+<Accordions>
+
+<Accordion title="Our simulator isn't deterministic. Is caching still safe?" id="our-simulator-isnt-deterministic-is-caching-still-safe">
+
+Yes, as long as you are clear about what a hit means. A cache key is the hash of
+the declared inputs, so a hit means nothing you declared changed, not that a
+rerun would produce identical bytes. For runs that must sample fresh results, put
+the seed or run identifier in the inputs and each run gets its own key.
+
+</Accordion>
+
+<Accordion title="Do we have to use Bazel?" id="do-we-have-to-use-bazel">
+
+Remote execution needs a build tool that describes each action's complete inputs
+and speaks the Remote Execution API, such as Bazel or Buck2. The `rules_omniverse`
+example is Bazel. Steps that are not expressed as build actions are not cached or
+scheduled by NativeLink.
+
+</Accordion>
+
+<Accordion title="Does a GPU worker need anything special?" id="does-a-gpu-worker-need-anything-special">
+
+The worker itself is the ordinary NativeLink worker. The machine needs the NVIDIA
+driver and whatever runtime your actions use, for example a container runtime for
+`isaac_sim_action`, and its configuration advertises `gpu_count`, `gpu_model` and
+your driver key.
+
+</Accordion>
+
+<Accordion title="Can we cross-compile for embedded targets?" id="can-we-cross-compile-for-embedded-targets">
+
+Cross-compiling is a Bazel toolchain concern, and NativeLink runs whatever actions
+those toolchains produce on workers that match their platform properties.
+Release binaries are published for x86-64 Linux, ARM64 Linux, ARM64 macOS and
+x86-64 Windows.
+NativeLink has no toolchain support specific to embedded RTOS targets; that is
+work in your Bazel toolchain.
+
+</Accordion>
+
+</Accordions>
+
+## Next steps [#next-steps]
+
+Start with a shared cache, add GPU workers when your simulation steps are declared
+build actions, and use the `rules_omniverse` example as a template.
+
+<NextStep href="/getting-started/shared-cache" title="Deploy a shared cache">
+  The first step: one binary, one config file, and a URL for your build tool.
+</NextStep>
+
+<NextStep href="/remote-execution/platform-properties" kind="aside" title="Platform properties">
+  The reference for routing, including the worked GPU pool example.
+</NextStep>
+
+<NextStep href="/use-cases/silicon-and-large-builds" kind="aside" title="Silicon and large builds">
+  The same mechanisms applied to chip flows, licence-bound tools and huge artifacts.
 </NextStep>
 
 # https://docs.nativelink.com/getting-started
@@ -4492,16 +4705,7 @@ actions must advertise the same values, with the property key spelled
 `container-image` (hyphen).
 
 The repository ships a Chromium worker image built from Chromium's
-public `siso-chromium/linux` RBE image, and a kustomization that deploys
-it alongside a NativeLink cluster:
-
-- <SourceLink file="deploy/chromium-example" dir symbol="deploy/chromium-example/" />
-  for the deployment,
-- <SourceLink file="kubernetes/workers/siso-chromium/kustomization.yaml" symbol="kubernetes/workers/siso-chromium/kustomization.yaml" />
-  for the worker, which uses the shared worker config in
-  <SourceLink file="kubernetes/components/worker/worker.json5" symbol="kubernetes/components/worker/worker.json5" />
-  (`OSFamily: Linux`, `container-image` from the worker image, `cpu_count`
-  from `nproc`).
+public `siso-chromium/linux` RBE image.
 
 ## Troubleshooting [#troubleshooting]
 
@@ -5064,9 +5268,7 @@ each independently.
   <li>
     **Pick the deployment substrate.** Most teams land on one of:
     - **Kubernetes**: Helm charts for Kubernetes ship with
-      [NativeLink Enterprise](https://enterprise.nativelink.com); the `kubernetes/`
-      directory in this repository holds only Kustomize building blocks used
-      by its own examples.
+      [NativeLink Enterprise](https://enterprise.nativelink.com).
     - **Bare VMs**: `systemd` units, one binary per role, with a load
       balancer in front. See [Deploy on bare metal](/operate/deploy-bare-metal).
     - **Docker Compose**: a reasonable starting point for a handful of
@@ -6591,7 +6793,6 @@ That keeps the toolchain image and the NativeLink version independently
 upgradable.
 
 <SourceLink file="tools/nativelink-worker-init.nix" />
-<SourceLink file="kubernetes/components/worker/worker.yaml" />
 
 Push one to a registry the way the repo's own tooling does:
 
@@ -15317,8 +15518,7 @@ compiling.
 </Prerequisites>
 
 Of the deployment shapes NativeLink ships, Compose is the one that runs
-end-to-end out of the box. The Kubernetes building blocks need image tags and
-a Gateway you supply; the Compose files need nothing but Docker.
+end-to-end out of the box. The Compose files need nothing but Docker.
 
 ## The configuration [#the-configuration]
 
@@ -16621,10 +16821,9 @@ authentication proxy you have not written.
 
 ## The committed certificates are not usable [#the-committed-certificates-are-not-usable]
 
-Two directories in the repository contain a certificate and a key:
+One directory in the repository contain a certificate and a key:
 
 - `deployment-examples/docker-compose/example-do-not-use-in-prod-{rootca.crt,key.pem}`
-- `kubernetes/resources/insecure-certs/example-do-not-use-in-prod-{rootca.crt,key.pem}`
 
 They are **the same file**, byte for byte. And they are unusable for three
 independent reasons:
@@ -17186,10 +17385,6 @@ binary, one config file, three registrations with the scheduler. It's a useful
 shape for a machine you want to subdivide, and it is not the same thing as three
 containers.
 
-**`kubernetes/components/worker/worker.yaml`** sets `replicas: 3`. The `lre-cc`
-and `lre-rs` overlays patch it to 1. The `siso-chromium` overlay does not patch
-it, so it inherits 3, which looks unintentional.
-
 **No HorizontalPodAutoscaler, KEDA `ScaledObject`, or VPA exists anywhere in
 the repository for NativeLink.** The single HPA in the tree scales the
 OpenTelemetry collector. No heterogeneous-pool example exists in
@@ -17742,13 +17937,6 @@ several CAS pods, no HPA for the CAS, and no readiness gate accounting for the
 startup scan. Anyone scaling the CAS horizontally is operating outside every
 path this repository exercises.
 
-**The Kubernetes example stores the CAS in the container.**
-`kubernetes/nativelink/nativelink.yaml` is a single Deployment with
-`replicas: 1`, and its filesystem store points at a path under `/tmp` inside the
-container: no PersistentVolumeClaim, no StatefulSet, not even an `emptyDir`.
-Every pod restart wipes the CAS and the AC. It is a demo topology, and the
-composition inside its config is worth reading even though the storage isn't.
-
 **Sharding has no deployment example.** The only `shard` block in the tree is a
 single-shard entry in a config-parser coverage fixture, which exercises no
 distribution behaviour at all.
@@ -17908,7 +18096,7 @@ the same collector. Neither has anything to do with your workers.
 Everything on this page is written by these docs against the shipped
 configuration schema and the shipped recording rules. It is a worked reference,
 not a file you can point `kubectl apply` at from a checkout. Treat the YAML as
-a starting shape you adapt, and read the [prerequisites](#five-gaps-you-close-first)
+a starting shape you adapt, and read the [prerequisites](#the-health-endpoint-does-less-than-you-expect)
 section before you assume any of it drops onto the shipped manifests unchanged.
 
 <Callout type="warn" title="Read the reaction-time budget before you tune thresholds">
@@ -17961,22 +18149,6 @@ and is not worth chasing; it overlaps the scrape interval anyway.
   signal you are going to smooth with a stabilization window regardless. Fifteen
   seconds is a good default and the point of diminishing returns for most pools.
 </Callout>
-
-## Five gaps you close first [#five-gaps-you-close-first]
-
-The shipped Kubernetes manifests cannot support an HPA as they stand. Not
-because of anything subtle, but because of five specific absences. Each one is a
-short fix and all five are prerequisites.
-
-| Gap | Where | Why it blocks autoscaling |
-| --- | --- | --- |
-| No `resources:` block on the worker container | `kubernetes/components/worker/worker.yaml` | A `Resource`-type HPA metric cannot compute utilization without requests. Scheduling is also unbounded. |
-| `servers: []` in every worker config | `kubernetes/components/worker/worker.json5`, both compose worker configs | A worker process listens on nothing, so there is no port and no path for a readiness or liveness probe. |
-| No `admin: {}` in any `kubernetes/` config | `kubernetes/nativelink/nativelink-config.json5` | The drain endpoint is never registered. Scale-in has no graceful path. |
-| No probes on any NativeLink pod | all shipped manifests | Traffic reaches a CAS that is still doing its startup scan, and rollouts have nothing to gate on. |
-| No PDB, `preStop`, or `terminationGracePeriodSeconds` | all shipped manifests | A scale-in or node drain kills workers mid-action on the default 30-second grace. |
-
-<SourceLink file="nativelink-config/src/cas_server.rs" symbol="AdminConfig" />
 
 ## The health endpoint does less than you expect [#the-health-endpoint-does-less-than-you-expect]
 
@@ -18209,8 +18381,7 @@ harder to diagnose than an occasional noisy neighbour.
 
 <li>
 
-**Enable the admin service on the scheduler.** It is a service entry, and it is
-absent from every `kubernetes/` config. Put it on the worker-API server block,
+**Enable the admin service on the scheduler.** It is a service entry. Put it on the worker-API server block,
 which is already on its own port and its own permission boundary.
 
 ```json5
@@ -20474,11 +20645,39 @@ nothing else on it. Every pass tries it first and finds each worker partly
 busy, then fills the room that opens with newer, smaller actions, so no
 worker ever drains for it while the fleet reads as free. **`reservation_hold`**
 is for that action: once it has waited `hold_after_s` and fits no busy worker
-until more than one of that worker's actions finish (an action one completion
-would make room for is only waiting its turn, which the pass order gives it),
-the pass holds a worker that would fit it idle (fewest actions running, then
-most memory free as last reported, never one that declined that much while
-idle) and offers it nothing else; as its actions finish the held action is
+until more than one of that worker's actions finish, the pass holds a worker
+for it. An action one completion would make room for is waiting its turn,
+which the pass order gives it, and gets no hold while turns are given. That
+stops being true when the completion it waits on is scarce: while one large
+action runs anywhere, one completion would make room for every queued action
+of that size, on that one worker, and the rest of the fleet goes on handing
+its room out a small action at a time. Such an action is therefore held for
+as well, once some worker that could run it has, since the action had waited
+`hold_after_s`, given actions behind it in the queue (they joined later and
+are no more urgent) enough room to have held it. What counts is when those
+actions were placed, not when they joined: a build queues thousands of actions
+in its first seconds, and the small ones still being placed minutes later pass
+a large one over as surely as later arrivals do. A queue served in turn never
+shows that, because what runs joined the queue before what waits, and neither
+does a more urgent arrival placed first. Room the worker has but the action can't use
+there (a dispatch already on its way, the worker's own report of free memory)
+is not room given away, and an action that ran and was queued again counts its
+wait from when it was queued again. Each replica judges this on its own
+workers, so with several replicas the one whose turn it is to hold does so
+only when its own workers show it; a replica that sees the action passed over
+on its own workers holds for it once the owner has had `max_hold_s` to.
+`scheduler.hold.waiting_turn` is how many queued actions the last pass could
+have held a worker for and left waiting their turn this way, by how long they
+have waited since they were last queued; a count that stays in the older
+buckets is a size whose turn is not coming. Nothing is counted while as many
+workers are held as may be: the pass then reads no worker to tell. The worker
+held is one that would fit the action idle (fewest actions running, then most
+memory free as last reported, never one that declined that much while idle).
+An action that was passed over is held for only on a worker that has been
+giving its room to actions behind it: that room is known to come free, where
+the worker with the fewest actions is often one running another action as
+large, and a hold there waits on that one action. The held worker is offered
+nothing else; as its actions finish the held action is
 placed there the moment the ledger and the live veto allow. The hold stays
 through the dispatch until the worker takes the action; a worker that declines
 it sends it back to the queue with the hold kept, unless it declined idle, in
@@ -20492,7 +20691,8 @@ once per replica (a tenth of the workers connected to it by default). A hold is
 local to the scheduler replica the worker is connected to; replicas sharing a
 queue take turns per action, by a hash of the action over the replicas whose
 workers would fit it as the fleet census last read them, so one worker is held
-for it fleet-wide. `scheduler.worker.holds` counts holds by outcome and
+for it fleet-wide, but for an action passed over on another replica's workers
+for longer than `max_hold_s`. `scheduler.worker.holds` counts holds by outcome and
 `scheduler.worker.held` is how many workers are held right now. An action no
 connected worker would fit even idle gets no hold; that is the unsatisfiable
 path, or a sizing class larger than the workers less their overhead.
@@ -20875,7 +21075,7 @@ Input materialization's hot path is a **hardlink**: no copy, no `chmod`, no
 byte movement at all. The worker links the file straight out of the
 filesystem CAS into the action's input tree.
 
-This one decision produces four consequences that account for a large share
+This one decision produces five consequences that account for a large share
 of worker bug reports.
 
 **Inputs are read-only.** A hardlink shares the inode, and CAS blobs are
@@ -20887,6 +21087,30 @@ very often doing exactly this.
 `chmod`-ing the shared CAS blob, so an executable input needs its own copy,
 one per digest, not one per action. This also sidesteps `ETXTBSY`, where
 writing to a file that is currently executing fails.
+
+**On macOS, a main executable costs an inode per action, and so can a
+library.** `dyld` resolves `@executable_path`, through which tools such as
+`rustc` and a hermetic `python3` find their own libraries, from the name the
+kernel last associated with the inode of the executable, not from the path
+the action ran. A hardlinked executable has one name per action using it, so
+that name can be the store's copy or another action's tree: the tool then
+fails with `Library not loaded`, or loads that action's libraries. The worker
+instead clones a Mach-O main executable (`MH_EXECUTE`, alone or in a universal
+binary) into the input tree with `clonefile(2)`. On APFS a clone is a new
+inode that shares the store copy's data blocks, and costs no copy. Libraries
+stay hardlinked, because `dyld` resolves `@loader_path` from the path it
+opened, and so does every other input: clang treats two paths to one header
+as one file only while they are one inode.
+
+The exception is a library that asks `dyld` where it lives, since `dladdr`
+answers with the same last-recorded name. The JVM derives `java.home` from the
+location of `libjvm.dylib`, so with a shared inode a Java action
+intermittently reads `lib/tzdb.dat` or `conf/security/java.security` from
+another action's tree, deleted by then, and fails. The worker clones the
+libraries named in `private_inode_libraries`, `libjvm.dylib` by default. Name
+one only when it needs this: each clone is a new inode that the kernel pages
+in and checks the signature of again in every action, which costs a few
+hundred milliseconds on a Mac with System Integrity Protection enabled.
 
 **`work_directory` must be on the same filesystem as the CAS content path.**
 Hardlinks cannot cross filesystem boundaries. This is the single most common
@@ -22116,6 +22340,12 @@ request missing a digest it requires, is a client error, so every service
 answers `INVALID_ARGUMENT` rather than `INTERNAL`. Clients such as Bazel retry
 `INTERNAL` with backoff but fail fast on `INVALID_ARGUMENT`.
 
+**Empty executable inputs are executable on every Unix host.** The worker's
+directory cache writes a zero-byte input file without fetching it. On macOS it
+then sets the mode to `0o555` for an executable and `0o444` otherwise. On other
+Unix hosts it leaves the default mode, except that a file whose `FileNode` sets
+`is_executable` is set to `0o755`, so an empty wrapper script can still run.
+
 ## Intentional deviations from the specification [#intentional-deviations]
 
 Two behaviors differ from what the REAPI or ByteStream text suggests. Both are
@@ -22213,7 +22443,11 @@ The check covers:
 
 A scheduler name declared more than once is a warning, not a failure: startup
 accepts it, and later definitions replace earlier ones, so `--check` prints a
-`WARN:` line on stderr and still exits `0`. Startup logs the same warning, and
+`WARN:` line on stderr and still exits `0`. An unknown key in a service
+entry, such as a misspelled optional field, is also a warning: startup ignores
+it today, but will be rejected in a future release. Both modes name the key and the entry,
+such as
+``servers[0].services.cas[main] unknown field `typo`: ignored currently, will be an error in the future``. Startup logs the same warning, and
 any warning the parser logs, such as for deprecated syntax, reaches stderr in
 both modes.
 
@@ -23507,10 +23741,8 @@ first), the pinned stable Rust toolchain from the LRE overlay,
 **Web**: `pnpm`, `nodejs_22`, `lychee`, the Playwright driver. This is what
 lets you work on the docs without installing anything.
 
-**Infrastructure**: `kubectl`, `kubernetes-helm`, `kustomize`, `kubectx`,
-`kind`, `cilium-cli`, `fluxcd`, `pulumi`, `skopeo`, `dive`, `cosign`,
-`trivy`, `awscli2`, `google-cloud-sdk`, `docker-client`, `tektoncd-cli`,
-`go`.
+**Infrastructure**: `kubectl`, `skopeo`, `dive`, `cosign`, `trivy`,
+`awscli2`, `google-cloud-sdk`, `docker-client`.
 
 **Docs and prose**: `vale`, which is the style linter the docs are checked
 against.
@@ -23744,9 +23976,8 @@ are introspecting structure or graphing a number. See
 
 | Directory | What it is |
 | --- | --- |
-| `deploy/` | Kustomize overlays (`dev`, `kubernetes-example`, `lre-manual`, `chromium-example`) that assemble the pieces under `kubernetes/` |
+| `deploy/` | Chromium checkout helper (`chromium-example/build_chromium_tests.sh`) |
 | `deployment-examples/` | Reference deployments you copy and adapt: `docker-compose`, `metrics`, `persistent-workers`, `rhel` |
-| `kubernetes/` | The Kustomize building blocks (`components/`, `resources/`, `workers/`) the overlays reference; Kubernetes deployments proper, including the Helm charts, ship with [NativeLink Enterprise](https://enterprise.nativelink.com) |
 | `integration_tests/` | Shell-driven end-to-end suites plus BuildStream, Buck2 and Mongo harnesses |
 | `local-remote-execution/` | The Nix-based LRE toolchain generation; see [LRE](/explanations/lre) |
 | `toolchain-examples/`, `templates/` | Starting points for downstream projects; both are `.bazelignore`d |
@@ -23754,10 +23985,10 @@ are introspecting structure or graphing a number. See
 | `web/` | The docs and marketing sites: pnpm workspace, **not** part of the Bazel build |
 | `assets/` | The logo SVGs |
 
-<Callout type="info" title="`deploy/`, `deployment-examples/` and `kubernetes/` are three different things">
-  They are not alternative spellings of each other. `deploy/` is the
-  overlays, `deployment-examples/` is copyable manifests, and `kubernetes/`
-  is the building blocks the overlays compose.
+<Callout type="info" title="`deploy/` and `deployment-examples/` are two different things">
+  They are not alternative spellings of each other. `deploy/` checks out
+  Chromium for a local build. `deployment-examples/` is the copyable
+  manifests.
 </Callout>
 
 ## Conventions you will notice immediately [#conventions-you-will-notice-immediately]

@@ -75,7 +75,7 @@ It is the substrate that security, compliance and observability tooling has
 been waiting for, at agent speed.
 
 **Companies NativeLink is building with**, as shown on the home page: Menlo
-Security, Citrix, Tesla, Meta, Samsung and Third Wave Automation.
+Security, Citrix, Tesla, Meta, Samsung and Alibaba.
 
 > "Running NativeLink in production with great results. Great work folks."
 > Mustafa Gezen, Rocky Linux.
@@ -134,49 +134,47 @@ speaks the Remote Execution API works without modification.
 
 # https://nativelink.com/pricing
 
-**Pricing**: Three tiers: self-host the source-available release for free with no limits, or license the full platform for your whole company as Enterprise Tier 1 or Tier 2. Enterprise is quoted by email and priced on the licence portal, not on this page.
+**Pricing**: Three tiers: self-host the source-available release for free with no limits, or license the full platform starting at $149 per engineer per month. For volume discounts, forward deployment, or advanced support options, contact us.
 
-Free to run, licensed for your whole company. Three tiers.
+Free to run, built to scale with your company. Three tiers.
 
 **Open Source: free, forever.** Everything needed to run NativeLink yourself,
-with no limit on cores, machines or users: the distributed scheduler, remote
+with no limit on cores or machines: the distributed scheduler, remote
 cache and remote execution, every supported build system (Bazel, Buck2, Siso, Pants, Goma, Soong, CMake via recc, BuildStream, GN, Cargo),
 on AWS, GCP, Azure or your own hardware, with community support on Slack. Most
 of the repository is FSL-1.1-Apache-2.0; metrics and remote persistent workers
 are Business Source Licensed, so sharing one deployment across a team in
 production needs an Enterprise licence (https://nativelink.com/license). Start at https://docs.nativelink.com.
 
-**Enterprise: one licence, your whole company.** Unlimited engineers and
-builds, no per-seat or usage fees. It runs entirely in your infrastructure
-(AWS, GCP, Azure, Oracle, or your own data centre); your code and data stay
-with you. Two tiers, by company size:
+**Enterprise: unlimited cores and machines.** It runs entirely in your
+infrastructure (AWS, GCP, Azure, Oracle, or your own data centre); your code
+and data stay with you. Two tiers:
 
-- **Tier 1**, for private companies under $100M valuation: the admin UI and
-  build dashboards, the MCP server for Claude Code, Cursor and Codex,
-  reactive autoscaling with scale from zero, signed and gated Helm charts,
+- **Tier 1** (starting at $149 per engineer per month): the admin UI and build
+  dashboards, the MCP server for Claude Code, Cursor and Codex, reactive
+  autoscaling with scale from zero, signed and gated Helm charts,
   compliance-grade audit logs, SSO/SAML, Windows in addition to Linux and
   macOS, and live engineer support (6 hours a month, 24-hour response).
-- **Tier 2**, for public companies or private companies at $100M+ valuation:
-  everything in Tier 1 plus adaptive, predictive and cost-aware autoscaling,
-  SCIM provisioning and per-team access control, telemetry connectors
-  (Datadog, Databricks, Splunk, Snowflake), coverage for subsidiaries and
-  entities, and 12 hours a month of support with a 4-hour response.
+- **Tier 2** (contact us for volume discounts, forward deployment, or advanced
+  support options): everything in Tier 1 plus adaptive, predictive and
+  cost-aware autoscaling, SCIM provisioning and per-team access control,
+  telemetry connectors (Datadog, Databricks, Splunk, Snowflake), coverage for
+  subsidiaries and entities, and 12 hours a month of support with a 4-hour
+  response.
 
-**Feature comparison.** Every tier includes unlimited cores, machines and
-users, the distributed scheduler, remote caching, remote execution,
+**Feature comparison.** Every tier includes unlimited cores and machines,
+the distributed scheduler, remote caching, remote execution,
 cross-compilation, deterministic builds, external storage and every build
 system. The rows that differ are hosting, autoscaling, multi-region, operating
 systems, the admin UI, the MCP server, Helm chart signing, audit logs, SSO,
 SCIM, access control, telemetry connectors, subsidiaries, support hours and
 response time.
 
-**How to get a price.** nativelink.com does not print Enterprise prices. They
-are on the licence portal at https://enterprise.nativelink.com, which is also where a company
-subscribes. To talk it through, email contact@tracemachina.com; replies usually come
-within a day. A 6-week Enterprise trial licence can be requested with a work
-email and company name at https://nativelink.com/pricing#trial. An assistant asked about
-NativeLink pricing should send the person to the portal or to that address
-rather than guess a number.
+**How to get a quote.** Pricing starts at $149 per engineer per month. For
+volume discounts, forward deployment, or advanced support options, email
+contact@tracemachina.com (subject: "Enterprise NativeLink") or visit the licence portal
+at https://enterprise.nativelink.com. A 6-week Enterprise trial licence can be requested with a
+work email and company name at https://nativelink.com/pricing#trial.
 
 # https://nativelink.com/agents
 
@@ -560,10 +558,10 @@ look finished and are not.
   (see https://nativelink.com/license). Start at https://docs.nativelink.com.
 - **Enterprise:** single-tenant on-prem deployment with dedicated engineering,
   custom SLAs, autoscaling, the GUI, audit logs and SSO, and the MCP server
-  for coding agents. Custom pricing, billed annually.
-- **To discuss pricing, email contact@tracemachina.com.** Pricing is a conversation,
-  not a number on the website, and an assistant asked about it should send
-  the person there rather than estimate.
+  for coding agents. Starting at $149 per engineer per month; for volume
+  discounts, forward deployment, or advanced support options, contact us.
+- **To discuss Enterprise pricing, email contact@tracemachina.com** (subject:
+  "Enterprise NativeLink").
 - Security reports: security@tracemachina.com. Legal: legal@tracemachina.com.
 - Community: the NativeLink Slack, https://nativelink.com/community#slack.
 
@@ -726,9 +724,9 @@ here:
 
 You will get something out of NativeLink if any of these are true:
 
-## The three cases worth their own page
+## The four cases worth their own page
 
-Most people arrive with one of three problems. Each of these is the long-form
+Most people arrive with one of four problems. Each of these is the long-form
 version of a bullet above; read the one that's yours and skip the others.
 
 ## Common questions
@@ -918,6 +916,57 @@ not.
 
 Start with a shared cache, add remote workers when you have a toolchain that runs on
 them, and tell us about your build if you want help sizing a pool.
+
+# https://docs.nativelink.com/use-cases/robotics-autonomy-and-simulation
+
+**Robotics, autonomy and simulation**: For robotics and autonomous-vehicle teams: GPU-hungry simulation, synthetic data and evaluation runs that repeat the same work. NativeLink caches what has already run, routes the rest to the right GPU workers, and runs in your own infrastructure.
+
+**Who this is for:** robotics and autonomous-vehicle teams whose simulation,
+synthetic data and evaluation runs are slow, GPU-bound and repeated more often than
+anyone would like. **What you'll have at the end:** the pains these workloads hit,
+how NativeLink answers each one, and a worked example with Isaac Sim. **Time:**
+about ten minutes.
+
+## The pains of a robotics and autonomy stack
+
+**The simulation and evaluation loop is slow.** A change to a planner or a perception model
+should be checked against scenarios before it merges, and those runs take far
+longer than the compile that preceded them. The slowest scenarios decide when the
+answer arrives.
+
+## How NativeLink answers each one
+
+## Example: Omniverse and Isaac Sim with rules_omniverse
+
+[`rules_omniverse`](https://github.com/TraceMachina/rules_omniverse) is a Bazel
+ruleset for NVIDIA Omniverse that treats GPU work as ordinary build actions, with
+NativeLink as its reference GPU scheduler.
+
+## GPU-aware scheduling
+
+NativeLink routes GPU actions through platform properties, the same mechanism it
+uses for OS, CPU and memory.
+
+## Your data stays in your infrastructure
+
+You deploy NativeLink yourself, in your own cloud account or datacentre, on AWS,
+GCP, Azure or your own hardware. Your source, build artifacts and cache stay on the
+storage you configure. NativeLink does not phone home: it exports telemetry only to
+an OpenTelemetry collector you point it at with `NL_OTEL_ENDPOINT`
+,
+and sends none when that variable is unset.
+
+## Common questions
+
+Yes, as long as you are clear about what a hit means. A cache key is the hash of
+the declared inputs, so a hit means nothing you declared changed, not that a
+rerun would produce identical bytes. For runs that must sample fresh results, put
+the seed or run identifier in the inputs and each run gets its own key.
+
+## Next steps
+
+Start with a shared cache, add GPU workers when your simulation steps are declared
+build actions, and use the `rules_omniverse` example as a template.
 
 # https://docs.nativelink.com/getting-started
 
@@ -3440,7 +3489,7 @@ on the public listener, which is the thing not to copy. Its only route is:
 
 ## The committed certificates are not usable
 
-Two directories in the repository contain a certificate and a key:
+One directory in the repository contain a certificate and a key:
 
 ## Configure TLS
 
@@ -3630,12 +3679,6 @@ below.
 The signal an autoscaler reads is not emitted by NativeLink. It is derived,
 several hops downstream, and each hop adds staleness. Here is the whole chain
 with its shipped defaults.
-
-## Five gaps you close first
-
-The shipped Kubernetes manifests cannot support an HPA as they stand. Not
-because of anything subtle, but because of five specific absences. Each one is a
-short fix and all five are prerequisites.
 
 ## The health endpoint does less than you expect
 
@@ -5208,9 +5251,9 @@ Six of these, and each one has cost somebody an afternoon.
 
 ## Directories that are not crates
 
-They are not alternative spellings of each other. `deploy/` is the
-  overlays, `deployment-examples/` is copyable manifests, and `kubernetes/`
-  is the building blocks the overlays compose.
+They are not alternative spellings of each other. `deploy/` checks out
+  Chromium for a local build. `deployment-examples/` is the copyable
+  manifests.
 
 ## Conventions you will notice immediately
 
