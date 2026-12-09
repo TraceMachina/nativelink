@@ -72,24 +72,24 @@ async fn start_real_cas_server(
     };
 
     let bs_server = ByteStreamServer::new(
-        &[WithInstanceName {
-            instance_name: INSTANCE_NAME.to_string(),
-            config: ByteStreamConfig {
+        &[WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            ByteStreamConfig {
                 cas_store: "main_cas".to_string(),
                 ..Default::default()
             },
-        }],
+        )],
         &store_manager,
         &compression_instances,
     )?;
     let cas_server = CasServer::new(
-        &[WithInstanceName {
-            instance_name: INSTANCE_NAME.to_string(),
-            config: CasStoreConfig {
+        &[WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            CasStoreConfig {
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: None,
             },
-        }],
+        )],
         &store_manager,
         &compression_instances,
     )?;

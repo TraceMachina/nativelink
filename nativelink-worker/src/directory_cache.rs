@@ -1225,10 +1225,8 @@ impl DirectoryCache {
             fs::write(&file_path, b"")
                 .await
                 .err_tip(|| format!("Failed to write empty file: {}", file_path.display()))?;
-            // macOS only: read-only like every other materialized input, and
-            // +x when asked for, so an empty wrapper script still execs. Linux
-            // keeps the default mode, as before, to avoid an extra chmod per
-            // empty file there.
+            // macOS: read-only like every other materialized input, and +x
+            // when asked for, so an empty wrapper script still execs.
             #[cfg(target_os = "macos")]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -1238,6 +1236,18 @@ impl DirectoryCache {
                     0o444
                 };
                 fs::set_permissions(&file_path, std::fs::Permissions::from_mode(mode))
+                    .await
+                    .err_tip(|| format!("Failed to set permissions: {}", file_path.display()))?;
+            }
+            // Other Unix hosts keep the default mode from `fs::write`, as
+            // before, so the many empty marker files cost no extra chmod.
+            // Only an executable one is changed: REv2 `FileNode.is_executable`
+            // means it must exec, and an empty wrapper script cannot without
+            // +x. 0o755 keeps it owner-writable, like the other empty files.
+            #[cfg(all(unix, not(target_os = "macos")))]
+            if file_node.is_executable {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o755))
                     .await
                     .err_tip(|| format!("Failed to set permissions: {}", file_path.display()))?;
             }
@@ -2038,16 +2048,19 @@ mod tests {
         }
         // Elsewhere empty files keep the default mode from `fs::write`, which
         // is owner-writable; a chmod to 0o444 or 0o555 would clear that bit.
+        // Only the executable one gains its +x bits (REv2
+        // `FileNode.is_executable`: an empty wrapper script must still exec).
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             use std::os::unix::fs::PermissionsExt;
-            for name in ["empty.txt", "empty.sh"] {
+            for (name, executable) in [("empty.txt", false), ("empty.sh", true)] {
                 let mode = fs::metadata(dest.join(name))
                     .await
                     .unwrap()
                     .permissions()
                     .mode();
-                assert_ne!(mode & 0o200, 0, "{name} must not be chmod'd: mode {mode:o}");
+                assert_ne!(mode & 0o200, 0, "{name} must stay writable: mode {mode:o}");
+                assert_eq!((mode & 0o111) != 0, executable, "{name}: mode {mode:o}");
             }
         }
 
@@ -3050,14 +3063,48 @@ mod tests {
         Ok(())
     }
 
+    /// Runs the clone/eviction race on a thread with an explicit stack.
+    ///
+    /// `RUST_MIN_STACK` defaults to 2 MiB, which is the test thread the macOS
+    /// CI runner overflows. `CLONE_RACE_STACK_BYTES` selects the size. A stack
+    /// overflow still aborts the process; this only chooses the budget.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn test_executable_clone_races_cas_eviction() -> Result<(), Error> {
+        let stack_size = std::env::var("CLONE_RACE_STACK_BYTES")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(2 * 1024 * 1024);
+        let handle = std::thread::Builder::new()
+            .name("clone-race".to_string())
+            .stack_size(stack_size)
+            .spawn(executable_clone_races_cas_eviction)
+            .err_tip(|| format!("Spawning clone-race thread with {stack_size} byte stack"))?;
+        match handle.join() {
+            Ok(result) => result,
+            Err(_) => Err(make_err!(
+                Code::Internal,
+                "clone-race thread panicked on a {stack_size} byte stack"
+            )),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn executable_clone_races_cas_eviction() -> Result<(), Error> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("clone-race runtime");
+        runtime.block_on(executable_clone_races_cas_eviction_body())
+    }
+
     /// Clones racing the store's own eviction of the same blob: the clone is
     /// taken under the entry path lock, so each attempt either clones the
     /// complete blob (fetched back into the fast tier if the eviction got
     /// there first) or finds it gone and falls back to the copy. Every
     /// materialized executable must be byte-exact and 0o555 either way.
     #[cfg(target_os = "macos")]
-    #[nativelink_test]
-    async fn test_executable_clone_races_cas_eviction() -> Result<(), Error> {
+    async fn executable_clone_races_cas_eviction_body() -> Result<(), Error> {
         use nativelink_util::store_trait::StoreDriver;
 
         const ROUNDS: usize = 200;
