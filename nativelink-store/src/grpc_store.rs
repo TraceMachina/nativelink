@@ -53,7 +53,9 @@ use nativelink_util::proto_stream_utils::{
 };
 use nativelink_util::resource_info::ResourceInfo;
 use nativelink_util::retry::{Retrier, RetryResult};
-use nativelink_util::store_trait::{RemoveCallback, StoreDriver, StoreKey, UploadSizeInfo};
+use nativelink_util::store_trait::{
+    RemoveCallback, StoreDriver, StoreKey, StoreOptimizations, UploadSizeInfo,
+};
 use nativelink_util::telemetry::{forward_client_headers, inject_context};
 use nativelink_util::wire_compression::{
     stream_decode_compressed_upload, stream_encode_compressed_upload_from_reader,
@@ -1623,8 +1625,6 @@ impl StoreDriver for GrpcStore {
         Ok(())
     }
 
-    // NOTE: This function can only be safely used on CAS stores. AC stores may return a size that
-    // is incorrect.
     async fn has_with_results(
         self: Pin<&Self>,
         keys: &[StoreKey<'_>],
@@ -1643,13 +1643,22 @@ impl StoreDriver for GrpcStore {
             keys.iter()
                 .zip(results.iter_mut())
                 .map(|(key, result)| async move {
-                    // The length of an AC is incorrect, so we don't figure out the
-                    // length, instead the biggest possible result is returned in the
-                    // hope that we detect incorrect usage.
-                    self.get_action_result_from_digest(key.borrow().into_digest())
-                        .await?;
-                    *result = Some(u64::MAX);
-                    Ok::<_, Error>(())
+                    match self
+                        .get_action_result_from_digest(key.borrow().into_digest())
+                        .await
+                    {
+                        Ok(response) => {
+                            let encoded_len = u64::try_from(response.into_inner().encoded_len())
+                                .err_tip(|| "Could not convert ActionResult encoded_len to u64")?;
+                            *result = Some(encoded_len);
+                            Ok(())
+                        }
+                        Err(err) if err.code == Code::NotFound => {
+                            *result = None;
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
                 })
                 .collect::<FuturesUnordered<_>>()
                 .try_for_each(|()| future::ready(Ok(())))
@@ -2090,6 +2099,21 @@ impl StoreDriver for GrpcStore {
                 }
             }))
             .await
+    }
+
+    fn optimized_for(&self, optimization: StoreOptimizations) -> bool {
+        // AC entries have no size-only existence RPC: `has()` issues a full
+        // `GetActionResult`, and AC entries are mutable across calls. Skipping
+        // the sizing `has()` in `FastSlowStore` halves upstream RPCs on cache
+        // misses and avoids size-mismatch errors if an entry is overwritten
+        // between `has()` and `get()`.
+        matches!(
+            (self.store_type, optimization),
+            (
+                nativelink_config::stores::StoreType::Ac,
+                StoreOptimizations::LazyExistenceOnSync,
+            )
+        )
     }
 
     fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
