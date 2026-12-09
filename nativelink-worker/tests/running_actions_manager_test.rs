@@ -31,7 +31,9 @@ mod tests {
     use std::io::{Cursor, Write};
     #[cfg(target_family = "unix")]
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    #[cfg(target_family = "unix")]
+    use std::path::PathBuf;
     use std::sync::{Arc, LazyLock, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,7 +48,7 @@ mod tests {
     use nativelink_config::stores::{
         EvictionPolicy, FastSlowSpec, FilesystemSpec, MemorySpec, StoreDirection, StoreSpec,
     };
-    #[cfg(target_family = "unix")]
+    #[cfg(any(target_family = "unix", target_os = "windows"))]
     use nativelink_error::make_err;
     use nativelink_error::{Code, Error, ResultExt, make_input_err};
     use nativelink_macro::nativelink_test;
@@ -11630,6 +11632,19 @@ done
             .err_tip(|| "Canonicalising opt/homebrew/bin/bash")?;
         let expected = std::fs::canonicalize(&link)
             .err_tip(|| format!("Canonicalising {}", link.display()))?;
+        // `canonicalise_path` uses `dunce::canonicalize` on Windows, which drops
+        // the `\\?\` prefix that `std::fs::canonicalize` keeps.
+        #[cfg(target_os = "windows")]
+        let expected = std::path::PathBuf::from({
+            let text = expected.to_str().ok_or_else(|| {
+                make_err!(
+                    Code::Internal,
+                    "Canonical path {} is not utf-8",
+                    expected.display()
+                )
+            })?;
+            text.strip_prefix(r"\\?\").unwrap_or(text)
+        });
         assert_eq!(canonical_path, expected);
         Ok(())
     }
