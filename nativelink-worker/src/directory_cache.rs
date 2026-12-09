@@ -1347,12 +1347,14 @@ impl DirectoryCache {
             digest,
             "hardlink",
             move |src| async move {
-                fs::hard_link(&src, &file_path).await.err_tip(|| {
-                    format!(
-                        "Failed to hardlink CAS blob into cache entry: {}",
-                        file_path.display()
-                    )
-                })
+                nativelink_util::fs::hard_link(&src, &file_path)
+                    .await
+                    .err_tip(|| {
+                        format!(
+                            "Failed to hardlink CAS blob into cache entry: {}",
+                            file_path.display()
+                        )
+                    })
             },
         )
         .await

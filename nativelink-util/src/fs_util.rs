@@ -446,7 +446,7 @@ fn hardlink_directory_tree_recursive<'a>(
                 hardlink_directory_tree_recursive(&entry_path, &dst_path).await?;
             } else if metadata.is_file() {
                 // Hardlink the file
-                fs::hard_link(&entry_path, &dst_path)
+                crate::fs::hard_link(&entry_path, &dst_path)
                     .await
                     .err_tip(|| {
                         format!(

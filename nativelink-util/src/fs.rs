@@ -323,10 +323,22 @@ pub async fn create_file(path: impl AsRef<Path>) -> Result<FileSlot, Error> {
     })
 }
 
+/// Hardlinks `src` to `dst`, or copies it as [`clone_file`] does once `src` has
+/// as many links as its filesystem allows (65,000 on ext4).
 pub async fn hard_link(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<(), Error> {
     let src = src.as_ref().to_owned();
     let dst = dst.as_ref().to_owned();
-    call_with_permit(move |_| std::fs::hard_link(src, dst).map_err(Into::<Error>::into)).await
+    call_with_permit(move |_| hard_link_blocking(&src, &dst).map_err(Into::<Error>::into)).await
+}
+
+/// One blob can back thousands of one action's inputs (a package's identical
+/// stub files), so a few such actions at once on one worker reach the link
+/// limit; a copy of the file costs far less than failing the action.
+fn hard_link_blocking(src: &Path, dst: &Path) -> io::Result<()> {
+    match std::fs::hard_link(src, dst) {
+        Err(err) if err.kind() == io::ErrorKind::TooManyLinks => clone_file_blocking(src, dst),
+        result => result,
+    }
 }
 
 /// Hardlinks many files under a single permit and a single `spawn_blocking`
@@ -356,7 +368,7 @@ pub async fn hard_link_many(
     call_with_permit(move |_| {
         Ok(links
             .into_iter()
-            .map(|(src, dst)| std::fs::hard_link(src, dst).map_err(Into::<Error>::into))
+            .map(|(src, dst)| hard_link_blocking(&src, &dst).map_err(Into::<Error>::into))
             .collect())
     })
     .await
