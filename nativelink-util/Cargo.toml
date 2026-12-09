@@ -117,7 +117,7 @@ pretty_assertions = { version = "1.4.1", features = [
 rand = { version = "0.9.0", default-features = false, features = [
   "thread_rng",
 ] }
-serde_json = { version = "1.0.140", default-features = false }
+serde_json = { version = "1.0.157", default-features = false }
 tokio = { version = "1.53.3", features = [
   "test-util",
 ], default-features = false }
