@@ -22,7 +22,7 @@ use nativelink_proto::com::github::trace_machina::nativelink::caches::deletion_s
 use nativelink_proto::com::github::trace_machina::nativelink::caches::update_for_deletion_service::Update as ServiceUpdate;
 use nativelink_proto::com::github::trace_machina::nativelink::caches::update_for_listener::Update as ListenerUpdate;
 use nativelink_proto::com::github::trace_machina::nativelink::caches::{
-    ConnectListenerRequest, UpdateForDeletionService,
+    ConnectListenerRequest, Error as DeletionError, ErrorType, UpdateForDeletionService,
 };
 use nativelink_util::endpoint::connect_endpoint;
 use nativelink_util::spawn;
@@ -31,7 +31,7 @@ use nativelink_util::task::JoinHandleDropGuard;
 use parking_lot::Mutex;
 use tonic::Status;
 use tonic::transport::Channel;
-use tracing::warn;
+use tracing::{error, warn};
 
 #[derive(Debug)]
 #[allow(dead_code)] // items are here to avoid dropping them
@@ -78,6 +78,7 @@ impl DeletionServiceClient {
 
         let local_store_kind = store_kind.to_string();
         let local_store_key = store_key.to_string();
+        let local_tx = tx.clone();
         let run = || async move {
             let mut update_for_listener_stream_fused = update_for_listener_stream.fuse();
             loop {
@@ -91,10 +92,18 @@ impl DeletionServiceClient {
                                 ListenerUpdate::Deleted(item) => {
                                     if item.store_kind != local_store_kind {
                                         warn!(store_kind = local_store_kind, item.store_kind, "Non-matching store kind");
+                                        local_tx.send(ServiceUpdate::Error(DeletionError{
+                                            r#type: ErrorType::UnknownStore.into(),
+                                            problem: format!("Non-matching store kind. '{}' != '{}'", local_store_kind, item.store_kind)
+                                        })).await?;
                                         continue;
                                     }
                                     if item.store_key != local_store_key {
                                         warn!(store_key = local_store_key, item.store_key, "Non-matching store key");
+                                        local_tx.send(ServiceUpdate::Error(DeletionError{
+                                            r#type: ErrorType::UnknownStore.into(),
+                                            problem: format!("Non-matching store key. '{}' != '{}'", local_store_key, item.store_key)
+                                        })).await?;
                                         continue;
                                     }
                                     let local_callbacks = match callbacks.upgrade() {
@@ -108,13 +117,13 @@ impl DeletionServiceClient {
                                         callback.callback(item.item_key.clone().into()).await;
                                     }
                                 }
-                                ListenerUpdate::Error(err) => {todo!("Implement for {err:?}");}
+                                ListenerUpdate::Error(err) => {
+                                    error!(?err, "Error from deletion server");
+                                }
                         }
                     }
                 }
             }
-            #[allow(unreachable_code)] // mostly here for type checking
-            Ok::<(), Error>(())
         };
 
         let listener = spawn!("deletion_client", async {
