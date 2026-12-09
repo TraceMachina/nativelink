@@ -2999,7 +2999,8 @@ fn collect_ref_store_names<'a>(spec: &'a StoreSpec, out: &mut Vec<&'a StoreRefNa
             collect_ref_store_names(&inner.upper_store, out);
         }
         // Leaf stores and stores whose backends are concrete (non-`StoreSpec`)
-        // specs carry no nested `ref_store` names.
+        // specs carry no nested `ref_store` names. An external store's
+        // `config` is opaque, so stores nested inside it are not visited.
         StoreSpec::Memory(_)
         | StoreSpec::ExperimentalCloudObjectStore(_)
         | StoreSpec::OntapS3ExistenceCache(_)
@@ -3007,7 +3008,8 @@ fn collect_ref_store_names<'a>(spec: &'a StoreSpec, out: &mut Vec<&'a StoreRefNa
         | StoreSpec::Grpc(_)
         | StoreSpec::RedisStore(_)
         | StoreSpec::Noop(_)
-        | StoreSpec::ExperimentalMongo(_) => {}
+        | StoreSpec::ExperimentalMongo(_)
+        | StoreSpec::External(_) => {}
     }
 }
 
