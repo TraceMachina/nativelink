@@ -79,6 +79,7 @@ commit_parsers = [
   # Custom rules for specific commits.
 
   # v1.9.5: pinned by subject, since their bodies trip the generic word rules.
+  { message = "Add external store provider hooks", group = "<!-- 1 -->⛰️  Features" },
   { message = "Fix GrpcStore AC existence sizing and FastSlowStore cache fills", group = "<!-- 2 -->🐛 Bug Fixes" },
   { message = "Make the canonical-path worker test pass on Windows", group = "<!-- 4 -->🧪 Testing & CI" },
   { message = "Remove the Chromium example script", group = "<!-- 6 -->⚙️ Miscellaneous" },

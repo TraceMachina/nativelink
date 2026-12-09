@@ -7,9 +7,15 @@ All notable changes to this project will be documented in this file.
 
 ### Upgrade and rollback
 
-- No config schema or wire-breaking changes. Rolling upgrades from and
-  rollbacks to v1.9.4 are safe. v1.9.4 still has the Action Cache bug below,
-  so a rollback brings it back.
+- Existing configs upgrade to v1.9.5 and roll back to v1.9.4 unchanged.
+  A new optional store kind, `external`, names a provider the embedding
+  binary registered and passes that provider a `config` value. The stock
+  binary registers none, so an `external` store fails at startup and names
+  the missing provider. v1.9.4 rejects the variant, so remove any
+  `external` store before rolling that config back. Stores nested inside
+  the provider's `config` are opaque to config-wide processing, including
+  `grpc` store adjustments.
+- v1.9.4 still has the Action Cache bug below, so a rollback brings it back.
 - A `FastSlowStore` in front of a `GrpcStore` with `store_type: "ac"` failed
   every non-empty Action Cache miss with `DataLoss` (`Expected
   18446744073709551615 upload bytes`). Existence checks now report the
@@ -19,6 +25,10 @@ All notable changes to this project will be documented in this file.
   No config or API change.
 - The dev shell no longer provides `build-chromium-tests`.
   `deploy/chromium-example/build_chromium_tests.sh` is gone.
+
+### ⛰️  Features
+
+- Add external store provider hooks ([#3221](https://github.com/TraceMachina/nativelink/issues/3221)) - ([bffdd32](https://github.com/TraceMachina/nativelink/commit/bffdd32d70945aed8b05b94d3f71021f8d8cfe74))
 
 ### 🐛 Bug Fixes
 
