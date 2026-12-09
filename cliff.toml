@@ -78,6 +78,12 @@ commit_parsers = [
 
   # Custom rules for specific commits.
 
+  # v1.9.5: pinned by subject, since their bodies trip the generic word rules.
+  { message = "Fix GrpcStore AC existence sizing and FastSlowStore cache fills", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Make the canonical-path worker test pass on Windows", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Remove the Chromium example script", group = "<!-- 6 -->⚙️ Miscellaneous" },
+  { message = "Update vulnerable dependencies for nine OSV advisories", group = "<!-- 7 -->⬆️ Bumps & Version Updates" },
+
   # v1.9.4: pinned by subject, since their bodies trip the generic word rules.
   { message = "Fix the nightly Simulation pin, weekly link sweep, and duplicate Slack alerts", group = "<!-- 4 -->🧪 Testing & CI" },
   { message = "Give macOS main executables and listed libraries their own inode", group = "<!-- 2 -->🐛 Bug Fixes" },

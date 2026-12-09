@@ -3,6 +3,39 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.9.5](https://github.com/TraceMachina/nativelink/compare/v1.9.4..v1.9.5) - 2026-12-09
+
+### Upgrade and rollback
+
+- No config schema or wire-breaking changes. Rolling upgrades from and
+  rollbacks to v1.9.4 are safe. v1.9.4 still has the Action Cache bug below,
+  so a rollback brings it back.
+- A `FastSlowStore` in front of a `GrpcStore` with `store_type: "ac"` failed
+  every non-empty Action Cache miss with `DataLoss` (`Expected
+  18446744073709551615 upload bytes`). Existence checks now report the
+  protobuf encoded length, and a missing entry is a miss rather than an
+  error. CAS and event-sink stores are unchanged.
+- `serde_json` moves from 1.0.150 to 1.0.157 for three RustSec advisories.
+  No config or API change.
+- The dev shell no longer provides `build-chromium-tests`.
+  `deploy/chromium-example/build_chromium_tests.sh` is gone.
+
+### 🐛 Bug Fixes
+
+- Fix GrpcStore AC existence sizing and FastSlowStore cache fills ([#3385](https://github.com/TraceMachina/nativelink/issues/3385)) - ([c05c3b5](https://github.com/TraceMachina/nativelink/commit/c05c3b5599c9e374683191f3e6a185e0ad761f57))
+
+### 🧪 Testing & CI
+
+- Make the canonical-path worker test pass on Windows ([#3384](https://github.com/TraceMachina/nativelink/issues/3384)) - ([92d1da7](https://github.com/TraceMachina/nativelink/commit/92d1da7dda81afdbd2eabf1f15afc09bb4dbdb7c))
+
+### ⚙️ Miscellaneous
+
+- Remove the Chromium example script ([#3382](https://github.com/TraceMachina/nativelink/issues/3382)) - ([4453f20](https://github.com/TraceMachina/nativelink/commit/4453f2003733556243f422ab28d88ef1031a12bd))
+
+### ⬆️ Bumps & Version Updates
+
+- Update vulnerable dependencies for nine OSV advisories ([#3386](https://github.com/TraceMachina/nativelink/issues/3386)) - ([f6ede93](https://github.com/TraceMachina/nativelink/commit/f6ede93eb44359f62ad7b0205ce6d815ef326b2a))
+
 ## [1.9.4](https://github.com/TraceMachina/nativelink/compare/v1.9.3..v1.9.4) - 2026-12-08
 
 ### Upgrade and rollback
