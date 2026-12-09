@@ -76,6 +76,57 @@ async fn hard_link_many_links_in_order_and_isolates_failures()
     Ok(())
 }
 
+/// A file at its filesystem's link limit (65,000 on ext4) still gets its
+/// inputs: `hard_link` and `hard_link_many` copy it, with its mode, instead of
+/// failing. Linux only, and a no-op where links never run out, as on tmpfs;
+/// APFS takes hundreds of thousands of links to one file.
+#[cfg(target_os = "linux")]
+#[nativelink_test]
+async fn hard_link_copies_a_file_at_its_link_limit() -> Result<(), Box<dyn core::error::Error>> {
+    use nativelink_util::fs::hard_link;
+
+    let dir = env::temp_dir().join("hard_link_limit_test");
+    drop(remove_dir_all(&dir).await);
+    fs::create_dir_all(&dir)?;
+    let src = dir.join("src");
+    fs::write(&src, "export { default } from '@mui/material/SvgIcon';")?;
+    fs::set_permissions(&src, Permissions::from_mode(0o555))?;
+
+    let mut at_limit = false;
+    for i in 0..70_000 {
+        match fs::hard_link(&src, dir.join(format!("fill{i}"))) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::TooManyLinks => {
+                at_limit = true;
+                break;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if !at_limit {
+        remove_dir_all(&dir).await?;
+        return Ok(());
+    }
+
+    hard_link(&src, dir.join("one.dst")).await?;
+    let results = hard_link_many(vec![
+        (src.clone(), dir.join("many_a.dst")),
+        (src.clone(), dir.join("many_b.dst")),
+    ])
+    .await?;
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+
+    for dst in ["one.dst", "many_a.dst", "many_b.dst"] {
+        let meta = fs::metadata(dir.join(dst))?;
+        assert_ne!(meta.ino(), fs::metadata(&src)?.ino(), "{dst} is a copy");
+        assert_eq!(meta.mode() & 0o777, 0o555, "{dst} keeps the mode");
+        assert_eq!(fs::read(dir.join(dst))?, fs::read(&src)?);
+    }
+
+    remove_dir_all(&dir).await?;
+    Ok(())
+}
+
 /// `clone_file_many` is the batch for files that must not share an inode: each
 /// destination is a file of its own with its source's contents and mode, one
 /// result per input, positionally aligned. A missing source is `NotFound`,
