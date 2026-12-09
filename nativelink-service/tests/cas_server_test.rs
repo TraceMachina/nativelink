@@ -73,13 +73,13 @@ async fn make_store_manager() -> Result<Arc<StoreManager>, Error> {
 
 fn make_cas_server(store_manager: &StoreManager) -> Result<CasServer, Error> {
     CasServer::new(
-        &[WithInstanceName {
-            instance_name: "foo_instance_name".to_string(),
-            config: nativelink_config::cas_server::CasStoreConfig {
+        &[WithInstanceName::new(
+            "foo_instance_name".to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: None,
             },
-        }],
+        )],
         store_manager,
         &RemoteCacheCompressionInstances::default(),
     )
@@ -87,13 +87,13 @@ fn make_cas_server(store_manager: &StoreManager) -> Result<CasServer, Error> {
 
 fn make_cas_server_with_zstd(store_manager: &StoreManager) -> Result<CasServer, Error> {
     CasServer::new(
-        &[WithInstanceName {
-            instance_name: "foo_instance_name".to_string(),
-            config: nativelink_config::cas_server::CasStoreConfig {
+        &[WithInstanceName::new(
+            "foo_instance_name".to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: None,
             },
-        }],
+        )],
         store_manager,
         &RemoteCacheCompressionInstances::from_enabled_instance_names([
             "foo_instance_name".to_string()
@@ -119,6 +119,39 @@ async fn empty_store() -> Result<(), Box<dyn core::error::Error>> {
     assert!(raw_response.is_ok());
     let response = raw_response.unwrap().into_inner();
     assert_eq!(response.missing_blob_digests.len(), 1);
+    Ok(())
+}
+
+// An unknown instance name, or a GetTree without its root digest, is a bad
+// argument. Bazel retries INTERNAL but fails fast on INVALID_ARGUMENT.
+#[nativelink_test]
+async fn bad_arguments_are_invalid_argument() -> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = make_store_manager().await?;
+    let cas_server = make_cas_server(&store_manager)?;
+
+    let unknown_instance = cas_server
+        .find_missing_blobs(Request::new(FindMissingBlobsRequest {
+            instance_name: "unknown_instance".to_string(),
+            blob_digests: vec![],
+            digest_function: digest_function::Value::Sha256.into(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown_instance.code(), Code::InvalidArgument);
+
+    let Err(no_root) = cas_server
+        .get_tree(Request::new(GetTreeRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            page_size: 0,
+            page_token: String::new(),
+            root_digest: None,
+            digest_function: digest_function::Value::Sha256.into(),
+        }))
+        .await
+    else {
+        panic!("GetTree without a root digest must fail");
+    };
+    assert_eq!(no_root.code(), Code::InvalidArgument);
     Ok(())
 }
 
@@ -843,13 +876,13 @@ fn make_cas_server_with_stall_store(delay: Duration) -> Result<CasServer, Error>
     let store_manager = Arc::new(StoreManager::new());
     store_manager.add_store("main_cas", Store::new(Arc::new(StallStore { delay })))?;
     CasServer::new(
-        &[WithInstanceName {
-            instance_name: INSTANCE_NAME.to_string(),
-            config: nativelink_config::cas_server::CasStoreConfig {
+        &[WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: None,
             },
-        }],
+        )],
         &store_manager,
         &RemoteCacheCompressionInstances::default(),
     )
@@ -1137,9 +1170,9 @@ fn make_chunking_cas_server_with_avg(
     avg_chunk_size_bytes: u64,
 ) -> Result<CasServer, Error> {
     CasServer::new(
-        &[WithInstanceName {
-            instance_name: INSTANCE_NAME.to_string(),
-            config: nativelink_config::cas_server::CasStoreConfig {
+        &[WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: Some(nativelink_config::cas_server::CasChunkingConfig {
                     index_store: Some("chunk_index".to_string()),
@@ -1147,7 +1180,7 @@ fn make_chunking_cas_server_with_avg(
                     max_chunk_count: 0,
                 }),
             },
-        }],
+        )],
         store_manager,
         &RemoteCacheCompressionInstances::default(),
     )
@@ -1592,9 +1625,9 @@ async fn chunking_rejects_index_store_same_as_cas_store() -> Result<(), Box<dyn 
 {
     let store_manager = make_store_manager().await?;
     let error = CasServer::new(
-        &[WithInstanceName {
-            instance_name: INSTANCE_NAME.to_string(),
-            config: nativelink_config::cas_server::CasStoreConfig {
+        &[WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: Some(nativelink_config::cas_server::CasChunkingConfig {
                     index_store: Some("main_cas".to_string()),
@@ -1602,7 +1635,7 @@ async fn chunking_rejects_index_store_same_as_cas_store() -> Result<(), Box<dyn 
                     max_chunk_count: 0,
                 }),
             },
-        }],
+        )],
         &store_manager,
         &RemoteCacheCompressionInstances::default(),
     )
@@ -1651,9 +1684,9 @@ async fn chunking_on_grpc_store_forbids_index_store() -> Result<(), Box<dyn core
     )?;
 
     let make_config = |index_store: Option<String>| {
-        vec![WithInstanceName {
-            instance_name: INSTANCE_NAME.to_string(),
-            config: nativelink_config::cas_server::CasStoreConfig {
+        vec![WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
                 cas_store: "grpc_cas".to_string(),
                 experimental_chunking: Some(nativelink_config::cas_server::CasChunkingConfig {
                     index_store,
@@ -1661,7 +1694,7 @@ async fn chunking_on_grpc_store_forbids_index_store() -> Result<(), Box<dyn core
                     max_chunk_count: 0,
                 }),
             },
-        }]
+        )]
     };
 
     // A local index store is meaningless when the RPCs are forwarded.
@@ -1695,9 +1728,9 @@ async fn max_chunk_count_limits_split_and_splice() -> Result<(), Box<dyn core::e
 
     let store_manager = make_chunking_store_manager().await?;
     let cas_server = CasServer::new(
-        &[WithInstanceName {
-            instance_name: INSTANCE_NAME.to_string(),
-            config: nativelink_config::cas_server::CasStoreConfig {
+        &[WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: Some(nativelink_config::cas_server::CasChunkingConfig {
                     index_store: Some("chunk_index".to_string()),
@@ -1705,7 +1738,7 @@ async fn max_chunk_count_limits_split_and_splice() -> Result<(), Box<dyn core::e
                     max_chunk_count: 2,
                 }),
             },
-        }],
+        )],
         &store_manager,
         &RemoteCacheCompressionInstances::default(),
     )?;

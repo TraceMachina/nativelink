@@ -17,7 +17,6 @@ extend-exclude = [
   "*.md",
   ".git/*",
   ".github/styles/*",
-  "kubernetes/vendor/olm/*",
   "nativelink-proto/*",
   "web/*",
   # Contains old wrongly spelt data

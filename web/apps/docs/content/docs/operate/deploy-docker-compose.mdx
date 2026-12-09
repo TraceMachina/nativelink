@@ -17,8 +17,7 @@ compiling.
 </Prerequisites>
 
 Of the deployment shapes NativeLink ships, Compose is the one that runs
-end-to-end out of the box. The Kubernetes building blocks need image tags and
-a Gateway you supply; the Compose files need nothing but Docker.
+end-to-end out of the box. The Compose files need nothing but Docker.
 
 ## The configuration [#the-configuration]
 
@@ -118,8 +117,9 @@ anything else in it: **all workers must share the same CAS storage path.**
 When they do not, actions fail with
 
 ```text
-Object <digest> not found in either fast or slow store. If using multiple
-workers, ensure all workers share the same CAS storage path.
+Object <digest> not found in either fast or slow store, or the slow store
+considers it expired (consider_expired_after_s). If using multiple workers,
+ensure all workers share the same CAS storage path.
 ```
 
 which the worker reports to the scheduler as `FAILED_PRECONDITION` with that

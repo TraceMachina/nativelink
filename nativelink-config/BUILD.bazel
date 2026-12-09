@@ -21,7 +21,7 @@ _CONFIG_SRCS = [
 _CONFIG_DEPS = [
     "//nativelink-error",
     "@crates//:byte-unit",
-    "@crates//:humantime",
+    "@crates//:jiff",
     "@crates//:rand",
     "@crates//:serde",
     "@crates//:serde_json",
@@ -85,21 +85,28 @@ rust_test_suite(
     srcs = [
         "tests/deserialization_test.rs",
         "tests/duplicate_servers_test.rs",
+        "tests/external_spec_test.rs",
         "tests/json5_test.rs",
     ],
     data = glob(
         ["examples/*.json5"],
-    ) + ["tests/duplicate_servers.json5"],
+    ) + [
+        "tests/duplicate_servers.json5",
+        "//:checked_configs",
+        "//deployment-examples:json5_configs",
+    ],
     deps = [
         "//nativelink-config",
         "//nativelink-error",
         "@crates//:byte-unit",
-        "@crates//:humantime",
+        "@crates//:jiff",
         "@crates//:pretty_assertions",
         "@crates//:serde",
         "@crates//:serde_assert",
         "@crates//:serde_json",
         "@crates//:serde_json5",
+        "@crates//:tracing",
+        "@crates//:tracing-test",
     ],
 )
 

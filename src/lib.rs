@@ -23,6 +23,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Weak;
 
 use async_lock::Mutex as AsyncMutex;
 use axum::Router;
@@ -35,11 +37,13 @@ use hyper_util::rt::tokio::TokioIo;
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use nativelink_config::cas_server::{
-    CasConfig, CasStoreConfig, HttpCompressionAlgorithm, ListenerConfig, SchedulerConfig,
-    ServerConfig, StoreConfig, WithInstanceName, WorkerConfig,
+    CasConfig, CasStoreConfig, ConfigProblem, HttpCompressionAlgorithm, ListenerConfig,
+    SchedulerConfig, ServerConfig, Severity, StoreConfig, WithInstanceName, WorkerConfig,
 };
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_scheduler::default_scheduler_factory::scheduler_factory;
+#[cfg(test)]
+use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
 use nativelink_service::ac_server::AcServer;
 use nativelink_service::bep_server::BepServer;
 use nativelink_service::bytestream_server::ByteStreamServer;
@@ -55,7 +59,6 @@ use nativelink_store::default_store_factory::store_factory;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::health_utils::HealthRegistryBuilder;
 use nativelink_util::origin_event_publisher::OriginEventPublisher;
-#[cfg(target_family = "unix")]
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::task::TaskExecutor;
 use nativelink_util::{background_spawn, fs, spawn};
@@ -194,6 +197,8 @@ pub struct Server {
     pub root_futures: Vec<Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>>,
     pub single_use_enabled: bool,
     pub single_use_complete_rx: oneshot::Receiver<()>,
+    #[cfg(test)]
+    action_schedulers: Vec<Weak<dyn KnownPlatformPropertyProvider>>,
 }
 
 impl std::fmt::Debug for Server {
@@ -210,6 +215,101 @@ pub async fn build_server(
     shutdown_tx: broadcast::Sender<ShutdownGuard>,
     scheduler_shutdown_tx: Sender<()>,
 ) -> Result<Server, Error> {
+    // Same check as `nativelink --check`, run before any store is constructed
+    // so a dangling reference is reported as one error listing every problem
+    // with its config path, instead of surfacing one at a time from whichever
+    // factory happens to resolve it first.
+    cfg.validate_references()?;
+    for problem in config_warnings(&cfg) {
+        warn!(%problem, "Configuration starts, but is probably wrong");
+    }
+    construct_server(cfg, shutdown_tx, scheduler_shutdown_tx).await
+}
+
+/// The warning-severity problems in `cfg`: things startup accepts but that
+/// are probably a mistake.
+fn config_warnings(cfg: &CasConfig) -> impl Iterator<Item = ConfigProblem> {
+    cfg.problems()
+        .into_iter()
+        .filter(|problem| problem.severity == Severity::Warning)
+}
+
+/// Formats `count` with `noun`, adding an `s` unless `count` is one.
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
+/// Runs `nativelink --check` on `config_file` and returns the process exit
+/// code: 0 when the config parses and every reference resolves, 1 otherwise.
+///
+/// A parse failure and a reference failure are reported the same way: a
+/// `FAIL:` line and one line per problem on `stderr`. A config that starts
+/// but is probably wrong gets `WARN:` lines on `stderr` and still exits 0.
+/// The success summary goes to `stdout`, so CI can keep it apart from the
+/// diagnostics.
+///
+/// The parser logs its own warnings through `tracing`, so the caller should
+/// install a subscriber first.
+///
+/// # Errors
+///
+/// Returns an error only if writing to `stdout` or `stderr` fails.
+pub fn check_config(
+    config_file: &str,
+    stdout: &mut impl std::io::Write,
+    stderr: &mut impl std::io::Write,
+) -> std::io::Result<i32> {
+    let result = CasConfig::try_from_json5_file(config_file)
+        .and_then(|cfg| cfg.validate_references().map(|()| cfg));
+    match result {
+        Ok(cfg) => {
+            for problem in config_warnings(&cfg) {
+                writeln!(stderr, "WARN: {problem}")?;
+            }
+            writeln!(
+                stdout,
+                "OK: {config_file} — {}, {}, {}, all references resolve",
+                plural(cfg.stores.len(), "store"),
+                plural(cfg.schedulers.as_ref().map_or(0, Vec::len), "scheduler"),
+                plural(cfg.servers.len(), "server"),
+            )?;
+            Ok(0)
+        }
+        Err(err) => {
+            writeln!(stderr, "FAIL: {config_file}")?;
+            for message in &err.messages {
+                writeln!(stderr, "{message}")?;
+            }
+            Ok(1)
+        }
+    }
+}
+
+/// Builds the server without [`CasConfig::validate_references`]. Kept
+/// separate so the tests can show that construction rejects every config
+/// `validate_references` rejects.
+async fn construct_server(
+    cfg: CasConfig,
+    shutdown_tx: broadcast::Sender<ShutdownGuard>,
+    scheduler_shutdown_tx: Sender<()>,
+) -> Result<Server, Error> {
+    if cfg.shares_workers_with_writable_action_cache() {
+        warn!(
+            "Workers are shared across jobs and the action cache accepts client writes. \
+             If this instance runs untrusted pull requests, see \
+             https://docs.nativelink.com/operate/security-hardening"
+        );
+    }
+
+    // Mirror each instance's Action Cache `read_only` flag so the capabilities
+    // service can report `update_enabled` per instance. Computed up front,
+    // before `cfg` is consumed below.
+    let ac_read_only_for_instance = cfg.action_cache_read_only_by_instance();
+
     let health_registry_builder =
         Arc::new(AsyncMutex::new(HealthRegistryBuilder::new("nativelink")));
     let mut worker_registrations: Vec<Arc<WorkerRegistration>> = Vec::new();
@@ -401,6 +501,7 @@ pub async fn build_server(
                         &action_schedulers,
                         &remote_cache_compression_instances,
                         &all_cas_configs,
+                        &ac_read_only_for_instance,
                     )
                 }))
                 .await
@@ -916,7 +1017,11 @@ pub async fn build_server(
         }
     }
 
-    // Set up a shutdown handler for the worker schedulers.
+    #[cfg(test)]
+    let action_scheduler_refs = action_schedulers.values().map(Arc::downgrade).collect();
+
+    // The action schedulers own the matching tasks. A Worker API-only listener
+    // holds only the worker scheduler, so keep the action schedulers alive here.
     let mut shutdown_rx = shutdown_tx.subscribe();
     root_futures.push(Box::pin(async move {
         if let Ok(shutdown_guard) = shutdown_rx.recv().await {
@@ -925,12 +1030,15 @@ pub async fn build_server(
                 scheduler.shutdown(shutdown_guard.clone()).await;
             }
         }
+        drop(action_schedulers);
         Ok(())
     }));
     Ok(Server {
         root_futures,
         single_use_enabled,
         single_use_complete_rx,
+        #[cfg(test)]
+        action_schedulers: action_scheduler_refs,
     })
 }
 
@@ -985,6 +1093,32 @@ mod tests {
     }
 
     #[nativelink_test]
+    async fn worker_api_only_server_keeps_action_scheduler_alive() -> Result<(), Error> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let config = CasConfig::try_from_json5_str(
+            r#"{
+                stores: [],
+                schedulers: [{ name: "worker_scheduler", simple: {} }],
+                servers: [{
+                    name: "worker_api",
+                    listener: { http: { socket_address: "127.0.0.1:0" } },
+                    services: { worker_api: { scheduler: "worker_scheduler" } },
+                }],
+            }"#,
+        )?;
+        let server = build_server(config, shutdown_tx, scheduler_shutdown_tx).await?;
+        let [action_scheduler] = server.action_schedulers.as_slice() else {
+            panic!("expected exactly one action scheduler");
+        };
+        assert!(action_scheduler.upgrade().is_some());
+        let action_scheduler = action_scheduler.clone();
+        drop(server);
+        assert!(action_scheduler.upgrade().is_none());
+        Ok(())
+    }
+
+    #[nativelink_test]
     async fn build_server_boots() -> Result<(), Error> {
         let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
         let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
@@ -1020,6 +1154,412 @@ mod tests {
             },
         });
 
+        Ok(())
+    }
+
+    /// A one-server config listening on `port` with the given `services`.
+    fn server_config(port: u16, top_level: &str, services: &str) -> String {
+        format!(
+            r#"{{
+                {top_level}
+                servers: [{{
+                    listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                    services: {{ {services} }},
+                }}],
+            }}"#
+        )
+    }
+
+    /// Broken configs, each with the reason startup rejects it. Every store
+    /// is a memory store so construction needs no network or disk.
+    fn broken_configs(port: u16) -> Vec<(&'static str, String)> {
+        // One local worker whose CAS store is `store`, with extra fields.
+        let local_worker = |store: &str, extra: &str| {
+            format!(
+                r#"{{ local: {{
+                    worker_api_endpoint: {{ uri: "grpc://127.0.0.1:1" }},
+                    cas_fast_slow_store: "{store}",
+                    work_directory: "/tmp/nativelink-validate-test",
+                    platform_properties: {{}},
+                    {extra}
+                }} }}"#
+            )
+        };
+        // A `workers` list holding one such worker.
+        let worker =
+            |store: &str, extra: &str| format!("workers: [{}],", local_worker(store, extra));
+        vec![
+            (
+                "service store missing with an empty store list",
+                server_config(port, "stores: [],", r#"cas: [{ cas_store: "MISSING" }]"#),
+            ),
+            (
+                "two workers with the same name",
+                format!(
+                    r#"{{ stores: [{{ name: "CAS", memory: {{}} }}], workers: [{}, {}], servers: [] }}"#,
+                    local_worker("CAS", r#"name: "w","#),
+                    local_worker("CAS", r#"name: "w","#),
+                ),
+            ),
+            (
+                "two servers on the same address",
+                format!(
+                    r#"{{ stores: [], servers: [
+                        {{ listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }}, services: {{ health: {{}} }} }},
+                        {{ listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }}, services: {{ health: {{}} }} }},
+                    ] }}"#
+                ),
+            ),
+            (
+                "listener address that does not parse",
+                server_config(port, "stores: [],", "health: {}")
+                    .replace(&format!("127.0.0.1:{port}"), "not-an-address"),
+            ),
+            (
+                "worker_api served from a grpc scheduler",
+                server_config(
+                    port,
+                    r#"stores: [], schedulers: [{ name: "REMOTE", grpc: {
+                        endpoint: { address: "grpc://127.0.0.1:1" },
+                    } }],"#,
+                    r#"worker_api: { scheduler: "REMOTE" }"#,
+                ),
+            ),
+            (
+                "worker_api scheduler missing with no schedulers",
+                server_config(
+                    port,
+                    "stores: [],",
+                    r#"worker_api: { scheduler: "MISSING" }"#,
+                ),
+            ),
+            (
+                "unused store with a ref_store to a missing store",
+                r#"{ stores: [{ name: "UNUSED", ref_store: { name: "MISSING" } }], servers: [] }"#
+                    .to_string(),
+            ),
+            (
+                "nested ref_store typo in a store a service uses",
+                server_config(
+                    port,
+                    r#"stores: [
+                        { name: "CAS", memory: {} },
+                        { name: "WRAPPED", fast_slow: {
+                            fast: { ref_store: { name: "CAS_TYPO" } },
+                            slow: { noop: {} },
+                        } },
+                    ],"#,
+                    r#"cas: [{ cas_store: "WRAPPED" }]"#,
+                ),
+            ),
+            (
+                "duplicate store name",
+                r#"{ stores: [{ name: "CAS", memory: {} }, { name: "CAS", memory: {} }], servers: [] }"#
+                    .to_string(),
+            ),
+            (
+                "ac store missing",
+                server_config(
+                    port,
+                    r#"stores: [{ name: "CAS", memory: {} }],"#,
+                    r#"ac: [{ ac_store: "MISSING" }]"#,
+                ),
+            ),
+            (
+                "execution scheduler missing",
+                server_config(
+                    port,
+                    r#"stores: [{ name: "CAS", memory: {} }], schedulers: [{ name: "SCHED", simple: {} }],"#,
+                    r#"execution: [{ cas_store: "CAS", scheduler: "SCHED_TYPO" }]"#,
+                ),
+            ),
+            (
+                "capabilities scheduler missing",
+                server_config(
+                    port,
+                    "stores: [],",
+                    r#"capabilities: [{ remote_execution: { scheduler: "MISSING" } }]"#,
+                ),
+            ),
+            (
+                "bytestream store missing",
+                server_config(port, "stores: [],", r#"bytestream: [{ cas_store: "MISSING" }]"#),
+            ),
+            (
+                "fetch store missing",
+                server_config(port, "stores: [],", r#"fetch: [{ fetch_store: "MISSING" }]"#),
+            ),
+            (
+                "push store missing",
+                server_config(port, "stores: [],", r#"push: [{ push_store: "MISSING" }]"#),
+            ),
+            (
+                "bep store missing",
+                server_config(port, "stores: [],", r#"experimental_bep: { store: "MISSING" }"#),
+            ),
+            (
+                "chunking index store missing",
+                server_config(
+                    port,
+                    r#"stores: [{ name: "CAS", memory: {} }],"#,
+                    r#"cas: [{ cas_store: "CAS", experimental_chunking: { index_store: "MISSING" } }]"#,
+                ),
+            ),
+            (
+                "scheduler redis store missing",
+                r#"{
+                    stores: [],
+                    schedulers: [{ name: "SCHED", simple: {
+                        experimental_backend: { redis: { redis_store: "MISSING" } },
+                    } }],
+                    servers: [],
+                }"#
+                .to_string(),
+            ),
+            (
+                "cache_lookup ac store missing inside property_modifier",
+                r#"{
+                    stores: [],
+                    schedulers: [{ name: "SCHED", property_modifier: {
+                        modifications: [],
+                        scheduler: { cache_lookup: { ac_store: "MISSING", scheduler: { simple: {} } } },
+                    } }],
+                    servers: [],
+                }"#
+                .to_string(),
+            ),
+            (
+                "origin events store missing",
+                r#"{
+                    stores: [],
+                    experimental_origin_events: { publisher: { store: "MISSING" } },
+                    servers: [],
+                }"#
+                .to_string(),
+            ),
+            (
+                "worker store missing",
+                format!("{{ stores: [], {} servers: [] }}", worker("MISSING", "")),
+            ),
+            (
+                "worker action cache store missing",
+                format!(
+                    r#"{{ stores: [{{ name: "CAS", memory: {{}} }}], {} servers: [] }}"#,
+                    worker("CAS", r#"upload_action_result: { ac_store: "MISSING" },"#)
+                ),
+            ),
+            (
+                "worker historical results store missing",
+                format!(
+                    r#"{{ stores: [{{ name: "CAS", memory: {{}} }}], {} servers: [] }}"#,
+                    worker(
+                        "CAS",
+                        r#"upload_action_result: { historical_results_store: "MISSING" },"#
+                    )
+                ),
+            ),
+            (
+                "server without services",
+                format!(
+                    r#"{{ stores: [], servers: [{{
+                        listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                    }}] }}"#
+                ),
+            ),
+        ]
+    }
+
+    /// `validate_references` and construction must agree: every config
+    /// `validate_references` rejects, construction rejects on its own too,
+    /// for the same name, so `--check` never rejects a config that would
+    /// have started.
+    #[nativelink_test]
+    async fn validate_rejects_only_what_construction_rejects() -> Result<(), Error> {
+        for (reason, json) in broken_configs(get_ephemeral_port()?) {
+            let config = CasConfig::try_from_json5_str(&json)
+                .unwrap_or_else(|e| panic!("{reason}: fixture does not parse: {e:?}"));
+            let Err(err) = config.validate_references() else {
+                panic!("{reason}: validate_references accepted it:\n{json}");
+            };
+            // The first problem, and the name it complains about, such as
+            // 'MISSING'. The last quoted name is the one that does not
+            // resolve; an earlier one can be the store that holds it.
+            let problems = err.messages.join("\n");
+            let problem = problems
+                .split("\n  - ")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{reason}: no problem listed in {problems}"));
+            let quoted = problem
+                .rsplit('\'')
+                .nth(1)
+                .unwrap_or_else(|| panic!("{reason}: no quoted name in {problem}"));
+
+            let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+            let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+            let err = match construct_server(config, shutdown_tx, scheduler_shutdown_tx).await {
+                Err(err) => err,
+                Ok(server) => panic!(
+                    "{reason}: construction accepted it, so validate_references is stricter than startup: {server:?}\n{json}"
+                ),
+            };
+            let constructed = err.messages.join(": ");
+            assert!(
+                constructed.contains(quoted),
+                "{reason}: construction failed for another reason: {constructed}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Writes `json` to a temporary file named after `test`, runs
+    /// `check_config` on it and removes the file. Returns the exit code,
+    /// stdout and stderr, with the file's path replaced by `<config>`.
+    fn run_check(test: &str, json: &str) -> (i32, String, String) {
+        let path = std::env::temp_dir().join(format!(
+            "nativelink-check-{test}-{}.json5",
+            std::process::id()
+        ));
+        std::fs::write(&path, json).expect("write the config fixture");
+        let (code, stdout, stderr) = run_check_path(path.to_str().expect("temp path is UTF-8"));
+        drop(std::fs::remove_file(&path));
+        (code, stdout, stderr)
+    }
+
+    /// Runs `check_config` on `path`, returning the exit code, stdout and
+    /// stderr, with `path` replaced by `<config>`.
+    fn run_check_path(path: &str) -> (i32, String, String) {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let code = check_config(path, &mut stdout, &mut stderr).expect("write to a Vec");
+        let output = |bytes: Vec<u8>| {
+            String::from_utf8(bytes)
+                .expect("check_config writes UTF-8")
+                .replace(path, "<config>")
+        };
+        (code, output(stdout), output(stderr))
+    }
+
+    #[test]
+    fn plural_adds_s_unless_one() {
+        assert_eq!(plural(0, "store"), "0 stores");
+        assert_eq!(plural(1, "store"), "1 store");
+        assert_eq!(plural(2, "store"), "2 stores");
+    }
+
+    #[test]
+    fn check_config_reports_ok_on_stdout() {
+        let (code, stdout, stderr) = run_check(
+            "ok",
+            r#"{ stores: [{ name: "CAS", memory: {} }], servers: [] }"#,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(
+            stdout,
+            "OK: <config> — 1 store, 0 schedulers, 0 servers, all references resolve\n"
+        );
+        assert_eq!(stderr, "");
+    }
+
+    #[test]
+    fn check_config_reports_every_problem_on_stderr() {
+        let (code, stdout, stderr) = run_check(
+            "problems",
+            &server_config(
+                1,
+                "stores: [],",
+                r#"cas: [{ cas_store: "BAD_CAS" }], ac: [{ ac_store: "BAD_AC" }]"#,
+            ),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(stdout, "");
+        assert!(
+            stderr.starts_with("FAIL: <config>\n2 configuration problems:\n"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("'BAD_CAS'"), "{stderr}");
+        assert!(stderr.contains("'BAD_AC'"), "{stderr}");
+    }
+
+    #[test]
+    fn check_config_warns_on_duplicate_scheduler_and_passes() {
+        let (code, stdout, stderr) = run_check(
+            "duplicate-scheduler",
+            r#"{ stores: [], schedulers: [
+                { name: "MAIN", simple: {} },
+                { name: "MAIN", simple: {} },
+            ], servers: [] }"#,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert!(
+            stdout.starts_with("OK: <config> — 0 stores, 2 schedulers"),
+            "{stdout}"
+        );
+        assert_eq!(
+            stderr,
+            "WARN: scheduler name 'MAIN' is declared more than once; later definitions replace earlier ones\n"
+        );
+    }
+
+    #[test]
+    fn check_config_warns_on_unknown_service_field_and_passes() {
+        let (code, _stdout, stderr) = run_check(
+            "unknown-field",
+            r#"{ stores: [{ name: "CAS", memory: {} }], servers: [{
+                listener: { http: { socket_address: "127.0.0.1:0" } },
+                services: { cas: [{ instance_name: "main", cas_store: "CAS", typo: 1 }] },
+            }] }"#,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(
+            stderr,
+            "WARN: servers[0].services.cas[main] unknown field `typo`: ignored currently, will \
+             be an error in the future\n"
+        );
+    }
+
+    #[test]
+    fn check_config_reports_parse_failure_like_a_problem() {
+        let (code, stdout, stderr) = run_check("unparsable", "{ stores: [");
+        assert_eq!(code, 1);
+        assert_eq!(stdout, "");
+        let mut lines = stderr.lines();
+        assert_eq!(lines.next(), Some("FAIL: <config>"), "{stderr}");
+        assert!(
+            lines.next().is_some(),
+            "no parse error after FAIL: {stderr}"
+        );
+    }
+
+    #[test]
+    fn check_config_reports_missing_file_like_a_problem() {
+        let path = std::env::temp_dir().join("nativelink-check-does-not-exist.json5");
+        let (code, stdout, stderr) = run_check_path(path.to_str().expect("temp path is UTF-8"));
+        assert_eq!(code, 1);
+        assert_eq!(stdout, "");
+        let mut lines = stderr.lines();
+        assert_eq!(lines.next(), Some("FAIL: <config>"), "{stderr}");
+        assert!(lines.next().is_some(), "no error after FAIL: {stderr}");
+    }
+
+    #[nativelink_test]
+    async fn build_server_reports_every_config_problem() -> Result<(), Error> {
+        let json = server_config(
+            get_ephemeral_port()?,
+            "stores: [],",
+            r#"cas: [{ cas_store: "BAD_CAS" }], ac: [{ ac_store: "BAD_AC" }]"#,
+        );
+        let config = CasConfig::try_from_json5_str(&json)?;
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let err = match build_server(config, shutdown_tx, scheduler_shutdown_tx).await {
+            Err(err) => err,
+            Ok(server) => {
+                panic!("build_server accepted a config with two missing stores: {server:?}\n{json}")
+            }
+        };
+        assert_eq!(err.code, Code::InvalidArgument);
+        let message = err.messages.join("\n");
+        assert!(message.contains("BAD_CAS"), "{message}");
+        assert!(message.contains("BAD_AC"), "{message}");
         Ok(())
     }
 }

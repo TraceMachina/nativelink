@@ -4,7 +4,7 @@ lints.workspace = true
 [package]
 edition = "2024"
 name = "nativelink-worker"
-version = "1.8.4"
+version = "1.9.5"
 
 [features]
 nix = []
@@ -32,7 +32,7 @@ relative-path = { version = "2.0.0", default-features = false, features = [
 ] }
 scopeguard = { version = "1.2.0", default-features = false }
 serde = { version = "1.0.219", default-features = false, features = ["derive"] }
-serde_json = { version = "1.0.140", default-features = false, features = [
+serde_json = { version = "1.0.157", default-features = false, features = [
   "std",
 ] }
 serde_json5 = { version = "0.2.1", default-features = false }
@@ -76,7 +76,7 @@ windows-sys = { version = "0.61.2", default-features = false, features = [
 nativelink-macro = { path = "../nativelink-macro" }
 
 async-trait = { version = "0.1.88", default-features = false }
-hyper = { version = "1.6.0", default-features = false }
+hyper = { version = "1.12.0", default-features = false }
 pathdiff = { version = "0.2.3", default-features = false }
 pretty_assertions = { version = "1.4.1", features = [
   "std",

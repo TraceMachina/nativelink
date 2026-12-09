@@ -12,7 +12,12 @@ on:
       - .github/actions/setup-nativelink-cloud/**
       - .github/workflows/nativelink-cloud-canary.yaml
 
-permissions: read-all
+# Jobs without their own permissions block only need checkout. ci-metadata
+# degrades to a notice when the token cannot list this run's jobs, and a
+# pull-request build's token is capped at contents:read when it is minted
+# from a GitHub App installation.
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -56,10 +61,12 @@ jobs:
                 || secrets.NATIVELINK_STAGING_API_KEY_RW }}
           mode: ${{ github.event_name == 'pull_request' && 'read' || 'write' }}
 
+      # The repo's Rust toolchain; the default one is too old for the 2024 edition.
       - name: Build (populate cache)
         if: steps.nl.outputs.enabled == 'true'
         run: |
           bazel build //nativelink-config/... \
+            --extra_toolchains=@rust_toolchains//:all \
             --lockfile_mode=error \
             --verbose_failures \
             --bes_upload_mode=wait_for_upload_complete
@@ -76,6 +83,7 @@ jobs:
         if: steps.nl.outputs.enabled == 'true' && github.event_name != 'pull_request'
         run: |
           bazel build //nativelink-config/... \
+            --extra_toolchains=@rust_toolchains//:all \
             --lockfile_mode=error \
             --verbose_failures \
             --bes_upload_mode=wait_for_upload_complete \

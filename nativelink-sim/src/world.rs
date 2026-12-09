@@ -20,7 +20,7 @@
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use futures::StreamExt;
 use nativelink_config::cas_server::{
@@ -37,6 +37,9 @@ use nativelink_proto::build::bazel::remote::execution::v2::{
 };
 use nativelink_proto::google::longrunning::{Operation, operation};
 use nativelink_redis_tester::FakeRedisBackend;
+use nativelink_scheduler::default_scheduler_factory::{
+    client_action_timeout_s, retain_completed_for_s,
+};
 use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
 use nativelink_scheduler::memory_awaited_action_db::{MemoryAwaitedActionDb, OperationIdFn};
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
@@ -66,7 +69,7 @@ use tonic::{Code as TonicCode, Request};
 use crate::actions::{Action, Registry, SimActionsManager};
 use crate::clock::{SimClock, SimInstant};
 use crate::net::{InProcessWorkerClient, Link, Net};
-use crate::trace::{Event, Outcome, Stage, Trace};
+use crate::trace::{Event, Outcome, Rejoin, Stage, Trace};
 
 const INSTANCE_NAME: &str = "sim";
 const SCHEDULER_NAME: &str = "sim";
@@ -126,6 +129,8 @@ const CLIENT_GONE: u8 = 2;
 struct Client {
     state: Arc<AtomicU8>,
     gone: watch::Sender<bool>,
+    /// Set to step the client away for a while; see `Step::ClientAway`.
+    away: watch::Sender<Option<(Duration, Rejoin)>>,
     action: Action,
 }
 
@@ -155,6 +160,10 @@ pub struct World {
     store_manager: Arc<StoreManager>,
     cas: Store,
     redis: Option<FakeRedisBackend<RedisSubscriptionManager>>,
+    /// Weak handles to every `RedisStore` created during this run so shutdown
+    /// can drain lingering `WorkerConnection` / `ConnectionManager` reconnect
+    /// tasks before the Tokio runtime drops.
+    redis_stores: Vec<Weak<dyn Send + Sync>>,
     scheduler: Option<Scheduler>,
     workers: Vec<Worker>,
     clients: HashMap<String, Client>,
@@ -211,6 +220,7 @@ impl World {
             store_manager,
             cas,
             redis,
+            redis_stores: Vec::new(),
             scheduler: None,
             workers: Vec::new(),
             clients: HashMap::new(),
@@ -315,14 +325,19 @@ impl World {
                     ..Default::default()
                 })
                 .await?;
+                let weak_store = Arc::downgrade(&store);
+                let weak_store: Weak<dyn Send + Sync> = weak_store;
+                self.redis_stores.push(weak_store);
                 fake.set_subscription_manager(store.subscription_manager().await?);
                 let db = StoreAwaitedActionDb::new(
                     store,
                     notify.clone(),
                     SimInstant::now,
                     operation_ids(self.next_operation_id.clone()),
-                    self.spec.retain_completed_for_s,
-                    self.spec.client_action_timeout_s,
+                    // As the scheduler factory passes them: 0 is the
+                    // default, not "forever" or "expire now".
+                    retain_completed_for_s(self.spec.retain_completed_for_s),
+                    client_action_timeout_s(self.spec.client_action_timeout_s),
                     false,
                 )
                 .await?;
@@ -342,15 +357,15 @@ impl World {
         let mut providers: HashMap<String, Arc<dyn KnownPlatformPropertyProvider>> = HashMap::new();
         providers.insert(SCHEDULER_NAME.to_string(), client.clone());
         let execution = ExecutionServer::new(
-            &[WithInstanceName {
-                instance_name: INSTANCE_NAME.to_string(),
-                config: ExecutionConfig {
+            &[WithInstanceName::new(
+                INSTANCE_NAME.to_string(),
+                ExecutionConfig {
                     cas_store: CAS_NAME.to_string(),
                     scheduler: SCHEDULER_NAME.to_string(),
                     experimental_buck2_invocation_isolation: false,
                     execute_stream_heartbeat_s: 0,
                 },
-            }],
+            )],
             &providers,
             &self.store_manager,
         )?
@@ -389,8 +404,10 @@ impl World {
     /// every connection to the store.
     pub(crate) fn scheduler_down(&mut self) {
         if let Some(scheduler) = self.scheduler.take() {
+            let redis_port = scheduler.redis_port;
             self.net.unserve();
-            if let (Some(redis), Some(port)) = (&self.redis, scheduler.redis_port) {
+            drop(scheduler);
+            if let (Some(redis), Some(port)) = (&self.redis, redis_port) {
                 redis.retire_listener(port);
             }
             self.trace.record(Event::SchedulerDown);
@@ -491,9 +508,13 @@ impl World {
             }),
             results_cache_policy: None,
             digest_function: digest_function::Value::Sha256.into(),
+            inline_stdout: false,
+            inline_stderr: false,
+            inline_output_files: Vec::new(),
         };
         let state = Arc::new(AtomicU8::new(CLIENT_RUNNING));
         let (gone, gone_rx) = watch::channel(false);
+        let (away, away_rx) = watch::channel(None);
         drop(background_spawn!(
             "sim_client",
             run_client(
@@ -501,7 +522,8 @@ impl World {
                 op.to_string(),
                 request,
                 state.clone(),
-                gone_rx
+                gone_rx,
+                away_rx
             )
         ));
         self.clients.insert(
@@ -509,6 +531,7 @@ impl World {
             Client {
                 state,
                 gone,
+                away,
                 action: action.clone(),
             },
         );
@@ -518,6 +541,12 @@ impl World {
     pub(crate) fn client_gone(&self, op: &str) {
         if let Some(client) = self.clients.get(op) {
             client.gone.send_replace(true);
+        }
+    }
+
+    pub(crate) fn client_away(&self, op: &str, for_: Duration, via: Rejoin) {
+        if let Some(client) = self.clients.get(op) {
+            client.away.send_replace(Some((for_, via)));
         }
     }
 
@@ -643,7 +672,7 @@ impl World {
     }
 
     /// Stops every task this world started, so the runtime can go.
-    pub(crate) fn shutdown(&mut self) {
+    pub(crate) async fn shutdown(&mut self) {
         for client in self.clients.values() {
             client.gone.send_replace(true);
         }
@@ -651,7 +680,37 @@ impl World {
             worker.task.abort();
             self.net.cut(&worker_name(index));
         }
-        self.scheduler_down();
+        self.net.unserve();
+        // Drop the scheduler without retiring the fake Redis listener: retiring
+        // the listener right before the runtime drops causes
+        // `redis::aio::ConnectionManager` to spawn a reconnect `Shared` future
+        // that captures `Arc<Internals>` inside `Internals.connection`
+        // (`ArcSwap`), leaking the cycle under LeakSanitizer if the runtime
+        // drops before the backoff retries finish.
+        drop(self.scheduler.take());
+        SimClock::yield_all().await;
+        // Drain any reconnect future that was already in flight from an earlier
+        // `SchedulerRestart` / `SchedulerDown` / `RedisFailover` step so it
+        // finishes and breaks its `Shared` <-> `Internals` cycle before the
+        // runtime drops.
+        if self.redis.is_some() {
+            // Drain any lingering `WorkerConnection` eviction loops (e.g.
+            // `restart_with_200_executing`) until every `RedisStore` has
+            // dropped, then advance a few more steps so any final
+            // `ConnectionManager::reconnect` `Shared` future completes and
+            // breaks its `Arc<Internals>` cycle before the runtime drops.
+            for _ in 0..2_000 {
+                if self.redis_stores.iter().all(|w| w.strong_count() == 0) {
+                    break;
+                }
+                tokio::time::advance(Duration::from_secs(1)).await;
+                SimClock::yield_all().await;
+            }
+            for _ in 0..10 {
+                tokio::time::advance(Duration::from_secs(10)).await;
+                SimClock::yield_all().await;
+            }
+        }
     }
 }
 
@@ -711,18 +770,23 @@ const CLIENT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// One client operation: `Execute`, then read the stream to the end. A
 /// stream that ends or fails early is re-subscribed with `WaitExecution`;
-/// one the server no longer knows is executed again.
+/// one the server no longer knows is executed again. Told to step away, the
+/// client drops its stream, waits, and comes back as `away` says.
 async fn run_client(
     net: Arc<Net>,
     op: String,
     request: ExecuteRequest,
     state: Arc<AtomicU8>,
     mut gone: watch::Receiver<bool>,
+    mut away: watch::Receiver<Option<(Duration, Rejoin)>>,
 ) {
     let trace = net.trace().clone();
     let mut name: Option<String> = None;
     let mut failures = 0;
     let mut last_stage = None;
+    // Set when the client comes back from stepping away, which it does at
+    // once rather than after the retry delay.
+    let mut rejoined = false;
     loop {
         if *gone.borrow() {
             break;
@@ -743,7 +807,8 @@ async fn run_client(
                     .await
             }
         };
-        let mut stream = match response {
+        drop(server);
+        let stream = match response {
             Ok(response) => response.into_inner(),
             Err(status) => {
                 if name.is_some() && status.code() == TonicCode::NotFound {
@@ -771,51 +836,82 @@ async fn run_client(
                 continue;
             }
         };
-        loop {
-            tokio::select! {
-                item = stream.next() => match item {
-                    Some(Ok(operation)) => {
-                        name = Some(operation.name.clone());
-                        let seen = stage_of(&operation);
-                        if last_stage != Some(seen) {
-                            trace.record(Event::ClientStage { op: op.clone(), stage: seen });
-                            last_stage = Some(seen);
+        {
+            let mut stream = Some(stream);
+            loop {
+                tokio::select! {
+                    item = async { stream.as_mut().unwrap().next().await } => match item {
+                        Some(Ok(operation)) => {
+                            name = Some(operation.name.clone());
+                            let seen = stage_of(&operation);
+                            if last_stage != Some(seen) {
+                                trace.record(Event::ClientStage { op: op.clone(), stage: seen });
+                                last_stage = Some(seen);
+                            }
+                            if operation.done {
+                                trace.record(Event::ClientDone {
+                                    op: op.clone(),
+                                    outcome: outcome_of(&operation),
+                                });
+                                state.store(CLIENT_DONE, Ordering::Release);
+                                return;
+                            }
                         }
-                        if operation.done {
-                            trace.record(Event::ClientDone {
-                                op: op.clone(),
-                                outcome: outcome_of(&operation),
-                            });
-                            state.store(CLIENT_DONE, Ordering::Release);
+                        Some(Err(status)) => {
+                            trace.record(Event::ClientReconnect { op: op.clone(), code: status.code() as i32 });
+                            break;
+                        }
+                        None => {
+                            trace.record(Event::ClientReconnect { op: op.clone(), code: -1 });
+                            break;
+                        }
+                    },
+                    changed = gone.changed() => {
+                        if changed.is_err() || *gone.borrow() {
+                            drop(stream.take());
+                            trace.record(Event::ClientGone { op: op.clone() });
+                            state.store(CLIENT_GONE, Ordering::Release);
                             return;
                         }
                     }
-                    Some(Err(status)) => {
-                        trace.record(Event::ClientReconnect { op: op.clone(), code: status.code() as i32 });
-                        break;
+                    changed = epoch.changed() => {
+                        if changed.is_err() || *epoch.borrow() != start_epoch {
+                            trace.record(Event::ClientReconnect { op: op.clone(), code: Code::Unavailable as i32 });
+                            break;
+                        }
                     }
-                    None => {
-                        trace.record(Event::ClientReconnect { op: op.clone(), code: -1 });
-                        break;
-                    }
-                },
-                changed = gone.changed() => {
-                    if changed.is_err() || *gone.borrow() {
-                        drop(stream);
-                        trace.record(Event::ClientGone { op: op.clone() });
-                        state.store(CLIENT_GONE, Ordering::Release);
-                        return;
-                    }
-                }
-                changed = epoch.changed() => {
-                    if changed.is_err() || *epoch.borrow() != start_epoch {
-                        trace.record(Event::ClientReconnect { op: op.clone(), code: Code::Unavailable as i32 });
+                    changed = away.changed() => {
+                        let step = if changed.is_ok() { *away.borrow_and_update() } else { None };
+                        let Some((for_, via)) = step else {
+                            if changed.is_err() {
+                                // The world went; nobody will step this client again.
+                                trace.record(Event::ClientGone { op: op.clone() });
+                                state.store(CLIENT_GONE, Ordering::Release);
+                                return;
+                            }
+                            continue;
+                        };
+                        drop(stream.take());
+                        trace.record(Event::ClientAway { op: op.clone() });
+                        if wait_or_gone(&mut gone, for_).await {
+                            trace.record(Event::ClientGone { op: op.clone() });
+                            state.store(CLIENT_GONE, Ordering::Release);
+                            return;
+                        }
+                        if via == Rejoin::Execute {
+                            name = None;
+                        }
+                        trace.record(Event::ClientRejoin { op: op.clone(), via });
+                        rejoined = true;
                         break;
                     }
                 }
             }
         }
         last_stage = None;
+        if std::mem::take(&mut rejoined) {
+            continue;
+        }
         if wait_or_gone(&mut gone, CLIENT_RETRY_DELAY).await {
             break;
         }

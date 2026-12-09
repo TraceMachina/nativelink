@@ -150,15 +150,15 @@ fn make_bytestream_server_with_remote_cache_compression(
     remote_cache_compression_enabled: bool,
 ) -> Result<ByteStreamServer, Error> {
     let config = config.unwrap_or_else(|| {
-        vec![WithInstanceName {
-            instance_name: "foo_instance_name".to_string(),
-            config: ByteStreamConfig {
+        vec![WithInstanceName::new(
+            "foo_instance_name".to_string(),
+            ByteStreamConfig {
                 cas_store: "main_cas".to_string(),
                 persist_stream_on_disconnect_timeout_s: 0,
                 max_bytes_per_stream: 1024,
                 ..Default::default()
             },
-        }]
+        )]
     });
     let remote_cache_compression_instances = if remote_cache_compression_enabled {
         RemoteCacheCompressionInstances::from_enabled_instance_names([
@@ -1555,14 +1555,14 @@ pub async fn zstd_read_chunks_compressed_wire_bytes_by_configured_stream_size()
     let bs_server = Arc::new(
         make_bytestream_server_with_remote_cache_compression(
             store_manager.as_ref(),
-            Some(vec![WithInstanceName {
-                instance_name: INSTANCE_NAME.to_string(),
-                config: ByteStreamConfig {
+            Some(vec![WithInstanceName::new(
+                INSTANCE_NAME.to_string(),
+                ByteStreamConfig {
                     cas_store: "main_cas".to_string(),
                     max_bytes_per_stream: MAX_BYTES_PER_STREAM,
                     ..Default::default()
                 },
-            }]),
+            )]),
             true,
         )
         .expect("Failed to make server"),
@@ -1756,6 +1756,27 @@ pub async fn chunked_stream_reads_10mb_of_data() -> Result<(), Box<dyn core::err
     Ok(())
 }
 
+// An unknown instance name is a bad argument, not a server fault. Bazel
+// retries INTERNAL with backoff but fails fast on INVALID_ARGUMENT.
+#[nativelink_test]
+pub async fn read_unknown_instance_is_invalid_argument() -> Result<(), Box<dyn core::error::Error>>
+{
+    let store_manager = make_store_manager().await?;
+    let bs_server = make_bytestream_server(store_manager.as_ref(), None)?;
+    let Err(status) = bs_server
+        .read(Request::new(ReadRequest {
+            resource_name: format!("unknown_instance/blobs/{HASH1}/55"),
+            read_offset: 0,
+            read_limit: 0,
+        }))
+        .await
+    else {
+        panic!("a read for an unknown instance must fail");
+    };
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    Ok(())
+}
+
 /// A bug was found in early development where we could deadlock when reading a stream if the
 /// store backend resulted in an error. This was because we were not shutting down the stream
 /// when on the backend store error which caused the `AsyncReader` to block forever because the
@@ -1903,13 +1924,13 @@ pub async fn max_decoding_message_size_test() -> Result<(), Box<dyn core::error:
     const WRITE_REQUEST_MSG_WRAPPER_SIZE: usize = 150;
 
     let store_manager = make_store_manager().await?;
-    let config = vec![WithInstanceName {
-        instance_name: INSTANCE_NAME.to_string(),
-        config: ByteStreamConfig {
+    let config = vec![WithInstanceName::new(
+        INSTANCE_NAME.to_string(),
+        ByteStreamConfig {
             cas_store: "main_cas".to_string(),
             ..Default::default()
         },
-    }];
+    )];
     let bs_server = make_bytestream_server(store_manager.as_ref(), Some(config))
         .expect("Failed to make server");
     let (server_join_handle, mut bs_client) = server_and_client_stub(

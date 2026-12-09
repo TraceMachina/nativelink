@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use core::hash::{Hash, Hasher};
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,17 +22,58 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use nativelink_error::{Code, Error, ResultExt};
 use nativelink_metric::MetricsComponent;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    ActionResourceUsage, ConnectionResult, KillOperationRequest, StartExecute, UpdateForWorker,
-    WorkerLoad, update_for_worker,
+    ActionResourceUsage, ConnectionResult, ExecuteResultAccepted, KillOperationRequest,
+    StartExecute, UpdateForWorker, WorkerLoad, update_for_worker,
 };
 use nativelink_util::action_messages::{ActionInfo, OperationId, WorkerId};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime, FuncCounterWrapper};
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
+use parking_lot::Mutex;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
 
 pub type WorkerTimestamp = u64;
+
+#[derive(Debug, Default)]
+struct DispatchReservations {
+    next_id: u64,
+    actions: HashMap<u64, PlatformProperties>,
+}
+
+/// Worker capacity held while the matching pass commits an assignment.
+/// Dropping a cancelled or rejected assignment returns the capacity without
+/// needing an async lock or a cleanup task.
+#[derive(Debug)]
+pub(crate) struct DispatchReservation {
+    reservations: Arc<Mutex<DispatchReservations>>,
+    id: u64,
+    capacity_generation: Arc<AtomicU64>,
+    notify: Arc<Notify>,
+    committed: bool,
+}
+
+impl DispatchReservation {
+    pub(crate) fn belongs_to(&self, worker: &Worker) -> bool {
+        Arc::ptr_eq(&self.reservations, &worker.dispatch_reservations)
+    }
+
+    /// The running-action ledger now holds the capacity instead.
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for DispatchReservation {
+    fn drop(&mut self) {
+        self.reservations.lock().actions.remove(&self.id);
+        if !self.committed {
+            self.capacity_generation.fetch_add(1, Ordering::Relaxed);
+            self.notify.notify_one();
+        }
+    }
+}
 
 /// Represents the action info and the platform properties of the action.
 /// These platform properties have the type of the properties as well as
@@ -62,6 +105,18 @@ pub enum WorkerUpdate {
 
     /// Requests that the worker stop executing this operation.
     KillOperation(OperationId),
+
+    /// Tells the worker its result for this operation is settled.
+    ResultAccepted(OperationId),
+}
+
+/// Who chose a worker's id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerIdChosenBy {
+    /// The scheduler, on each connection: an older worker.
+    Scheduler,
+    /// The worker, once for its process. It knows `ExecuteResultAccepted`.
+    Worker,
 }
 
 #[derive(Debug, MetricsComponent)]
@@ -92,6 +147,11 @@ pub struct PendingActionInfoData {
     /// operation resets it.
     #[metric(help = "Consecutive keepalive reports that left this operation out.")]
     pub missed_reports: u32,
+    /// The most memory the worker's keepalives have reported for this
+    /// operation, in KiB; 0 until one does. Read when the worker is lost,
+    /// to tell which of its actions grew past its reservation (RFC-0018).
+    #[metric(help = "The highest memory the worker reported for this operation, in KiB.")]
+    pub reported_peak_memory_kb: u64,
 }
 
 /// How many keepalive reports in a row may leave an acknowledged operation
@@ -136,6 +196,11 @@ pub struct Worker {
     #[metric(group = "running_action_infos")]
     pub running_action_infos: HashMap<OperationId, PendingActionInfoData>,
 
+    /// Provisional capacity, separate from actions sent to the worker so
+    /// acknowledgements and executing sweeps never mistake a write in flight
+    /// for an execution. Shared with cancellation-safe reservation guards.
+    dispatch_reservations: Arc<Mutex<DispatchReservations>>,
+
     /// Timestamp of last time this worker had been communicated with.
     // Warning: Do not update this timestamp without updating the placement of the worker in
     // the LRUCache in the Workers struct.
@@ -155,6 +220,14 @@ pub struct Worker {
     /// holds nothing else, so a decline for load from it comes from a busy
     /// worker even when this scheduler thinks it idle.
     pub admits_when_idle: bool,
+
+    /// Which of this worker id's connections the entry belongs to. A worker
+    /// that names itself keeps its id across reconnects, so the end of an
+    /// earlier connection must not remove the entry a later one made.
+    pub connection: u64,
+
+    /// Who chose the worker's id, which tells what the worker understands.
+    pub id_chosen_by: WorkerIdChosenBy,
 
     /// The smallest reservation this worker declined for load while it held
     /// nothing else, from a worker that does not admit when idle (an older
@@ -209,6 +282,9 @@ pub fn channel_capacity(max_inflight_tasks: u64) -> usize {
     dispatches + CHANNEL_HEADROOM
 }
 
+/// Message appended by `send_msg_to_worker` when the worker's channel is closed.
+pub(crate) const WORKER_DISCONNECTED_ERR_MSG: &str = "Worker disconnected";
+
 fn send_msg_to_worker(
     tx: &Sender<UpdateForWorker>,
     msg: update_for_worker::Update,
@@ -220,7 +296,7 @@ fn send_msg_to_worker(
             "Worker channel full".to_string(),
         )),
         Err(err @ TrySendError::Closed(_)) => {
-            Err(Error::from_std_err(Code::Internal, &err).append("Worker disconnected"))
+            Err(Error::from_std_err(Code::Internal, &err).append(WORKER_DISCONNECTED_ERR_MSG))
         }
     }
 }
@@ -259,10 +335,13 @@ impl Worker {
             platform_properties,
             tx,
             running_action_infos: HashMap::new(),
+            dispatch_reservations: Arc::new(Mutex::new(DispatchReservations::default())),
             last_update_timestamp: timestamp,
             is_paused: false,
             pause_needs_kb: None,
             admits_when_idle: false,
+            connection: 0,
+            id_chosen_by: WorkerIdChosenBy::Scheduler,
             idle_declined_kb: None,
             is_draining: false,
             recent_outcomes: VecDeque::new(),
@@ -339,6 +418,12 @@ impl Worker {
                     }),
                 )
             }
+            WorkerUpdate::ResultAccepted(operation_id) => send_msg_to_worker(
+                &self.tx,
+                update_for_worker::Update::ExecuteResultAccepted(ExecuteResultAccepted {
+                    operation_id: operation_id.to_string(),
+                }),
+            ),
         }
     }
 
@@ -473,6 +558,7 @@ impl Worker {
                         dispatched_at,
                         accepted: false,
                         last_usage: None,
+                        reported_peak_memory_kb: 0,
                     },
                 );
                 Ok(())
@@ -501,7 +587,42 @@ impl Worker {
     }
 
     pub fn has_actions(&self) -> bool {
-        !self.running_action_infos.is_empty()
+        self.inflight_actions() != 0
+    }
+
+    pub(crate) fn inflight_actions(&self) -> usize {
+        self.running_action_infos.len() + self.dispatch_reservations.lock().actions.len()
+    }
+
+    pub(crate) fn available_properties(&self) -> Cow<'_, PlatformProperties> {
+        let reservations = self.dispatch_reservations.lock();
+        if reservations.actions.is_empty() {
+            return Cow::Borrowed(&self.platform_properties);
+        }
+        let mut available = self.platform_properties.clone();
+        for properties in reservations.actions.values() {
+            reduce_platform_properties(&mut available, properties);
+        }
+        Cow::Owned(available)
+    }
+
+    pub(crate) fn reserve_dispatch(
+        &self,
+        properties: &PlatformProperties,
+        capacity_generation: Arc<AtomicU64>,
+        notify: Arc<Notify>,
+    ) -> DispatchReservation {
+        let mut reservations = self.dispatch_reservations.lock();
+        let id = reservations.next_id;
+        reservations.next_id += 1;
+        reservations.actions.insert(id, properties.clone());
+        DispatchReservation {
+            reservations: self.dispatch_reservations.clone(),
+            id,
+            capacity_generation,
+            notify,
+            committed: false,
+        }
     }
 
     fn restore_platform_properties(&mut self, props: &PlatformProperties) {
@@ -521,8 +642,77 @@ impl Worker {
         !self.is_paused
             && !self.is_draining
             && (self.max_inflight_tasks == 0
-                || u64::try_from(self.running_action_infos.len()).unwrap_or(u64::MAX)
+                || u64::try_from(self.inflight_actions()).unwrap_or(u64::MAX)
                     < self.max_inflight_tasks)
+    }
+}
+
+#[cfg(test)]
+mod dispatch_reservation_tests {
+    use super::*;
+
+    fn worker() -> Worker {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        Worker::new(
+            WorkerId("same-id".to_string()),
+            PlatformProperties::new(HashMap::from([(
+                "cpu".to_string(),
+                PlatformPropertyValue::Minimum(4),
+            )])),
+            tx,
+            0,
+            2,
+        )
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn cancelled_assignment_returns_capacity_and_wakes_matching() {
+        let worker = worker();
+        let generation = Arc::new(AtomicU64::new(0));
+        let notify = Arc::new(Notify::new());
+        let properties = PlatformProperties::new(HashMap::from([(
+            "cpu".to_string(),
+            PlatformPropertyValue::Minimum(2),
+        )]));
+        let first = worker.reserve_dispatch(&properties, generation.clone(), notify.clone());
+        let second = worker.reserve_dispatch(&properties, generation.clone(), notify.clone());
+        assert_eq!(worker.inflight_actions(), 2);
+        assert!(!worker.can_accept_work());
+        assert!(!properties.is_satisfied_by(&worker.available_properties(), false));
+        let mut pending = Box::pin(async move {
+            let _reservation = first;
+            core::future::pending::<()>().await;
+        });
+        assert!(futures::poll!(&mut pending).is_pending());
+        drop(pending);
+        assert_eq!(worker.inflight_actions(), 1);
+        assert!(worker.can_accept_work());
+        assert!(properties.is_satisfied_by(&worker.available_properties(), false));
+        assert_eq!(generation.load(Ordering::Relaxed), 1);
+        assert!(futures::poll!(Box::pin(notify.notified())).is_ready());
+        drop(second);
+        assert_eq!(
+            worker.available_properties().as_ref(),
+            &worker.platform_properties
+        );
+        assert_eq!(generation.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn reservation_belongs_to_the_connection_not_the_worker_id() {
+        let old = worker();
+        let reconnected = worker();
+        let reservation = old.reserve_dispatch(
+            &PlatformProperties::default(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(Notify::new()),
+        );
+        assert!(reservation.belongs_to(&old));
+        assert!(!reservation.belongs_to(&reconnected));
+        assert_eq!(old.inflight_actions(), 1);
+        assert_eq!(reconnected.inflight_actions(), 0);
+        drop(reservation);
+        assert_eq!(old.inflight_actions(), 0);
     }
 }
 

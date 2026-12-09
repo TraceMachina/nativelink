@@ -5,12 +5,18 @@ allowBuilds:
   unrs-resolver: false
 
 overrides:
+  # Jest and coverage tooling: GHSA-3g3m-2fjr-6pw4 / GHSA-g3hv-75wg-m249 / GHSA-3924-r96c-gp9w.
+  "glob@>=9.0.0 <14.0.2": "^14.0.6"
+  "minimatch@>=7.0.0 <11.0.10": "^11.0.10"
+  # Jest changed-files (execa -> cross-spawn): GHSA-ghv9-86vm-4v8m / GHSA-m6qr-m48x-3xhh / GHSA-w3gc-668g-rf8f.
+  "cross-spawn@>=7.0.0 <7.1.1": "^7.1.1"
   katex@>=0.11.0 <0.18.2: ^0.18.2
   # Because of https://github.com/fuma-nama/fumadocs/issues/3604
   mdast-util-to-markdown: 2.1.2
   "baseline-browser-mapping": "2.11.35"
-  "dompurify": "^3.4.17"
+  "dompurify": "^3.5.0"
   "postcss": "^8.5.23"
+  "picomatch": "^4.0.7"
 
 packages:
   - apps/*

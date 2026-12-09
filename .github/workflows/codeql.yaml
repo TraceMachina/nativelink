@@ -6,11 +6,17 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+  # CodeQL is a required check, so the merge queue waits for it on each merge group.
+  merge_group:
   schedule:
     # Non-peak hour 1:21 AM on Saturdays.
     - cron: "21 1 * * 6"
 
-permissions: read-all
+# Jobs without their own permissions block only check out the repository;
+# read-all also implies scopes a GitHub App installation token cannot be
+# granted.
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

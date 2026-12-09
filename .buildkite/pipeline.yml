@@ -1,0 +1,146 @@
+---
+# Used by nativelink-pre-merge, -pre-merge-forks (which reads it from main),
+# -post-merge and -core-eng-individual.
+steps:
+  - label: ":bazel: Bazel test"
+    key: bazel
+    command: .buildkite/test-bazel.sh
+    timeout_in_minutes: 180
+    retry: &retry
+      automatic:
+        # The agent was lost, stopped or refused the job, or the job couldn't start.
+        # A timeout or cancel has signal_reason cancel, so it isn't retried.
+        - exit_status: -1
+          signal_reason: none
+          limit: 2
+        - exit_status: "*"
+          signal_reason: agent_stop
+          limit: 2
+        - exit_status: "*"
+          signal_reason: agent_refused
+          limit: 2
+        - exit_status: "*"
+          signal_reason: process_run_error
+          limit: 2
+        - exit_status: "*"
+          signal_reason: stack_error
+          limit: 2
+
+  - label: ":nix: Nix build"
+    key: nix
+    # Rebuilds every workspace crate, so it gates merges, not every push. CI_FULL=1 runs it on any build.
+    if: >-
+      pipeline.slug !~ /-forks$/ &&
+      (build.branch == "main" || build.branch =~ /^gh-readonly-queue\// || build.env("CI_FULL") == "1")
+    command: .buildkite/nix-build.sh
+    env:
+      # A fixed commit, so a new commit on the fork gets the Attic token only after review here.
+      ATTIC_CLIENT: github:TraceMachina/attic/53ad4f0271b7b8cace13d22df314a78d8e64be09
+    timeout_in_minutes: 120
+    retry: *retry
+
+  - label: ":redis: Redis store tester"
+    key: redis-store-tester
+    command: .buildkite/redis-store-tester.sh
+    timeout_in_minutes: 30
+    retry: *retry
+
+  # CI / Cargo's Linux job. GitHub runs it on pull requests only when the nextest config changes.
+  - label: ":rust: Cargo"
+    key: cargo
+    command: .buildkite/cargo.sh
+    timeout_in_minutes: 60
+    if_changed:
+      - .config/nextest.toml
+      - .buildkite/cargo.sh
+    retry: *retry
+
+  # On main, the merge queue and release pull requests, not on every pull request.
+  # A fork's branch is named owner:branch, as in MarcusSorealheis:release/v1.9.2.
+  - label: ":bazel: asan"
+    key: asan
+    if: >-
+      build.branch == "main" || build.branch =~ /^gh-readonly-queue\// || build.env("CI_FULL") == "1" ||
+      (build.pull_request.id != null && build.branch =~ /(^|:)release\//)
+    command: .buildkite/test-bazel.sh test --config=asan //...
+    timeout_in_minutes: 60
+    retry: *retry
+
+  # Needs the trusted warm agents' Docker daemon. Builds NativeLink, so like
+  # the Nix step it gates merges; release pull requests run it too, as on GitHub.
+  - label: ":docker: Integration"
+    key: integration
+    if: >-
+      pipeline.slug !~ /-forks$/ &&
+      (build.branch == "main" || build.branch =~ /^gh-readonly-queue\// || build.env("CI_FULL") == "1" ||
+       (build.pull_request.id != null && build.branch =~ /(^|:)release\//))
+    command: .buildkite/integration.sh
+    timeout_in_minutes: 60
+    retry: *retry
+
+  # Expensive and doesn't gate merges: release pull requests into main and
+  # CI_FULL=1; nightly.yml runs it daily. Needs the trusted Docker daemon, so a
+  # release pull request from a fork is fuzzed only if its owner is a trusted
+  # contributor (branch owner:release/...).
+  - label: ":bug: Fuzz"
+    key: fuzz
+    if: >-
+      pipeline.slug !~ /-forks$/ &&
+      (build.env("CI_FULL") == "1" ||
+       (build.pull_request.id != null && build.pull_request.base_branch == "main" &&
+        build.branch =~ /(^|:)release\//))
+    command: .buildkite/fuzz.sh
+    timeout_in_minutes: 45
+    retry: *retry
+
+  - label: ":pre-commit: Pre-commit"
+    key: pre-commit
+    command: .buildkite/pre-commit.sh
+    timeout_in_minutes: 30
+    retry: *retry
+
+  # Vale, Web and Release references check pull requests, as on GitHub. A pull
+  # request from a branch of the repository builds as that branch (Buildkite
+  # skips the duplicate pull request build), so they run on every build but
+  # main and the merge queue. GitHub's Vale check never fails either.
+  - label: ":memo: Vale"
+    key: vale
+    if: build.branch != "main" && build.branch !~ /^gh-readonly-queue\//
+    command: .buildkite/vale.sh
+    soft_fail: true
+    timeout_in_minutes: 10
+
+  - label: ":books: Docs lint"
+    key: docs-lint
+    command: .buildkite/docs-lint.sh
+    timeout_in_minutes: 30
+    if_changed:
+      - web/apps/docs/**
+      - .buildkite/docs-lint.sh
+
+  - label: ":globe_with_meridians: Web"
+    key: web
+    if: build.branch != "main" && build.branch !~ /^gh-readonly-queue\//
+    command: .buildkite/web.sh
+    timeout_in_minutes: 45
+    if_changed:
+      - web/**
+      - "**.md"
+      - nativelink-config/**
+      - tools/**
+      - "**.lock"
+      - "**.nix"
+      - .buildkite/web.sh
+
+  - label: ":link: Release references"
+    key: release-refs
+    if: build.branch != "main" && build.branch !~ /^gh-readonly-queue\//
+    command: >-
+      nix shell --no-write-lock-file --inputs-from . nixpkgs#nodejs_22 --command
+      node web/apps/docs/scripts/check-release-refs.mjs
+    timeout_in_minutes: 10
+    if_changed:
+      - README.md
+      - web/apps/docs/content/**
+      - web/apps/web/content/**
+      - web/apps/docs/scripts/check-release-refs.mjs

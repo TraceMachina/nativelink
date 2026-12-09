@@ -1,0 +1,100 @@
+---
+# nativelink-post-merge-scheduled's daily schedule on main, trusted lane only.
+# Runs what GitHub runs only on its nightly schedule.
+# Every step has priority -1 and shares a limit of 3 running jobs with the
+# weekly steps, so pull request and merge queue jobs get the warm agents first.
+# Failed builds on main post to #nightly-alerts through Buildkite's Slack
+# notification service, so there's no notify block here.
+steps:
+  - label: ":rust: Cargo"
+    key: cargo
+    priority: -1
+    concurrency: 3
+    concurrency_group: nativelink-nightly
+    command: .buildkite/cargo.sh
+    timeout_in_minutes: 60
+    retry: &retry
+      automatic:
+        # The agent was lost, stopped or refused the job, or the job couldn't start.
+        # A timeout or cancel has signal_reason cancel, so it isn't retried.
+        - exit_status: -1
+          signal_reason: none
+          limit: 2
+        - exit_status: "*"
+          signal_reason: agent_stop
+          limit: 2
+        - exit_status: "*"
+          signal_reason: agent_refused
+          limit: 2
+        - exit_status: "*"
+          signal_reason: process_run_error
+          limit: 2
+        - exit_status: "*"
+          signal_reason: stack_error
+          limit: 2
+
+  # CI / Cargo's macOS job, on a Buildkite-hosted Mac in the trusted cluster
+  # (queue macos, cloud-platform's Buildkite Terraform). Windows stays on GitHub.
+  - label: ":rust: Cargo on macOS"
+    key: cargo-macos
+    agents:
+      queue: macos
+    command: .buildkite/cargo-macos.sh
+    timeout_in_minutes: 90
+    retry: *retry
+
+  - label: ":nix: Cargo in the dev shell"
+    key: nix-cargo
+    priority: -1
+    concurrency: 3
+    concurrency_group: nativelink-nightly
+    command: .buildkite/nix-cargo.sh
+    timeout_in_minutes: 180
+    retry: *retry
+
+  - label: ":nix: {{matrix}} with NativeLink"
+    key: nix-integration
+    priority: -1
+    concurrency: 3
+    concurrency_group: nativelink-nightly
+    command: nix run -L ".#{{matrix}}-with-nativelink-test"
+    matrix: [buildstream, buck2, mongo]
+    timeout_in_minutes: 45
+    retry: *retry
+
+  - label: ":bazel: Bazel 8"
+    key: bazel8
+    priority: -1
+    concurrency: 3
+    concurrency_group: nativelink-nightly
+    command: .buildkite/bazel8.sh
+    timeout_in_minutes: 60
+    retry: *retry
+
+  - label: ":bazel: LRE {{matrix}}"
+    key: lre
+    priority: -1
+    concurrency: 3
+    concurrency_group: nativelink-nightly
+    command: .buildkite/lre.sh "{{matrix}}"
+    matrix: [lre-cc, lre-rs]
+    timeout_in_minutes: 45
+    retry: *retry
+
+  - label: ":test_tube: Simulation"
+    key: sim
+    priority: -1
+    concurrency: 3
+    concurrency_group: nativelink-nightly
+    command: .buildkite/sim-nightly.sh
+    timeout_in_minutes: 300
+    retry: *retry
+
+  - label: ":bug: Fuzz"
+    key: fuzz
+    priority: -1
+    concurrency: 3
+    concurrency_group: nativelink-nightly
+    command: .buildkite/fuzz.sh
+    timeout_in_minutes: 45
+    retry: *retry
