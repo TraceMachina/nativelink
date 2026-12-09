@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::time::Duration;
+use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use async_lock::Mutex;
 use futures::stream::unfold;
 use futures::{Stream, StreamExt};
 use nativelink_config::cas_server::EndpointConfig;
@@ -26,11 +29,13 @@ use nativelink_proto::com::github::trace_machina::nativelink::caches::deletion_s
 use nativelink_proto::com::github::trace_machina::nativelink::caches::update_for_deletion_service::Update as ServiceUpdate;
 use nativelink_proto::com::github::trace_machina::nativelink::caches::update_for_listener::Update as ListenerUpdate;
 use nativelink_proto::com::github::trace_machina::nativelink::caches::{
-    ConnectListenerRequest, UpdateForDeletionService, UpdateForListener,
+    ConnectListenerRequest, ObjectDeletion, UpdateForDeletionService, UpdateForListener,
 };
 use nativelink_store::deletion_service_client::DeletionServiceClient;
 use nativelink_util::background_spawn;
+use nativelink_util::store_trait::{RemoveCallback, RemoveItemCallback};
 use tokio::sync::mpsc::Sender;
+use tokio::time::{self, timeout};
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Code, Response, Status, async_trait};
@@ -38,12 +43,14 @@ use tracing::{Level, debug, instrument, warn};
 
 #[derive(Debug, Clone)]
 struct FakeDeletionService {
+    listeners: Arc<Mutex<HashMap<String, Sender<UpdateForListener>>>>,
     messages: Arc<Mutex<Vec<ServiceUpdate>>>,
 }
 
 impl FakeDeletionService {
     fn new() -> Self {
         Self {
+            listeners: Arc::new(Mutex::new(HashMap::new())),
             messages: Arc::new(Mutex::new(vec![])),
         }
     }
@@ -62,7 +69,7 @@ impl FakeDeletionService {
             .err_tip(|| "Error reading first message for connect_listener")?;
 
         let connect_listener_request = if let Some(update_message) = first_message.update {
-            self.messages.lock().unwrap().push(update_message.clone());
+            self.messages.lock().await.push(update_message.clone());
             if let ServiceUpdate::ListenerRequest(listener_request) = update_message {
                 listener_request
             } else {
@@ -80,17 +87,14 @@ impl FakeDeletionService {
         let listener_id = connect_listener_request.listener_id;
         let (tx, rx): (Sender<UpdateForListener>, _) = tokio::sync::mpsc::channel(1);
 
-        tx.send(UpdateForListener {
-            update: Some(ListenerUpdate::KeepAlive(())),
-        })
-        .await
-        .unwrap();
+        self.listeners.lock().await.insert(listener_id.clone(), tx);
 
         Ok(Response::new(Box::pin(unfold(
             (rx, listener_id),
             move |state| async move {
                 let (mut rx, listener_id) = state;
                 if let Some(update_for_listener) = rx.recv().await {
+                    debug!(?update_for_listener, "update for listener");
                     return Some((Ok(update_for_listener), (rx, listener_id)));
                 }
                 warn!(
@@ -150,10 +154,50 @@ async fn spawn_deletion_server(
     (fake_deletion_service, port)
 }
 
-#[nativelink_test]
-async fn boot_client() -> Result<(), Error> {
+struct ClientResult {
+    listener_id: String,
+    service_updates: Vec<ServiceUpdate>,
+    record_callback: Arc<RecordCallback>,
+
+    // Kept to avoid drop
+    #[allow(dead_code)]
+    server: FakeDeletionService,
+    #[allow(dead_code)]
+    client: DeletionServiceClient,
+    #[allow(dead_code)]
+    callbacks: Arc<parking_lot::Mutex<Vec<RemoveCallback>>>,
+}
+
+#[derive(Debug)]
+struct RecordCallback {
+    deleted_keys: Arc<Mutex<Vec<String>>>,
+}
+
+impl RecordCallback {
+    fn new() -> Self {
+        Self {
+            deleted_keys: Arc::new(Mutex::new(vec![])),
+        }
+    }
+}
+
+impl RemoveItemCallback for RecordCallback {
+    fn callback<'a>(
+        &'a self,
+        store_key: nativelink_util::store_trait::StoreKey<'a>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.deleted_keys
+                .lock()
+                .await
+                .push(store_key.as_str().to_string());
+        })
+    }
+}
+
+async fn run_client(listener_updates: Vec<ListenerUpdate>) -> Result<ClientResult, Error> {
     let inner: FakeDeletionService = FakeDeletionService::new();
-    let (_server, port) = spawn_deletion_server(inner.clone()).await;
+    let (server, port) = spawn_deletion_server(inner.clone()).await;
     let endpoint = EndpointConfig {
         uri: format!("http://127.0.0.1:{port}"),
         tls_config: None,
@@ -162,8 +206,13 @@ async fn boot_client() -> Result<(), Error> {
         http2_keepalive_timeout_s: 0,
         timeout: Some(2.0),
     };
-    let _client = DeletionServiceClient::new(&endpoint, "dummy", "a bucket").await?;
-    let messages = inner.messages.lock().unwrap().clone();
+    let record_callback = Arc::new(RecordCallback::new());
+    let callback: RemoveCallback = record_callback.clone();
+    let callbacks = Arc::new(parking_lot::Mutex::new(vec![callback.clone()]));
+    let client =
+        DeletionServiceClient::new(&endpoint, "dummy", "a bucket", Arc::downgrade(&callbacks))
+            .await?;
+    let messages = inner.messages.lock().await.clone();
     let listener_id = if let Some(ServiceUpdate::ListenerRequest(ConnectListenerRequest {
         listener_id,
         ..
@@ -173,13 +222,78 @@ async fn boot_client() -> Result<(), Error> {
     } else {
         panic!("Bad messages: {messages:?}");
     };
+
+    let listeners = server.listeners.lock().await;
+    let tx = listeners.get(&listener_id).unwrap();
+    for update in listener_updates {
+        tx.send(UpdateForListener {
+            update: Some(update),
+        })
+        .await
+        .unwrap();
+    }
+    drop(listeners);
+    Ok(ClientResult {
+        listener_id,
+        service_updates: messages,
+        record_callback,
+        server,
+        client,
+        callbacks,
+    })
+}
+
+#[nativelink_test]
+async fn boot_client() -> Result<(), Error> {
+    let client_result = run_client(vec![]).await?;
     assert_eq!(
-        messages,
+        client_result.service_updates,
         vec![ServiceUpdate::ListenerRequest(ConnectListenerRequest {
-            listener_id,
+            listener_id: client_result.listener_id,
             store_kind: String::from("dummy"),
             store_key: String::from("a bucket"),
         })]
     );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn send_update() -> Result<(), Error> {
+    let client_result = run_client(vec![ListenerUpdate::Deleted(ObjectDeletion {
+        store_kind: "dummy".to_string(),
+        store_key: "a bucket".to_string(),
+        item_key: "foobar".to_string(),
+    })])
+    .await?;
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if !client_result
+                .record_callback
+                .deleted_keys
+                .lock()
+                .await
+                .is_empty()
+            {
+                break;
+            }
+            time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        client_result.service_updates,
+        vec![ServiceUpdate::ListenerRequest(ConnectListenerRequest {
+            listener_id: client_result.listener_id,
+            store_kind: String::from("dummy"),
+            store_key: String::from("a bucket"),
+        })]
+    );
+    assert_eq!(
+        *client_result.record_callback.deleted_keys.lock().await,
+        vec!["foobar"]
+    );
+
     Ok(())
 }

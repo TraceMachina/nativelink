@@ -37,12 +37,15 @@ pub struct ConnectListenerRequest {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ObjectDeletion {
-    /// Name of the store that deleted something
+    /// Store kind e.g. s3, r2, etc
     #[prost(string, tag = "1")]
-    pub store_name: ::prost::alloc::string::String,
-    /// Key into the store.
+    pub store_kind: ::prost::alloc::string::String,
+    /// Identifier for the underlying store e.g. s3 bucket name
     #[prost(string, tag = "2")]
-    pub key: ::prost::alloc::string::String,
+    pub store_key: ::prost::alloc::string::String,
+    /// Key into the store.
+    #[prost(string, tag = "3")]
+    pub item_key: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct UpdateForListener {

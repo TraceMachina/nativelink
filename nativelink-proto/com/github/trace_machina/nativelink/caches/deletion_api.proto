@@ -72,13 +72,16 @@ message ConnectListenerRequest {
 }
 
 message ObjectDeletion {
-    // Name of the store that deleted something
-    string store_name = 1;
+    // Store kind e.g. s3, r2, etc
+    string store_kind = 1;
+
+    // Identifier for the underlying store e.g. s3 bucket name
+    string store_key = 2;
 
     // Key into the store.
-    string key = 2;
+    string item_key = 3;
 
-    reserved 3; // NextId
+    reserved 4; // NextId
 }
 
 message UpdateForListener {

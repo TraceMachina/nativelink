@@ -100,7 +100,7 @@ pub struct S3Store<NowFn> {
     #[metric(help = "The number of concurrent uploads allowed for multipart uploads")]
     multipart_max_concurrent_uploads: usize,
 
-    remove_callbacks: Mutex<Vec<RemoveCallback>>,
+    remove_callbacks: Arc<Mutex<Vec<RemoveCallback>>>,
 
     #[allow(dead_code)] // here to keep it from being dropped
     deletion_client: Option<DeletionServiceClient>,
@@ -191,8 +191,17 @@ where
         jitter_fn: Arc<dyn Fn(Duration) -> Duration + Send + Sync>,
         now_fn: NowFn,
     ) -> Result<Arc<Self>, Error> {
+        let remove_callbacks = Arc::new(Mutex::new(Vec::new()));
         let deletion_client = if let Some(deletion_service) = &spec.common.deletion_service {
-            Some(DeletionServiceClient::new(deletion_service, "s3", &spec.bucket).await?)
+            Some(
+                DeletionServiceClient::new(
+                    deletion_service,
+                    "s3",
+                    &spec.bucket,
+                    Arc::downgrade(&remove_callbacks),
+                )
+                .await?,
+            )
         } else {
             None
         };
@@ -222,7 +231,7 @@ where
                 .common
                 .multipart_max_concurrent_uploads
                 .unwrap_or(DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS),
-            remove_callbacks: Mutex::new(Vec::new()),
+            remove_callbacks,
             deletion_client,
         }))
     }

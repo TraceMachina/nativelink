@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Weak;
+
 use futures::stream::unfold;
 use futures::{StreamExt, select};
 use nativelink_config::cas_server::EndpointConfig;
@@ -24,9 +26,12 @@ use nativelink_proto::com::github::trace_machina::nativelink::caches::{
 };
 use nativelink_util::endpoint::connect_endpoint;
 use nativelink_util::spawn;
+use nativelink_util::store_trait::RemoveCallback;
 use nativelink_util::task::JoinHandleDropGuard;
+use parking_lot::Mutex;
 use tonic::Status;
 use tonic::transport::Channel;
+use tracing::warn;
 
 #[derive(Debug)]
 #[allow(dead_code)] // items are here to avoid dropping them
@@ -40,6 +45,7 @@ impl DeletionServiceClient {
         cfg: &EndpointConfig,
         store_kind: &str,
         store_key: &str,
+        callbacks: Weak<Mutex<Vec<RemoveCallback>>>,
     ) -> Result<Self, Error> {
         let transport = connect_endpoint(&cfg).await?;
         let mut client = ProtoDeletionServiceClient::new(transport);
@@ -70,7 +76,9 @@ impl DeletionServiceClient {
             .err_tip(|| "Could not call connect_listener() in worker")?
             .into_inner();
 
-        let run = || async {
+        let local_store_kind = store_kind.to_string();
+        let local_store_key = store_key.to_string();
+        let run = || async move {
             let mut update_for_listener_stream_fused = update_for_listener_stream.fuse();
             loop {
                 select! {
@@ -80,13 +88,32 @@ impl DeletionServiceClient {
                             .update
                             .err_tip(|| "Expected update to exist in UpdateForListener")? {
                                 ListenerUpdate::KeepAlive(()) => {},
-                                ListenerUpdate::Deleted(item) => {todo!("Implement for {item:?}");}
+                                ListenerUpdate::Deleted(item) => {
+                                    if item.store_kind != local_store_kind {
+                                        warn!(store_kind = local_store_kind, item.store_kind, "Non-matching store kind");
+                                        continue;
+                                    }
+                                    if item.store_key != local_store_key {
+                                        warn!(store_key = local_store_key, item.store_key, "Non-matching store key");
+                                        continue;
+                                    }
+                                    let local_callbacks = match callbacks.upgrade() {
+                                        None => {
+                                            warn!("Can't upgrade deletion callbacks, assuming server disconnect");
+                                            return Ok::<(), Error>(());
+                                        }
+                                        Some(c) => c
+                                    };
+                                    for callback in &*local_callbacks.lock() {
+                                        callback.callback(item.item_key.clone().into()).await;
+                                    }
+                                }
                                 ListenerUpdate::Error(err) => {todo!("Implement for {err:?}");}
                         }
                     }
                 }
-                break;
             }
+            #[allow(unreachable_code)] // mostly here for type checking
             Ok::<(), Error>(())
         };
 
