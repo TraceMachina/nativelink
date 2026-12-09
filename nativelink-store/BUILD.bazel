@@ -225,6 +225,7 @@ rust_test_suite(
         "@crates//:opentelemetry",
         "@crates//:parking_lot",
         "@crates//:pretty_assertions",
+        "@crates//:prost",
         "@crates//:rand",
         "@crates//:rcgen",
         "@crates//:redis",
