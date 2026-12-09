@@ -11632,6 +11632,19 @@ done
             .err_tip(|| "Canonicalising opt/homebrew/bin/bash")?;
         let expected = std::fs::canonicalize(&link)
             .err_tip(|| format!("Canonicalising {}", link.display()))?;
+        // `canonicalise_path` uses `dunce::canonicalize` on Windows, which drops
+        // the `\\?\` prefix that `std::fs::canonicalize` keeps.
+        #[cfg(target_os = "windows")]
+        let expected = std::path::PathBuf::from({
+            let text = expected.to_str().ok_or_else(|| {
+                make_err!(
+                    Code::Internal,
+                    "Canonical path {} is not utf-8",
+                    expected.display()
+                )
+            })?;
+            text.strip_prefix(r"\\?\").unwrap_or(text)
+        });
         assert_eq!(canonical_path, expected);
         Ok(())
     }
