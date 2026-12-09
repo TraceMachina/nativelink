@@ -31,7 +31,7 @@ prost = { version = "0.14.4", default-features = false }
 redis = { version = "1.0.2", default-features = false }
 scopeguard = { version = "1.2.0", default-features = false }
 serde = { version = "1.0.219", features = ["rc"], default-features = false }
-serde_json = { version = "1.0.140", default-features = false }
+serde_json = { version = "1.0.157", default-features = false }
 static_assertions = { version = "1.1.0", default-features = false }
 tokio = { version = "1.53.3", features = [
   "fs",

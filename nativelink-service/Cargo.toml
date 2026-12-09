@@ -82,7 +82,7 @@ hyper-util = { version = "0.1.11", default-features = false }
 pretty_assertions = { version = "1.4.1", features = [
   "std",
 ], default-features = false }
-serde_json = { version = "1.0.140", default-features = false, features = [
+serde_json = { version = "1.0.157", default-features = false, features = [
   "std",
 ] }
 tokio = { version = "1.53.3", features = [
