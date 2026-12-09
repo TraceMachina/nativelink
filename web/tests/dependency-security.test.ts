@@ -1,7 +1,14 @@
+import { createRequire } from "node:module";
 import { expect, test } from "@jest/globals";
 import katex from "katex";
+import semver from "semver";
 import sharp from "sharp";
 import { SourceMapConsumer } from "source-map-js";
+
+const fromDocs = createRequire(
+  new URL("../apps/docs/package.json", import.meta.url),
+);
+const fromMermaid = createRequire(fromDocs.resolve("mermaid"));
 
 test("KaTeX ignores inherited trust while rendering ordinary math", () => {
   // GHSA-238p-pmpm-9mq7: the options prototype must not enable trusted HTML.
@@ -40,4 +47,11 @@ test("patched Sharp renders SVG through its bundled librsvg", async () => {
   expect(info.format).toBe("png");
   expect(info.width).toBe(8);
   expect(info.height).toBe(4);
+});
+
+test("mermaid loads patched DOMPurify", () => {
+  // GHSA-hrxw-jjj6-2g2j / GHSA-qm7q-q8h9-jg8q: SAFE_FOR_TEMPLATES bypass
+  // fixes landed in DOMPurify 3.5.0.
+  const dompurify = fromMermaid("dompurify") as { version: string };
+  expect(semver.gte(dompurify.version, "3.5.0")).toBe(true);
 });
