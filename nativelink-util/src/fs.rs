@@ -304,7 +304,7 @@ pub async fn hard_link(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<(
 /// limit; a copy of the file costs far less than failing the action.
 fn hard_link_blocking(src: &Path, dst: &Path) -> io::Result<()> {
     match std::fs::hard_link(src, dst) {
-        Err(err) if err.kind() == io::ErrorKind::TooManyLinks => clone_file_blocking(src, dst),
+        Err(err) if err.kind() == io::ErrorKind::TooManyLinks => sys::clone_file_blocking(src, dst),
         result => result,
     }
 }
