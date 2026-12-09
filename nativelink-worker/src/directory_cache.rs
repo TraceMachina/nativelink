@@ -3008,48 +3008,18 @@ mod tests {
         Ok(())
     }
 
-    /// Runs the clone/eviction race on a thread with an explicit stack.
-    ///
-    /// `RUST_MIN_STACK` defaults to 2 MiB, which is the test thread the macOS
-    /// CI runner overflows. `CLONE_RACE_STACK_BYTES` selects the size. A stack
-    /// overflow still aborts the process; this only chooses the budget.
-    #[cfg(target_os = "macos")]
-    #[nativelink_test]
-    async fn test_executable_clone_races_cas_eviction() -> Result<(), Error> {
-        let stack_size = std::env::var("CLONE_RACE_STACK_BYTES")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(2 * 1024 * 1024);
-        let handle = std::thread::Builder::new()
-            .name("clone-race".to_string())
-            .stack_size(stack_size)
-            .spawn(executable_clone_races_cas_eviction)
-            .err_tip(|| format!("Spawning clone-race thread with {stack_size} byte stack"))?;
-        match handle.join() {
-            Ok(result) => result,
-            Err(_) => Err(make_err!(
-                Code::Internal,
-                "clone-race thread panicked on a {stack_size} byte stack"
-            )),
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn executable_clone_races_cas_eviction() -> Result<(), Error> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("clone-race runtime");
-        runtime.block_on(executable_clone_races_cas_eviction_body())
-    }
-
     /// Clones racing the store's own eviction of the same blob: the clone is
     /// taken under the entry path lock, so each attempt either clones the
     /// complete blob (fetched back into the fast tier if the eviction got
     /// there first) or finds it gone and falls back to the copy. Every
     /// materialized executable must be byte-exact and 0o555 either way.
+    ///
+    /// The copy fallback reads through `FastSlowStore::get_part`, which
+    /// retries when the fast tier is evicted out from under it. That retry
+    /// used to recurse and overflow this test's stack.
     #[cfg(target_os = "macos")]
-    async fn executable_clone_races_cas_eviction_body() -> Result<(), Error> {
+    #[nativelink_test]
+    async fn test_executable_clone_races_cas_eviction() -> Result<(), Error> {
         use nativelink_util::store_trait::StoreDriver;
 
         const ROUNDS: usize = 200;
