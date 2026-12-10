@@ -294,7 +294,7 @@ impl MockTransport {
     }
 }
 
-fn create_test_store(
+async fn create_test_store(
     mock: Arc<MockTransport>,
     retry: Option<Retry>,
     consider_expired_after_s: Option<u32>,
@@ -307,9 +307,10 @@ fn create_test_store(
             ..Default::default()
         },
     )
+    .await
 }
 
-fn create_test_store_with_common(
+async fn create_test_store_with_common(
     mock: Arc<MockTransport>,
     common: CommonObjectSpec,
 ) -> Result<TestStore, Error> {
@@ -333,12 +334,15 @@ fn create_test_store_with_common(
         ..Default::default()
     };
 
+    // For some reason, this needs to be made as a variable initially for the cast to fn() -> InstantWrapped to work...
+    let now_fn: fn() -> MockInstantWrapped = MockInstantWrapped::default;
     AzureBlobStore::new_with_client_and_jitter(
         &spec,
         client,
         Arc::new(|_| Duration::from_secs(0)),
-        MockInstantWrapped::default,
+        now_fn,
     )
+    .await
 }
 
 fn create_test_digest() -> Result<DigestInfo, Error> {
@@ -349,7 +353,7 @@ fn create_test_digest() -> Result<DigestInfo, Error> {
 async fn rejects_incomplete_small_azure_uploads() -> Result<(), Error> {
     for payload in [Bytes::new(), Bytes::from_static(b"short")] {
         let mock = MockTransport::new();
-        let store = create_test_store(Arc::clone(&mock), Some(Retry::default()), None)?;
+        let store = create_test_store(Arc::clone(&mock), Some(Retry::default()), None).await?;
         let digest = DigestInfo::try_new(TEST_HASH, 78)?;
         let (mut tx, rx) = make_buf_channel_pair();
         let expected = payload.clone();
@@ -376,7 +380,7 @@ async fn rejects_incomplete_small_azure_uploads() -> Result<(), Error> {
 #[nativelink_test]
 async fn rejects_disconnected_azure_upload_without_hanging() -> Result<(), Error> {
     let mock = MockTransport::new();
-    let store = create_test_store(Arc::clone(&mock), Some(Retry::default()), None)?;
+    let store = create_test_store(Arc::clone(&mock), Some(Retry::default()), None).await?;
     let digest = DigestInfo::try_new(TEST_HASH, 78)?;
     let (tx, rx) = make_buf_channel_pair();
     drop(tx);
@@ -401,7 +405,7 @@ async fn rejects_incomplete_azure_upload_through_verify() -> Result<(), Error> {
     use nativelink_util::store_trait::Store;
 
     let mock = MockTransport::new();
-    let azure = create_test_store(Arc::clone(&mock), Some(Retry::default()), None)?;
+    let azure = create_test_store(Arc::clone(&mock), Some(Retry::default()), None).await?;
     let store = VerifyStore::new(
         &VerifySpec {
             verify_size: true,
@@ -439,7 +443,7 @@ async fn rejects_incomplete_azure_cache_fill() -> Result<(), Error> {
     let mock = MockTransport::new();
     mock.push_properties(properties_ok(78));
     mock.push_download(download_ok(StatusCode::Ok, Vec::new()));
-    let azure = create_test_store(Arc::clone(&mock), Some(Retry::default()), None)?;
+    let azure = create_test_store(Arc::clone(&mock), Some(Retry::default()), None).await?;
     let fast = Store::new(MemoryStore::new(&MemorySpec::default()));
     let store = FastSlowStore::new(
         &FastSlowSpec {
@@ -481,7 +485,7 @@ async fn rejects_incomplete_azure_cache_fill() -> Result<(), Error> {
 async fn test_has_object_found() -> Result<(), Error> {
     let mock = MockTransport::new();
     mock.push_properties(properties_ok(512));
-    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let store = create_test_store(Arc::clone(&mock), None, None).await?;
 
     let result = store.has(create_test_digest()?).await?;
 
@@ -494,7 +498,7 @@ async fn test_has_object_found() -> Result<(), Error> {
 async fn test_has_object_not_found() -> Result<(), Error> {
     let mock = MockTransport::new();
     mock.push_properties(not_found());
-    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let store = create_test_store(Arc::clone(&mock), None, None).await?;
 
     let result = store.has(create_test_digest()?).await?;
 
@@ -510,7 +514,7 @@ async fn test_has_object_not_found() -> Result<(), Error> {
 async fn has_treats_an_empty_object_as_missing() -> Result<(), Error> {
     let mock = MockTransport::new();
     mock.push_properties(properties_ok(0));
-    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let store = create_test_store(Arc::clone(&mock), None, None).await?;
 
     assert_eq!(store.has(create_test_digest()?).await?, None);
     assert_eq!(mock.request_count(), 1);
@@ -521,7 +525,7 @@ async fn has_treats_an_empty_object_as_missing() -> Result<(), Error> {
 async fn get_part_treats_an_empty_object_as_missing() -> Result<(), Error> {
     let mock = MockTransport::new();
     mock.push_download(download_ok(StatusCode::Ok, Vec::new()));
-    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let store = create_test_store(Arc::clone(&mock), None, None).await?;
 
     let result = store
         .get_part_unchunked(create_test_digest()?, 0, None)
@@ -545,7 +549,7 @@ async fn test_has_with_retries() -> Result<(), Error> {
         ..Default::default()
     };
 
-    let store = create_test_store(Arc::clone(&mock), Some(retry), None)?;
+    let store = create_test_store(Arc::clone(&mock), Some(retry), None).await?;
     let result = store.has(create_test_digest()?).await?;
 
     assert_eq!(result, Some(111));
@@ -560,7 +564,7 @@ async fn test_has_with_results_zero_digest() -> Result<(), Error> {
     let mut results = vec![None];
 
     let mock = MockTransport::new();
-    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let store = create_test_store(Arc::clone(&mock), None, None).await?;
 
     store.has_with_results(&keys, &mut results).await?;
 
@@ -592,7 +596,8 @@ async fn test_has_with_expired_result() -> Result<(), Error> {
             ..Default::default()
         }),
         Some(2 * 24 * 60 * 60),
-    )?;
+    )
+    .await?;
 
     // Time starts at 1970-01-01 00:00:00 and the blob is last-modified at the epoch.
     let digest = DigestInfo::try_new(TEST_HASH, CONTENT_SIZE)?;
@@ -636,7 +641,7 @@ async fn test_get() -> Result<(), Error> {
     let mock = MockTransport::new();
     mock.push_download(download_ok(StatusCode::Ok, VALUE.as_bytes().to_vec()));
 
-    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let store = create_test_store(Arc::clone(&mock), None, None).await?;
     let result = store
         .get_part_unchunked(create_test_digest()?, 0, None)
         .await?;
@@ -659,7 +664,7 @@ async fn test_get_byte_range() -> Result<(), Error> {
     // A 206 Partial Content with just the requested slice as the body.
     mock.push_download(download_ok(StatusCode::PartialContent, expected.to_vec()));
 
-    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let store = create_test_store(Arc::clone(&mock), None, None).await?;
     let result = store
         .get_part_unchunked(create_test_digest()?, OFFSET, Some(LENGTH))
         .await?;
@@ -674,7 +679,7 @@ async fn test_get_not_found() -> Result<(), Error> {
     let mock = MockTransport::new();
     mock.push_download(not_found());
 
-    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let store = create_test_store(Arc::clone(&mock), None, None).await?;
     let err = store
         .get_part_unchunked(create_test_digest()?, 0, None)
         .await
@@ -702,7 +707,7 @@ async fn test_get_with_retries() -> Result<(), Error> {
         ..Default::default()
     };
 
-    let store = create_test_store(Arc::clone(&mock), Some(retry), None)?;
+    let store = create_test_store(Arc::clone(&mock), Some(retry), None).await?;
     let result = store
         .get_part_unchunked(create_test_digest()?, 0, None)
         .await?;
@@ -732,7 +737,7 @@ async fn a_throttled_download_waits_for_the_retry_after_header() -> Result<(), E
         jitter: 0.0,
         ..Default::default()
     };
-    let store = create_test_store(Arc::clone(&mock), Some(retry), None)?;
+    let store = create_test_store(Arc::clone(&mock), Some(retry), None).await?;
 
     let started = tokio::time::Instant::now();
     let result = store
@@ -768,7 +773,7 @@ async fn a_throttled_download_waits_at_most_the_cap() -> Result<(), Error> {
         jitter: 0.0,
         ..Default::default()
     };
-    let store = create_test_store(Arc::clone(&mock), Some(retry), None)?;
+    let store = create_test_store(Arc::clone(&mock), Some(retry), None).await?;
     let cap = Duration::from_secs_f32(CommonObjectSpec::default().throttle_retry_max_delay_s);
 
     let started = tokio::time::Instant::now();
@@ -804,7 +809,7 @@ async fn throttles_do_not_spend_the_retry_budget() -> Result<(), Error> {
         jitter: 0.0,
         ..Default::default()
     };
-    let store = create_test_store(Arc::clone(&mock), Some(retry), None)?;
+    let store = create_test_store(Arc::clone(&mock), Some(retry), None).await?;
     let floor = Duration::from_secs_f32(CommonObjectSpec::default().throttle_retry_delay_s);
 
     let started = tokio::time::Instant::now();
@@ -841,7 +846,7 @@ async fn consecutive_throttles_double_from_the_floor_up_to_the_cap() -> Result<(
         jitter: 0.0,
         ..Default::default()
     };
-    let store = create_test_store(Arc::clone(&mock), Some(retry), None)?;
+    let store = create_test_store(Arc::clone(&mock), Some(retry), None).await?;
     let floor = Duration::from_secs_f32(CommonObjectSpec::default().throttle_retry_delay_s);
     let cap = Duration::from_secs_f32(CommonObjectSpec::default().throttle_retry_max_delay_s);
     let doubled = floor + floor * 2 + floor * 4 + floor * 8 + floor * 16;
@@ -879,7 +884,7 @@ async fn a_throttled_download_without_a_header_waits_the_configured_floor() -> R
         jitter: 0.0,
         ..Default::default()
     };
-    let store = create_test_store(Arc::clone(&mock), Some(retry), None)?;
+    let store = create_test_store(Arc::clone(&mock), Some(retry), None).await?;
     let floor = Duration::from_secs_f32(CommonObjectSpec::default().throttle_retry_delay_s);
 
     let started = tokio::time::Instant::now();
@@ -901,7 +906,7 @@ async fn a_throttled_download_without_a_header_waits_the_configured_floor() -> R
 async fn test_get_part_zero_digest() -> Result<(), Error> {
     let digest = DigestInfo::new(Sha256::new().finalize().into(), 0);
     let mock = MockTransport::new();
-    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let store = create_test_store(Arc::clone(&mock), None, None).await?;
     let (mut writer, mut reader) = make_buf_channel_pair();
 
     let (get_result, file_data) = tokio::join!(
@@ -933,7 +938,7 @@ async fn test_update_small_file() -> Result<(), Error> {
     let mock = MockTransport::new();
     mock.push_upload(created());
 
-    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let store = create_test_store(Arc::clone(&mock), None, None).await?;
     let (mut tx, rx) = make_buf_channel_pair();
 
     let update_fut = store.update(
@@ -962,7 +967,7 @@ async fn test_update_small_file() -> Result<(), Error> {
 #[nativelink_test]
 async fn test_update_zero_size() -> Result<(), Error> {
     let mock = MockTransport::new();
-    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let store = create_test_store(Arc::clone(&mock), None, None).await?;
     let (mut tx, rx) = make_buf_channel_pair();
 
     let update_fut = store.update(
@@ -996,7 +1001,7 @@ async fn canonical_empty_upload_checks_content_and_declared_size() -> Result<(),
     for digest in nativelink_store::cas_utils::ZERO_BYTE_DIGESTS {
         for (upload_size, payload, valid) in cases {
             let mock = MockTransport::new();
-            let store = create_test_store(Arc::clone(&mock), None, None)?;
+            let store = create_test_store(Arc::clone(&mock), None, None).await?;
             let (mut tx, rx) = make_buf_channel_pair();
             let send = async move {
                 if !payload.is_empty() {
@@ -1038,7 +1043,7 @@ async fn test_update_with_retries() -> Result<(), Error> {
         ..Default::default()
     };
 
-    let store = create_test_store(Arc::clone(&mock), Some(retry), None)?;
+    let store = create_test_store(Arc::clone(&mock), Some(retry), None).await?;
     let (mut tx, rx) = make_buf_channel_pair();
 
     let update_fut = store.update(
@@ -1074,7 +1079,7 @@ async fn test_multipart_upload_large_file() -> Result<(), Error> {
     // No queued responses: the mock returns 201 for every staged block and the
     // final commit. The 10 MiB payload splits into three 5-MiB-or-less blocks.
     let mock = MockTransport::new();
-    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let store = create_test_store(Arc::clone(&mock), None, None).await?;
 
     let digest = DigestInfo::try_new(TEST_HASH, TOTAL_SIZE)?;
     let store_key: StoreKey = StoreKey::from(&digest);
@@ -1126,7 +1131,7 @@ async fn a_body_longer_than_the_digest_is_handed_on_whole() -> Result<(), Error>
     let mock = MockTransport::new();
     mock.push_download(download_ok(StatusCode::Ok, stored.clone()));
 
-    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let store = create_test_store(Arc::clone(&mock), None, None).await?;
     let result = store
         .get_part_unchunked(DigestInfo::try_new(TEST_HASH, CONTENT)?, 0, None)
         .await?;
@@ -1146,7 +1151,7 @@ async fn an_explicit_length_bounds_an_over_long_body() -> Result<(), Error> {
     let mock = MockTransport::new();
     mock.push_download(download_ok(StatusCode::PartialContent, body.clone()));
 
-    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let store = create_test_store(Arc::clone(&mock), None, None).await?;
     let result = store
         .get_part_unchunked(create_test_digest()?, OFFSET, Some(LENGTH))
         .await?;
@@ -1178,7 +1183,7 @@ async fn the_requested_range_starts_at_the_offset_plus_what_was_sent() -> Result
         jitter: 0.0,
         ..Default::default()
     };
-    let store = create_test_store(Arc::clone(&mock), Some(retry), None)?;
+    let store = create_test_store(Arc::clone(&mock), Some(retry), None).await?;
     let result = store
         .get_part_unchunked(create_test_digest()?, OFFSET, Some(LENGTH))
         .await?;
@@ -1223,7 +1228,8 @@ async fn throttled_reads_halve_the_read_limit_and_successes_regrow_it() -> Resul
             min_concurrent_reads: 2,
             ..Default::default()
         },
-    )?;
+    )
+    .await?;
     assert_eq!(store.read_limit(), Some(16));
 
     let result = store
@@ -1271,7 +1277,8 @@ async fn existence_checks_do_not_move_the_read_limit() -> Result<(), Error> {
             min_concurrent_reads: 2,
             ..Default::default()
         },
-    )?;
+    )
+    .await?;
 
     assert_eq!(store.has(create_test_digest()?).await?, Some(512));
     assert_eq!(mock.request_count(), 2, "the throttled HEAD was retried");
@@ -1311,7 +1318,8 @@ async fn a_fixed_read_limit_does_not_move_on_a_throttle() -> Result<(), Error> {
             max_concurrent_reads: 8,
             ..Default::default()
         },
-    )?;
+    )
+    .await?;
 
     store
         .get_part_unchunked(create_test_digest()?, 0, None)
@@ -1324,7 +1332,7 @@ async fn a_fixed_read_limit_does_not_move_on_a_throttle() -> Result<(), Error> {
 async fn incomplete_multipart_upload_never_commits_azure_blocks() -> Result<(), Error> {
     for payload in [Bytes::new(), Bytes::from_static(b"short")] {
         let mock = MockTransport::new();
-        let store = create_test_store(mock.clone(), None, None)?;
+        let store = create_test_store(mock.clone(), None, None).await?;
         let (mut tx, rx) = make_buf_channel_pair();
         let send = async move {
             if !payload.is_empty() {
@@ -1368,7 +1376,7 @@ async fn invalid_multipart_size_discards_staged_blocks_and_preserves_committed_c
                 committed,
                 &["00000000000000000000000000000000"],
             ));
-            let store = create_test_store(Arc::clone(&mock), None, None)?;
+            let store = create_test_store(Arc::clone(&mock), None, None).await?;
             let digest = DigestInfo::try_new(TEST_HASH, 8 * 1024 * 1024)?;
             let (mut tx, rx) = make_buf_channel_pair();
             let send = async move {
@@ -1425,7 +1433,7 @@ async fn failed_staged_upload_deletes_the_uncommitted_blob() -> Result<(), Error
         body: Vec::new(),
     });
     mock.push_block_list(block_list_ok(&[], &["00000000000000000000000000000000"]));
-    let store = create_test_store(Arc::clone(&mock), Some(Retry::default()), None)?;
+    let store = create_test_store(Arc::clone(&mock), Some(Retry::default()), None).await?;
 
     let digest = DigestInfo::try_new(TEST_HASH, send_data.len())?;
     let err = store
@@ -1469,7 +1477,7 @@ async fn failed_staged_upload_keeps_the_committed_blocks() -> Result<(), Error> 
         &["old-a", "old-b"],
         &["00000000000000000000000000000000"],
     ));
-    let store = create_test_store(Arc::clone(&mock), Some(Retry::default()), None)?;
+    let store = create_test_store(Arc::clone(&mock), Some(Retry::default()), None).await?;
 
     let digest = DigestInfo::try_new(TEST_HASH, send_data.len())?;
     store
@@ -1510,7 +1518,7 @@ async fn dropped_staged_upload_discards_its_blocks() -> Result<(), Error> {
     const BLOCK: usize = 5 * 1024 * 1024;
     let mock = MockTransport::new();
     mock.push_block_list(block_list_ok(&[], &["00000000000000000000000000000000"]));
-    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let store = create_test_store(Arc::clone(&mock), None, None).await?;
 
     let digest = DigestInfo::try_new(TEST_HASH, 2 * BLOCK)?;
     let (mut tx, rx) = make_buf_channel_pair();
@@ -1635,7 +1643,7 @@ fn tls_verifier_rejects_distrusted_emsign_intermediate_key() {
 /// the requests sent together are in flight together.
 const HOLD: Duration = Duration::from_millis(10);
 
-fn create_test_store_with_request_limit(
+async fn create_test_store_with_request_limit(
     mock: Arc<MockTransport>,
     max_concurrent_requests: usize,
 ) -> Result<TestStore, Error> {
@@ -1653,6 +1661,7 @@ fn create_test_store_with_request_limit(
             ..Default::default()
         },
     )
+    .await
 }
 
 /// A download holds its request permit while its body streams, so a request
@@ -1669,6 +1678,7 @@ async fn max_concurrent_requests_needs_a_smaller_read_limit() -> Result<(), Erro
                 ..Default::default()
             },
         )
+        .await
         .unwrap_err();
         assert_eq!(err.code, Code::InvalidArgument, "reads {reads}: {err:?}");
         assert!(
@@ -1683,14 +1693,16 @@ async fn max_concurrent_requests_needs_a_smaller_read_limit() -> Result<(), Erro
             max_concurrent_requests: 4,
             ..Default::default()
         },
-    )?;
+    )
+    .await?;
     create_test_store_with_common(
         MockTransport::new(),
         CommonObjectSpec {
             max_concurrent_reads: 16,
             ..Default::default()
         },
-    )?;
+    )
+    .await?;
     Ok(())
 }
 
@@ -1713,7 +1725,8 @@ async fn queued_downloads_leave_existence_checks_a_permit() -> Result<(), Error>
             max_concurrent_requests: 4,
             ..Default::default()
         },
-    )?;
+    )
+    .await?;
     let downloads = futures::future::join_all((0..DOWNLOADS).map(|i| {
         let store = Arc::clone(&store);
         async move {
@@ -1761,7 +1774,7 @@ async fn max_concurrent_requests_bounds_existence_checks() -> Result<(), Error> 
         for _ in 0..KEYS {
             mock.push_properties(properties_ok(100));
         }
-        let store = create_test_store_with_request_limit(Arc::clone(&mock), limit)?;
+        let store = create_test_store_with_request_limit(Arc::clone(&mock), limit).await?;
         let mut results = vec![None; KEYS];
         store.has_with_results(&keys, &mut results).await?;
         assert_eq!(results, vec![Some(100); KEYS]);
@@ -1786,7 +1799,7 @@ async fn max_concurrent_requests_bounds_uploads() -> Result<(), Error> {
     for limit in [LIMIT, 0] {
         let mock = MockTransport::new();
         mock.hold_each_request(HOLD);
-        let store = create_test_store_with_request_limit(Arc::clone(&mock), limit)?;
+        let store = create_test_store_with_request_limit(Arc::clone(&mock), limit).await?;
         let small_uploads = (0..SMALL).map(|i| {
             let store = Arc::clone(&store);
             async move {
@@ -1824,10 +1837,10 @@ async fn max_concurrent_requests_bounds_uploads() -> Result<(), Error> {
 async fn running_out_of_local_ports_names_max_concurrent_requests() -> Result<(), Error> {
     let unbounded_mock = MockTransport::new();
     unbounded_mock.out_of_ports.store(true, Ordering::SeqCst);
-    let unbounded = create_test_store(Arc::clone(&unbounded_mock), None, None)?;
+    let unbounded = create_test_store(Arc::clone(&unbounded_mock), None, None).await?;
     let bounded_mock = MockTransport::new();
     bounded_mock.out_of_ports.store(true, Ordering::SeqCst);
-    let bounded = create_test_store_with_request_limit(Arc::clone(&bounded_mock), 8)?;
+    let bounded = create_test_store_with_request_limit(Arc::clone(&bounded_mock), 8).await?;
     for _ in 0..3 {
         assert!(unbounded.has(create_test_digest()?).await.is_err());
         assert!(bounded.has(create_test_digest()?).await.is_err());

@@ -74,7 +74,7 @@ pub fn store_factory<'a>(
                     GcsStore::new(gcs_config, SystemTime::now).await?
                 }
                 ExperimentalCloudObjectSpec::Azure(azure_config) => {
-                    AzureBlobStore::new(azure_config, SystemTime::now)?
+                    AzureBlobStore::new(azure_config, SystemTime::now).await?
                 }
                 ExperimentalCloudObjectSpec::R2(r2_config) => {
                     R2Store::new(r2_config, SystemTime::now).await?

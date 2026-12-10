@@ -32,11 +32,13 @@ use nativelink_util::retry::{Retrier, RetryResult};
 use nativelink_util::store_trait::{
     RemoveCallback, StoreDriver, StoreKey, StoreOptimizations, UploadSizeInfo,
 };
+use parking_lot::Mutex;
 use rand::Rng;
 use tokio::time::{sleep, timeout};
 use tracing::warn;
 
 use crate::cas_utils::is_zero_digest;
+use crate::deletion_service_client::DeletionServiceClient;
 use crate::gcs_client::client::{GcsClient, GcsOperations};
 use crate::gcs_client::types::{
     CHUNK_SIZE, DEFAULT_CONCURRENT_UPLOADS, DEFAULT_MAX_RETRY_BUFFER_PER_REQUEST, MAX_UPLOAD_SIZE,
@@ -60,6 +62,11 @@ pub struct GcsStore<Client: GcsOperations, NowFn> {
     max_chunk_size: usize,
     #[metric(help = "The number of concurrent uploads allowed")]
     max_concurrent_uploads: usize,
+
+    remove_callbacks: Arc<Mutex<Vec<RemoveCallback>>>,
+
+    #[allow(dead_code)] // here to keep it from being dropped
+    deletion_client: Option<DeletionServiceClient>,
 }
 
 impl<I, NowFn> GcsStore<GcsClient, NowFn>
@@ -69,7 +76,7 @@ where
 {
     pub async fn new(spec: &ExperimentalGcsSpec, now_fn: NowFn) -> Result<Arc<Self>, Error> {
         let client = Arc::new(GcsClient::new(spec).await?);
-        Self::new_with_ops(spec, client, now_fn)
+        Self::new_with_ops(spec, client, now_fn).await
     }
 }
 
@@ -80,7 +87,7 @@ where
     NowFn: Fn() -> I + Send + Sync + Unpin + 'static,
 {
     // Primarily used for injecting a mock or real operations implementation
-    pub fn new_with_ops(
+    pub async fn new_with_ops(
         spec: &ExperimentalGcsSpec,
         client: Arc<Client>,
         now_fn: NowFn,
@@ -122,6 +129,21 @@ where
             max_retry_buffer_size
         };
 
+        let remove_callbacks = Arc::new(Mutex::new(Vec::new()));
+        let deletion_client = if let Some(deletion_service) = &spec.common.deletion_service {
+            Some(
+                DeletionServiceClient::new(
+                    deletion_service,
+                    "gcs",
+                    &spec.bucket,
+                    Arc::downgrade(&remove_callbacks),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
         Ok(Arc::new(Self {
             client,
             now_fn,
@@ -142,6 +164,8 @@ where
             max_retry_buffer_size,
             max_chunk_size,
             max_concurrent_uploads: max_connections,
+            remove_callbacks,
+            deletion_client,
         }))
     }
 
@@ -507,9 +531,8 @@ where
         registry.register_indicator(self);
     }
 
-    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
-        // As we're backed by GCS, this store doesn't actually drop stuff
-        // so we can actually just ignore this
+    fn register_remove_callback(self: Arc<Self>, callback: RemoveCallback) -> Result<(), Error> {
+        self.remove_callbacks.lock().push(callback);
         Ok(())
     }
 }

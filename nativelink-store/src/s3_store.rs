@@ -182,10 +182,11 @@ where
 
             Client::from_conf(config_builder.build())
         };
-        Self::new_with_client_and_jitter(spec, s3_client, jitter_fn, now_fn).await
+        Self::new_with_client_and_jitter("s3", spec, s3_client, jitter_fn, now_fn).await
     }
 
     pub async fn new_with_client_and_jitter(
+        store_kind: &str, // So the S3-compatible stores get the correct named deletion client work
         spec: &ExperimentalAwsSpec,
         s3_client: Client,
         jitter_fn: Arc<dyn Fn(Duration) -> Duration + Send + Sync>,
@@ -196,7 +197,7 @@ where
             Some(
                 DeletionServiceClient::new(
                     deletion_service,
-                    "s3",
+                    store_kind,
                     &spec.bucket,
                     Arc::downgrade(&remove_callbacks),
                 )

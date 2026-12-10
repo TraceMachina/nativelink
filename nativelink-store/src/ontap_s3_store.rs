@@ -55,6 +55,7 @@ use tracing::{Level, event};
 
 use crate::cas_utils::is_zero_digest;
 use crate::common_s3_utils::{TlsClient, install_default_rustls_crypto_provider};
+use crate::deletion_service_client::DeletionServiceClient;
 
 // S3 parts cannot be smaller than this number
 const MIN_MULTIPART_SIZE: u64 = 5 * 1024 * 1024; // 5MB
@@ -87,7 +88,10 @@ pub struct OntapS3Store<NowFn> {
     #[metric(help = "The number of concurrent uploads allowed for multipart uploads")]
     multipart_max_concurrent_uploads: usize,
 
-    remove_callbacks: Mutex<Vec<RemoveCallback>>,
+    remove_callbacks: Arc<Mutex<Vec<RemoveCallback>>>,
+
+    #[allow(dead_code)] // here to keep it from being dropped
+    deletion_client: Option<DeletionServiceClient>,
 }
 
 pub fn load_custom_certs(cert_path: &str) -> Result<Arc<ClientConfig>, Error> {
@@ -179,14 +183,30 @@ where
             spec.common.retry.make_jitter_fn(),
             now_fn,
         )
+        .await
     }
 
-    pub fn new_with_client_and_jitter(
+    pub async fn new_with_client_and_jitter(
         spec: &ExperimentalOntapS3Spec,
         s3_client: Client,
         jitter_fn: Arc<dyn (Fn(Duration) -> Duration) + Send + Sync>,
         now_fn: NowFn,
     ) -> Result<Arc<Self>, Error> {
+        let remove_callbacks = Arc::new(Mutex::new(Vec::new()));
+        let deletion_client = if let Some(deletion_service) = &spec.common.deletion_service {
+            Some(
+                DeletionServiceClient::new(
+                    deletion_service,
+                    "ontap",
+                    &spec.bucket,
+                    Arc::downgrade(&remove_callbacks),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
         Ok(Arc::new(Self {
             s3_client: Arc::new(s3_client),
             now_fn,
@@ -212,7 +232,8 @@ where
                 .common
                 .multipart_max_concurrent_uploads
                 .unwrap_or(DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS),
-            remove_callbacks: Mutex::new(vec![]),
+            remove_callbacks,
+            deletion_client,
         }))
     }
 

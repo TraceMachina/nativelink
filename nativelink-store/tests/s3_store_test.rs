@@ -61,6 +61,7 @@ async fn simple_has_object_found() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -97,6 +98,7 @@ async fn simple_has_object_not_found() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -157,6 +159,7 @@ async fn simple_has_retries() -> Result<(), Error> {
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
 
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             common: CommonObjectSpec {
@@ -226,6 +229,7 @@ async fn simple_update_ac() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -300,6 +304,7 @@ async fn simple_get_ac() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -346,6 +351,7 @@ async fn smoke_test_get_part() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -408,6 +414,7 @@ async fn get_part_simple_retries() -> Result<(), Error> {
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
 
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             common: CommonObjectSpec {
@@ -543,6 +550,7 @@ async fn multipart_update_large_cas() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -587,6 +595,7 @@ async fn ensure_empty_string_in_stream_works_test() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -643,6 +652,7 @@ async fn get_part_is_zero_digest() -> Result<(), Error> {
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = Arc::new(
         S3Store::new_with_client_and_jitter(
+            "s3",
             &ExperimentalAwsSpec {
                 bucket: BUCKET_NAME.to_string(),
                 ..Default::default()
@@ -687,6 +697,7 @@ async fn has_with_results_on_zero_digests() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -731,6 +742,7 @@ async fn has_with_expired_result() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             common: CommonObjectSpec {
@@ -902,6 +914,7 @@ async fn multipart_chunk_size_clamp_min() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()

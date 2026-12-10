@@ -116,7 +116,7 @@ impl TestAzuriteHelper {
         azurite_local: Option<AzuriteParts>,
     ) -> Result<Self, Error> {
         let now_fn: fn() -> SystemTime = SystemTime::now;
-        let store = AzureBlobStore::new(&spec, now_fn)?;
+        let store = AzureBlobStore::new(&spec, now_fn).await?;
         Ok(Self {
             store,
             azurite_local,

@@ -771,6 +771,8 @@ async fn test_null_object_metadata() -> Result<(), Error> {
 async fn create_test_store(
     ops: Arc<MockGcsOperations>,
 ) -> Result<Arc<GcsStore<MockGcsOperations, fn() -> MockInstantWrapped>>, Error> {
+    // For some reason, this needs to be made as a variable initially for the cast to fn() -> InstantWrapped to work...
+    let now_fn: fn() -> MockInstantWrapped = MockInstantWrapped::default;
     GcsStore::new_with_ops(
         &ExperimentalGcsSpec {
             bucket: BUCKET_NAME.to_string(),
@@ -781,8 +783,9 @@ async fn create_test_store(
             ..Default::default()
         },
         ops,
-        MockInstantWrapped::default,
+        now_fn,
     )
+    .await
 }
 
 // Helper function to create a test GCS store with a custom retry config
@@ -790,6 +793,8 @@ async fn create_test_store_with_retry(
     ops: Arc<MockGcsOperations>,
     retry: Retry,
 ) -> Result<Arc<GcsStore<MockGcsOperations, fn() -> MockInstantWrapped>>, Error> {
+    // For some reason, this needs to be made as a variable initially for the cast to fn() -> InstantWrapped to work...
+    let now_fn: fn() -> MockInstantWrapped = MockInstantWrapped::default;
     GcsStore::new_with_ops(
         &ExperimentalGcsSpec {
             bucket: BUCKET_NAME.to_string(),
@@ -801,8 +806,9 @@ async fn create_test_store_with_retry(
             ..Default::default()
         },
         ops,
-        MockInstantWrapped::default,
+        now_fn,
     )
+    .await
 }
 
 // Helper function to create a test GCS store with expiration
@@ -810,6 +816,8 @@ async fn create_test_store_with_expiration(
     ops: Arc<MockGcsOperations>,
     expiration_seconds: u64,
 ) -> Result<Arc<GcsStore<MockGcsOperations, fn() -> MockInstantWrapped>>, Error> {
+    // For some reason, this needs to be made as a variable initially for the cast to fn() -> InstantWrapped to work...
+    let now_fn: fn() -> MockInstantWrapped = MockInstantWrapped::default;
     GcsStore::new_with_ops(
         &ExperimentalGcsSpec {
             bucket: BUCKET_NAME.to_string(),
@@ -822,8 +830,9 @@ async fn create_test_store_with_expiration(
             ..Default::default()
         },
         ops,
-        MockInstantWrapped::default,
+        now_fn,
     )
+    .await
 }
 
 // Helper to create an object path from a store key
@@ -983,7 +992,8 @@ async fn get_part_ignores_empty_stream_chunks() -> Result<(), Error> {
         },
         Arc::new(EmptyChunkOps(mock_ops)),
         MockInstantWrapped::default,
-    )?;
+    )
+    .await?;
 
     let (mut tx, mut rx) = make_buf_channel_pair();
     let store_clone = store.clone();

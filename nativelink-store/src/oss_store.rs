@@ -115,6 +115,7 @@ impl OssStore {
             config = config.endpoint_url(endpoint);
         }
         S3Store::new_with_client_and_jitter(
+            "oss",
             &aws_spec,
             Client::from_conf(config.build()),
             spec.retry.make_jitter_fn(),

@@ -278,7 +278,8 @@ async fn test_cache_population() -> Result<(), Error> {
         s3_client.clone(),
         Arc::new(move |_delay| Duration::from_secs(0)),
         MockInstantWrapped::default,
-    )?;
+    )
+    .await?;
 
     let inner_store = Store::new(ontap_s3_store);
 
@@ -449,7 +450,8 @@ async fn test_cache_sync_multiple_objects() -> Result<(), Error> {
         s3_client.clone(),
         Arc::new(move |_delay| Duration::from_secs(0)),
         MockInstantWrapped::default,
-    )?;
+    )
+    .await?;
 
     let existence_cache = OntapS3ExistenceCache::new_for_testing(
         Store::new(ontap_s3_store),

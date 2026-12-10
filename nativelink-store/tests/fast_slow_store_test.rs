@@ -3246,11 +3246,8 @@ async fn nested_fast_slow_reads_object_expired_for_has() -> Result<(), Error> {
         },
         ..Default::default()
     };
-    let object_store = Store::new(GcsStore::new_with_ops(
-        &gcs_spec,
-        ops,
-        MockInstantWrapped::default,
-    )?);
+    let object_store =
+        Store::new(GcsStore::new_with_ops(&gcs_spec, ops, MockInstantWrapped::default).await?);
     MockClock::set_time(Duration::from_secs(UPDATED_AT_S + EXPIRE_AFTER_S + 1));
 
     let fast_slow_spec = |slow| FastSlowSpec {

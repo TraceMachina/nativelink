@@ -53,6 +53,7 @@ use tracing::{Level, event};
 
 use crate::cas_utils::is_zero_digest;
 use crate::common_s3_utils::install_default_rustls_crypto_provider;
+use crate::deletion_service_client::DeletionServiceClient;
 
 // Check the below doc for the limits specific to Azure.
 // https://learn.microsoft.com/en-us/azure/storage/blobs/scalability-targets#scale-targets-for-blob-storage
@@ -109,6 +110,11 @@ pub struct AzureBlobStore<NowFn> {
     max_concurrent_requests: usize,
     /// When this store last warned that the host ran out of local ports.
     last_port_hint: Mutex<Option<Instant>>,
+
+    remove_callbacks: Arc<Mutex<Vec<RemoveCallback>>>,
+
+    #[allow(dead_code)] // here to keep it from being dropped
+    deletion_client: Option<DeletionServiceClient>,
 }
 
 impl<NowFn> core::fmt::Debug for AzureBlobStore<NowFn> {
@@ -300,10 +306,10 @@ where
     I: InstantWrapper,
     NowFn: Fn() -> I + Send + Sync + Unpin + 'static,
 {
-    pub fn new(spec: &ExperimentalAzureSpec, now_fn: NowFn) -> Result<Arc<Self>, Error> {
+    pub async fn new(spec: &ExperimentalAzureSpec, now_fn: NowFn) -> Result<Arc<Self>, Error> {
         let jitter_fn = spec.common.retry.make_jitter_fn();
         let client = Self::build_container_client(spec)?;
-        Self::new_with_client_and_jitter(spec, client, jitter_fn, now_fn)
+        Self::new_with_client_and_jitter(spec, client, jitter_fn, now_fn).await
     }
 
     /// Builds the container URL and selects the auth strategy:
@@ -375,7 +381,7 @@ where
         Ok(Transport::new(Arc::new(client)))
     }
 
-    pub fn new_with_client_and_jitter(
+    pub async fn new_with_client_and_jitter(
         spec: &ExperimentalAzureSpec,
         client: BlobContainerClient,
         jitter_fn: Arc<dyn Fn(Duration) -> Duration + Send + Sync>,
@@ -430,6 +436,22 @@ where
                     "Invalid throttle_retry_budget_s: {e}"
                 )
             })?;
+
+        let remove_callbacks = Arc::new(Mutex::new(Vec::new()));
+        let deletion_client = if let Some(deletion_service) = &spec.common.deletion_service {
+            Some(
+                DeletionServiceClient::new(
+                    deletion_service,
+                    "azure",
+                    &format!("{}/{}", spec.account_name, spec.container),
+                    Arc::downgrade(&remove_callbacks),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
         Ok(Arc::new(Self {
             client: Arc::new(client),
             now_fn,
@@ -463,6 +485,8 @@ where
             request_permits,
             max_concurrent_requests,
             last_port_hint: Mutex::new(None),
+            remove_callbacks,
+            deletion_client,
         }))
     }
 
@@ -1290,9 +1314,8 @@ where
         registry.register_indicator(self);
     }
 
-    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
-        // Azure Blob Storage manages object lifecycle externally,
-        // so we can safely ignore remove callbacks.
+    fn register_remove_callback(self: Arc<Self>, callback: RemoveCallback) -> Result<(), Error> {
+        self.remove_callbacks.lock().push(callback);
         Ok(())
     }
 }

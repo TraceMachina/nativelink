@@ -85,7 +85,7 @@ impl R2Store {
         let config = config_loader.load().await;
         let s3_client = Client::new(&config);
 
-        S3Store::new_with_client_and_jitter(&aws_spec, s3_client, jitter_fn, now_fn).await
+        S3Store::new_with_client_and_jitter("r2", &aws_spec, s3_client, jitter_fn, now_fn).await
     }
 
     pub fn derive_endpoint(spec: &ExperimentalR2Spec) -> String {
