@@ -1687,6 +1687,99 @@ pub struct CommonObjectSpec {
     /// Default: 0
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub max_concurrent_requests: usize,
+
+    /// Send whole-blob and ranged reads through an HTTP read proxy, such as
+    /// a node-local or peer-to-peer cache, instead of straight to the
+    /// bucket. Only reads of content-addressed blobs go through the proxy:
+    /// uploads, existence checks and reads of keys that are not digests
+    /// still go to the bucket. Currently supported
+    /// by the `aws`, `r2` and `oci` providers; other providers refuse to
+    /// start when this is set.
+    ///
+    /// Default: unset (reads go straight to the bucket).
+    #[serde(default)]
+    pub read_proxy: Option<ReadProxySpec>,
+}
+
+/// How an object store reads through an HTTP read proxy. The store presigns
+/// a `GET` for the object and requests `url_prefix` followed by that URL,
+/// with a `Range` header, from the proxy.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct ReadProxySpec {
+    /// Prefix the presigned URL is appended to, for example
+    /// `http://127.0.0.1:19090/dart/`.
+    #[serde(deserialize_with = "convert_string_with_shellexpand")]
+    pub url_prefix: String,
+
+    /// How long each presigned URL stays valid. Requests are presigned
+    /// again on every attempt, so this only has to cover one request.
+    ///
+    /// Default: 300
+    #[serde(
+        default = "default_read_proxy_presign_expiry_s",
+        deserialize_with = "convert_duration_with_shellexpand"
+    )]
+    pub presign_expiry_s: u64,
+
+    /// Seconds to wait for a connection to the proxy.
+    ///
+    /// Default: 20
+    #[serde(
+        default = "default_read_proxy_connect_timeout_s",
+        deserialize_with = "convert_duration_with_shellexpand"
+    )]
+    pub connect_timeout_s: u64,
+
+    /// Seconds the proxy may go without sending any bytes before the
+    /// attempt fails and is retried, resuming from the bytes already read.
+    ///
+    /// Default: 60
+    #[serde(
+        default = "default_read_proxy_read_timeout_s",
+        deserialize_with = "convert_duration_with_shellexpand"
+    )]
+    pub read_timeout_s: u64,
+
+    /// Blobs smaller than this many bytes are read straight from the bucket
+    /// instead of through the proxy.
+    ///
+    /// Default: 0 (every read goes through the proxy).
+    #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
+    pub min_size_bytes: u64,
+
+    /// What to do once retries through the proxy are used up.
+    ///
+    /// Default: `none`
+    #[serde(default)]
+    pub fallback: ReadProxyFallback,
+}
+
+/// What a store does when a read through the proxy fails after its retries.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub enum ReadProxyFallback {
+    /// Fail the read. A proxy outage then never turns into every worker
+    /// reading from the bucket at once.
+    #[default]
+    None,
+    /// Read the rest of the blob straight from the bucket, carrying on from
+    /// the bytes the proxy already delivered.
+    Direct,
+}
+
+const fn default_read_proxy_presign_expiry_s() -> u64 {
+    300
+}
+
+const fn default_read_proxy_connect_timeout_s() -> u64 {
+    20
+}
+
+const fn default_read_proxy_read_timeout_s() -> u64 {
+    60
 }
 
 const fn default_min_concurrent_reads() -> usize {
@@ -1722,6 +1815,7 @@ impl Default for CommonObjectSpec {
             adaptive_read_concurrency: false,
             min_concurrent_reads: default_min_concurrent_reads(),
             max_concurrent_requests: 0,
+            read_proxy: None,
         }
     }
 }

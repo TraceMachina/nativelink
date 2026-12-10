@@ -30,6 +30,7 @@ pub mod filesystem_store;
 pub mod gcs_client;
 pub mod gcs_store;
 pub mod grpc_store;
+pub mod http_read_proxy;
 pub mod memory_store;
 pub mod mongo_store;
 pub mod noop_store;
