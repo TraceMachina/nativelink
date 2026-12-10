@@ -72,11 +72,12 @@ rust_library(
         "src/store_manager.rs",
         "src/verify_store.rs",
     ] + select({
+        "@platforms//os:linux": ["src/durability/sys/linux.rs"],
         "@platforms//os:macos": [
             "src/durability/sys/coalescer.rs",
             "src/durability/sys/macos.rs",
         ],
-        "//conditions:default": ["src/durability/sys/non_macos.rs"],
+        "@platforms//os:windows": ["src/durability/sys/windows.rs"],
     }),
     proc_macro_deps = [
         "@crates//:async-trait",

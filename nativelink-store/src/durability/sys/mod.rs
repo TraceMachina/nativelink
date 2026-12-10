@@ -14,12 +14,16 @@
 
 #[cfg(target_os = "macos")]
 mod coalescer;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(not(target_os = "macos"))]
-mod non_macos;
+#[cfg(windows)]
+mod windows;
 
+#[cfg(target_os = "linux")]
+pub(super) use linux::*;
 #[cfg(target_os = "macos")]
 pub(super) use macos::*;
-#[cfg(not(target_os = "macos"))]
-pub(super) use non_macos::*;
+#[cfg(windows)]
+pub(super) use windows::*;
