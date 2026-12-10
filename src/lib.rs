@@ -318,7 +318,7 @@ async fn construct_server(
     {
         let mut health_registry_lock = health_registry_builder.lock().await;
 
-        for StoreConfig { name, spec } in cfg.stores {
+        for StoreConfig { name, spec, .. } in cfg.stores {
             let health_component_name = format!("stores/{name}");
             let mut health_register_store =
                 health_registry_lock.sub_builder(&health_component_name);
@@ -386,7 +386,7 @@ async fn construct_server(
     let mut action_schedulers = HashMap::new();
     let mut worker_schedulers = HashMap::new();
     let mut resource_sketches = HashMap::new();
-    for SchedulerConfig { name, spec } in cfg.schedulers.iter().flatten() {
+    for SchedulerConfig { name, spec, .. } in cfg.schedulers.iter().flatten() {
         let (maybe_action_scheduler, maybe_worker_scheduler, maybe_resource_sketch) =
             scheduler_factory(spec, &store_manager, maybe_origin_event_tx.as_ref())
                 .await
