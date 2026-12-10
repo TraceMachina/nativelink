@@ -47,7 +47,7 @@ impl DeletionServiceClient {
         store_key: &str,
         callbacks: Weak<Mutex<Vec<RemoveCallback>>>,
     ) -> Result<Self, Error> {
-        let transport = connect_endpoint(&cfg).await?;
+        let transport = connect_endpoint(cfg).await?;
         let mut client = ProtoDeletionServiceClient::new(transport);
         let connect_listener_request = ConnectListenerRequest {
             listener_id: uuid::Uuid::new_v4().to_string(),
@@ -112,8 +112,8 @@ impl DeletionServiceClient {
                                             return Ok::<(), Error>(());
                                         }
                                         Some(c) => c
-                                    };
-                                    for callback in &*local_callbacks.lock() {
+                                    }.lock().clone();
+                                    for callback in &local_callbacks {
                                         callback.callback(item.item_key.clone().into()).await;
                                     }
                                 }

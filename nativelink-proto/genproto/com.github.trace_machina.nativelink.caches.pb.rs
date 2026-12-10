@@ -76,6 +76,7 @@ pub struct UpdateForDeletionService {
 pub mod update_for_deletion_service {
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum Update {
+        /// Initial connect
         #[prost(message, tag = "1")]
         ListenerRequest(super::ConnectListenerRequest),
         /// Error
@@ -129,7 +130,7 @@ pub mod deletion_service_client {
     /// / generally get events for that so we could tell Nativelink about that.
     /// / However, the Nativelink services are often a dynamic count (e.g.
     /// / HPA-configured CAS nodes, workers, etc) and the cloud event setup should
-    /// /  be one queue per service (SQS, etc), which we can't do easily dynamically.
+    /// / be one queue per service (SQS, etc), which we can't do easily dynamically.
     /// / To work around this, we can make an external service that will feed
     /// / deletion events into Nativelink, while allowing Nativelink instances that
     /// / need those events to register with the service.
@@ -204,7 +205,7 @@ pub mod deletion_service_client {
         }
         /// / The first message on the UpdateForDeletionService stream will be a
         /// / ConnectListenerRequest which will notify the deletion service of the wanted
-        /// / store names.
+        /// / store.
         pub async fn connect_listener(
             &mut self,
             request: impl tonic::IntoStreamingRequest<
@@ -259,7 +260,7 @@ pub mod deletion_service_server {
             + 'static;
         /// / The first message on the UpdateForDeletionService stream will be a
         /// / ConnectListenerRequest which will notify the deletion service of the wanted
-        /// / store names.
+        /// / store.
         async fn connect_listener(
             &self,
             request: tonic::Request<tonic::Streaming<super::UpdateForDeletionService>>,
@@ -274,7 +275,7 @@ pub mod deletion_service_server {
     /// / generally get events for that so we could tell Nativelink about that.
     /// / However, the Nativelink services are often a dynamic count (e.g.
     /// / HPA-configured CAS nodes, workers, etc) and the cloud event setup should
-    /// /  be one queue per service (SQS, etc), which we can't do easily dynamically.
+    /// / be one queue per service (SQS, etc), which we can't do easily dynamically.
     /// / To work around this, we can make an external service that will feed
     /// / deletion events into Nativelink, while allowing Nativelink instances that
     /// / need those events to register with the service.
