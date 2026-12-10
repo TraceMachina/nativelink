@@ -2,8 +2,9 @@
 # nativelink-post-merge's steps for a vMAJOR.MINOR.PATCH tag push, in place of
 # pipeline.yml (cloud-platform's Buildkite Terraform picks the file). The
 # trusted cluster builds what the deploy pods can't: the macOS binary on a
-# hosted Mac. nativelink-deploy, triggered below, builds the Linux binaries and
-# images itself, then signs, uploads and publishes.
+# hosted Mac and the Windows one on the windows queue. nativelink-deploy,
+# triggered below, builds the Linux binaries and images itself, then signs,
+# uploads and publishes.
 steps:
   - label: ":apple: Release build for macOS"
     key: release-macos
@@ -21,11 +22,22 @@ steps:
           signal_reason: agent_stop
           limit: 2
 
+  # The upload step's NL_WINDOWS says the windows queue has agents.
+  - label: ":windows: Release build for Windows"
+    key: release-windows
+    if: build.tag != null && "${NL_WINDOWS:-0}" == "1"
+    agents:
+      queue: windows
+    command: powershell -NoProfile -ExecutionPolicy Bypass -File .buildkite/release-windows.ps1
+    artifact_paths: dist/*
+    timeout_in_minutes: 120
+
+  - wait
+
   # Draft release, tagged images and signed assets; a maintainer publishes.
   # Async: the deploy build waits on that person, this one needn't.
   - label: ":rocket: Release ${BUILDKITE_TAG}"
     key: deploy-release
-    depends_on: release-macos
     trigger: nativelink-deploy
     async: true
     build:
