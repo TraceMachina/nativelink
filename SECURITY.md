@@ -38,8 +38,9 @@ See the published [OCI images](https://github.com/TraceMachina/nativelink/pkgs/c
 for pull commands.
 
 Images are tagged by nix derivation hash. The most recently pushed image
-corresponds to the `main` branch. Images are signed by the GitHub action that
-produced the image. Note that the [OCI workflow](https://github.com/TraceMachina/nativelink/actions/workflows/image.yaml) might take a few minutes to publish the latest image.
+corresponds to the `main` branch. Images are signed with keyless Sigstore cosign
+by the `nativelink-deploy` Buildkite pipeline that publishes them, a few minutes
+after each push to `main`.
 
 ### Get the tag for the latest commit
 
@@ -51,9 +52,14 @@ export LATEST=$(nix eval github:TraceMachina/nativelink#image.imageTag --raw)
 
 ```sh
 cosign verify ghcr.io/tracemachina/nativelink:${LATEST} \
-    --certificate-identity=https://github.com/TraceMachina/nativelink/.github/workflows/image.yaml@refs/heads/main \
-    --certificate-oidc-issuer=https://token.actions.githubusercontent.com
+    --certificate-identity=https://buildkite.com/trace-machina/nativelink-deploy \
+    --certificate-oidc-issuer=https://agent.buildkite.com
 ```
+
+Images published before the move to Buildkite were signed by GitHub Actions:
+verify those with
+`--certificate-identity=https://github.com/TraceMachina/nativelink/.github/workflows/image.yaml@refs/heads/main`
+and `--certificate-oidc-issuer=https://token.actions.githubusercontent.com`.
 
 ### Get the Tag for a Specific Commit
 
