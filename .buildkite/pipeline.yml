@@ -144,3 +144,59 @@ steps:
       - web/apps/docs/content/**
       - web/apps/web/content/**
       - web/apps/docs/scripts/check-release-refs.mjs
+
+  # Images / OCI's test half on main; CI_FULL=1 builds and tests them anywhere.
+  # Only nativelink-deploy, triggered below, can publish them.
+  - label: ":docker: Image {{matrix}}"
+    key: image
+    if: >-
+      pipeline.slug !~ /-forks$/ &&
+      ((pipeline.slug =~ /-post-merge$/ && build.branch == "main") || build.env("CI_FULL") == "1")
+    priority: -1
+    matrix:
+      - nativelink
+      - nativelink-worker-init
+      - nativelink-worker-lre-cc
+      - nativelink-worker-lre-rs
+    command: .buildkite/images.sh "{{matrix}}"
+    env:
+      # As in the Nix step.
+      ATTIC_CLIENT: github:TraceMachina/attic/53ad4f0271b7b8cace13d22df314a78d8e64be09
+    timeout_in_minutes: 90
+    retry: *retry
+
+  # Post-merge on main starts nativelink-deploy, in the deploy cluster, for
+  # what writes to GHCR, code scanning or pull requests. Same commit.
+  - label: ":docker: Publish images"
+    key: deploy-images
+    if: pipeline.slug =~ /-post-merge$/ && build.branch == "main"
+    depends_on: image
+    trigger: nativelink-deploy
+    build:
+      commit: "${BUILDKITE_COMMIT}"
+      branch: main
+      message: "Images for ${BUILDKITE_COMMIT:0:12}"
+      env:
+        DEPLOY: images
+
+  - label: ":robot_face: Regenerate llms"
+    key: deploy-llms
+    if: pipeline.slug =~ /-post-merge$/ && build.branch == "main"
+    if_changed:
+      - web/apps/web/lib/llms.ts
+      - web/apps/web/lib/posts.ts
+      - web/apps/web/scripts/gen-llms.ts
+      - web/apps/web/content/posts/**
+      - web/apps/docs/content/**
+      - web/apps/docs/scripts/gen-llms.mjs
+      - web/apps/docs/scripts/gen-changelog.mjs
+      - CHANGELOG.md
+      - .buildkite/docs-pr.sh
+      - .buildkite/deploy/llms.yml
+    trigger: nativelink-deploy
+    build:
+      commit: "${BUILDKITE_COMMIT}"
+      branch: main
+      message: "llms files for ${BUILDKITE_COMMIT:0:12}"
+      env:
+        DEPLOY: llms
