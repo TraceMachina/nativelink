@@ -26,18 +26,27 @@
 //! of action uses from the usage the workers report. This module learns
 //! where each key ran and how much it fetched, and the matcher reads it:
 //!
-//! - Only a key one of whose attempts in the window fetched at least
-//!   `min_input_bytes` gets affinity. Everything else is matched as before.
-//! - Such an action is offered first to at most `candidates` workers: the
-//!   ones that ran it most recently, then, to fill the set, the workers its
-//!   key ranks highest by rendezvous hashing, so cold runs converge on the
-//!   same few workers and warm them.
+//! - A key is an action's target and mnemonic, or, when the client names
+//!   no target, its command: never a mnemonic alone, which would send a
+//!   whole class of actions to the same few workers.
+//! - What a key costs on a cold worker is measured from its attempts on
+//!   workers that had not run it: the bytes they fetched (bytes already in
+//!   the local store do not count) and how long the fetch took, each new
+//!   measurement weighing half, so one slow outlier fades. Attempts where
+//!   the inputs already were do not lower it: that is the affinity working.
+//! - Only a key whose cold fetch is at least `min_input_bytes` gets
+//!   affinity. Everything else is matched as before.
+//! - Such an action is offered first to at most `candidates` workers that
+//!   could take it: not draining or paused, large enough, and not a worker
+//!   it failed on nor on such a worker's node. The ones that ran it most
+//!   recently lead; workers its key ranks highest by rendezvous hashing fill
+//!   the set, so cold runs converge on the same few workers and warm them.
 //! - When none of those is free and some other worker is, the action waits
-//!   for one of them until a deadline: `max_wait_s` after it was queued,
-//!   capped by the longest input fetch the key has had. After the deadline
-//!   any worker that can run it takes it. The wait never outlasts the
-//!   download it is meant to save, and an action is never kept from a free
-//!   worker indefinitely.
+//!   only if one of them holds its inputs, and only until a deadline:
+//!   `max_wait_s` after it was queued, capped by the key's cold fetch time.
+//!   After the deadline any worker that can run it takes it. The wait never
+//!   outlasts the download it is meant to save, and an action is never kept
+//!   from a free worker indefinitely, nor from a worker held for it.
 
 use core::hash::BuildHasher;
 use core::num::NonZeroUsize;
@@ -58,16 +67,26 @@ use crate::worker::ActionInfoWithProps;
 /// The most candidates a configuration may ask for.
 pub const MAX_CANDIDATES: usize = 16;
 
-/// The key affinity is learned and looked up under: the same key the
-/// resource hints use, from what the client sent.
+/// The key affinity is learned and looked up under: the resource hints'
+/// key when the client names a target, else the command. Never a mnemonic
+/// alone: one large `CppCompile` would otherwise send every compile to the
+/// same few workers.
 #[must_use]
 pub fn key_for(action_info: &ActionInfoWithProps) -> SketchKey {
     let metadata = action_info.origin_metadata.bazel_metadata.as_ref();
+    let target = metadata
+        .map(|m| m.target_id.as_str())
+        .filter(|target| !target.is_empty());
     SketchKey::for_attempt(
-        metadata.map(|m| m.target_id.as_str()),
-        metadata.map(|m| m.action_mnemonic.as_str()),
+        target,
+        target.and_then(|_| metadata.map(|m| m.action_mnemonic.as_str())),
         &action_info.inner.command_digest.to_string(),
     )
+}
+
+/// A new measurement weighs half: one outlier halves with every one after.
+const fn blend(old: u64, new: u64) -> u64 {
+    old / 2 + new / 2 + (old & new & 1)
 }
 
 /// What is remembered about one key.
@@ -76,10 +95,11 @@ struct Record {
     /// The workers that ran the key most recently, most recent first, at
     /// most `candidates` of them.
     workers: Vec<WorkerId>,
-    /// The most input bytes one attempt of the key fetched in the window.
-    peak_input_bytes: u64,
-    /// The longest input fetch one attempt of the key took in the window.
-    longest_fetch_ms: u64,
+    /// The input bytes an attempt fetched on a worker that had not run
+    /// the key, blended over such attempts.
+    cold_input_bytes: u64,
+    /// How long that fetch took, blended the same way.
+    cold_fetch_ms: u64,
     /// Seconds since the Unix epoch of the last attempt.
     last_seen_s: u64,
 }
@@ -123,6 +143,12 @@ impl AffinityPlan {
             pool.extend(ranked.into_iter().take(missing).map(|(_, id)| id.clone()));
         }
         pool
+    }
+
+    /// The key the plan is for.
+    #[must_use]
+    pub const fn key(&self) -> &SketchKey {
+        &self.key
     }
 
     /// Whether `worker` ran the key before, so has its inputs.
@@ -208,17 +234,19 @@ impl WorkerAffinity {
         }
     }
 
-    /// Records that `worker` fetched the inputs of an attempt of `key`:
-    /// `input_bytes` of them, in `input_fetch_ms`. Only a key with an attempt
-    /// at or above `min_input_bytes` is remembered, so small actions cost no
-    /// memory. A remembered key takes every attempt, however few bytes it
-    /// reports: a worker whose directory cache served the inputs reports
-    /// few, and it is exactly the worker the key should return to.
+    /// Records that `worker` ran an attempt of `key` and fetched
+    /// `fetched_bytes` of its inputs from the CAS (not those its local store
+    /// already held) in `input_fetch_ms`. Only a key with an attempt at or
+    /// above `min_input_bytes` is remembered, so small actions cost no
+    /// memory. A remembered key takes every attempt; only one on a worker
+    /// that had not run the key measures what a cold worker pays. A worker
+    /// that had, and whose cache served the inputs, reports few bytes, and
+    /// it is exactly the worker the key should return to.
     pub fn observe(
         &self,
         key: &SketchKey,
         worker: &WorkerId,
-        input_bytes: u64,
+        fetched_bytes: u64,
         input_fetch_ms: u64,
         now_s: u64,
     ) {
@@ -230,7 +258,7 @@ impl WorkerAffinity {
                 }
                 record
             }
-            None if input_bytes >= self.min_input_bytes => {
+            None if fetched_bytes >= self.min_input_bytes => {
                 records.push(key.clone(), Record::default());
                 records
                     .get_mut(key)
@@ -238,8 +266,13 @@ impl WorkerAffinity {
             }
             None => return,
         };
-        record.peak_input_bytes = record.peak_input_bytes.max(input_bytes);
-        record.longest_fetch_ms = record.longest_fetch_ms.max(input_fetch_ms);
+        if record.workers.is_empty() {
+            record.cold_input_bytes = fetched_bytes;
+            record.cold_fetch_ms = input_fetch_ms;
+        } else if !record.workers.contains(worker) {
+            record.cold_input_bytes = blend(record.cold_input_bytes, fetched_bytes);
+            record.cold_fetch_ms = blend(record.cold_fetch_ms, input_fetch_ms);
+        }
         record.last_seen_s = record.last_seen_s.max(now_s);
         record.workers.retain(|id| id != worker);
         record.workers.insert(0, worker.clone());
@@ -253,13 +286,13 @@ impl WorkerAffinity {
     pub fn plan(&self, key: &SketchKey, now_s: u64) -> Option<AffinityPlan> {
         let records = self.records.lock();
         let record = records.peek(key)?;
-        if record.peak_input_bytes < self.min_input_bytes
+        if record.cold_input_bytes < self.min_input_bytes
             || record.workers.is_empty()
             || now_s.saturating_sub(record.last_seen_s) > self.window_s
         {
             return None;
         }
-        let fetch = Duration::from_millis(record.longest_fetch_ms);
+        let fetch = Duration::from_millis(record.cold_fetch_ms);
         Some(AffinityPlan {
             key: key.clone(),
             warm: record.workers.clone(),

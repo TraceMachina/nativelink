@@ -29,6 +29,7 @@ use nativelink_config::schedulers::{
 };
 use nativelink_error::{Error, ResultExt};
 use nativelink_macro::nativelink_test;
+use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ActionResourceUsage, ConnectionResult, UpdateForWorker, update_for_worker,
 };
@@ -36,10 +37,10 @@ use nativelink_scheduler::default_scheduler_factory::{
     memory_awaited_action_db_factory, scheduler_factory,
 };
 use nativelink_scheduler::historical_resource_scheduler::HistoricalResourceScheduler;
-use nativelink_scheduler::resource_sketch::SketchKey;
+use nativelink_scheduler::resource_sketch::{Family, SketchKey};
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
-use nativelink_scheduler::worker::Worker;
-use nativelink_scheduler::worker_affinity::{MAX_CANDIDATES, WorkerAffinity};
+use nativelink_scheduler::worker::{ActionInfoWithProps, Worker};
+use nativelink_scheduler::worker_affinity::{MAX_CANDIDATES, WorkerAffinity, key_for};
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
@@ -48,6 +49,7 @@ use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ClientStateManager, UpdateOperationType,
 };
+use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::PlatformProperties;
 use tokio::sync::{Notify, mpsc};
 use utils::scheduler_utils::make_base_action_info;
@@ -233,6 +235,75 @@ fn a_key_is_forgotten_after_the_window() {
     // A small run after the window starts the key over, below the threshold.
     affinity.observe(&key("//big"), &worker(2), 1024, 0, 1_200);
     assert!(affinity.plan(&key("//big"), 1_200).is_none());
+}
+
+#[test]
+fn a_slow_outlier_fetch_ages_out() {
+    // One fetch took ten minutes; every cold run since took 30 s. The wait
+    // must follow the runs since, not the one bad sample.
+    let affinity = affinity(WorkerAffinitySpec {
+        candidates: 1,
+        max_wait_s: 600,
+        ..WorkerAffinitySpec::default()
+    });
+    let queued = UNIX_EPOCH + Duration::from_secs(1_000);
+    affinity.observe(&key("//big"), &worker(1), 2 * GIB, 600_000, 100);
+    for n in 2..=8 {
+        affinity.observe(&key("//big"), &worker(n), 2 * GIB, 30_000, 100 + n as u64);
+    }
+    let plan = affinity.plan(&key("//big"), 200).expect("large");
+    let wait = plan
+        .wait_until(queued)
+        .expect("it waits")
+        .duration_since(queued)
+        .expect("after queued");
+    assert!(wait < Duration::from_secs(40), "{wait:?}");
+}
+
+#[test]
+fn warm_runs_do_not_age_the_cold_fetch_away() {
+    // Once the key runs only where its inputs are, it reports little
+    // fetched; that is the affinity working, not the inputs shrinking.
+    let affinity = affinity(WorkerAffinitySpec::default());
+    affinity.observe(&key("//big"), &worker(1), 2 * GIB, 30_000, 100);
+    for t in 101..=150 {
+        affinity.observe(&key("//big"), &worker(1), 1024, 5, t);
+    }
+    let plan = affinity.plan(&key("//big"), 150).expect("still large");
+    assert_eq!(
+        plan.wait_until(UNIX_EPOCH),
+        Some(UNIX_EPOCH + Duration::from_secs(30))
+    );
+}
+
+#[test]
+fn actions_without_a_target_are_keyed_by_command_not_mnemonic() {
+    // A client that sends a mnemonic but no target: one large compile must
+    // not switch affinity on for every compile.
+    let action = |command: u8| {
+        let mut info =
+            (*make_base_action_info(UNIX_EPOCH, DigestInfo::new([command; 32], 1))).clone();
+        info.command_digest = DigestInfo::new([command; 32], 1);
+        ActionInfoWithProps {
+            inner: Arc::new(info),
+            platform_properties: PlatformProperties::default(),
+            origin_metadata: OriginMetadata {
+                identity: String::new(),
+                bazel_metadata: Some(RequestMetadata {
+                    action_mnemonic: "CppCompile".into(),
+                    ..RequestMetadata::default()
+                }),
+            },
+            scheduler_start_execute_event_id: None,
+        }
+    };
+    let (one, two) = (key_for(&action(1)), key_for(&action(2)));
+    assert_ne!(one, two);
+    assert_eq!(one.family(), Family::Command);
+    let affinity = affinity(WorkerAffinitySpec::default());
+    affinity.observe(&one, &worker(1), 2 * GIB, 30_000, 100);
+    assert!(affinity.plan(&one, 100).is_some());
+    assert!(affinity.plan(&two, 100).is_none());
 }
 
 #[test]
@@ -440,6 +511,17 @@ async fn run_first(
     input_bytes: u64,
     input_fetch_ms: u64,
 ) -> Result<usize, Error> {
+    run_first_with(fleet, input_bytes, 0, input_fetch_ms).await
+}
+
+/// As `run_first`, with `input_cached_bytes` of the inputs already in the
+/// worker's local store.
+async fn run_first_with(
+    fleet: &mut Fleet,
+    input_bytes: u64,
+    input_cached_bytes: u64,
+    input_fetch_ms: u64,
+) -> Result<usize, Error> {
     let _listener = submit(&fleet.scheduler, 1).await?;
     let [rx1, rx2] = &mut fleet.rx;
     let (ran, operation_id) = tokio::select! {
@@ -454,6 +536,7 @@ async fn run_first(
             &operation_id,
             ActionResourceUsage {
                 input_bytes,
+                input_cached_bytes,
                 input_fetch_ms,
                 ..ActionResourceUsage::default()
             },
@@ -480,6 +563,20 @@ async fn without_large_inputs_the_strategy_pick_stands() -> Result<(), Error> {
     // prove nothing.
     let mut fleet = fleet_with_affinity(WorkerAffinitySpec::default()).await?;
     let ran = run_first(&mut fleet, 1024, 5).await?;
+    let _second = submit(&fleet.scheduler, 2).await?;
+    let other = 1 - ran;
+    next_start(&mut fleet.rx[other]).await;
+    assert!(nothing_for(&mut fleet.rx[ran]).await);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn inputs_already_in_the_local_store_get_no_affinity() -> Result<(), Error> {
+    // 2 GiB of inputs, every byte already in the worker's local store (a
+    // toolchain all workers hold): nothing was fetched, so going back saves
+    // nothing, and least recently used picks as in the control above.
+    let mut fleet = fleet_with_affinity(WorkerAffinitySpec::default()).await?;
+    let ran = run_first_with(&mut fleet, 2 * GIB, 2 * GIB, 30_000).await?;
     let _second = submit(&fleet.scheduler, 2).await?;
     let other = 1 - ran;
     next_start(&mut fleet.rx[other]).await;

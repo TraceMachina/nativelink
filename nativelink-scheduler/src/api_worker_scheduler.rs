@@ -1057,6 +1057,13 @@ struct ApiWorkerSchedulerImpl {
     /// avoidance still need an individual decision for each action.
     full_shapes: HashSet<PropertyShape>,
     full_shapes_generation: u64,
+
+    /// Worker affinity: keys (with their shape) an action of which waited
+    /// for a preferred worker at this capacity generation. Until a worker
+    /// frees, joins or resumes, another action of the key with no retry
+    /// avoidance and no hold of its own would wait too, so it is answered
+    /// without looking at the workers again. Emptied with `full_shapes`.
+    deferred_keys: HashSet<(SketchKey, PropertyShape)>,
 }
 
 /// Whether peer-absence can be trusted to fail an action, given the census
@@ -2148,17 +2155,7 @@ impl ApiWorkerSchedulerImpl {
         // replica knows.
         if !avoidance.is_empty() {
             let avoid = avoidance.workers;
-            let shunned: HashSet<&str> = avoidance
-                .nodes
-                .iter()
-                .map(String::as_str)
-                .chain(
-                    avoid
-                        .iter()
-                        .filter_map(|id| self.workers.peek(id))
-                        .filter_map(node_name_of),
-                )
-                .collect();
+            let shunned = self.shunned_nodes(avoidance);
             let others: HashSet<WorkerId> = candidates
                 .iter()
                 .filter(|id| !avoid.contains(id))
@@ -2197,6 +2194,53 @@ impl ApiWorkerSchedulerImpl {
             }
         }
         self.pick_available_worker(platform_properties, candidates, full_worker_logging, asking)
+    }
+
+    /// The nodes a requeued action keeps off: those the record names and
+    /// those of the workers it failed on that this replica knows.
+    fn shunned_nodes<'a>(&'a self, avoidance: Avoidance<'a>) -> HashSet<&'a str> {
+        avoidance
+            .nodes
+            .iter()
+            .map(String::as_str)
+            .chain(
+                avoidance
+                    .workers
+                    .iter()
+                    .filter_map(|id| self.workers.peek(id))
+                    .filter_map(node_name_of),
+            )
+            .collect()
+    }
+
+    /// Worker affinity: the workers `plan` prefers the action on. Only
+    /// those of `candidates` that could take it when idle (not draining or
+    /// paused, and large enough: the capability index only checks that a
+    /// worker has the property), and never one the action failed on or one
+    /// on such a worker's node, so a preferred worker is never a way back
+    /// to a bad host.
+    fn affinity_pool(
+        &self,
+        plan: &AffinityPlan,
+        platform_properties: &PlatformProperties,
+        candidates: &HashSet<WorkerId>,
+        avoidance: Avoidance<'_>,
+    ) -> Vec<WorkerId> {
+        let shunned = self.shunned_nodes(avoidance);
+        let usable: HashSet<WorkerId> = candidates
+            .iter()
+            .filter(|id| {
+                self.workers.peek(id).is_some_and(|worker| {
+                    !worker.is_draining
+                        && !worker.is_paused
+                        && platform_properties
+                            .is_satisfied_by(&worker.total_platform_properties, false)
+                        && node_name_of(worker).is_none_or(|node| !shunned.contains(node))
+                })
+            })
+            .cloned()
+            .collect();
+        plan.pool(&usable, avoidance.workers)
     }
 
     fn pick_available_worker(
@@ -2379,6 +2423,7 @@ impl ApiWorkerSchedulerImpl {
         let generation = self.capacity_generation.load(Ordering::Relaxed);
         if generation != self.full_shapes_generation {
             self.full_shapes.clear();
+            self.deferred_keys.clear();
             self.full_shapes_generation = generation;
         }
         // Only an action that owns a hold can match a worker other actions
@@ -2399,6 +2444,28 @@ impl ApiWorkerSchedulerImpl {
         }
         let cache_on_miss = cache_shape.filter(|_| avoidance.is_empty() || avoidance.fallback_ok);
 
+        // Worker affinity: an action of a key that already waited for its
+        // workers at this capacity generation waits too, unless its own
+        // deadline has passed, or a retry avoidance or a hold of its own
+        // makes its case different.
+        let deferral_key = affinity
+            .filter(|_| avoidance.is_empty() && !has_own_hold)
+            .map(|affinity| {
+                (
+                    affinity.plan.key().clone(),
+                    PropertyShape::from(platform_properties),
+                )
+            });
+        if let (Some(deferral_key), Some(until)) = (
+            deferral_key.as_ref(),
+            affinity.and_then(|affinity| affinity.wait_until),
+        ) && now < until
+            && self.deferred_keys.contains(deferral_key)
+        {
+            record_worker_affinity("deferred");
+            return MatchOutcome::AwaitingPreferredWorker { until };
+        }
+
         // Do a fast check to see if any workers are available at all for work allocation
         let candidates = if self.workers.iter().any(|(_, w)| w.can_accept_work()) {
             // Use capability index to get candidate workers that match STATIC properties
@@ -2411,15 +2478,15 @@ impl ApiWorkerSchedulerImpl {
             // an action with large inputs tries the few workers that hold
             // them, best first, before any other.
             let wait_until = if let Some(affinity) = affinity {
-                let pool = affinity.plan.pool(&candidates, avoidance.workers);
+                let pool =
+                    self.affinity_pool(affinity.plan, platform_properties, &candidates, avoidance);
                 for preferred in &pool {
                     let one = HashSet::from([preferred.clone()]);
-                    if let Some(worker_id) = self.find_available_worker(
+                    if let Some(worker_id) = self.pick_available_worker(
                         platform_properties,
                         &one,
                         full_worker_logging,
                         asking,
-                        avoidance,
                     ) {
                         record_worker_affinity(if affinity.plan.is_warm(&worker_id) {
                             "warm"
@@ -2430,11 +2497,13 @@ impl ApiWorkerSchedulerImpl {
                     }
                 }
                 // No preferred worker is free. Wait for one only while the
-                // deadline has not passed; an empty pool has nothing to
-                // wait for.
-                affinity
-                    .wait_until
-                    .filter(|until| !pool.is_empty() && now < *until)
+                // deadline has not passed, only if one of them holds the
+                // inputs (waiting for a cold worker saves nothing), and not
+                // when a worker is held for this action: it would sit idle,
+                // refusing everything else, until the deadline.
+                affinity.wait_until.filter(|until| {
+                    now < *until && !has_own_hold && pool.iter().any(|id| affinity.plan.is_warm(id))
+                })
             } else {
                 None
             };
@@ -2457,6 +2526,12 @@ impl ApiWorkerSchedulerImpl {
                         );
                     }
                     record_worker_affinity("deferred");
+                    if let Some(deferral_key) = deferral_key {
+                        if self.deferred_keys.len() >= MAX_STATIC_VERDICTS {
+                            self.deferred_keys.clear();
+                        }
+                        self.deferred_keys.insert(deferral_key);
+                    }
                     return MatchOutcome::AwaitingPreferredWorker { until };
                 }
                 if affinity.is_some() {
@@ -3626,6 +3701,7 @@ impl ApiWorkerScheduler {
                 static_verdicts: HashMap::new(),
                 full_shapes: HashSet::new(),
                 full_shapes_generation: 0,
+                deferred_keys: HashSet::new(),
             }),
             platform_property_manager,
             worker_timeout_s,
@@ -4127,7 +4203,11 @@ impl WorkerScheduler for ApiWorkerScheduler {
             affinity.observe(
                 &worker_affinity::key_for(action_info),
                 worker_id,
-                resource_usage.input_bytes,
+                // Fetched, not merely present: a toolchain every worker's
+                // local store already holds saves nothing by going back.
+                resource_usage
+                    .input_bytes
+                    .saturating_sub(resource_usage.input_cached_bytes),
                 resource_usage.input_fetch_ms,
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -5062,6 +5142,7 @@ mod worker_affinity_tests {
         PropertyShape, Worker,
     };
     use crate::resource_sketch::SketchKey;
+    use crate::worker::DispatchReservation;
     use crate::worker_affinity::{AffinityPlan, WorkerAffinity};
     use crate::worker_registry::WorkerRegistry;
 
@@ -5122,6 +5203,51 @@ mod worker_affinity_tests {
 
     /// A scheduler with `ids` connected, each with 4 CPUs.
     fn scheduler_with(ids: &[WorkerId]) -> Arc<ApiWorkerScheduler> {
+        scheduler_of(
+            &ids.iter()
+                .map(|id| (id.clone(), props(4)))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// 4 CPUs on the node `node`.
+    fn on_node(node: &str) -> PlatformProperties {
+        let mut properties = props(4);
+        properties.properties.insert(
+            super::NODE_NAME_PROPERTY.into(),
+            PlatformPropertyValue::Exact(node.into()),
+        );
+        properties
+    }
+
+    /// Keeps `id` busy, one action in flight on a one-action worker, for as
+    /// long as the returned reservation lives.
+    fn occupy(inner: &super::ApiWorkerSchedulerImpl, id: &WorkerId) -> DispatchReservation {
+        inner.workers.peek(id).expect("connected").reserve_dispatch(
+            &props(1),
+            inner.capacity_generation.clone(),
+            Arc::new(Notify::new()),
+        )
+    }
+
+    /// Keeps `id` from every action but `action`, as a hold does, without
+    /// the capacity change a reservation's end makes.
+    fn hold(inner: &mut super::ApiWorkerSchedulerImpl, id: &WorkerId, action: u8) {
+        inner.holds.insert(
+            id.clone(),
+            super::Hold {
+                action: qualifier(action),
+                operation_id: None,
+                until: at(10_000),
+                seen_in: 1,
+                dispatched: false,
+            },
+        );
+        inner.holds_by_action.insert(qualifier(action), id.clone());
+    }
+
+    /// A scheduler with each worker connected with its properties.
+    fn scheduler_of(workers: &[(WorkerId, PlatformProperties)]) -> Arc<ApiWorkerScheduler> {
         let scheduler = ApiWorkerScheduler::new(
             Arc::new(NoopWorkerStateManager {}),
             Arc::new(PlatformPropertyManager::new(HashMap::from([(
@@ -5149,10 +5275,10 @@ mod worker_affinity_tests {
                 .inner
                 .try_lock()
                 .expect("nothing else holds the lock yet");
-            for id in ids {
+            for (id, properties) in workers {
                 let (tx, rx) = mpsc::channel(8);
                 core::mem::forget(rx);
-                let worker = Worker::new(id.clone(), props(4), tx, 0, 1);
+                let worker = Worker::new(id.clone(), properties.clone(), tx, 0, 1);
                 inner
                     .capability_index
                     .add_worker(id, &worker.platform_properties);
@@ -5209,9 +5335,7 @@ mod worker_affinity_tests {
         let pool = plan.pool(&eligible, &[]);
         assert_eq!(pool.len(), 3, "the pool is capped at the configured three");
         assert_eq!(pool[0], ids[4], "the warm worker leads the pool");
-        for id in &pool {
-            inner.workers.get_mut(id).expect("connected").is_paused = true;
-        }
+        let _busy: Vec<_> = pool.iter().map(|id| occupy(&inner, id)).collect();
         let queued_since = at(200);
         let affinity = Affinity {
             plan: &plan,
@@ -5262,11 +5386,7 @@ mod worker_affinity_tests {
         let eligible: HashSet<WorkerId> = ids.iter().cloned().collect();
         let pool = plan.pool(&eligible, &[]);
         // The warm worker is busy; a filled member of the pool is free.
-        inner
-            .workers
-            .get_mut(&pool[0])
-            .expect("connected")
-            .is_paused = true;
+        let _busy = occupy(&inner, &pool[0]);
         let outcome = inner.match_worker_for_action(
             &props(1),
             false,
@@ -5313,9 +5433,11 @@ mod worker_affinity_tests {
         let mut inner = scheduler.inner.lock().await;
         let plan = plan_for(&[&ids[4]], 0);
         let eligible: HashSet<WorkerId> = ids.iter().cloned().collect();
-        for id in plan.pool(&eligible, &[]) {
-            inner.workers.get_mut(&id).expect("connected").is_paused = true;
-        }
+        let _busy: Vec<_> = plan
+            .pool(&eligible, &[])
+            .iter()
+            .map(|id| occupy(&inner, id))
+            .collect();
         let outcome = inner.match_worker_for_action(
             &props(1),
             false,
@@ -5328,5 +5450,204 @@ mod worker_affinity_tests {
             }),
         );
         assert!(matches!(outcome, MatchOutcome::Matched(_)));
+    }
+
+    /// Matches `action` (queued at 200 s) under `plan` at `now`.
+    fn match_at(
+        inner: &mut super::ApiWorkerSchedulerImpl,
+        plan: &AffinityPlan,
+        action: u8,
+        queued_s: u64,
+        now: u64,
+        avoidance: Avoidance<'_>,
+        action_props: &PlatformProperties,
+    ) -> MatchOutcome {
+        inner.match_worker_for_action(
+            action_props,
+            false,
+            at(now),
+            Some(&qualifier(action)),
+            avoidance,
+            Some(Affinity {
+                plan,
+                wait_until: plan.wait_until(at(queued_s)),
+            }),
+        )
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn a_retry_is_not_sent_back_to_the_node_it_failed_on() {
+        // The action failed on w1. w2 shares w1's node and ran the key, so
+        // it leads the pool. Past the avoidance fallback, a free worker on
+        // another node must still be chosen before w2.
+        let ids = worker_ids(5);
+        let nodes = ["bad", "bad", "good", "good", "good"];
+        let scheduler = scheduler_of(
+            &ids.iter()
+                .zip(nodes)
+                .map(|(id, node)| (id.clone(), on_node(node)))
+                .collect::<Vec<_>>(),
+        );
+        let mut inner = scheduler.inner.lock().await;
+        let plan = plan_for(&[&ids[1]], 60);
+        let avoid = [ids[0].clone()];
+        let avoid_nodes = ["bad".to_string()];
+        let outcome = match_at(
+            &mut inner,
+            &plan,
+            1,
+            200,
+            260,
+            Avoidance {
+                workers: &avoid,
+                nodes: &avoid_nodes,
+                fallback_ok: true,
+            },
+            &props(1),
+        );
+        assert!(
+            matches!(outcome, MatchOutcome::Matched(ref id) if ids[2..].contains(id)),
+            "a worker on a healthy node takes the retry: {outcome:?}"
+        );
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn an_action_takes_the_worker_held_for_it_rather_than_wait() {
+        // Every preferred worker is busy and the one free worker is held for
+        // this very action, so no other action may have it. Waiting would
+        // leave it idle until the deadline.
+        let ids = worker_ids(4);
+        let scheduler = scheduler_with(&ids);
+        let mut inner = scheduler.inner.lock().await;
+        let plan = plan_for(&[&ids[0]], 60);
+        let eligible: HashSet<WorkerId> = ids.iter().cloned().collect();
+        let pool = plan.pool(&eligible, &[]);
+        let _busy: Vec<_> = pool.iter().map(|id| occupy(&inner, id)).collect();
+        let held = ids
+            .iter()
+            .find(|id| !pool.contains(id))
+            .expect("one worker is outside the pool")
+            .clone();
+        hold(&mut inner, &held, 1);
+        let outcome = match_at(&mut inner, &plan, 1, 200, 230, Avoidance::NONE, &props(1));
+        assert_eq!(outcome, MatchOutcome::Matched(held));
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn a_warm_worker_that_cannot_take_the_action_is_not_waited_for() {
+        // The warm worker is draining, or too small for the action. Neither
+        // will ever take it, so it must not be what the action waits for;
+        // the rest of the old pool is busy and a free worker exists.
+        for unusable in ["draining", "too small"] {
+            let ids = worker_ids(6);
+            let scheduler = scheduler_of(
+                &ids.iter()
+                    .enumerate()
+                    .map(|(n, id)| {
+                        let cpus = if n == 0 && unusable == "too small" {
+                            1
+                        } else {
+                            4
+                        };
+                        (id.clone(), props(cpus))
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let mut inner = scheduler.inner.lock().await;
+            if unusable == "draining" {
+                inner
+                    .workers
+                    .get_mut(&ids[0])
+                    .expect("connected")
+                    .is_draining = true;
+            }
+            let plan = plan_for(&[&ids[0]], 60);
+            let eligible: HashSet<WorkerId> = ids.iter().cloned().collect();
+            let old_pool = plan.pool(&eligible, &[]);
+            assert_eq!(
+                old_pool[0], ids[0],
+                "{unusable}: the warm worker led the pool"
+            );
+            let _busy: Vec<_> = old_pool[1..].iter().map(|id| occupy(&inner, id)).collect();
+            let outcome = match_at(&mut inner, &plan, 1, 200, 230, Avoidance::NONE, &props(2));
+            assert!(
+                matches!(outcome, MatchOutcome::Matched(ref id) if *id != ids[0]),
+                "{unusable}: a free worker takes it: {outcome:?}"
+            );
+        }
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn an_action_does_not_wait_for_cold_workers() {
+        // The worker that ran the key is gone (as after a scale-down), so
+        // the pool is all workers chosen by hash, none of which holds the
+        // inputs. Waiting for one of them saves nothing.
+        let ids = worker_ids(6);
+        let scheduler = scheduler_with(&ids);
+        let mut inner = scheduler.inner.lock().await;
+        let plan = plan_for(&[&WorkerId::from("gone".to_string())], 60);
+        let eligible: HashSet<WorkerId> = ids.iter().cloned().collect();
+        let pool = plan.pool(&eligible, &[]);
+        let _busy: Vec<_> = pool.iter().map(|id| occupy(&inner, id)).collect();
+        let outcome = match_at(&mut inner, &plan, 1, 200, 230, Avoidance::NONE, &props(1));
+        assert!(
+            matches!(outcome, MatchOutcome::Matched(ref id) if !pool.contains(id)),
+            "{outcome:?}"
+        );
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn a_deferred_key_is_not_matched_again_until_capacity_changes() {
+        // The pool is kept from these actions by holds for another, so one
+        // can be freed below without a capacity change, which no real
+        // worker does: it shows the second action is answered without
+        // looking at the workers again.
+        let ids = worker_ids(6);
+        let scheduler = scheduler_with(&ids);
+        let mut inner = scheduler.inner.lock().await;
+        let plan = plan_for(&[&ids[4]], 60);
+        let eligible: HashSet<WorkerId> = ids.iter().cloned().collect();
+        let pool = plan.pool(&eligible, &[]);
+        for id in &pool {
+            hold(&mut inner, id, 99);
+        }
+        assert_eq!(
+            match_at(&mut inner, &plan, 1, 200, 230, Avoidance::NONE, &props(1)),
+            MatchOutcome::AwaitingPreferredWorker { until: at(260) }
+        );
+        inner.holds.remove(&pool[0]);
+        assert_eq!(
+            match_at(&mut inner, &plan, 2, 210, 230, Avoidance::NONE, &props(1)),
+            MatchOutcome::AwaitingPreferredWorker { until: at(270) },
+            "the same key in the same generation is not matched again"
+        );
+        // A retry is matched for itself: it avoids workers the others do not.
+        let avoid = [ids[5].clone()];
+        assert_eq!(
+            match_at(
+                &mut inner,
+                &plan,
+                3,
+                210,
+                230,
+                Avoidance {
+                    workers: &avoid,
+                    nodes: &[],
+                    fallback_ok: false,
+                },
+                &props(1),
+            ),
+            MatchOutcome::Matched(pool[0].clone())
+        );
+        // Past its own deadline an action is matched, whatever the others did.
+        assert!(matches!(
+            match_at(&mut inner, &plan, 4, 100, 230, Avoidance::NONE, &props(1)),
+            MatchOutcome::Matched(_)
+        ));
+        inner.capacity_changed();
+        assert_eq!(
+            match_at(&mut inner, &plan, 2, 210, 230, Avoidance::NONE, &props(1)),
+            MatchOutcome::Matched(pool[0].clone())
+        );
     }
 }

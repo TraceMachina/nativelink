@@ -343,13 +343,16 @@ lock contention and snapshot latency still need workload measurements.
 With `learn_from_workers`, the same usage reports can also drive **worker
 affinity** (`worker_affinity`, Business Source License; see
 [Open source and Enterprise](/reference/oss-and-enterprise#worker-affinity-activates-from-your-config)).
-A key whose attempts fetched at least `min_input_bytes` of inputs is offered
-first to at most `candidates` workers (default 3): those that ran it most
-recently, then workers its key ranks highest by rendezvous hashing. When none
-of them is free, the action waits for one, but no longer than `max_wait_s`
-or the key's longest input fetch, and the pass that leaves it waiting arms
-its own wake-up for that moment. The wait does not mark the action's shape as
-full, so other actions still take the free worker. Affinity is held in
+A key (target and mnemonic, else command, never a mnemonic alone) whose cold
+runs fetched at least `min_input_bytes` from the CAS is offered first to at
+most `candidates` workers (default 3) that could take it: those that ran it
+most recently, then workers its key ranks highest by rendezvous hashing. When
+none of them is free, the action waits only if one of them holds its inputs,
+but no longer than `max_wait_s` or the key's cold fetch time, and the pass
+that leaves it waiting arms its own wake-up for that moment. The wait does not
+mark the action's shape as full, so other actions still take the free worker.
+Until capacity changes, later actions of the same key wait without the
+workers being scanned again. Affinity is held in
 memory only and is not part of the snapshot: after a restart, keys converge
 again by rendezvous hash as they run.
 

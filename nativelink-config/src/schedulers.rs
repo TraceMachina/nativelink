@@ -1170,15 +1170,18 @@ const fn default_worker_affinity_max_keys() -> usize {
 /// `historical_resource`. Licensed under the Business Source License 1.1;
 /// see `worker_affinity`.
 ///
-/// An action whose key (target and mnemonic, else mnemonic, else command,
-/// as the resource hints key it) has fetched at least `min_input_bytes` of
-/// inputs is offered first to at most `candidates` workers: the ones that
-/// ran it most recently, then, to fill the set, workers chosen by a stable
-/// hash of the key, so repeated runs converge on the same few. When none of
-/// them is free and another worker is, the action waits for one of them,
-/// but never longer than `max_wait_s` nor longer than its inputs took to
-/// fetch on a cold worker, since waiting longer than the download it saves
-/// is a loss. After that any worker that can run it may take it.
+/// An action's key is its target and mnemonic, or its command when the
+/// client names no target; never a mnemonic alone, which would send a whole
+/// class of actions to the same few workers. A key whose runs on workers
+/// that had not run it fetched at least `min_input_bytes` from the CAS is
+/// offered first to at most `candidates` workers that could take it: the
+/// ones that ran it most recently, then, to fill the set, workers chosen by
+/// a stable hash of the key, so repeated runs converge on the same few.
+/// When none of them is free and another worker is, the action waits only
+/// if one of them holds its inputs, and never longer than `max_wait_s` nor
+/// longer than its inputs took to fetch on a cold worker, since waiting
+/// longer than the download it saves is a loss. After that any worker that
+/// can run it may take it.
 #[derive(Deserialize, Serialize, Debug, Clone, Copy)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
@@ -1191,10 +1194,12 @@ pub struct WorkerAffinitySpec {
     )]
     pub candidates: usize,
 
-    /// The input bytes an attempt of a key must have fetched for the key to
-    /// get affinity. The largest attempt in the window counts: a worker
-    /// whose directory cache served most of the inputs reports fewer bytes,
-    /// and that must not switch affinity off for the key it works for.
+    /// The input bytes a key's runs on cold workers must fetch from the CAS
+    /// for the key to get affinity. Bytes already in the worker's local
+    /// store do not count, so a toolchain every worker holds does not turn
+    /// it on. Only runs on workers that had not run the key measure it, each
+    /// new one weighing half: a warm worker reporting few bytes is the
+    /// affinity working and must not switch it off.
     /// Default: 1 GiB
     #[serde(
         default = "default_worker_affinity_min_input_bytes",
@@ -1204,7 +1209,7 @@ pub struct WorkerAffinitySpec {
 
     /// The longest an action waits for a preferred worker while another
     /// could run it, counted from when it was last queued. Also capped by
-    /// the longest input fetch the key has had. Zero never waits: a
+    /// the key's input fetch time on cold workers. Zero never waits: a
     /// preferred worker is chosen only when one is free.
     /// Default: 60 seconds
     #[serde(

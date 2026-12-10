@@ -191,13 +191,18 @@ historical_resource: {
 }
 ```
 
-An action whose key fetched at least `min_input_bytes` in the resource window
-is offered first to at most `candidates` workers: those that ran it most
-recently, then workers its key ranks highest by rendezvous hashing, so cold
-runs converge on the same few workers. When none of those is free, it waits
-for one, at most `max_wait_s` and never longer than the key's longest input
-fetch, and then any worker that can run it takes it. Smaller actions are
-matched exactly as without the block. The `scheduler.matching.worker_affinity`
+An action's key is its target and mnemonic, or its command when the client
+sends no target; never a mnemonic alone. A key whose runs on workers that had
+not run it fetched at least `min_input_bytes` from the CAS (bytes already in
+the worker's local store do not count) is offered first to at most
+`candidates` workers that could take it: not draining, paused or too small,
+and, for a retry, not on the node it failed on. Those that ran it most recently
+lead, then workers its key ranks highest by rendezvous hashing, so cold runs
+converge on the same few workers. When none of those is free, it waits only if
+one of them holds its inputs and no worker is held for it, at most
+`max_wait_s` and never longer than the key's cold fetch time, and then any
+worker that can run it takes it. Each new cold measurement weighs half, so one
+slow fetch fades. Smaller actions are matched exactly as without the block. The `scheduler.matching.worker_affinity`
 counter, labelled by `outcome` (`warm`, `filled`, `deferred`, `fell_back`),
 shows what it is doing.
 
