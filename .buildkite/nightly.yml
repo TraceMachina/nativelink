@@ -43,17 +43,7 @@ steps:
     timeout_in_minutes: 90
     retry: *retry
 
-  # CI / Cargo's Windows job, on the trusted cluster's windows queue: an
-  # Elastic CI Stack instance per job. The schedule sets NL_WINDOWS once that
-  # stack has agents (cloud-platform's Buildkite Terraform).
-  - label: ":rust: Cargo on Windows"
-    key: cargo-windows
-    if: build.env("NL_WINDOWS") == "1"
-    agents:
-      queue: windows
-    command: powershell -NoProfile -ExecutionPolicy Bypass -File .buildkite/cargo-windows.ps1
-    timeout_in_minutes: 120
-    retry: *retry
+  # CI / Cargo's Windows job runs on nativelink-deploy: deploy/cargo-windows.yml.
 
   - label: ":nix: Cargo in the dev shell"
     key: nix-cargo

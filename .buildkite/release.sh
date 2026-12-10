@@ -58,8 +58,8 @@ assets() {
         exit 1
     }
 
-    echo "--- :buildkite: Fetching the other platforms' builds"
-    # Only from post-merge's build of this tag at this commit.
+    echo "--- :buildkite: Fetching the macOS and Windows builds"
+    # macOS only from post-merge's build of this tag at this commit.
     local from=${BUILDKITE_TRIGGERED_FROM_BUILD_ID:?triggered by nativelink-post-merge}
     [[ ${BUILDKITE_TRIGGERED_FROM_BUILD_PIPELINE_SLUG:-} == nativelink-post-merge ]] || {
         echo "Not triggered by nativelink-post-merge." >&2
@@ -75,6 +75,15 @@ assets() {
         echo "The tag build left no macOS tarball." >&2
         exit 1
     }
+    # Windows comes from this build's release-windows step, never post-merge's.
+    rm -f dist/*.zip
+    if [[ ${NL_WINDOWS:-0} == 1 ]]; then
+        buildkite-agent artifact download 'dist/*.zip' . --step release-windows
+        [[ -f dist/nativelink-$version-x86_64-pc-windows-msvc.zip ]] || {
+            echo "release-windows left no Windows zip." >&2
+            exit 1
+        }
+    fi
 
     echo "--- :page_facing_up: SBOMs and checksums"
     for asset in dist/*.tar.gz dist/*.zip; do

@@ -9,6 +9,8 @@ env:
   # Off until the cutover: GitHub still pushes the images and signs releases.
   NL_PUSH: "false"
   NL_RELEASE: "false"
+  # From the upload step: 1 once the windows queue has agents.
+  NL_WINDOWS: "${NL_WINDOWS:-0}"
 
 steps:
   - label: ":label: Check ${NL_TAG}"
@@ -31,9 +33,22 @@ steps:
     concurrency: 4
     timeout_in_minutes: 90
 
+  # On the deploy cluster's windows queue, which no pull request can reach;
+  # the unsigned zip is an artifact of this build, for release-assets.
+  - label: ":windows: Release build for Windows"
+    key: release-windows
+    if: '"${NL_WINDOWS:-0}" == "1"'
+    depends_on: release-tag
+    agents:
+      queue: windows
+    command: powershell -NoProfile -ExecutionPolicy Bypass -File .buildkite/release-windows.ps1
+    artifact_paths: dist/*
+    timeout_in_minutes: 120
+
+  # A skipped release-windows counts as done.
   - label: ":lock_with_ink_pen: Sign and upload ${NL_TAG}"
     key: release-assets
-    depends_on: release-tag
+    depends_on: [release-tag, release-windows]
     command: .buildkite/release.sh assets
     artifact_paths: dist/*
     concurrency_group: nativelink-release

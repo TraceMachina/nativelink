@@ -1,10 +1,12 @@
 # Release / Signed artifacts' Windows build: builds nativelink.exe with a
 # static CRT, packages and tests it as GitHub did, and leaves the unsigned zip
-# as an artifact. No secret reaches this box: nativelink-deploy signs the zip.
+# as an artifact of nativelink-deploy's release build, which signs it.
 . .buildkite/windows-setup.ps1
 
-$tag = $env:BUILDKITE_TAG
+$tag = $env:NL_TAG
 if ($tag -notmatch '^v\d+\.\d+\.\d+$') { throw "Not a release tag: $tag" }
+Invoke-Native git @('fetch', '--no-tags', '--quiet', 'origin', "+refs/tags/${tag}:refs/tags/$tag")
+if ((git rev-parse "$tag^{commit}") -ne (git rev-parse HEAD)) { throw "$tag doesn't point at HEAD." }
 $asset = "nativelink-$($tag.Substring(1))-x86_64-pc-windows-msvc"
 
 # No VCRUNTIME140.dll needed on clean Windows Server Core hosts.
