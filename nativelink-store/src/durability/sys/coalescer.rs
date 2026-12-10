@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pure async flush-barrier coalescer.
+//! Pure async flush-barrier coalescer, used by the macOS backend.
 //!
 //! Parameterized over the blocking flush callback so the coalescing state
 //! machine (round handoff, accumulation window, error propagation, and
-//! cancellation safety) is compiled and unit-tested on every OS, while the
-//! macOS-specific `F_FULLFSYNC` FFI stays isolated in `sys/macos.rs`.
+//! cancellation safety) is tested apart from the `F_FULLFSYNC` FFI in
+//! `macos.rs`.
 
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -30,13 +30,13 @@ use nativelink_util::{background_spawn, spawn_blocking};
 /// Default accumulation window when multiple writers share a round: trades ~3ms
 /// of publish latency (roughly one device flush) for amortizing a burst into a
 /// single barrier. A solo writer skips this window.
-pub const DEFAULT_ACCUMULATION_WINDOW: Duration = Duration::from_millis(3);
+pub(super) const DEFAULT_ACCUMULATION_WINDOW: Duration = Duration::from_millis(3);
 
 /// Blocking callback invoked once per coalesced flush round.
-pub type FlushFn = Arc<dyn Fn() -> Result<(), Error> + Send + Sync>;
+pub(super) type FlushFn = Arc<dyn Fn() -> Result<(), Error> + Send + Sync>;
 
 /// Coalesces concurrent durability barrier requests into shared flush rounds.
-pub struct FlushCoalescer {
+pub(super) struct FlushCoalescer {
     /// The round currently accepting waiters. Swapped out by the flusher right
     /// before it flushes, so writers arriving after the flush begins land in
     /// the next round.
@@ -114,7 +114,7 @@ impl Drop for FlushCoalescer {
 
 impl FlushCoalescer {
     /// Spawns a coalescer on the current Tokio runtime using `flush_fn`.
-    pub fn spawn(flush_fn: FlushFn, accumulation_window: Duration) -> Arc<Self> {
+    pub(super) fn spawn(flush_fn: FlushFn, accumulation_window: Duration) -> Arc<Self> {
         let coalescer = Arc::new(Self {
             current_round: parking_lot::Mutex::new(FlushRound::new()),
             wake: Arc::new(tokio::sync::Notify::new()),
@@ -140,7 +140,7 @@ impl FlushCoalescer {
     }
 
     /// Waits until a flush round that started after this call has completed.
-    pub async fn commit(&self) -> Result<(), Error> {
+    pub(super) async fn commit(&self) -> Result<(), Error> {
         let round = self.current_round.lock().clone();
         let mut result_rx = round.result_tx.subscribe();
         // Notify strictly after subscribing: the flusher skips rounds with no
@@ -155,7 +155,7 @@ impl FlushCoalescer {
             .unwrap_or_else(|| Err(make_err!(Code::Internal, "Flush round result missing")))
     }
 
-    pub fn full_flush_count(&self) -> u64 {
+    pub(super) fn full_flush_count(&self) -> u64 {
         self.full_flush_count.load(Ordering::Relaxed)
     }
 

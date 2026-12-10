@@ -88,6 +88,14 @@ fn path_to_cstring(path: &Path) -> std::io::Result<std::ffi::CString> {
     })
 }
 
+/// No `posix_fadvise`; the page cache is left alone.
+pub(crate) const fn advise_dontneed(_file: &fs::File) {}
+
+/// No `IP_FREEBIND`; binding needs the address to exist.
+pub const fn set_freebind<F>(_socket: &F) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
 /// Makes `dst` a new file with `src`'s bytes and its own inode: an APFS
 /// `clonefile(2)` with no flags, or a copy when the volume cannot clone
 /// (`ENOTSUP`). An existing `dst` is an error.

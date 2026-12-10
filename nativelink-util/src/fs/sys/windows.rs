@@ -14,29 +14,35 @@
 
 use std::borrow::Cow;
 use std::fs::Metadata;
-use std::io::ErrorKind;
+use std::io;
 use std::path::Path;
 
 use nativelink_error::{Error, ResultExt};
 
-pub(crate) const fn advise_dontneed(_file: &tokio::fs::File) {
-    // No-op: posix_fadvise is not available on Windows.
-}
+/// No `posix_fadvise`; the page cache is left alone.
+pub(crate) const fn advise_dontneed(_file: &tokio::fs::File) {}
 
-pub const fn set_freebind<F>(_socket: &F) -> Result<(), std::io::Error> {
+/// No `IP_FREEBIND`; binding needs the address to exist.
+pub const fn set_freebind<F>(_socket: &F) -> Result<(), io::Error> {
     Ok(())
 }
 
+/// There is no O(1) tree clone, so the caller hardlinks file by file.
 #[allow(clippy::unnecessary_wraps)]
 pub(crate) async fn try_clone_dir_tree(_src_dir: &Path, _dst_dir: &Path) -> Result<bool, Error> {
     Ok(false)
 }
 
-pub async fn clone_file_pristine(_src: &Path, _dst: &Path, _mode: u32) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        ErrorKind::Unsupported,
-        "clone_file_pristine is only supported on macOS",
+pub async fn clone_file_pristine(_src: &Path, _dst: &Path, _mode: u32) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "clone_file_pristine needs APFS clonefile(2)",
     ))
+}
+
+/// Makes `dst` a new file with `src`'s bytes and its own inode by copying.
+pub(crate) fn clone_file_blocking(src: &Path, dst: &Path) -> io::Result<()> {
+    crate::fs::copy_to_new_file(src, dst)
 }
 
 pub(crate) async fn create_symlink(target: &Path, dst: &Path) -> Result<(), Error> {
@@ -63,19 +69,6 @@ pub(crate) async fn create_symlink(target: &Path, dst: &Path) -> Result<(), Erro
             .await
             .err_tip(|| format!("Failed to create file symlink: {}", dst.display()))
     }
-}
-
-/// Windows has no Mach-O main-executable inode split.
-#[allow(clippy::unnecessary_wraps)]
-pub(crate) const fn requires_private_executable_inode(
-    _file: &mut (impl std::io::Read + std::io::Seek),
-) -> std::io::Result<bool> {
-    Ok(false)
-}
-
-/// Windows has no `clonefile(2)`. Copy the bytes into a new file.
-pub(crate) fn clone_file_blocking(src: &Path, dst: &Path) -> std::io::Result<()> {
-    crate::fs::copy_to_new_file(src, dst)
 }
 
 /// On Windows directories are already writable; no-op.
@@ -124,10 +117,7 @@ pub(crate) async fn set_file_mode_readonly(_path: &Path, _executable: bool) -> R
 
 /// Blocking counterpart to [`set_file_mode_readonly`].
 #[allow(clippy::unnecessary_wraps)]
-pub(crate) const fn set_file_mode_readonly_sync(
-    _path: &Path,
-    _executable: bool,
-) -> std::io::Result<()> {
+pub(crate) const fn set_file_mode_readonly_sync(_path: &Path, _executable: bool) -> io::Result<()> {
     Ok(())
 }
 

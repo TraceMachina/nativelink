@@ -14,6 +14,9 @@
 
 use std::io;
 use std::os::unix::io::AsRawFd;
+use std::path::Path;
+
+use nativelink_error::Error;
 
 /// Advise the kernel to drop page cache for this file's contents.
 pub(crate) fn advise_dontneed(file: &tokio::fs::File) {
@@ -51,4 +54,22 @@ pub fn set_freebind<F: AsRawFd>(socket: &F) -> Result<(), io::Error> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// There is no O(1) tree clone, so the caller hardlinks file by file.
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) async fn try_clone_dir_tree(_src_dir: &Path, _dst_dir: &Path) -> Result<bool, Error> {
+    Ok(false)
+}
+
+pub async fn clone_file_pristine(_src: &Path, _dst: &Path, _mode: u32) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "clone_file_pristine needs APFS clonefile(2)",
+    ))
+}
+
+/// Makes `dst` a new file with `src`'s bytes and its own inode by copying.
+pub(crate) fn clone_file_blocking(src: &Path, dst: &Path) -> io::Result<()> {
+    crate::fs::copy_to_new_file(src, dst)
 }

@@ -1425,9 +1425,11 @@ impl DirectoryCache {
             .await
             .err_tip(|| format!("Failed to write file: {}", file_path.display()))?;
 
-        // Read-only on Unix (0o555 for executables, 0o444 for data files),
-        // no-op on Windows. This file has its own private inode, so chmoding
-        // it cannot affect any CAS blob or another action's hardlink.
+        // Read-only, matching the hermeticity contract for materialized
+        // inputs. This file has its own private inode (just written above), so
+        // chmoding it cannot affect any CAS blob or another action's hardlink
+        // — unlike the hardlink path, where the shared read-only blob must
+        // never be chmod'd.
         nl_fs::set_file_mode_readonly(file_path, executable).await?;
 
         self.file_copy_hits.fetch_add(1, Ordering::Relaxed);

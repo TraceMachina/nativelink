@@ -26,13 +26,6 @@ use rlimit::increase_nofile_limit;
 pub use sys::{
     LOCK_EMPTY_INPUT_FILES, SEPARATES_MAIN_EXECUTABLES, SUPPORTS_CLONEFILE, set_freebind,
 };
-
-/// Mach-O header recognition. The inode policy that uses it is
-/// [`SEPARATES_MAIN_EXECUTABLES`] and [`requires_private_executable_inode`].
-pub mod mach_o {
-    pub use super::sys::mach_o::is_main_executable;
-}
-
 /// We wrap all `tokio::fs` items in our own wrapper so we can limit the number of outstanding
 /// open files at any given time. This will greatly reduce the chance we'll hit open file limit
 /// issues.
@@ -434,15 +427,11 @@ pub async fn ensure_dir_writable_mode(dir: impl AsRef<Path>) -> Result<(), Error
     sys::ensure_dir_writable_mode(dir.as_ref()).await
 }
 
-/// Whether `file`'s executable variant must be a private inode.
-///
-/// macOS returns true for a Mach-O main executable. Every other file, and
-/// every other host, shares one inode.
-///
-/// Not `const`: the macOS implementation reads `file`.
-#[allow(clippy::missing_const_for_fn)]
+/// Whether `file`'s executable variant must be a private inode: a Mach-O
+/// main executable where [`SEPARATES_MAIN_EXECUTABLES`] is set. Every other
+/// file shares one inode, and `file` is not read when the flag is unset.
 pub fn requires_private_executable_inode(file: &mut (impl io::Read + Seek)) -> io::Result<bool> {
-    sys::requires_private_executable_inode(file)
+    Ok(SEPARATES_MAIN_EXECUTABLES && sys::mach_o::is_main_executable(file)?)
 }
 
 /// Applies the platform mode for a newly written zero-byte input file.

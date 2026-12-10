@@ -21,74 +21,8 @@ use nativelink_error::{Error, ResultExt};
 use tracing::debug;
 use walkdir::WalkDir;
 
-#[cfg(target_os = "linux")]
-pub(crate) use super::linux::advise_dontneed;
-#[cfg(target_os = "linux")]
-pub use super::linux::set_freebind;
-#[cfg(target_os = "macos")]
-pub(crate) use super::macos::try_clone_dir_tree;
-#[cfg(target_os = "macos")]
-pub use super::macos::{clone_file_pristine, file_metadata_for_tests};
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) const fn advise_dontneed(_file: &tokio::fs::File) {
-    // No-op: posix_fadvise is not available on non-Linux Unix targets.
-}
-
-#[cfg(not(target_os = "linux"))]
-pub const fn set_freebind<F>(_socket: &F) -> Result<(), std::io::Error> {
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-#[allow(clippy::unnecessary_wraps)]
-pub(crate) async fn try_clone_dir_tree(_src_dir: &Path, _dst_dir: &Path) -> Result<bool, Error> {
-    Ok(false)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub async fn clone_file_pristine(_src: &Path, _dst: &Path, _mode: u32) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        ErrorKind::Unsupported,
-        "clone_file_pristine is only supported on macOS",
-    ))
-}
-
 pub(crate) async fn create_symlink(target: &Path, dst: &Path) -> Result<(), Error> {
     tokio::fs::symlink(target, dst).await.map_err(Into::into)
-}
-
-/// Whether `file` must be stored as its own inode rather than hardlinked.
-///
-/// macOS does this for a Mach-O main executable, which callers then clone per
-/// action. Every other file, and every other Unix host, shares one inode.
-#[cfg(target_os = "macos")]
-pub(crate) fn requires_private_executable_inode(
-    file: &mut (impl std::io::Read + std::io::Seek),
-) -> std::io::Result<bool> {
-    super::mach_o::is_main_executable(file)
-}
-
-#[cfg(not(target_os = "macos"))]
-#[allow(clippy::unnecessary_wraps)]
-pub(crate) const fn requires_private_executable_inode(
-    _file: &mut (impl std::io::Read + std::io::Seek),
-) -> std::io::Result<bool> {
-    Ok(false)
-}
-
-/// Makes `dst` a new file with `src`'s bytes and its own inode. On macOS that
-/// is an APFS clone, copied when the volume cannot clone. Elsewhere it is a
-/// copy.
-pub(crate) fn clone_file_blocking(src: &Path, dst: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        super::macos::clone_file_blocking(src, dst)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        crate::fs::copy_to_new_file(src, dst)
-    }
 }
 
 /// Sets `dir` to mode `0o755` so it is writable regardless of process umask.
@@ -122,26 +56,21 @@ pub(crate) async fn set_file_readonly_for_cache(
 
 /// Mode for a newly written zero-byte input file.
 ///
-/// macOS locks it read-only (`0o555` if `executable`, else `0o444`). Other
-/// Unix hosts leave a non-executable file at the mode from `fs::write` and
-/// set an executable one to `0o755` so an empty wrapper script can exec
-/// while staying owner-writable.
+/// With [`LOCK_EMPTY_INPUT_FILES`](super::LOCK_EMPTY_INPUT_FILES) it is locked
+/// read-only (`0o555` if `executable`, else `0o444`). Otherwise a
+/// non-executable file keeps the mode from `fs::write`, and an executable one
+/// becomes `0o755` so an empty wrapper script can exec while staying
+/// owner-writable.
 pub(crate) async fn set_empty_input_file_mode(path: &Path, executable: bool) -> Result<(), Error> {
-    // `#[cfg]` rather than `if cfg!`: each branch is dead on the other OS, and
-    // `-Wunused` rejects that unreachable code.
-    #[cfg(target_os = "macos")]
-    {
-        set_file_mode_readonly(path, executable).await
+    if super::LOCK_EMPTY_INPUT_FILES {
+        return set_file_mode_readonly(path, executable).await;
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if executable {
-            crate::fs::set_permissions(path, Permissions::from_mode(0o755))
-                .await
-                .err_tip(|| format!("Failed to set permissions for: {}", path.display()))?;
-        }
-        Ok(())
+    if executable {
+        crate::fs::set_permissions(path, Permissions::from_mode(0o755))
+            .await
+            .err_tip(|| format!("Failed to set permissions for: {}", path.display()))?;
     }
+    Ok(())
 }
 
 /// Sets a private file read-only: `0o555` if `executable`, else `0o444`.

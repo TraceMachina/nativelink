@@ -12,20 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-mod fallback;
-#[cfg(target_os = "linux")]
-mod linux;
+#[cfg(target_os = "macos")]
+mod coalescer;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(target_os = "windows")]
-mod windows;
+#[cfg(not(target_os = "macos"))]
+mod non_macos;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-pub(super) use fallback::*;
-#[cfg(target_os = "linux")]
-pub(super) use linux::*;
 #[cfg(target_os = "macos")]
 pub(super) use macos::*;
-#[cfg(target_os = "windows")]
-pub(super) use windows::*;
+#[cfg(not(target_os = "macos"))]
+pub(super) use non_macos::*;

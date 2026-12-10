@@ -16,11 +16,16 @@
 //!
 //! High-level modules (`fs`, `fs_util`, `FilesystemStore`, `DirectoryCache`)
 //! call into this layer instead of branching on inline `#[cfg(target_os = ...)]`
-//! blocks or calling `libc` / Win32 APIs directly.
+//! blocks or calling `libc` / Win32 APIs directly. This is the only place that
+//! selects a platform: `linux`, `macos` and `windows` each define the whole
+//! surface, and `unix` holds the helpers Linux and macOS share.
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+compile_error!("nativelink supports Linux, macOS and Windows");
 
 #[cfg(target_os = "linux")]
 mod linux;
-pub(crate) mod mach_o;
+pub(super) mod mach_o;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(unix)]
@@ -28,12 +33,16 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux::*;
+#[cfg(target_os = "linux")]
+pub use linux::{clone_file_pristine, set_freebind};
 #[cfg(target_os = "macos")]
-pub use unix::file_metadata_for_tests;
+pub(crate) use macos::*;
+#[cfg(target_os = "macos")]
+pub use macos::{clone_file_pristine, file_metadata_for_tests, set_freebind};
 #[cfg(unix)]
 pub(crate) use unix::*;
-#[cfg(unix)]
-pub use unix::{clone_file_pristine, set_freebind};
 #[cfg(windows)]
 pub(crate) use windows::*;
 #[cfg(windows)]

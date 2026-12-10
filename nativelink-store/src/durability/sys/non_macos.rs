@@ -15,8 +15,9 @@
 use nativelink_error::Error;
 use nativelink_util::fs::FileSlot;
 
-/// Zero-sized durability barrier for Linux, where `fsync(2)` (`sync_all`) is
-/// already group-committed by the filesystem journal (ext4/XFS/btrfs).
+/// Zero-sized durability barrier delegating directly to `sync_all`. Linux
+/// filesystem journals (ext4/XFS/btrfs) already group-commit `fsync(2)`, so
+/// there is no device-wide barrier to coalesce.
 #[derive(Debug, Default)]
 pub(in crate::durability) struct DurabilityBarrierImpl;
 

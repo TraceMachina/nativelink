@@ -55,7 +55,6 @@ rust_library(
             "src/fs/sys/unix.rs",
         ],
         "@platforms//os:windows": ["src/fs/sys/windows.rs"],
-        "//conditions:default": ["src/fs/sys/unix.rs"],
     }),
     proc_macro_deps = [
         "@crates//:async-trait",
@@ -124,7 +123,6 @@ rust_test_suite(
         "tests/fastcdc_test.rs",
         "tests/fs_test.rs",
         "tests/health_utils_test.rs",
-        "tests/mach_o_test.rs",
         "tests/metrics_test.rs",
         "tests/operation_id_tests.rs",
         "tests/origin_event_test.rs",

@@ -21,7 +21,7 @@ use nativelink_util::fs::FileSlot;
 use nativelink_util::spawn_blocking;
 use tracing::warn;
 
-use super::super::coalescer::{DEFAULT_ACCUMULATION_WINDOW, FlushCoalescer};
+use super::coalescer::{DEFAULT_ACCUMULATION_WINDOW, FlushCoalescer};
 
 /// macOS durability barrier: splits `sync_all` (`F_FULLFSYNC`) into per-file
 /// `fsync(2)` plus a shared device-wide `F_FULLFSYNC` round via

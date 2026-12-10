@@ -17,10 +17,9 @@
 //! On macOS, naive per-file `F_FULLFSYNC` serializes at the storage device and
 //! dominates many-small-blob uploads, so durability is split into a per-file
 //! `fsync(2)` plus a shared device-wide barrier coalesced across concurrent
-//! writers. On Linux and Windows, [`DurabilityBarrier`] is zero-sized and
-//! delegates directly to `sync_all`.
+//! writers. Everywhere else, [`DurabilityBarrier`] is zero-sized and delegates
+//! directly to `sync_all`.
 
-pub mod coalescer;
 mod sys;
 
 use nativelink_error::Error;
