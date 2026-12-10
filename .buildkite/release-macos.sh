@@ -53,3 +53,6 @@ grep -q 'Usage: nativelink' <<< "$output" || {
     echo "The packaged binary didn't start." >&2
     exit 1
 }
+
+# nativelink-deploy checks it before taking this build's artifacts.
+printf '%s %s\n' "$tag" "$BUILDKITE_COMMIT" > release-tag

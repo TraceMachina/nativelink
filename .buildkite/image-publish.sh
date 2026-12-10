@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
 # Images / OCI's publish half, on nativelink-deploy: pushes IMAGE to GHCR from
 # Attic, where post-merge's image step cached it, and uploads its Trivy scan.
-# NL_IMAGE_TAG replaces the date-commit tag. Nothing is pushed unless NL_PUSH=true.
+# NL_IMAGE_TAG, a release tag on this commit, replaces the date-commit tag.
+# Nothing is pushed unless NL_PUSH=true.
 set -euo pipefail
 # shellcheck disable=SC1091 # Checked on its own.
 . .buildkite/github.sh
 
 image=${1:?image required}
 entry=$(jq -ce --arg image "$image" '.include[] | select(.image == $image)' .github/images-matrix.json)
+[[ -z ${NL_IMAGE_TAG:-} ]] || release_tag "$NL_IMAGE_TAG"
 tag=${NL_IMAGE_TAG:-$(date -u +%Y-%m-%d)-$(git rev-parse HEAD)}
-[[ $tag =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || {
-    echo "Not an image tag: $tag" >&2
-    exit 1
-}
 multi_arch=$(jq -r '."multi-arch"' <<< "$entry")
 if [[ $multi_arch == true ]]; then
     read -ra targets <<< "$(jq -r .components <<< "$entry")"

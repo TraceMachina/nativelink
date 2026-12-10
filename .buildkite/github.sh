@@ -23,6 +23,19 @@ need() {
     printf %s "$value"
 }
 
+# release_tag TAG: fails unless TAG is a vMAJOR.MINOR.PATCH tag on this build's commit.
+release_tag() {
+    [[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+        echo "Not a release tag (vMAJOR.MINOR.PATCH): '$1'." >&2
+        exit 1
+    }
+    git fetch --no-tags --quiet origin "+refs/tags/$1:refs/tags/$1"
+    [[ $(git rev-parse "$1^{commit}") == $(git rev-parse HEAD) ]] || {
+        echo "$1 doesn't point at $(git rev-parse HEAD)." >&2
+        exit 1
+    }
+}
+
 # The tracemachina-bot token, fetched once.
 bot=
 bot_token() {

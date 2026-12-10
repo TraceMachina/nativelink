@@ -11,7 +11,7 @@ steps:
     agents:
       queue: macos
     command: .buildkite/release-macos.sh
-    artifact_paths: dist/*
+    artifact_paths: [dist/*, release-tag]
     timeout_in_minutes: 90
     retry:
       automatic:

@@ -14,15 +14,7 @@ version=${tag#v}
 release=${NL_RELEASE:-false}
 
 # The tag must name this build's commit: no build signs another commit as it.
-[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-    echo "NL_TAG must be a release tag (vMAJOR.MINOR.PATCH), not '$tag'." >&2
-    exit 1
-}
-git fetch --no-tags --quiet origin "+refs/tags/$tag:refs/tags/$tag"
-[[ $(git rev-parse "$tag^{commit}") == $(git rev-parse HEAD) ]] || {
-    echo "$tag doesn't point at $(git rev-parse HEAD)." >&2
-    exit 1
-}
+release_tag "$tag"
 
 tools() { nix shell --no-write-lock-file --inputs-from . "$@"; }
 
@@ -41,7 +33,7 @@ assets() {
     local linux=(x86_64-unknown-linux-musl:nativelink-x86_64-linux aarch64-unknown-linux-musl:nativelink-aarch64-linux)
     local entry target attr asset stage native
     shopt -s nullglob
-    rm -rf dist result-*
+    rm -rf dist result-* release-tag
     mkdir dist
 
     echo "--- :nix: Building the Linux binaries"
@@ -67,7 +59,18 @@ assets() {
     }
 
     echo "--- :buildkite: Fetching the other platforms' builds"
-    buildkite-agent artifact download 'dist/*' . --build "${BUILDKITE_TRIGGERED_FROM_BUILD_ID:?triggered by nativelink-post-merge}"
+    # Only from post-merge's build of this tag at this commit.
+    local from=${BUILDKITE_TRIGGERED_FROM_BUILD_ID:?triggered by nativelink-post-merge}
+    [[ ${BUILDKITE_TRIGGERED_FROM_BUILD_PIPELINE_SLUG:-} == nativelink-post-merge ]] || {
+        echo "Not triggered by nativelink-post-merge." >&2
+        exit 1
+    }
+    buildkite-agent artifact download release-tag . --build "$from"
+    [[ $(< release-tag) == "$tag $(git rev-parse HEAD)" ]] || {
+        echo "Build $from isn't the $tag build of $(git rev-parse HEAD)." >&2
+        exit 1
+    }
+    buildkite-agent artifact download 'dist/*' . --build "$from"
     [[ -f dist/nativelink-$version-aarch64-apple-darwin.tar.gz ]] || {
         echo "The tag build left no macOS tarball." >&2
         exit 1
@@ -91,6 +94,14 @@ assets() {
     cat "dist/nativelink-$version.sha256"
 
     [[ $release == true ]] || off "Built, packaged and checksummed $tag's assets (artifacts); nothing signed or uploaded."
+
+    # Never sign over or replace a published release's assets.
+    local id
+    id=$(release_id)
+    [[ -z $id || $(api "https://api.github.com/repos/$repo/releases/$id" | jq -r .draft) == true ]] || {
+        echo "$tag is already published." >&2
+        exit 1
+    }
 
     echo "--- :sigstore: Signing as $BUILDKITE_PIPELINE_SLUG"
     local cosign sum arch
@@ -130,8 +141,7 @@ assets() {
         --output-certificate "dist/nativelink-$version.intoto.jsonl.pem" "dist/nativelink-$version.sha256"
 
     echo "--- :github: Draft release $tag"
-    local id file name old
-    id=$(release_id)
+    local file name old
     if [[ -z $id ]]; then
         id=$(jq -n --arg tag "$tag" --arg url "$BUILDKITE_BUILD_URL" \
             '{tag_name: $tag, name: $tag, draft: true, body: "Release notes go here. Publish by unblocking \($url)."}' |
