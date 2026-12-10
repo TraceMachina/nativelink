@@ -14,7 +14,9 @@
 
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
+use core::time::Duration;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
@@ -22,7 +24,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use nativelink_config::stores::{EvictionPolicy, ExistenceCacheSpec};
-use nativelink_error::{Code, Error, ResultExt, error_if};
+use nativelink_error::{Code, Error, ResultExt};
 use nativelink_metric::MetricsComponent;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
@@ -33,7 +35,9 @@ use nativelink_util::store_trait::{
     RemoveCallback, RemoveItemCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
 use parking_lot::Mutex;
-use tracing::{debug, trace};
+use tokio::sync::OnceCell;
+use tokio::time::Instant as TokioInstant;
+use tracing::{debug, trace, warn};
 
 #[derive(Clone, Debug)]
 struct ExistenceItem(u64);
@@ -48,6 +52,76 @@ impl LenEntry for ExistenceItem {
     fn is_empty(&self) -> bool {
         false
     }
+}
+
+/// How many blobs one backend lookup covers. Smaller lookups finish and are
+/// kept individually when a request runs out of time.
+const LOOKUP_CHUNK_SIZE: usize = 256;
+
+/// Backend lookups currently running, by digest and the position of that
+/// digest in the lookup's key list. Entries are weak: a lookup lives only while
+/// some request is waiting on it.
+type InFlightMap = Mutex<HashMap<DigestInfo, (Weak<Lookup>, usize)>>;
+
+/// The requests waiting on one lookup: the lookup and, for each digest of
+/// theirs it covers, the digest's index in the lookup and its position in the
+/// request's results.
+type Group = (Arc<Lookup>, Vec<(usize, usize)>);
+
+/// One backend `has_with_results` call that concurrent requests can join.
+///
+/// The waiting requests share `outcome`: one of them runs the lookup while the
+/// rest wait for it. The lookup is not a task of its own, so it only runs while
+/// some request is polling it. If the one running it goes away (answered,
+/// timed out or cancelled by its client) another takes over, and when the last
+/// one goes away the backend call is dropped, so no work is done for answers
+/// nobody is waiting for.
+#[derive(Debug)]
+struct Lookup {
+    keys: Vec<DigestInfo>,
+    outcome: OnceCell<Result<Vec<Option<u64>>, Error>>,
+    // Digests invalidated while the lookup was running; they must not be left
+    // in the cache when it finishes.
+    invalidated: Mutex<Vec<DigestInfo>>,
+    map: Arc<InFlightMap>,
+}
+
+impl Lookup {
+    /// Stop new requests joining this lookup.
+    fn unregister(&self) {
+        let mut map = self.map.lock();
+        for digest in &self.keys {
+            if map
+                .get(digest)
+                .is_some_and(|(running, _)| core::ptr::eq(running.as_ptr(), self))
+            {
+                map.remove(digest);
+            }
+        }
+    }
+}
+
+impl Drop for Lookup {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
+/// Add a digest to the group of its lookup, making the group if need be.
+fn add_to_group(
+    groups: &mut Vec<Group>,
+    group_of: &mut HashMap<usize, usize>,
+    lookup: &Arc<Lookup>,
+    index: usize,
+    position: usize,
+) {
+    let group = *group_of
+        .entry(Arc::as_ptr(lookup) as usize)
+        .or_insert_with(|| {
+            groups.push((lookup.clone(), Vec::new()));
+            groups.len() - 1
+        });
+    groups[group].1.push((index, position));
 }
 
 #[derive(Debug, MetricsComponent)]
@@ -66,6 +140,12 @@ pub struct ExistenceCacheStore<I: InstantWrapper> {
     // that queried the backend before this invalidation cannot put the old
     // positive back. A later backend lookup may legitimately repopulate it.
     removal_epoch: AtomicU64,
+
+    // Concurrent requests for the same digest join the running backend lookup
+    // instead of repeating it.
+    in_flight: Arc<InFlightMap>,
+    // See `ExistenceCacheSpec::lookup_timeout_seconds`.
+    lookup_timeout: Option<Duration>,
 }
 
 impl ExistenceCacheStore<SystemTime> {
@@ -132,6 +212,9 @@ impl<I: InstantWrapper> ExistenceCacheStore<I> {
             existence_cache: EvictingMap::new(eviction_policy, anchor_time),
             pause_remove_callbacks: Mutex::new(None),
             removal_epoch: AtomicU64::new(0),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            lookup_timeout: (spec.lookup_timeout_seconds > 0)
+                .then(|| Duration::from_secs(u64::from(spec.lookup_timeout_seconds))),
         });
         let other_ref = Arc::downgrade(&existence_cache_store);
         existence_cache_store
@@ -157,7 +240,55 @@ impl<I: InstantWrapper> ExistenceCacheStore<I> {
     /// an entry was present. This is metadata only: it does not delete a blob.
     async fn invalidate_presence(&self, digest: &DigestInfo) -> bool {
         self.removal_epoch.fetch_add(1, Ordering::SeqCst);
+        // New requests must not join a lookup that started before the removal,
+        // and that lookup must not leave the digest cached when it finishes.
+        // Marked before the entry is removed below, so a lookup that inserts
+        // the digest either sees the mark or has the insert removed by us.
+        let running = self.in_flight.lock().remove(digest);
+        if let Some(lookup) = running.and_then(|(lookup, _)| lookup.upgrade()) {
+            lookup.invalidated.lock().push(*digest);
+        }
         self.existence_cache.remove(digest).await
+    }
+
+    /// Run a backend lookup and fill the cache from its answers. Called by
+    /// whichever waiting request gets to run it, see [`Lookup`].
+    async fn run_lookup(&self, lookup: &Lookup) -> Result<Vec<Option<u64>>, Error> {
+        let mut found = vec![None; lookup.keys.len()];
+        let store_keys: Vec<StoreKey<'_>> =
+            lookup.keys.iter().map(|digest| (*digest).into()).collect();
+        let outcome = self
+            .inner_store
+            .has_with_results(&store_keys, &mut found)
+            .await
+            .err_tip(|| "In ExistenceCacheStore::run_lookup")
+            .map(|()| found);
+
+        if let Ok(found) = &outcome {
+            // Owned items: a closure over references that is held across an
+            // await cannot be shown to be Send here.
+            let inserts = lookup
+                .keys
+                .iter()
+                .copied()
+                .zip(found.iter().copied())
+                .filter_map(|(digest, result)| result.map(|size| (digest, ExistenceItem(size))));
+            drop(self.existence_cache.insert_many(inserts).await);
+
+            // A removal that raced with this lookup must win. It marked the
+            // lookup before it removed the cache entry, so either it removed
+            // the entry before the insert above (and the mark is visible now)
+            // or after it (and has removed it).
+            let invalidated = lookup.invalidated.lock().clone();
+            for digest in invalidated {
+                self.existence_cache.remove(&digest).await;
+            }
+        }
+
+        // Stop new requests joining before the answer is published, so that
+        // after this they either hit the cache or start a fresh lookup.
+        lookup.unregister();
+        outcome
     }
 
     async fn inner_has_with_results(
@@ -169,59 +300,104 @@ impl<I: InstantWrapper> ExistenceCacheStore<I> {
             .sizes_for_keys(keys, results, true /* peek */)
             .await;
 
-        let not_cached_keys: Vec<_> = keys
-            .iter()
-            .zip(results.iter())
-            .filter_map(|(digest, result)| result.map_or_else(|| Some(digest.into()), |_| None))
-            .collect();
-
         // Hot path optimization when all keys are cached.
-        if not_cached_keys.is_empty() {
+        let uncached = results.iter().filter(|result| result.is_none()).count();
+        if uncached == 0 {
             return Ok(());
         }
 
-        // Now query only the items not found in the cache.
-        let mut inner_results = vec![None; not_cached_keys.len()];
-        let epoch = self.removal_epoch.load(Ordering::SeqCst);
-        self.inner_store
-            .has_with_results(&not_cached_keys, &mut inner_results)
-            .await
-            .err_tip(|| "In ExistenceCacheStore::inner_has_with_results")?;
-
-        // Insert found from previous query into our cache, unless a concurrent
-        // removal invalidated presence while this lookup was in flight.
-        if self.removal_epoch.load(Ordering::SeqCst) == epoch {
-            // Note: Sadly due to some weird lifetime issues we need to collect here, but
-            // in theory we don't actually need to collect.
-            let inserts = not_cached_keys
+        // For each digest that is not cached, join the lookup already running
+        // for it or start one. Checking and registering are one step under the
+        // lock, a window of digests at a time, so concurrent requests for the
+        // same digests cannot both start a lookup.
+        let deadline = self
+            .lookup_timeout
+            .map(|timeout| TokioInstant::now() + timeout);
+        let expected_groups = uncached.div_ceil(LOOKUP_CHUNK_SIZE);
+        let mut groups: Vec<Group> = Vec::with_capacity(expected_groups);
+        let mut group_of: HashMap<usize, usize> = HashMap::with_capacity(expected_groups);
+        for (window_index, window) in keys.chunks(LOOKUP_CHUNK_SIZE).enumerate() {
+            let base = window_index * LOOKUP_CHUNK_SIZE;
+            // At most the digests of this window that are not cached.
+            let window_uncached = results[base..base + window.len()]
                 .iter()
-                .zip(inner_results.iter())
-                .filter_map(|(key, result)| {
-                    result.map(|size| (key.borrow().into_digest(), ExistenceItem(size)))
-                })
-                .collect::<Vec<_>>();
-            drop(self.existence_cache.insert_many(inserts).await);
-        }
-
-        // Merge the results from the cache and the query.
-        {
-            let mut inner_results_iter = inner_results.into_iter();
-            // We know at this point that any None in results was queried and will have
-            // a result in inner_results_iter, so use this knowledge to fill in the results.
-            for result in results.iter_mut() {
-                if result.is_none() {
-                    *result = inner_results_iter
-                        .next()
-                        .expect("has_with_results returned less results than expected");
+                .filter(|result| result.is_none())
+                .count();
+            let mut fresh: Vec<DigestInfo> = Vec::with_capacity(window_uncached);
+            let mut fresh_positions: Vec<usize> = Vec::with_capacity(window_uncached);
+            let mut in_flight = self.in_flight.lock();
+            for (offset, digest) in window.iter().enumerate() {
+                let position = base + offset;
+                if results[position].is_some() {
+                    continue;
+                }
+                // A dead entry is a lookup that was abandoned; start afresh.
+                let running = in_flight
+                    .get(digest)
+                    .and_then(|(lookup, index)| Some((lookup.upgrade()?, *index)));
+                if let Some((lookup, index)) = running {
+                    add_to_group(&mut groups, &mut group_of, &lookup, index, position);
+                } else {
+                    fresh.push(*digest);
+                    fresh_positions.push(position);
                 }
             }
-            // Ensure that there was no logic error by ensuring our iterator is not empty.
-            error_if!(
-                inner_results_iter.next().is_some(),
-                "has_with_results returned more results than expected"
-            );
+            if !fresh.is_empty() {
+                let lookup = Arc::new(Lookup {
+                    keys: fresh,
+                    outcome: OnceCell::new(),
+                    invalidated: Mutex::new(Vec::new()),
+                    map: self.in_flight.clone(),
+                });
+                for (index, digest) in lookup.keys.iter().enumerate() {
+                    in_flight.insert(*digest, (Arc::downgrade(&lookup), index));
+                }
+                for (index, position) in fresh_positions.into_iter().enumerate() {
+                    add_to_group(&mut groups, &mut group_of, &lookup, index, position);
+                }
+            }
         }
 
+        // Run or wait for every lookup at once. Past the deadline a lookup that
+        // already finished is still collected; the others are given up on, and
+        // dropped (stopping them if nobody else is waiting) on return.
+        let total: usize = groups.iter().map(|(_, positions)| positions.len()).sum();
+        let mut answered = 0_usize;
+        let mut pending: FuturesUnordered<_> = groups
+            .iter()
+            .enumerate()
+            .map(|(group, (lookup, _))| async move {
+                (
+                    group,
+                    lookup.outcome.get_or_init(|| self.run_lookup(lookup)).await,
+                )
+            })
+            .collect();
+        loop {
+            let next = match deadline {
+                Some(deadline) => match tokio::time::timeout_at(deadline, pending.next()).await {
+                    Ok(next) => next,
+                    Err(_elapsed) => break,
+                },
+                None => pending.next().await,
+            };
+            let Some((group, outcome)) = next else { break };
+            let found = outcome
+                .as_ref()
+                .map_err(Error::clone)
+                .err_tip(|| "In ExistenceCacheStore::inner_has_with_results")?;
+            for (index, position) in &groups[group].1 {
+                results[*position] = found[*index];
+                answered += 1;
+            }
+        }
+        if answered < total {
+            // Reported as missing; the unfinished lookups are stopped.
+            warn!(
+                timed_out = total - answered,
+                total, "Existence lookup timed out, reporting unchecked blobs as missing"
+            );
+        }
         Ok(())
     }
 }
