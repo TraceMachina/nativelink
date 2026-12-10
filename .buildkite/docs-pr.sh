@@ -4,7 +4,9 @@
 # config-reference.yaml did on GitHub. NL_TAG picks the release for
 # config-reference; blank regenerates every release.
 set -euo pipefail
+# shellcheck disable=SC1091 # Checked on its own; it sets repo.
 . .buildkite/github.sh
+: "${repo:?}"
 
 kind=${1:?llms or config-reference}
 dev() { nix develop --impure --command bash -euo pipefail -c "$1"; }

@@ -4,7 +4,9 @@
 # reference PR, on nativelink-deploy for NL_TAG. Signing, uploading and
 # publishing happen only with NL_RELEASE=true.
 set -euo pipefail
+# shellcheck disable=SC1091 # Checked on its own; it sets repo.
 . .buildkite/github.sh
+: "${repo:?}"
 
 mode=${1:?check, assets, publish, refs or config-reference}
 tag=${NL_TAG:-}

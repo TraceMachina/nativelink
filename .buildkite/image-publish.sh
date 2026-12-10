@@ -3,6 +3,7 @@
 # Attic, where post-merge's image step cached it, and uploads its Trivy scan.
 # NL_IMAGE_TAG replaces the date-commit tag. Nothing is pushed unless NL_PUSH=true.
 set -euo pipefail
+# shellcheck disable=SC1091 # Checked on its own.
 . .buildkite/github.sh
 
 image=${1:?image required}
