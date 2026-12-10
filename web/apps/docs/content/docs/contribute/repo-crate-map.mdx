@@ -147,7 +147,6 @@ are introspecting structure or graphing a number. See
 
 | Directory | What it is |
 | --- | --- |
-| `deploy/` | Chromium checkout helper (`chromium-example/build_chromium_tests.sh`) |
 | `deployment-examples/` | Reference deployments you copy and adapt: `docker-compose`, `metrics`, `persistent-workers`, `rhel` |
 | `integration_tests/` | Shell-driven end-to-end suites plus BuildStream, Buck2 and Mongo harnesses |
 | `local-remote-execution/` | The Nix-based LRE toolchain generation; see [LRE](/explanations/lre) |
@@ -155,12 +154,6 @@ are introspecting structure or graphing a number. See
 | `tools/` | Nix modules, pre-commit hooks, toolchain definitions, CI helpers |
 | `web/` | The docs and marketing sites: pnpm workspace, **not** part of the Bazel build |
 | `assets/` | The logo SVGs |
-
-<Callout type="info" title="`deploy/` and `deployment-examples/` are two different things">
-  They are not alternative spellings of each other. `deploy/` checks out
-  Chromium for a local build. `deployment-examples/` is the copyable
-  manifests.
-</Callout>
 
 ## Conventions you will notice immediately [#conventions-you-will-notice-immediately]
 

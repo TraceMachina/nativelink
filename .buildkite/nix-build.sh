@@ -17,7 +17,7 @@ if [[ $BUILDKITE_PIPELINE_SLUG == *-forks ]]; then
     exit 0
 fi
 
-# The rbe steps import this closure, in the format .github/scripts/nix_ci.py
+# The rbe steps import this closure, in the format tools/ci/nix_ci.py
 # reads, instead of rebuilding NativeLink on their own agents.
 echo "--- :nix: Exporting the package closure for the rbe steps"
 work=$(mktemp -d)
