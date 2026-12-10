@@ -5251,10 +5251,6 @@ Six of these, and each one has cost somebody an afternoon.
 
 ## Directories that are not crates
 
-They are not alternative spellings of each other. `deploy/` checks out
-  Chromium for a local build. `deployment-examples/` is the copyable
-  manifests.
-
 ## Conventions you will notice immediately
 
 Every manifest except the nested macro-derive crate's starts with
