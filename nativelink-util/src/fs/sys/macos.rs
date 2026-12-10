@@ -89,6 +89,12 @@ fn path_to_cstring(path: &Path) -> std::io::Result<std::ffi::CString> {
     })
 }
 
+/// Locks a newly written zero-byte input file read-only: `0o555` if
+/// `executable`, else `0o444`.
+pub(crate) async fn set_empty_input_file_mode(path: &Path, executable: bool) -> Result<(), Error> {
+    super::unix::set_file_mode_readonly(path, executable).await
+}
+
 /// No `posix_fadvise`; the page cache is left alone.
 pub(crate) const fn advise_dontneed(_file: &fs::File) {}
 

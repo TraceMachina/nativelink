@@ -54,25 +54,6 @@ pub(crate) async fn set_file_readonly_for_cache(
         .err_tip(|| format!("Failed to set permissions for: {}", path.display()))
 }
 
-/// Mode for a newly written zero-byte input file.
-///
-/// With [`LOCK_EMPTY_INPUT_FILES`](super::LOCK_EMPTY_INPUT_FILES) it is locked
-/// read-only (`0o555` if `executable`, else `0o444`). Otherwise a
-/// non-executable file keeps the mode from `fs::write`, and an executable one
-/// becomes `0o755` so an empty wrapper script can exec while staying
-/// owner-writable.
-pub(crate) async fn set_empty_input_file_mode(path: &Path, executable: bool) -> Result<(), Error> {
-    if super::LOCK_EMPTY_INPUT_FILES {
-        return set_file_mode_readonly(path, executable).await;
-    }
-    if executable {
-        crate::fs::set_permissions(path, Permissions::from_mode(0o755))
-            .await
-            .err_tip(|| format!("Failed to set permissions for: {}", path.display()))?;
-    }
-    Ok(())
-}
-
 /// Sets a private file read-only: `0o555` if `executable`, else `0o444`.
 pub(crate) async fn set_file_mode_readonly(path: &Path, executable: bool) -> Result<(), Error> {
     let mode = if executable { 0o555 } else { 0o444 };

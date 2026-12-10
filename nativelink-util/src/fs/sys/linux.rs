@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fs::Permissions;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
-use nativelink_error::Error;
+use nativelink_error::{Error, ResultExt};
 
 /// Advise the kernel to drop page cache for this file's contents.
 pub(crate) fn advise_dontneed(file: &tokio::fs::File) {
@@ -54,6 +56,18 @@ pub fn set_freebind<F: AsRawFd>(socket: &F) -> Result<(), io::Error> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Mode for a newly written zero-byte input file: a non-executable one keeps
+/// the mode from `fs::write`, and an executable one becomes `0o755` so an
+/// empty wrapper script can exec while staying owner-writable.
+pub(crate) async fn set_empty_input_file_mode(path: &Path, executable: bool) -> Result<(), Error> {
+    if executable {
+        crate::fs::set_permissions(path, Permissions::from_mode(0o755))
+            .await
+            .err_tip(|| format!("Failed to set permissions for: {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// There is no O(1) tree clone, so the caller hardlinks file by file.
