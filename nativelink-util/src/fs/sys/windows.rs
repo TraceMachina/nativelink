@@ -40,6 +40,14 @@ pub async fn clone_file_pristine(_src: &Path, _dst: &Path, _mode: u32) -> io::Re
     ))
 }
 
+/// Every file shares one inode.
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) const fn requires_private_executable_inode(
+    _file: &mut (impl io::Read + io::Seek),
+) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// Makes `dst` a new file with `src`'s bytes and its own inode by copying.
 pub(crate) fn clone_file_blocking(src: &Path, dst: &Path) -> io::Result<()> {
     crate::fs::copy_to_new_file(src, dst)

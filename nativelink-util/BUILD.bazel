@@ -24,7 +24,6 @@ rust_library(
         "src/evicting_map.rs",
         "src/fastcdc.rs",
         "src/fs.rs",
-        "src/fs/sys/mach_o.rs",
         "src/fs/sys/mod.rs",
         "src/fs_util.rs",
         "src/health_utils.rs",

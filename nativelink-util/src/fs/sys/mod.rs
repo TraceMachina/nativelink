@@ -25,7 +25,6 @@ compile_error!("nativelink supports Linux, macOS and Windows");
 
 #[cfg(target_os = "linux")]
 mod linux;
-pub(super) mod mach_o;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(unix)]

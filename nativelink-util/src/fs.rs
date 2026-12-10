@@ -427,11 +427,15 @@ pub async fn ensure_dir_writable_mode(dir: impl AsRef<Path>) -> Result<(), Error
     sys::ensure_dir_writable_mode(dir.as_ref()).await
 }
 
-/// Whether `file`'s executable variant must be a private inode: a Mach-O
-/// main executable where [`SEPARATES_MAIN_EXECUTABLES`] is set. Every other
-/// file shares one inode, and `file` is not read when the flag is unset.
+/// Whether `file`'s executable variant must be a private inode.
+///
+/// macOS returns true for a Mach-O main executable. Every other file, and
+/// every other host, shares one inode.
+///
+/// Not `const`: the macOS implementation reads `file`.
+#[allow(clippy::missing_const_for_fn)]
 pub fn requires_private_executable_inode(file: &mut (impl io::Read + Seek)) -> io::Result<bool> {
-    Ok(SEPARATES_MAIN_EXECUTABLES && sys::mach_o::is_main_executable(file)?)
+    sys::requires_private_executable_inode(file)
 }
 
 /// Applies the platform mode for a newly written zero-byte input file.
