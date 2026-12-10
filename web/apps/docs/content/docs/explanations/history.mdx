@@ -77,7 +77,7 @@ plain Apache 2.0 on the second anniversary of its publication; the grant is
 irrevocable and written into the license itself, not a promise made
 elsewhere.
 
-Five files are **Business Source License** instead, and they are worth
+Seven files are **Business Source License** instead, and they are worth
 knowing by name because they are the ones an internal license review will
 flag:
 
@@ -85,11 +85,14 @@ flag:
 | --- | --- |
 | `nativelink-util/src/metrics.rs` | The metrics collection layer |
 | `nativelink-worker/src/persistent_worker/`: `mod.rs`, `pool.rs`, `live_worker.rs`, `protocol.rs` | Remote persistent workers |
+| `nativelink-scheduler/src/worker_affinity.rs`, `nativelink-scheduler/tests/worker_affinity_test.rs` | Worker affinity for actions with large inputs, developed in conjunction with one of Trace Machina's customers |
 
 <Callout type="info" title="Copy the header, don't recall it">
   When you add a file, copy the license header from the file next to it
   rather than from memory. A new file under `persistent_worker/` needs the
-  BUSL header; a new file in the same crate's `src/` does not.
+  BUSL header; a new file in the same crate's `src/` does not. The same goes
+  for worker affinity: copy from `worker_affinity.rs` only for code that is
+  part of it.
 </Callout>
 
 Nothing in the repository requires a contributor license agreement or a
