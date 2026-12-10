@@ -1134,6 +1134,102 @@ pub struct HistoricalResourceSpec {
     #[serde(default)]
     pub cold_start: Option<ColdStartSpec>,
 
+    /// Places an action whose inputs are large on a worker that has run it
+    /// before, so the worker finds most of those inputs in its local store
+    /// instead of downloading them again. Requires `learn_from_workers`:
+    /// what each worker fetched is learned from the usage it reports.
+    ///
+    /// Worker affinity is licensed under the Business Source License 1.1
+    /// and requires an enterprise license agreement for shared, production
+    /// or commercial use; see `nativelink-scheduler/src/worker_affinity.rs`.
+    /// Unset turns it off.
+    #[serde(default)]
+    pub worker_affinity: Option<WorkerAffinitySpec>,
+
     /// The nested scheduler to use after applying resource hints.
     pub scheduler: Box<SchedulerSpec>,
+}
+
+const fn default_worker_affinity_candidates() -> usize {
+    3
+}
+
+const fn default_worker_affinity_min_input_bytes() -> u64 {
+    1 << 30
+}
+
+const fn default_worker_affinity_max_wait_s() -> u64 {
+    60
+}
+
+const fn default_worker_affinity_max_keys() -> usize {
+    100_000
+}
+
+/// Worker affinity for actions with large inputs, under
+/// `historical_resource`. Licensed under the Business Source License 1.1;
+/// see `worker_affinity`.
+///
+/// An action whose key (target and mnemonic, else mnemonic, else command,
+/// as the resource hints key it) has fetched at least `min_input_bytes` of
+/// inputs is offered first to at most `candidates` workers: the ones that
+/// ran it most recently, then, to fill the set, workers chosen by a stable
+/// hash of the key, so repeated runs converge on the same few. When none of
+/// them is free and another worker is, the action waits for one of them,
+/// but never longer than `max_wait_s` nor longer than its inputs took to
+/// fetch on a cold worker, since waiting longer than the download it saves
+/// is a loss. After that any worker that can run it may take it.
+#[derive(Deserialize, Serialize, Debug, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct WorkerAffinitySpec {
+    /// The most workers an action is preferred on. 1 to 16.
+    /// Default: 3
+    #[serde(
+        default = "default_worker_affinity_candidates",
+        deserialize_with = "convert_numeric_with_shellexpand"
+    )]
+    pub candidates: usize,
+
+    /// The input bytes an attempt of a key must have fetched for the key to
+    /// get affinity. The largest attempt in the window counts: a worker
+    /// whose directory cache served most of the inputs reports fewer bytes,
+    /// and that must not switch affinity off for the key it works for.
+    /// Default: 1 GiB
+    #[serde(
+        default = "default_worker_affinity_min_input_bytes",
+        deserialize_with = "convert_data_size_with_shellexpand"
+    )]
+    pub min_input_bytes: u64,
+
+    /// The longest an action waits for a preferred worker while another
+    /// could run it, counted from when it was last queued. Also capped by
+    /// the longest input fetch the key has had. Zero never waits: a
+    /// preferred worker is chosen only when one is free.
+    /// Default: 60 seconds
+    #[serde(
+        default = "default_worker_affinity_max_wait_s",
+        deserialize_with = "convert_duration_with_shellexpand"
+    )]
+    pub max_wait_s: u64,
+
+    /// The most keys remembered; the least recently run is forgotten first.
+    /// A key not run within the resource window is forgotten as well.
+    /// Default: 100000
+    #[serde(
+        default = "default_worker_affinity_max_keys",
+        deserialize_with = "convert_numeric_with_shellexpand"
+    )]
+    pub max_keys: usize,
+}
+
+impl Default for WorkerAffinitySpec {
+    fn default() -> Self {
+        Self {
+            candidates: default_worker_affinity_candidates(),
+            min_input_bytes: default_worker_affinity_min_input_bytes(),
+            max_wait_s: default_worker_affinity_max_wait_s(),
+            max_keys: default_worker_affinity_max_keys(),
+        }
+    }
 }

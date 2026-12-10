@@ -1284,6 +1284,14 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("{action}")
             .build(),
 
+        worker_affinity: meter
+            .u64_counter("scheduler.matching.worker_affinity")
+            .with_description(
+                "Placements of actions with large inputs under worker affinity, by outcome: warm (a worker that ran it before), filled (a worker its key hashes to), deferred (another worker was free and the action waited), fell_back (the wait ran out and any worker took it)",
+            )
+            .with_unit("{action}")
+            .build(),
+
         parked_dispatched: meter
             .u64_counter("scheduler.matching.parked_dispatched")
             .with_description(
@@ -1416,6 +1424,8 @@ pub struct SchedulerOtlpMetrics {
     pub executing_oldest_age: metrics::Gauge<f64>,
     /// Queued actions retired for having no client.
     pub queue_retired: metrics::Counter<u64>,
+    /// Worker affinity decisions for actions with large inputs, by outcome.
+    pub worker_affinity: metrics::Counter<u64>,
     /// Actions a pass parked for want of room and dispatched when room
     /// opened before the pass ended, ahead of the newer actions it was reading.
     pub parked_dispatched: metrics::Counter<u64>,
@@ -1609,6 +1619,14 @@ pub fn record_queue_retired(count: u64) {
     if count > 0 {
         SCHEDULER_METRICS.queue_retired.add(count, &[]);
     }
+}
+
+/// Records one worker affinity decision: `warm`, `filled`, `deferred` or
+/// `fell_back`. The label set is fixed, so it stays bounded.
+pub fn record_worker_affinity(outcome: &'static str) {
+    SCHEDULER_METRICS
+        .worker_affinity
+        .add(1, &[KeyValue::new("outcome", outcome)]);
 }
 
 /// Records parked actions a pass sent to a worker onto room that opened

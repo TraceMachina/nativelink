@@ -1,6 +1,6 @@
 ---
 title: Open source and Enterprise
-description: What the open-source distribution actually contains, which two modules are licensed differently, why nothing in the binary enforces that, and what the paid tiers are for.
+description: What the open-source distribution actually contains, which three modules are licensed differently, why nothing in the binary enforces that, and what the paid tiers are for.
 ---
 
 {/* archetype: reference. See /web/apps/docs/templates/reference.mdx */}
@@ -27,14 +27,14 @@ The whole of NativeLink is in the public repository. No separate
 feature flag that divides them. What differs between the free and paid product
 is the *licence you hold*, not the *code you run*.
 
-Two modules inside that one codebase carry a different licence from the rest.
-Both are compiled into every binary, both are active by default, and nothing
-checks whether you are entitled to them.
+Three modules inside that one codebase carry a different licence from the rest.
+All three are compiled into every binary, two of them are active by default,
+and nothing checks whether you are entitled to any of them.
 
 | Question | Answer |
 | --- | --- |
 | What licence covers most of the code? | `FSL-1.1-Apache-2.0`, the Functional Source License, converting to Apache 2.0 two years after each version ships |
-| What covers the rest? | Business Source License 1.1, on two modules: metrics and persistent workers |
+| What covers the rest? | Business Source License 1.1, on three modules: metrics, persistent workers and worker affinity |
 | Does the binary enforce the split? | No. No licence key, no check, no gate, no feature flag |
 | Is the free build limited in size, workers, or team? | No |
 | Does it contact Trace Machina? | No |
@@ -70,13 +70,14 @@ service is what the licence is written to prevent.
 
 ## The Business Source Licensed modules [#the-business-source-licensed-modules]
 
-Five files in the tree carry a Business Source License 1.1 header instead of
-the repository licence. They form two modules:
+Seven files in the tree carry a Business Source License 1.1 header instead of
+the repository licence. They form three modules:
 
 | Module | Files | What it is |
 | --- | --- | --- |
 | Metrics | `nativelink-util/src/metrics.rs` | Every OpenTelemetry instrument NativeLink declares: the cache counters and histograms, the execution stage and result metrics, and the attribute sets attached to them |
 | Persistent workers | `nativelink-worker/src/persistent_worker/{mod,pool,live_worker,protocol}.rs` | Bazel's persistent-worker protocol: keeping a compiler process warm across actions instead of starting one per action |
+| Worker affinity | `nativelink-scheduler/src/worker_affinity.rs`, `nativelink-scheduler/tests/worker_affinity_test.rs` | Scheduling an action with large inputs back onto the few workers that already hold them, instead of downloading the inputs again elsewhere |
 
 Their headers say the same thing, verbatim:
 
@@ -92,17 +93,18 @@ route to either agreement.)
 
 The wording matters. It is a licence obligation attached to *use of the
 module*, which is a different question from whether you may run the binary at
-all. You may run the binary; whether you may exercise those two modules in a
+all. You may run the binary; whether you may exercise those modules in a
 shared, production or commercial setting depends on a separate agreement.
 
 ## Nothing in the binary enforces any of this [#nothing-in-the-binary-enforces-any-of-this]
 
 <Callout type="warn" title="No licence check exists anywhere in the codebase">
   No licence key field exists in the configuration schema. No startup
-  validation reads one. No runtime gate wraps either module. Searching the
-  whole tree for enforcement turns up exactly five hits: the five header
-  comments listed above, and nothing else. Both modules are compiled
-  unconditionally and both run by default. **You can be out of compliance
+  validation reads one. No runtime gate wraps any of the modules. Searching
+  the whole tree for enforcement turns up exactly seven hits: the seven header
+  comments listed above, and nothing else. All three modules are compiled
+  unconditionally; metrics and persistent workers run by default, and worker
+  affinity runs as soon as it is configured. **You can be out of compliance
   without ever seeing an error, a warning, or a log line.** The boundary here
   is legal, not technical, and the software will not help you find it.
 </Callout>
@@ -167,6 +169,38 @@ resolved executable, same startup-flag prefix (the arguments before the first
 isolation you give up, is on
 [Persistent workers](/remote-execution/persistent-workers).
 
+### Worker affinity activates from your config [#worker-affinity-activates-from-your-config]
+
+Unlike the other two, worker affinity has a configuration surface, and it is
+off unless you set it: `worker_affinity` on a `historical_resource`
+scheduler, which also needs `learn_from_workers: true`. Setting that block is
+the use the licence is about. Worker affinity was developed in conjunction
+with one of Trace Machina's customers, whose critical path was dominated by
+actions that download many gigabytes of inputs. Not all of its test code is
+included prior to acquiring a license.
+
+```json5
+historical_resource: {
+  learn_from_workers: true,
+  worker_affinity: {
+    candidates: 3,             // workers an action is preferred on, 1 to 16
+    min_input_bytes: "1GiB",   // only keys that fetched this much get affinity
+    max_wait_s: "60s",         // longest wait for a preferred worker
+  },
+  scheduler: { simple: { /* ... */ } },
+}
+```
+
+An action whose key fetched at least `min_input_bytes` in the resource window
+is offered first to at most `candidates` workers: those that ran it most
+recently, then workers its key ranks highest by rendezvous hashing, so cold
+runs converge on the same few workers. When none of those is free, it waits
+for one, at most `max_wait_s` and never longer than the key's longest input
+fetch, and then any worker that can run it takes it. Smaller actions are
+matched exactly as without the block. The `scheduler.matching.worker_affinity`
+counter, labelled by `outcome` (`warm`, `filled`, `deferred`, `fell_back`),
+shows what it is doing.
+
 ## What the open-source build does not limit [#what-the-open-source-build-does-not-limit]
 
 Nothing in the code artificially constrains scale. Specifically, there is no
@@ -194,7 +228,7 @@ The honest answer, from inside this repository, is that the paid tier is not
 a different codebase, so this documentation cannot enumerate its feature list
 by reading the source. What can be said accurately:
 
-It carries the licence for the two Business Source modules in shared,
+It carries the licence for the three Business Source modules in shared,
 production and commercial settings, which for most teams running metrics-driven
 operations is the substantive difference, since as shown above there is no way
 to run without touching that module.
@@ -240,9 +274,10 @@ status to print.
   <Accordion title="Can I run NativeLink commercially for free?" id="can-i-run-nativelink-commercially-for-free">
     Running it as your own build infrastructure is internal use, which the
     Functional Source License permits regardless of whether your company is
-    commercial. The separate question is the two Business Source modules:
+    commercial. The separate question is the three Business Source modules:
     metrics in a shared or production setting needs a licence, and metrics
-    cannot be switched off. Read the
+    cannot be switched off. Worker affinity needs one as soon as you
+    configure it. Read the
     [licence page](https://nativelink.com/license) against your actual
     situation rather than inferring from this summary.
   </Accordion>
@@ -270,7 +305,7 @@ status to print.
   <Accordion title="Is there a feature I can only get by paying?" id="is-there-a-feature-i-can-only-get-by-paying">
     Not in the binary. Every code path in the open-source distribution runs in
     the open-source distribution; that is the point of the section above about
-    enforcement. What you buy is the entitlement to two of those paths in
+    enforcement. What you buy is the entitlement to three of those paths in
     settings the Business Source License restricts, plus the managed service
     and support that sit outside the repository entirely.
   </Accordion>
@@ -279,6 +314,7 @@ status to print.
 <SourceLink file="LICENSE" symbol="Grant of Future License" />
 <SourceLink file="nativelink-util/src/metrics.rs" symbol="CACHE_METRICS" />
 <SourceLink file="nativelink-worker/src/running_actions_manager.rs" symbol="action_supports_persistent_workers" />
+<SourceLink file="nativelink-scheduler/src/worker_affinity.rs" symbol="WorkerAffinity" />
 
 <NextStep href="/getting-started/shared-cache" title="Shared cache">
   The self-host-or-Enterprise decision worked through as an operational question

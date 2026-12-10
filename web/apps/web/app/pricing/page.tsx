@@ -290,8 +290,9 @@ export default function PricingPage() {
         </Reveal>
         <Reveal delay={0.1}>
           <p className="mx-auto mt-8 max-w-[760px] text-center text-sm leading-relaxed text-muted-foreground">
-            Most of the repository is FSL-1.1-Apache-2.0. Metrics and remote
-            persistent workers are Business Source Licensed, so sharing one
+            Most of the repository is FSL-1.1-Apache-2.0. Metrics, remote
+            persistent workers and worker affinity are Business Source
+            Licensed, so sharing one
             deployment across a team in production needs an Enterprise licence.{" "}
             <a
               href="/license"
