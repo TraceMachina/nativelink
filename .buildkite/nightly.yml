@@ -98,3 +98,13 @@ steps:
     command: .buildkite/fuzz.sh
     timeout_in_minutes: 45
     retry: *retry
+
+  # CI / Coverage. The HTML report is an artifact.
+  - label: ":rust: Coverage"
+    key: coverage
+    priority: -1
+    concurrency: 3
+    concurrency_group: nativelink-nightly
+    command: .buildkite/coverage.sh
+    timeout_in_minutes: 180
+    retry: *retry
