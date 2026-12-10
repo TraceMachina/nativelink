@@ -73,7 +73,7 @@ impl DeletionServiceClient {
                 ))
             }))
             .await
-            .err_tip(|| "Could not call connect_listener() in worker")?
+            .err_tip(|| "Could not call connect_listener() in store")?
             .into_inner();
 
         let local_store_kind = store_kind.to_string();
