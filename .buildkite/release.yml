@@ -1,0 +1,37 @@
+---
+# nativelink-post-merge's steps for a vMAJOR.MINOR.PATCH tag push, in place of
+# pipeline.yml (cloud-platform's Buildkite Terraform picks the file). The
+# trusted cluster builds what the deploy pods can't: the macOS binary on a
+# hosted Mac. nativelink-deploy, triggered below, builds the Linux binaries and
+# images itself, then signs, uploads and publishes.
+steps:
+  - label: ":apple: Release build for macOS"
+    key: release-macos
+    agents:
+      queue: macos
+    command: .buildkite/release-macos.sh
+    artifact_paths: dist/*
+    timeout_in_minutes: 90
+    retry:
+      automatic:
+        - exit_status: -1
+          signal_reason: none
+          limit: 2
+        - exit_status: "*"
+          signal_reason: agent_stop
+          limit: 2
+
+  # Draft release, tagged images and signed assets; a maintainer publishes.
+  # Async: the deploy build waits on that person, this one needn't.
+  - label: ":rocket: Release ${BUILDKITE_TAG}"
+    key: deploy-release
+    depends_on: release-macos
+    trigger: nativelink-deploy
+    async: true
+    build:
+      commit: "${BUILDKITE_COMMIT}"
+      branch: main
+      message: "Release ${BUILDKITE_TAG}"
+      env:
+        DEPLOY: release
+        NL_TAG: "${BUILDKITE_TAG}"
