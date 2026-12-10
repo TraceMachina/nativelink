@@ -54,5 +54,5 @@ grep -q 'Usage: nativelink' <<< "$output" || {
     exit 1
 }
 
-# nativelink-deploy checks it before taking this build's artifacts.
-printf '%s %s\n' "$tag" "$BUILDKITE_COMMIT" > release-tag
+# For nativelink-deploy to check; HEAD, as BUILDKITE_COMMIT may be an annotated tag's object.
+printf '%s %s\n' "$tag" "$(git rev-parse HEAD)" > release-tag
