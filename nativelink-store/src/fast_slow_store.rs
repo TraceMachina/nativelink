@@ -698,6 +698,213 @@ impl FastSlowStore {
             Ok(None)
         }
     }
+
+    /// One pass of [`Self::get_part`]. Returns `Ok(true)` when the fast tier
+    /// was populated for someone else and this caller still has to read it,
+    /// which is the case a recursive `get_part` used to handle.
+    async fn get_part_once(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: &mut u64,
+        length: &mut Option<u64>,
+    ) -> Result<bool, Error> {
+        // `has()` can report a stale map entry whose file is gone, so
+        // get_part may still return NotFound; fall through to the slow
+        // store. With bytes already streamed to the caller that is a resume:
+        // a digest names an immutable blob, so what the fast tier sent is a
+        // correct prefix and the slow store serves the rest from there (a
+        // Redis tier evicting the key under a read is the live case). Any
+        // other key could hold different content in each tier, so a short
+        // read there stays an error.
+        // One existence check, reused: this is the hot read path and `has()`
+        // on a filesystem fast store is a syscall.
+        let offset_slot = offset;
+        let length_slot = length;
+        let mut offset = *offset_slot;
+        let mut length = *length_slot;
+        let in_fast_store = self.fast_store.has(key.borrow()).await?.is_some();
+        if !in_fast_store {
+            record_store_tier_read("fast", "miss");
+        }
+        if in_fast_store {
+            let bytes_before = writer.get_bytes_written();
+            match self
+                .fast_store
+                .get_part(key.borrow(), writer.borrow_mut(), offset, length)
+                .await
+            {
+                Ok(()) => {
+                    self.metrics
+                        .fast_store_hit_count
+                        .fetch_add(1, Ordering::Acquire);
+                    self.metrics
+                        .fast_store_downloaded_bytes
+                        .fetch_add(writer.get_bytes_written(), Ordering::Acquire);
+                    record_store_tier_read("fast", "hit");
+                    record_store_tier_io("fast", "read", writer.get_bytes_written());
+                    return Ok(false);
+                }
+                Err(e)
+                    if e.code == Code::NotFound && writer.get_bytes_written() == bytes_before =>
+                {
+                    self.metrics
+                        .fast_store_stale_map_falls_through
+                        .fetch_add(1, Ordering::Acquire);
+                    record_store_tier_read("fast", "stale");
+                    warn!(%key, ?e, "Stale fast-store map entry; falling through to slow store");
+                    // fall through to populate path
+                }
+                Err(e) if e.code == Code::NotFound && matches!(key, StoreKey::Digest(_)) => {
+                    let sent = writer.get_bytes_written() - bytes_before;
+                    if let Some(wanted) = length {
+                        let rest = wanted.saturating_sub(sent);
+                        if rest == 0 {
+                            return Ok(false);
+                        }
+                        length = Some(rest);
+                    }
+                    offset += sent;
+                    self.metrics
+                        .fast_store_short_reads_resumed
+                        .fetch_add(1, Ordering::Acquire);
+                    record_store_tier_read("fast", "short");
+                    warn!(
+                        %key,
+                        sent,
+                        ?e,
+                        "Fast store ended short; resuming from the slow store"
+                    );
+                    // fall through to populate path, from the next byte
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // If the fast store is noop or read only or update only then bypass it.
+        if self
+            .fast_store
+            .inner_store(Some(key.borrow()))
+            .optimized_for(StoreOptimizations::NoopUpdates)
+            || self.fast_direction == StoreDirection::ReadOnly
+            || self.fast_direction == StoreDirection::Update
+        {
+            self.metrics
+                .slow_store_hit_count
+                .fetch_add(1, Ordering::Acquire);
+            self.slow_store
+                .get_part(key, writer.borrow_mut(), offset, length)
+                .await?;
+            self.metrics
+                .slow_store_downloaded_bytes
+                .fetch_add(writer.get_bytes_written(), Ordering::Acquire);
+            record_store_tier_read("slow", "hit");
+            record_store_tier_io("slow", "read", writer.get_bytes_written());
+            return Ok(false);
+        }
+
+        // Huge blobs: dedup is a net loss (followers time out anyway and
+        // the fast tier is evicted), so read straight from the slow store.
+        if self.should_bypass_dedup(&key) {
+            self.metrics
+                .huge_blob_dedup_bypasses
+                .fetch_add(1, Ordering::Acquire);
+            self.metrics
+                .slow_store_hit_count
+                .fetch_add(1, Ordering::Acquire);
+            debug!(%key, threshold_bytes = self.bypass_dedup_threshold_bytes, "Bypassing dedup for huge blob");
+            self.slow_store
+                .get_part(key, writer.borrow_mut(), offset, length)
+                .await
+                .err_tip(|| "In FastSlowStore::get_part huge-blob bypass")?;
+            self.metrics
+                .slow_store_downloaded_bytes
+                .fetch_add(writer.get_bytes_written(), Ordering::Acquire);
+            record_store_tier_read("slow", "hit");
+            record_store_tier_io("slow", "read", writer.get_bytes_written());
+            return Ok(false);
+        }
+
+        let mut writer = Some(writer);
+
+        // Drive the dedup loader. Two distinct paths:
+        //
+        //   * Leader (created the OnceCell entry): runs `populate` with
+        //     OUR `writer`, streaming directly to the caller while
+        //     filling the fast cache. No whole-transfer deadline: a
+        //     multi-GB blob legitimately takes minutes to stream, and
+        //     cancelling our own populate propagates the failure to every
+        //     other reader of this digest. When
+        //     `leader_inactivity_timeout_s` is set, the populate IS
+        //     cancelled (with `DEADLINE_EXCEEDED`) once it makes no
+        //     progress for a full window — see the watchdog in
+        //     `populate_and_maybe_stream`.
+        //
+        //   * Follower: bound the wait so a wedged leader does not pin
+        //     us until the upstream `gRPC` deadline fires. The follower
+        //     closure passes `None` for `writer`. This is critical: if
+        //     the OnceCell ever promotes our follower closure to leader
+        //     (because the original leader's future was dropped), and
+        //     our `tokio::time::timeout` then cancels it, *no* caller
+        //     `writer` was ever moved into the populate stream, so no
+        //     `gRPC` sender is dropped without EOF. The follower then
+        //     re-enters `get_part` below and reads from the now-warm
+        //     fast cache, OR falls back to the slow store on timeout.
+        let needs_slow_store_fallback: bool = {
+            let loader_guard = self.get_loader(key.borrow());
+            let is_leader = loader_guard.is_leader;
+            if is_leader {
+                loader_guard
+                    .get_or_try_init(|| {
+                        self.populate_and_maybe_stream(key.borrow(), writer.take(), offset, length)
+                    })
+                    .await?;
+                false
+            } else {
+                let load_fut = loader_guard.get_or_try_init(|| {
+                    self.populate_and_maybe_stream(key.borrow(), None, offset, length)
+                });
+                match tokio::time::timeout(LEADER_WAIT_TIMEOUT, load_fut).await {
+                    Ok(result) => {
+                        result?;
+                        false
+                    }
+                    Err(_elapsed) => {
+                        self.metrics
+                            .leader_wait_timeouts
+                            .fetch_add(1, Ordering::Acquire);
+                        warn!(
+                            %key,
+                            timeout_secs = LEADER_WAIT_TIMEOUT.as_secs(),
+                            "FastSlowStore::get_part: leader-wait exceeded timeout, bypassing dedup and reading slow store directly",
+                        );
+                        true
+                    }
+                }
+            }
+        };
+
+        if needs_slow_store_fallback && let Some(writer) = writer.take() {
+            self.slow_store
+                .get_part(key, writer, offset, length)
+                .await
+                .err_tip(
+                    || "In FastSlowStore::get_part slow_store fallback after leader-wait timeout",
+                )?;
+            return Ok(false);
+        }
+
+        // The fast tier was filled for another reader. Read it on the next
+        // pass. The range moves with a short read above, so publish it back
+        // to the caller before this pass returns.
+        if writer.is_some() {
+            *offset_slot = offset;
+            *length_slot = length;
+            return Ok(true);
+        }
+        // This pass streamed the bytes itself.
+        Ok(false)
+    }
 }
 
 #[async_trait]
@@ -1152,205 +1359,41 @@ impl StoreDriver for FastSlowStore {
         self: Pin<&Self>,
         key: StoreKey<'_>,
         writer: &mut DropCloserWriteHalf,
-        offset: u64,
-        length: Option<u64>,
+        mut offset: u64,
+        mut length: Option<u64>,
     ) -> Result<(), Error> {
-        // `has()` can report a stale map entry whose file is gone, so
-        // get_part may still return NotFound; fall through to the slow
-        // store. With bytes already streamed to the caller that is a resume:
-        // a digest names an immutable blob, so what the fast tier sent is a
-        // correct prefix and the slow store serves the rest from there (a
-        // Redis tier evicting the key under a read is the live case). Any
-        // other key could hold different content in each tier, so a short
-        // read there stays an error.
-        // One existence check, reused: this is the hot read path and `has()`
-        // on a filesystem fast store is a syscall.
-        let mut offset = offset;
-        let mut length = length;
-        let in_fast_store = self.fast_store.has(key.borrow()).await?.is_some();
-        if !in_fast_store {
-            record_store_tier_read("fast", "miss");
-        }
-        if in_fast_store {
-            let bytes_before = writer.get_bytes_written();
-            match self
-                .fast_store
-                .get_part(key.borrow(), writer.borrow_mut(), offset, length)
-                .await
+        // A follower that finds the fast tier empty again used to call
+        // `get_part` recursively. Local stores are often ready immediately, so
+        // that call ran to the next retry without returning to the executor,
+        // and a streak of evictions — the directory-cache clone race — pushed
+        // a frame per attempt until the macOS test thread overflowed. Retry
+        // in a loop. Past the cap, read the slow store: it still holds the
+        // blob, and failing the read would drop callers that used to succeed
+        // on a later attempt.
+        for _ in 0..FAST_STORE_EVICTION_RETRIES {
+            if !self
+                .get_part_once(key.borrow(), writer, &mut offset, &mut length)
+                .await?
             {
-                Ok(()) => {
-                    self.metrics
-                        .fast_store_hit_count
-                        .fetch_add(1, Ordering::Acquire);
-                    self.metrics
-                        .fast_store_downloaded_bytes
-                        .fetch_add(writer.get_bytes_written(), Ordering::Acquire);
-                    record_store_tier_read("fast", "hit");
-                    record_store_tier_io("fast", "read", writer.get_bytes_written());
-                    return Ok(());
-                }
-                Err(e)
-                    if e.code == Code::NotFound && writer.get_bytes_written() == bytes_before =>
-                {
-                    self.metrics
-                        .fast_store_stale_map_falls_through
-                        .fetch_add(1, Ordering::Acquire);
-                    record_store_tier_read("fast", "stale");
-                    warn!(%key, ?e, "Stale fast-store map entry; falling through to slow store");
-                    // fall through to populate path
-                }
-                Err(e) if e.code == Code::NotFound && matches!(key, StoreKey::Digest(_)) => {
-                    let sent = writer.get_bytes_written() - bytes_before;
-                    if let Some(wanted) = length {
-                        let rest = wanted.saturating_sub(sent);
-                        if rest == 0 {
-                            return Ok(());
-                        }
-                        length = Some(rest);
-                    }
-                    offset += sent;
-                    self.metrics
-                        .fast_store_short_reads_resumed
-                        .fetch_add(1, Ordering::Acquire);
-                    record_store_tier_read("fast", "short");
-                    warn!(
-                        %key,
-                        sent,
-                        ?e,
-                        "Fast store ended short; resuming from the slow store"
-                    );
-                    // fall through to populate path, from the next byte
-                }
-                Err(e) => return Err(e),
+                return Ok(());
             }
+            tokio::task::yield_now().await;
         }
-
-        // If the fast store is noop or read only or update only then bypass it.
-        if self
-            .fast_store
-            .inner_store(Some(key.borrow()))
-            .optimized_for(StoreOptimizations::NoopUpdates)
-            || self.fast_direction == StoreDirection::ReadOnly
-            || self.fast_direction == StoreDirection::Update
-        {
-            self.metrics
-                .slow_store_hit_count
-                .fetch_add(1, Ordering::Acquire);
-            self.slow_store
-                .get_part(key, writer.borrow_mut(), offset, length)
-                .await?;
-            self.metrics
-                .slow_store_downloaded_bytes
-                .fetch_add(writer.get_bytes_written(), Ordering::Acquire);
-            record_store_tier_read("slow", "hit");
-            record_store_tier_io("slow", "read", writer.get_bytes_written());
-            return Ok(());
-        }
-
-        // Huge blobs: dedup is a net loss (followers time out anyway and
-        // the fast tier is evicted), so read straight from the slow store.
-        if self.should_bypass_dedup(&key) {
-            self.metrics
-                .huge_blob_dedup_bypasses
-                .fetch_add(1, Ordering::Acquire);
-            self.metrics
-                .slow_store_hit_count
-                .fetch_add(1, Ordering::Acquire);
-            debug!(%key, threshold_bytes = self.bypass_dedup_threshold_bytes, "Bypassing dedup for huge blob");
-            self.slow_store
-                .get_part(key, writer.borrow_mut(), offset, length)
-                .await
-                .err_tip(|| "In FastSlowStore::get_part huge-blob bypass")?;
-            self.metrics
-                .slow_store_downloaded_bytes
-                .fetch_add(writer.get_bytes_written(), Ordering::Acquire);
-            record_store_tier_read("slow", "hit");
-            record_store_tier_io("slow", "read", writer.get_bytes_written());
-            return Ok(());
-        }
-
-        let mut writer = Some(writer);
-
-        // Drive the dedup loader. Two distinct paths:
-        //
-        //   * Leader (created the OnceCell entry): runs `populate` with
-        //     OUR `writer`, streaming directly to the caller while
-        //     filling the fast cache. No whole-transfer deadline: a
-        //     multi-GB blob legitimately takes minutes to stream, and
-        //     cancelling our own populate propagates the failure to every
-        //     other reader of this digest. When
-        //     `leader_inactivity_timeout_s` is set, the populate IS
-        //     cancelled (with `DEADLINE_EXCEEDED`) once it makes no
-        //     progress for a full window — see the watchdog in
-        //     `populate_and_maybe_stream`.
-        //
-        //   * Follower: bound the wait so a wedged leader does not pin
-        //     us until the upstream `gRPC` deadline fires. The follower
-        //     closure passes `None` for `writer`. This is critical: if
-        //     the OnceCell ever promotes our follower closure to leader
-        //     (because the original leader's future was dropped), and
-        //     our `tokio::time::timeout` then cancels it, *no* caller
-        //     `writer` was ever moved into the populate stream, so no
-        //     `gRPC` sender is dropped without EOF. The follower then
-        //     re-enters `get_part` below and reads from the now-warm
-        //     fast cache, OR falls back to the slow store on timeout.
-        let needs_slow_store_fallback: bool = {
-            let loader_guard = self.get_loader(key.borrow());
-            let is_leader = loader_guard.is_leader;
-            if is_leader {
-                loader_guard
-                    .get_or_try_init(|| {
-                        self.populate_and_maybe_stream(key.borrow(), writer.take(), offset, length)
-                    })
-                    .await?;
-                false
-            } else {
-                let load_fut = loader_guard.get_or_try_init(|| {
-                    self.populate_and_maybe_stream(key.borrow(), None, offset, length)
-                });
-                match tokio::time::timeout(LEADER_WAIT_TIMEOUT, load_fut).await {
-                    Ok(result) => {
-                        result?;
-                        false
-                    }
-                    Err(_elapsed) => {
-                        self.metrics
-                            .leader_wait_timeouts
-                            .fetch_add(1, Ordering::Acquire);
-                        warn!(
-                            %key,
-                            timeout_secs = LEADER_WAIT_TIMEOUT.as_secs(),
-                            "FastSlowStore::get_part: leader-wait exceeded timeout, bypassing dedup and reading slow store directly",
-                        );
-                        true
-                    }
-                }
-            }
-        };
-
-        if needs_slow_store_fallback && let Some(writer) = writer.take() {
-            return self
-                .slow_store
-                .get_part(key, writer, offset, length)
-                .await
-                .err_tip(
-                    || "In FastSlowStore::get_part slow_store fallback after leader-wait timeout",
-                );
-        }
-
-        // If we didn't stream then re-enter which will stream from the fast
-        // store, or retry the download.  We should not get in a loop here
-        // because OnceCell has the good sense to retry for all callers so in
-        // order to get here the fast store will have been populated.  There's
-        // an outside chance it was evicted, but that's slim.
-        if let Some(writer) = writer.take() {
-            // TODO(matdexir): retry iteratively. A recursive `get_part` keeps a
-            // frame per eviction and can overflow the stack.
-            self.get_part(key, writer, offset, length).await
-        } else {
-            // This was the thread that did the streaming already, lucky duck.
-            Ok(())
-        }
+        self.metrics
+            .slow_store_hit_count
+            .fetch_add(1, Ordering::Acquire);
+        self.slow_store
+            .get_part(key, writer.borrow_mut(), offset, length)
+            .await
+            .err_tip(|| {
+                "In FastSlowStore::get_part slow_store fallback after fast-store eviction retries"
+            })?;
+        self.metrics
+            .slow_store_downloaded_bytes
+            .fetch_add(writer.get_bytes_written(), Ordering::Acquire);
+        record_store_tier_read("slow", "hit");
+        record_store_tier_io("slow", "read", writer.get_bytes_written());
+        Ok(())
     }
 
     fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
@@ -1412,5 +1455,11 @@ struct FastSlowStoreMetrics {
 /// deadline fired (e.g. Bazel's `--remote_timeout`), turning a
 /// single slow read into a fan-out of `DEADLINE_EXCEEDED` errors.
 const LEADER_WAIT_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// Fast-store fills a follower may repeat when the blob is evicted before
+/// that follower reads it. Each used to be a recursive `get_part`. Eight is
+/// enough for a clone to lose the race a few times; after that the slow
+/// store serves the read.
+const FAST_STORE_EVICTION_RETRIES: u32 = 8;
 
 default_health_status_indicator!(FastSlowStore);
