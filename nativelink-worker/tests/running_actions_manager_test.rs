@@ -12584,6 +12584,51 @@ done
         Ok(())
     }
 
+    /// The kill chosen from `memory.events` on a kernel without PSI ends the
+    /// action the same way, as a memory kill the scheduler requeues larger,
+    /// and its error says what the worker saw instead of a stall figure.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn action_killed_at_the_memory_limit_without_psi_is_a_memory_kill()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let running_action_impl =
+            pressure_armed_action(vec!["sleep".to_string(), "30".to_string()]).await?;
+
+        let started = std::time::Instant::now();
+        let run = tokio::spawn(run_action(running_action_impl.clone()));
+        while running_action_impl.last_memory_kb() == 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "the sampler never reported the sleeping action's memory"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        running_action_impl.request_memory_limit_kill(93);
+        let result = run.await??;
+        let err = result
+            .error
+            .expect("a pressure-killed action must fail with an error");
+        assert_eq!(err.code, Code::FailedPrecondition, "{err}");
+        let text = err.to_string();
+        assert!(
+            text.contains("memory pressure")
+                && text.contains("93% of that limit")
+                && text.contains("no memory.pressure")
+                && !text.contains("stalled"),
+            "error should name the limit, not a stall: {err}"
+        );
+        let usage = running_action_impl
+            .resource_usage()
+            .expect("usage is reported for every executed action");
+        assert_eq!(
+            usage.outcome,
+            ResourceOutcome::KilledMemory as i32,
+            "{usage:?}"
+        );
+        assert!(usage.enforced, "the worker ended it: {usage:?}");
+        Ok(())
+    }
+
     /// Whether a pid is still a running process; a zombie waiting for a
     /// reaper that is not the test counts as gone.
     #[cfg(target_os = "linux")]

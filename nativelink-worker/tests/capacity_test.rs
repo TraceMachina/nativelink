@@ -560,3 +560,263 @@ fn pressure_full_avg10_is_read_from_the_full_line() {
     assert_eq!(parse_pressure_full_avg10("full avg10=x\n"), None);
     assert_eq!(parse_pressure_full_avg10(""), None);
 }
+
+/// How a test's `memory.pressure` reads.
+#[cfg(target_family = "unix")]
+type ReadPressure = fn() -> std::io::Result<String>;
+
+/// A cgroup tree for [`pressure_source`]: an unlimited container scope
+/// under a pod slice limited to 8 GiB, whose `memory.pressure` reads as
+/// `pressure` says (in both directories) and whose other files read.
+#[cfg(target_family = "unix")]
+fn psi_tree(pressure: ReadPressure) -> impl Fn(&Path) -> std::io::Result<String> {
+    move |path: &Path| {
+        let not_found = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let pod = Path::new("/sys/fs/cgroup/kubepods/pod1");
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some("memory.pressure") => pressure(),
+            Some("memory.max") if path.parent() == Some(pod) => Ok("8589934592\n".to_string()),
+            Some("memory.max") => Ok("max\n".to_string()),
+            Some("memory.events") if path.parent() == Some(pod) => {
+                Ok("low 0\nhigh 0\nmax 7\noom 0\noom_kill 0\n".to_string())
+            }
+            Some("memory.current") if path.parent() == Some(pod) => Ok("4294967296\n".to_string()),
+            Some("memory.stat") if path.parent() == Some(pod) => {
+                Ok("anon 3221225472\nfile 1073741824\nshmem 0\n".to_string())
+            }
+            _ => not_found(),
+        }
+    }
+}
+
+// The walk is Linux-only code, and the test's paths are unix strings.
+#[cfg(target_family = "unix")]
+#[test]
+fn pressure_source_reads_psi_where_it_reads() {
+    use nativelink_worker::capacity::{PressureSource, pressure_source};
+    let root = Path::new("/sys/fs/cgroup");
+    let own = root.join("kubepods/pod1/ctr");
+    let read = psi_tree(|| {
+        Ok("some avg10=1.00 avg60=0.00 avg300=0.00 total=1\n\
+            full avg10=0.50 avg60=0.00 avg300=0.00 total=1\n"
+            .to_string())
+    });
+    assert_eq!(
+        pressure_source(&own, root, read),
+        Ok(PressureSource::Psi(
+            root.join("kubepods/pod1/memory.pressure")
+        )),
+        "the limited cgroup's file first"
+    );
+}
+
+/// A kernel booted without PSI: the file is missing, or listed and failing
+/// to read (`EOPNOTSUPP` on a 5.15 kernel), or reads without
+/// a `full` line. Each falls back to the limited cgroup's `memory.events`.
+#[cfg(target_family = "unix")]
+#[test]
+fn pressure_source_falls_back_to_memory_events_without_psi() {
+    use nativelink_worker::capacity::{PressureSource, pressure_source};
+    let root = Path::new("/sys/fs/cgroup");
+    let own = root.join("kubepods/pod1/ctr");
+    let cases: [(ReadPressure, &str); 3] = [
+        (
+            || Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            "not found",
+        ),
+        (
+            || {
+                Err(std::io::Error::other(
+                    "Operation not supported (os error 95)",
+                ))
+            },
+            "Operation not supported",
+        ),
+        (|| Ok(String::new()), "no full avg10 line"),
+    ];
+    for (pressure, why) in cases {
+        let Ok(PressureSource::Events {
+            dir,
+            limit_kb,
+            no_psi,
+        }) = pressure_source(&own, root, psi_tree(pressure))
+        else {
+            panic!("{why}: expected the memory.events fallback");
+        };
+        assert_eq!(dir, root.join("kubepods/pod1"), "{why}");
+        assert_eq!(limit_kb, 8 * 1024 * 1024, "{why}");
+        assert!(
+            no_psi.contains(why) && no_psi.contains("kubepods/pod1/memory.pressure"),
+            "{why}: {no_psi}"
+        );
+    }
+}
+
+/// With no limit there is nothing for the fallback to measure against, and
+/// with no `memory.events` nothing to count: the kill stays off.
+#[cfg(target_family = "unix")]
+#[test]
+fn pressure_source_without_psi_or_a_limit_is_off() {
+    use nativelink_worker::capacity::pressure_source;
+    let root = Path::new("/sys/fs/cgroup");
+    let own = root.join("system.slice/nativelink.service");
+    let unlimited = |path: &Path| match path.file_name().and_then(|name| name.to_str()) {
+        Some("memory.max") => Ok("max\n".to_string()),
+        _ => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+    };
+    let err = pressure_source(&own, root, unlimited).expect_err("no limit, no fallback");
+    assert!(err.contains("no memory.max limit"), "{err}");
+
+    let no_events = |path: &Path| match path.file_name().and_then(|name| name.to_str()) {
+        Some("memory.max") => Ok("8589934592\n".to_string()),
+        _ => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+    };
+    let err = pressure_source(&own, root, no_events).expect_err("no memory.events, no fallback");
+    assert!(err.contains("no readable memory.events"), "{err}");
+}
+
+/// Pinned memory is what the kernel cannot drop without swap: the usage
+/// less the page cache, with shmem, which the cache line counts, added back.
+#[test]
+fn pinned_memory_is_usage_less_droppable_cache() {
+    use nativelink_worker::capacity::parse_pinned_kb;
+    let gib: u64 = 1024 * 1024 * 1024;
+    let stat = format!(
+        "anon {}\nfile {}\nfile_mapped 4096\nshmem {}\nshmem_thp 0\n",
+        5 * gib,
+        2 * gib,
+        gib / 2
+    );
+    assert_eq!(
+        parse_pinned_kb(&(7 * gib).to_string(), &stat),
+        Some(5 * 1024 * 1024 + 512 * 1024)
+    );
+    assert_eq!(parse_pinned_kb("0\n", &stat), Some(0), "never wraps");
+    assert_eq!(
+        parse_pinned_kb("1024\n", "anon 1024\n"),
+        None,
+        "no file line"
+    );
+}
+
+/// The fallback counts a sample only when the cgroup reached its limit
+/// since the last one and 90% of the limit could not be reclaimed: a
+/// worker full of page cache reaches its limit all the time.
+#[test]
+fn at_memory_limit_needs_the_limit_reached_and_little_to_reclaim() {
+    use nativelink_worker::capacity::at_memory_limit;
+    let limit_kb = 10_000_000;
+    let pinned_kb = 9_000_000;
+    assert!(at_memory_limit(7, 9, pinned_kb, limit_kb));
+    assert!(
+        !at_memory_limit(9, 9, limit_kb, limit_kb),
+        "the limit was not reached since the last sample"
+    );
+    assert!(
+        !at_memory_limit(7, 9, pinned_kb - 1, limit_kb),
+        "under 90% pinned: page cache the kernel drops"
+    );
+    assert!(!at_memory_limit(7, 9, 0, 0), "no limit");
+}
+
+/// Each sample reads the `max` counter and the pinned memory, and nothing
+/// when a file does not read.
+#[test]
+fn memory_limit_sample_reads_events_current_and_stat() {
+    use nativelink_worker::capacity::read_memory_limit_sample;
+    let read = |path: &Path| match path.file_name()?.to_str()? {
+        "memory.events" => Some("low 0\nhigh 0\nmax 12\noom 1\noom_kill 1\n".to_string()),
+        "memory.current" => Some("3145728\n".to_string()),
+        "memory.stat" => Some("anon 2097152\nfile 1048576\nshmem 0\n".to_string()),
+        _ => None,
+    };
+    assert_eq!(
+        read_memory_limit_sample(Path::new("/cg"), read),
+        Some((12, 2048))
+    );
+    assert_eq!(read_memory_limit_sample(Path::new("/cg"), |_| None), None);
+}
+
+/// The fallback against a real kernel: a cgroup limited to 512 MiB with
+/// its `memory.pressure` hidden (`cgroup.pressure` 0, Linux 6.1 on), the
+/// test process moved into it writing a file to its page cache, then
+/// filling most of the limit so the kernel reclaims that cache.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "moves the test process into a new cgroup: needs root and a writable cgroup v2 mount (a privileged container); run alone with --ignored"]
+fn memory_events_fallback_on_a_real_cgroup_without_psi() {
+    use std::io::Write;
+
+    use nativelink_worker::capacity::{
+        PressureSource, at_memory_limit, pressure_source, read_memory_limit_sample,
+    };
+    let root = Path::new("/sys/fs/cgroup");
+    let write = |path: &Path, text: &str| {
+        std::fs::write(path, text).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    };
+    let sample = |dir: &Path| {
+        read_memory_limit_sample(dir, |path| std::fs::read_to_string(path).ok())
+            .expect("memory.events, memory.current and memory.stat read")
+    };
+    // A cgroup with processes in it cannot give its children controllers.
+    let init = root.join("init");
+    std::fs::create_dir_all(&init).unwrap();
+    for pid in std::fs::read_to_string(root.join("cgroup.procs"))
+        .unwrap()
+        .lines()
+    {
+        drop(std::fs::write(init.join("cgroup.procs"), pid));
+    }
+    write(&root.join("cgroup.subtree_control"), "+memory");
+    let leaf = root.join("psi-fallback-test");
+    std::fs::create_dir_all(&leaf).unwrap();
+    write(&leaf.join("memory.max"), &(512u64 << 20).to_string());
+    drop(std::fs::write(leaf.join("memory.swap.max"), "0"));
+    drop(std::fs::write(leaf.join("cgroup.pressure"), "0"));
+    write(&leaf.join("cgroup.procs"), &std::process::id().to_string());
+
+    let source = pressure_source(&leaf, root, |path| std::fs::read_to_string(path));
+    let Ok(PressureSource::Events {
+        dir,
+        limit_kb,
+        no_psi,
+    }) = source
+    else {
+        panic!("expected the memory.events fallback: {source:?}");
+    };
+    assert_eq!(dir, leaf);
+    assert_eq!(limit_kb, 512 * 1024);
+    eprintln!("no PSI: {no_psi}");
+
+    // Clean page cache first: the cgroup holds it, and it is no pressure.
+    let (start_max, _) = sample(&leaf);
+    let path = std::env::temp_dir().join("psi-fallback-test.bin");
+    let chunk = vec![7u8; 1 << 20];
+    let mut file = std::fs::File::create(&path).unwrap();
+    for _ in 0..128 {
+        file.write_all(&chunk).unwrap();
+    }
+    file.sync_all().unwrap();
+    let (cached_max, cached_pinned_kb) = sample(&leaf);
+    eprintln!(
+        "cached: max {start_max} -> {cached_max}, pinned {cached_pinned_kb} of {limit_kb} KiB"
+    );
+    assert!(
+        !at_memory_limit(start_max, cached_max, cached_pinned_kb, limit_kb),
+        "page cache alone is no pressure"
+    );
+    // Then anonymous memory to 94% of the limit, which only fits once the
+    // kernel reclaims that cache at the limit.
+    let fill_kb = (limit_kb * 94 / 100).saturating_sub(cached_pinned_kb);
+    let held = vec![1u8; usize::try_from(fill_kb * 1024).unwrap()];
+    let (max, pinned_kb) = sample(&leaf);
+    eprintln!("filled: max {cached_max} -> {max}, pinned {pinned_kb} of {limit_kb} KiB");
+    assert!(
+        at_memory_limit(cached_max, max, pinned_kb, limit_kb),
+        "max {cached_max} -> {max}, pinned {pinned_kb} of {limit_kb} KiB"
+    );
+    drop(core::hint::black_box(held));
+    drop(std::fs::remove_file(&path));
+    write(&init.join("cgroup.procs"), &std::process::id().to_string());
+    drop(std::fs::remove_dir(&leaf));
+}
