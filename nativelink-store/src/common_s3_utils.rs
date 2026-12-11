@@ -266,8 +266,8 @@ impl<'a> RequestBuilder<'a> {
 const STALL_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// How long a single `PutObject` (every blob under the 5 MiB multipart
-/// threshold) may wait for its connection to take any of it, and the base of
-/// its wait for the answer.
+/// threshold) may wait for a connection, and the base of its wait for the
+/// answer.
 /// S3's guidance for requests under 512 KB is to retry one that has not
 /// returned in 2 s; this is five times that.
 const SINGLE_PUT_STALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -290,7 +290,9 @@ pub fn single_put_stall_bound(size: u64) -> Duration {
         .min(STALL_TIMEOUT)
 }
 
-/// How long a request may wait for its connection to take any of it.
+/// How long a request may wait for its connection to take any of it. On
+/// HTTP/2 this includes time queued for a stream slot, so a single
+/// `PutObject` gets it too.
 const UNPOLLED_TIMEOUT: Duration = Duration::from_mins(3);
 
 /// Request bodies go to the connection in frames this size, so each pull
@@ -468,7 +470,7 @@ mod execution {
             }
         };
 
-        let (stall, unpolled) =
+        let (stall, connect_limit) =
             if components.method == Method::PUT && !components.is_multipart_part() {
                 (
                     single_put_stall_bound(components.body_len()),
@@ -479,13 +481,13 @@ mod execution {
             };
         let progress = Progress::default();
         // Until the connection first polls the body there is no stall clock:
-        // the request gets the connect timeout to get a connection (a TLS
-        // handshake that never ends) and `unpolled` in all (a stream slot that
-        // never frees).
+        // the request gets the connect timeout, at most `connect_limit`, to
+        // get a connection (a TLS handshake that never ends) and
+        // `UNPOLLED_TIMEOUT` in all (a stream slot that never frees).
         let start = tokio::time::Instant::now();
-        let unpolled_deadline = start + unpolled;
+        let unpolled_deadline = start + UNPOLLED_TIMEOUT;
         let connect_deadline =
-            connect_timeout.map_or(unpolled_deadline, |t| unpolled_deadline.min(start + t));
+            start + connect_timeout.map_or(connect_limit, |t| t.min(connect_limit));
         let mut request = request.map(|body| {
             SdkBody::from_body_1_x(ProgressBody {
                 empty_frame_due: http_body::Body::is_end_stream(&body),
@@ -524,7 +526,7 @@ mod execution {
                             make_err!(
                                 Code::Unavailable,
                                 "The connection took none of the request within {} s",
-                                unpolled.as_secs()
+                                UNPOLLED_TIMEOUT.as_secs()
                             )
                         } else {
                             make_err!(

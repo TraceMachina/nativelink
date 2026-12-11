@@ -547,6 +547,30 @@ async fn a_request_queued_for_a_stream_slot_is_not_cut() -> Result<(), Error> {
     Ok(())
 }
 
+/// The same with a small `PUT` queued for the slot: its body is not taken
+/// until it has a stream, so its 10 s bound does not run while it waits.
+#[nativelink_test]
+async fn an_upload_queued_for_a_stream_slot_is_not_cut() -> Result<(), Error> {
+    let (store, endpoint, _server) = store_and_endpoint_with_streams(0, Some(1)).await?;
+    *endpoint.mode.lock() = Mode::Trickle(Duration::from_secs(20));
+    tokio::time::pause();
+    let download = store.get_part_unchunked(digest(), 0, None);
+    let blob = Bytes::from(vec![7u8; 1351]);
+    let key = DigestInfo::try_new(&format!("{:064x}", 15), blob.len())?;
+    let upload = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        store.update_oneshot(key, blob).await
+    };
+    let (download, upload) = within(Duration::from_secs(1_000), async {
+        tokio::join!(download, upload)
+    })
+    .await;
+    download?;
+    upload?;
+    assert_eq!(endpoint.puts.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
 /// A store against an endpoint that takes the connection and never finishes
 /// TLS, so no request is ever made, with one retry.
 async fn store_at_silent_endpoint() -> Result<
