@@ -65,6 +65,8 @@ rust_test(
     crate = ":nativelink_lib",
     proc_macro_deps = ["//nativelink-macro"],
     deps = [
+        "//nativelink-proto",
+        "@crates//:rcgen",
         "@crates//:reqwest",
         "@crates//:tracing-test",
     ],

@@ -572,6 +572,9 @@ pub struct PlatformPropertyReplacement {
 pub enum PropertyModification {
     /// Add a property to the action properties.
     Add(PlatformPropertyAddition),
+    /// Add a property only when the action does not set it, keeping the
+    /// action's own value when it does.
+    Default(PlatformPropertyAddition),
     /// Remove a named property from the action.
     Remove(String),
     /// If a property is found, then replace it with another one.
