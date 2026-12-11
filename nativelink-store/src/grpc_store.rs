@@ -321,7 +321,8 @@ impl GrpcStore {
                 spec.max_concurrent_requests,
                 spec.retry.clone(),
                 jitter_fn,
-            ),
+            )
+            .with_wait_timeout(Duration::from_secs(spec.connection_wait_timeout_s)),
             rpc_timeout,
             use_legacy_resource_names: spec.use_legacy_resource_names,
             read_batcher,

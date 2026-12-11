@@ -126,6 +126,48 @@ async fn empty_store() -> Result<(), Box<dyn core::error::Error>> {
     Ok(())
 }
 
+/// A copy whose length is not the digest's (empty after a failed upload, or
+/// truncated) is reported missing, so the client uploads the blob, and the
+/// upload replaces the bad copy.
+#[nativelink_test]
+async fn find_missing_blobs_reports_a_copy_of_another_length_missing()
+-> Result<(), Box<dyn core::error::Error>> {
+    const VALUE: &[u8] = b"the bytes this digest names";
+    let store_manager = make_store_manager().await?;
+    let cas_server = make_cas_server(&store_manager)?;
+    let store = store_manager.get_store("main_cas").unwrap();
+    let good = DigestInfo::try_new(HASH1, VALUE.len())?;
+    let empty = DigestInfo::try_new(HASH2, VALUE.len())?;
+    let truncated = DigestInfo::try_new(HASH3, VALUE.len())?;
+    store.update_oneshot(good, VALUE.into()).await?;
+    // A store that skips the size check on a write is how the bad copies get in.
+    store.update_oneshot(empty, Bytes::new()).await?;
+    store
+        .update_oneshot(truncated, VALUE[..VALUE.len() - 4].to_vec().into())
+        .await?;
+
+    let find_missing = async || {
+        cas_server
+            .find_missing_blobs(Request::new(FindMissingBlobsRequest {
+                instance_name: INSTANCE_NAME.to_string(),
+                blob_digests: vec![good.into(), empty.into(), truncated.into()],
+                digest_function: digest_function::Value::Sha256.into(),
+            }))
+            .await
+            .map(|response| response.into_inner().missing_blob_digests)
+    };
+    assert_eq!(
+        find_missing().await?,
+        vec![Digest::from(empty), Digest::from(truncated)]
+    );
+
+    for digest in [empty, truncated] {
+        store.update_oneshot(digest, VALUE.into()).await?;
+    }
+    assert_eq!(find_missing().await?, vec![]);
+    Ok(())
+}
+
 // An unknown instance name, or a GetTree without its root digest, is a bad
 // argument. Bazel retries INTERNAL but fails fast on INVALID_ARGUMENT.
 #[nativelink_test]
@@ -1459,6 +1501,145 @@ async fn splice_blob_missing_chunk_returns_not_found() -> Result<(), Box<dyn cor
     Ok(())
 }
 
+/// A chunk the CAS holds at another length than its digest names is
+/// missing to a splice, so the client uploads it again instead of the splice
+/// reading a short chunk.
+#[nativelink_test]
+async fn splice_blob_reports_a_short_chunk_missing() -> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = make_chunking_store_manager().await?;
+    let cas_server = make_chunking_cas_server(&store_manager)?;
+    let store = store_manager.get_store("main_cas").unwrap();
+    let (chunk1_digest, chunk2_digest, blob_digest) = upload_test_chunks(&store).await?;
+    store
+        .update_oneshot(
+            DigestInfo::try_from(chunk2_digest.clone())?,
+            CHUNK2_VALUE[..2].into(),
+        )
+        .await?;
+
+    let status = cas_server
+        .splice_blob(Request::new(SpliceBlobRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digest: Some(blob_digest),
+            chunk_digests: vec![chunk1_digest, chunk2_digest.clone()],
+            digest_function: digest_function::Value::Sha256.into(),
+            chunking_function: chunking_function::Value::FastCdc2020.into(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::NotFound, "{status:?}");
+    assert!(status.message().contains(&chunk2_digest.hash), "{status:?}");
+    Ok(())
+}
+
+/// A splice of a blob already registered, whose stored copy has since been
+/// left short, is not a no-op: the blob counts as missing, and the splice
+/// writes it whole again.
+#[nativelink_test]
+async fn splice_blob_rewrites_a_short_blob_it_already_registered()
+-> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = make_chunking_store_manager().await?;
+    let cas_server = make_chunking_cas_server(&store_manager)?;
+    let store = store_manager.get_store("main_cas").unwrap();
+    let (chunk1_digest, chunk2_digest, blob_digest) = upload_test_chunks(&store).await?;
+    let splice = async || {
+        cas_server
+            .splice_blob(Request::new(SpliceBlobRequest {
+                instance_name: INSTANCE_NAME.to_string(),
+                blob_digest: Some(blob_digest.clone()),
+                chunk_digests: vec![chunk1_digest.clone(), chunk2_digest.clone()],
+                digest_function: digest_function::Value::Sha256.into(),
+                chunking_function: chunking_function::Value::FastCdc2020.into(),
+            }))
+            .await
+    };
+    splice().await?;
+    let blob = DigestInfo::try_from(blob_digest.clone())?;
+    store.update_oneshot(blob, CHUNK1_VALUE.into()).await?;
+
+    splice().await?;
+    assert_eq!(
+        store.get_part_unchunked(blob, 0, None).await?,
+        format!("{CHUNK1_VALUE}{CHUNK2_VALUE}")
+    );
+    Ok(())
+}
+
+/// Chunking a blob on demand writes a chunk again when the copy the CAS
+/// holds has another length than its digest names.
+#[nativelink_test]
+async fn split_blob_on_demand_uploads_over_a_short_chunk() -> Result<(), Box<dyn core::error::Error>>
+{
+    const BLOB_SIZE: usize = 16 * 1024;
+    let store_manager = make_chunking_store_manager().await?;
+    let cas_server = make_chunking_cas_server_with_avg(&store_manager, 1024)?;
+    let store = store_manager.get_store("main_cas").unwrap();
+    let mut state = 0x9e37_79b9_u32;
+    let data: Vec<u8> = (0..BLOB_SIZE)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    let blob_digest = Digest {
+        hash: HASH1.to_string(),
+        size_bytes: BLOB_SIZE.try_into().unwrap_or(i64::MAX),
+    };
+    let blob = DigestInfo::try_from(blob_digest.clone())?;
+    store.update_oneshot(blob, Bytes::from(data)).await?;
+    let split = async || {
+        cas_server
+            .split_blob(Request::new(SplitBlobRequest {
+                instance_name: INSTANCE_NAME.to_string(),
+                blob_digest: Some(blob_digest.clone()),
+                digest_function: digest_function::Value::Sha256.into(),
+                chunking_function: chunking_function::Value::FastCdc2020.into(),
+            }))
+            .await
+    };
+    let chunks = split().await?.into_inner().chunk_digests;
+    let first = DigestInfo::try_from(chunks[0].clone())?;
+    let whole = store.get_part_unchunked(first, 0, None).await?;
+    store.update_oneshot(first, whole.slice(..1)).await?;
+    // Without the registered layout the next split chunks the blob again.
+    let index_store = store_manager.get_store("chunk_index").unwrap();
+    index_store
+        .as_store_driver_pin()
+        .remove(blob.into())
+        .await?;
+
+    assert_eq!(split().await?.into_inner().chunk_digests, chunks);
+    assert_eq!(store.get_part_unchunked(first, 0, None).await?, whole);
+    Ok(())
+}
+
+/// A blob the CAS holds at another length than its digest names is missing
+/// to a split, as an absent one is, so the client uploads it again.
+#[nativelink_test]
+async fn split_blob_reports_a_short_blob_missing() -> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = make_chunking_store_manager().await?;
+    let cas_server = make_chunking_cas_server(&store_manager)?;
+    let store = store_manager.get_store("main_cas").unwrap();
+    let blob_digest = Digest {
+        hash: HASH1.to_string(),
+        size_bytes: 10,
+    };
+    store
+        .update_oneshot(DigestInfo::try_from(blob_digest.clone())?, "short".into())
+        .await?;
+    let status = cas_server
+        .split_blob(Request::new(SplitBlobRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digest: Some(blob_digest),
+            digest_function: digest_function::Value::Sha256.into(),
+            chunking_function: chunking_function::Value::FastCdc2020.into(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::NotFound, "{status:?}");
+    Ok(())
+}
+
 #[nativelink_test]
 async fn split_blob_absent_blob_returns_not_found() -> Result<(), Box<dyn core::error::Error>> {
     const VALUE: &str = "1";
@@ -1739,6 +1920,7 @@ async fn chunking_on_grpc_store_forbids_index_store() -> Result<(), Box<dyn core
                 max_concurrent_requests: 0,
                 connections_per_endpoint: 0,
                 rpc_timeout_s: 1,
+                connection_wait_timeout_s: 0,
                 use_legacy_resource_names: false,
                 headers: std::collections::HashMap::new(),
                 forward_headers: vec![],

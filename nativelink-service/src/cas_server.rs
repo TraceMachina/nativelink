@@ -46,7 +46,7 @@ use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, make_ctx_for_hash_func};
 use nativelink_util::spawn_blocking;
-use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo};
+use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo, blob_presence};
 use opentelemetry::context::FutureExt;
 use prost::Message;
 use tokio_util::io::StreamReader;
@@ -323,8 +323,13 @@ impl CasServer {
             .err_tip(|| "In find_missing_blobs")?;
         let missing_blob_digests = sizes
             .into_iter()
+            .zip(&requested_blobs)
             .zip(request.blob_digests)
-            .filter_map(|(maybe_size, digest)| maybe_size.map_or_else(|| Some(digest), |_| None))
+            .filter_map(|((maybe_size, key), digest)| {
+                blob_presence(&key.borrow().into_digest(), maybe_size)
+                    .is_none()
+                    .then_some(digest)
+            })
             .collect();
 
         Ok(Response::new(FindMissingBlobsResponse {
@@ -711,7 +716,7 @@ impl CasServer {
         Ok(sizes
             .iter()
             .zip(&digest_infos)
-            .filter(|(maybe_size, _)| maybe_size.is_none())
+            .filter(|(maybe_size, digest)| blob_presence(digest, **maybe_size).is_none())
             .map(|(_, digest)| digest.to_string())
             .collect())
     }
@@ -778,7 +783,7 @@ impl CasServer {
             store.has(blob_digest),
             Self::read_chunk_layout(&chunking_instance, blob_digest),
         );
-        if blob_exists.err_tip(|| "In split_blob")?.is_none() {
+        if blob_presence(&blob_digest, blob_exists.err_tip(|| "In split_blob")?).is_none() {
             self.chunking_metrics
                 .split_misses
                 .fetch_add(1, Ordering::Relaxed);
@@ -885,12 +890,11 @@ impl CasServer {
                     // extending their lifetimes (best effort). FastCDC is
                     // deterministic, so repeated splits of similar blobs
                     // mostly find their chunks present.
-                    if store
+                    let held = store
                         .has(chunk_digest)
                         .await
-                        .err_tip(|| "In chunk_blob_on_demand")?
-                        .is_none()
-                    {
+                        .err_tip(|| "In chunk_blob_on_demand")?;
+                    if blob_presence(&chunk_digest, held).is_none() {
                         store
                             .update_oneshot(chunk_digest, chunk.data.into())
                             .await
@@ -1003,7 +1007,7 @@ impl CasServer {
         }
         // Fast path: if the blob and its chunk layout are already registered
         // this request is a no-op.
-        if blob_exists.err_tip(|| "In splice_blob")?.is_some()
+        if blob_presence(&blob_digest, blob_exists.err_tip(|| "In splice_blob")?).is_some()
             && layout_exists.err_tip(|| "In splice_blob")?.is_some()
         {
             self.chunking_metrics

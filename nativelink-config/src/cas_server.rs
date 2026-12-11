@@ -1067,6 +1067,22 @@ pub struct HttpListener {
     #[serde(default)]
     pub tcp_nodelay: bool,
 
+    /// Seconds the process waits at shutdown for this listener's open
+    /// connections to finish. On SIGTERM a listener that does not serve the
+    /// worker API stops accepting, closes its socket and sends GOAWAY on each
+    /// connection; streams already open are served until they end or this
+    /// passes. Keep it under the pod's termination grace period minus any
+    /// `preStop` delay: the default leaves room for a 10 second `preStop`
+    /// within the Kubernetes default of 30 seconds. 0 does not wait, and the
+    /// process exits with the connections still open.
+    ///
+    /// Default: 15
+    #[serde(
+        default = "default_shutdown_drain_timeout_s",
+        deserialize_with = "convert_numeric_with_shellexpand"
+    )]
+    pub shutdown_drain_timeout_s: u64,
+
     /// Data transport compression configuration to use for this service.
     #[serde(default)]
     pub compression: HttpCompressionConfig,
@@ -1086,6 +1102,10 @@ pub struct HttpListener {
     /// Default: None
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+}
+
+const fn default_shutdown_drain_timeout_s() -> u64 {
+    15
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -3234,6 +3254,16 @@ mod tests {
             serde_json5::from_str(r#"{"remote_cache_compression": true}"#).unwrap();
 
         assert!(config.remote_cache_compression);
+    }
+
+    #[test]
+    fn shutdown_drain_timeout_defaults_to_15_and_keeps_an_explicit_0() {
+        let listener: HttpListener = serde_json5::from_str(r#"{ socket_address: ":0" }"#).unwrap();
+        assert_eq!(listener.shutdown_drain_timeout_s, 15);
+        let listener: HttpListener =
+            serde_json5::from_str(r#"{ socket_address: ":0", shutdown_drain_timeout_s: 0 }"#)
+                .unwrap();
+        assert_eq!(listener.shutdown_drain_timeout_s, 0);
     }
 
     #[test]
