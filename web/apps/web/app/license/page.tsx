@@ -99,10 +99,12 @@ export default function LicensePage() {
                 Commercial Modules
               </h3>
               <p className="mt-3 text-[15px] leading-relaxed text-muted-foreground">
-                Metrics and remote persistent workers are licensed under the
-                Business Source License. Teams using those modules in shared,
-                production, or commercial settings should use NativeLink
-                Enterprise or a separate commercial license.
+                Metrics, remote persistent workers and worker affinity are
+                licensed under the Business Source License. Worker affinity was
+                developed in conjunction with one of our customers. Teams using
+                those modules in shared, production, or commercial settings
+                should use NativeLink Enterprise or a separate commercial
+                license.
               </p>
               <p className="mt-4 text-[15px] leading-relaxed text-muted-foreground">
                 The separate commercial license is intentionally very

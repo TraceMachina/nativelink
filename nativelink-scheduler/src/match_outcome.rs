@@ -17,6 +17,7 @@
 use core::fmt;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use nativelink_util::action_messages::WorkerId;
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
@@ -31,6 +32,14 @@ pub enum MatchOutcome {
     Matched(WorkerId),
     /// A worker could run the action when idle, but none has room right now.
     WaitingForCapacity,
+    /// A worker has room, but the action has large inputs and waits, until
+    /// `until`, for one of the few workers that already hold them (worker
+    /// affinity). Unlike `WaitingForCapacity`, other actions of the same
+    /// shape may still take the free worker, and no worker is held for it.
+    AwaitingPreferredWorker {
+        /// When the action stops waiting and any worker may take it.
+        until: SystemTime,
+    },
     /// No workers are connected at all.
     NoWorkersConnected,
     /// No worker could run the action even when fully idle.

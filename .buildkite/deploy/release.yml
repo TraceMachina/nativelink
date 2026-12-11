@@ -1,0 +1,81 @@
+---
+# nativelink-deploy with DEPLOY=release and NL_TAG=vX.Y.Z: Images / SemVer
+# OCI, Release / Signed artifacts and Docs / Release references. Post-merge's
+# tag build triggers it once the macOS build is done.
+agents:
+  queue: deploy
+
+env:
+  # Off until the cutover: GitHub still pushes the images and signs releases.
+  NL_PUSH: "false"
+  NL_RELEASE: "false"
+  # From the upload step: 1 once the windows queue has agents.
+  NL_WINDOWS: "${NL_WINDOWS:-0}"
+
+steps:
+  - label: ":label: Check ${NL_TAG}"
+    key: release-tag
+    command: .buildkite/release.sh check
+    timeout_in_minutes: 10
+
+  - label: ":docker: Publish {{matrix}}:${NL_TAG}"
+    key: release-image
+    depends_on: release-tag
+    matrix:
+      - nativelink
+      - nativelink-worker-init
+      - nativelink-worker-lre-cc
+      - nativelink-worker-lre-rs
+    env:
+      NL_IMAGE_TAG: "${NL_TAG}"
+    command: .buildkite/image-publish.sh "{{matrix}}"
+    concurrency_group: nativelink-image-publish
+    concurrency: 4
+    timeout_in_minutes: 90
+
+  # On the deploy cluster's windows queue, which no pull request can reach;
+  # the unsigned zip is an artifact of this build, for release-assets.
+  - label: ":windows: Release build for Windows"
+    key: release-windows
+    if: '"${NL_WINDOWS:-0}" == "1"'
+    depends_on: release-tag
+    agents:
+      queue: windows
+    command: powershell -NoProfile -ExecutionPolicy Bypass -File .buildkite/release-windows.ps1
+    artifact_paths: dist/*
+    timeout_in_minutes: 120
+
+  # A skipped release-windows counts as done.
+  - label: ":lock_with_ink_pen: Sign and upload ${NL_TAG}"
+    key: release-assets
+    depends_on: [release-tag, release-windows]
+    command: .buildkite/release.sh assets
+    artifact_paths: dist/*
+    concurrency_group: nativelink-release
+    concurrency: 1
+    timeout_in_minutes: 120
+
+  - block: ":rocket: Publish ${NL_TAG}"
+    key: release-block
+    prompt: "Write the release notes on the draft, then publish it."
+    depends_on: [release-assets, release-image]
+
+  - label: ":rocket: Publish ${NL_TAG}"
+    key: release-publish
+    depends_on: release-block
+    command: .buildkite/release.sh publish
+    timeout_in_minutes: 10
+
+  # Publishing moves /releases/latest; the images may still be settling.
+  - label: ":books: Release references"
+    key: release-refs
+    depends_on: release-publish
+    command: .buildkite/release.sh refs
+    timeout_in_minutes: 90
+
+  - label: ":books: Config reference for ${NL_TAG}"
+    key: release-config-reference
+    depends_on: release-refs
+    allow_dependency_failure: true
+    command: .buildkite/release.sh config-reference
+    timeout_in_minutes: 60

@@ -1,0 +1,24 @@
+---
+# nativelink-deploy with DEPLOY=images: Images / OCI's publish half.
+# Post-merge triggers it for each push to main once its image steps have built,
+# tested and cached every image. NL_IMAGE_TAG replaces the date-commit tag.
+agents:
+  queue: deploy
+
+env:
+  # Off until the cutover: GitHub still pushes these.
+  NL_PUSH: "false"
+
+steps:
+  - label: ":docker: Publish {{matrix}}"
+    key: image-publish
+    matrix:
+      - nativelink
+      - nativelink-worker-init
+      - nativelink-worker-lre-cc
+      - nativelink-worker-lre-rs
+    command: .buildkite/image-publish.sh "{{matrix}}"
+    # Each tag names its commit, so the order of publishes doesn't matter.
+    concurrency_group: nativelink-image-publish
+    concurrency: 4
+    timeout_in_minutes: 90
