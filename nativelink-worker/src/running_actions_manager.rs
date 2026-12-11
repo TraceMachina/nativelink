@@ -3720,6 +3720,17 @@ impl RunningActionImpl {
         // already admitted reserved: four 4 GiB actions dispatched in one
         // second all see the same 10 GiB, so the disk alone would admit
         // them all. The reservation is held until the action's cleanup.
+        //
+        // An action that runs alone is admitted whatever it reserved:
+        // waiting frees nothing here, and the scheduler does not count a
+        // refusal, so it would be offered and refused for ever. Its own
+        // disk kill or the store's limit decides instead.
+        let alone = {
+            let running = self.running_actions_manager.running_actions.lock();
+            running.iter().all(|(operation_id, action)| {
+                *operation_id == self.operation_id || action.strong_count() == 0
+            })
+        };
         if let Some(property) = self
             .running_actions_manager
             .execution_configuration
@@ -3742,7 +3753,7 @@ impl RunningActionImpl {
                 .filter(|(operation_id, _)| **operation_id != self.operation_id)
                 .map(|(_, kb)| *kb)
                 .sum();
-            if free_kb.saturating_sub(reserved_by_others_kb) < reserved_kb {
+            if !alone && free_kb.saturating_sub(reserved_by_others_kb) < reserved_kb {
                 self.metrics().disk_guard_refusals.inc();
                 return Err(make_err!(
                     Code::ResourceExhausted,

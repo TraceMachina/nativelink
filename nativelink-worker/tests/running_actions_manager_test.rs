@@ -4945,102 +4945,59 @@ exit 0
         let root_action_directory = make_temp_path("root_action_directory");
         fs::create_dir_all(&root_action_directory).await?;
 
-        let running_actions_manager =
-            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
-                root_action_directory: root_action_directory.clone(),
-                execution_configuration: ExecutionConfiguration {
-                    persistent_workers: PersistentWorkersSettings::default(),
-                    // The guard alone: the memory axis is off.
-                    resource_enforcement: Some(ResourceEnforcement {
-                        memory: None,
-                        disk_property_name: Some("disk_kb".to_string()),
-                        disk_soft: false,
-                        disk_headroom_percent: 20,
-                        pressure_kill: None,
-                    }),
-                    ..Default::default()
-                },
-                cas_store: cas_store.clone(),
-                ac_store: None,
-                historical_store: Store::new(cas_store.clone()),
-                upload_action_result_config: &UploadActionResultConfig {
-                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
-                    ..Default::default()
-                },
-                max_action_timeout: Duration::MAX,
-                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
-                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
-                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
-                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
-                timeout_handled_externally: false,
-                active_input_leases: false,
-                #[cfg(target_os = "linux")]
-                readonly_input_mounts: Vec::new(),
-                directory_cache: None,
-                #[cfg(target_os = "linux")]
-                use_namespaces: use_namespaces(),
-            })?);
-        let command = Command {
-            arguments: vec!["true".to_string()],
-            working_directory: ".".to_string(),
-            ..Default::default()
-        };
-        let command_digest = serialize_and_upload_message(
-            &command,
-            cas_store.as_pin(),
-            &mut DigestHasherFunc::Sha256.hasher(),
+        // The guard alone: the memory axis is off.
+        let running_actions_manager = enforcing_manager(
+            &root_action_directory,
+            &cas_store,
+            ExecutionConfiguration {
+                resource_enforcement: Some(ResourceEnforcement {
+                    memory: None,
+                    disk_property_name: Some("disk_kb".to_string()),
+                    disk_soft: false,
+                    disk_headroom_percent: 20,
+                    pressure_kill: None,
+                }),
+                ..Default::default()
+            },
         )
         .await?;
-        let input_root_digest = serialize_and_upload_message(
-            &Directory::default(),
-            cas_store.as_pin(),
-            &mut DigestHasherFunc::Sha256.hasher(),
+        let action_digest = upload_action(
+            &cas_store,
+            &Command {
+                arguments: vec!["true".to_string()],
+                working_directory: ".".to_string(),
+                ..Default::default()
+            },
         )
         .await?;
-        let action = Action {
-            command_digest: Some(command_digest.into()),
-            input_root_digest: Some(input_root_digest.into()),
-            ..Default::default()
-        };
-        let action_digest = serialize_and_upload_message(
-            &action,
-            cas_store.as_pin(),
-            &mut DigestHasherFunc::Sha256.hasher(),
-        )
-        .await?;
+        // More than any test machine has free.
+        let too_large =
+            || dispatch_with_properties(action_digest, &[("disk_kb", (u64::MAX / 2).to_string())]);
 
-        let running_action_impl = running_actions_manager
+        let other = running_actions_manager
             .create_and_add_action(
                 WORKER_ID.to_string(),
-                StartExecute {
-                    request_metadata: None,
-                    execute_request: Some(ExecuteRequest {
-                        action_digest: Some(action_digest.into()),
-                        digest_function: ProtoDigestFunction::Sha256.into(),
-                        ..Default::default()
-                    }),
-                    operation_id: OperationId::default().to_string(),
-                    queued_timestamp: None,
-                    // More than any test machine has free.
-                    platform: Some(Platform {
-                        properties: vec![Property {
-                            name: "disk_kb".into(),
-                            value: (u64::MAX / 2).to_string(),
-                        }],
-                    }),
-                    worker_id: WORKER_ID.to_string(),
-                },
+                dispatch_with_properties(action_digest, &[]),
             )
             .await?;
-
-        let err = run_action(running_action_impl)
+        let refused = running_actions_manager
+            .create_and_add_action(WORKER_ID.to_string(), too_large())
+            .await?;
+        let err = run_action(refused)
             .await
-            .expect_err("an action reserving more disk than is free must be refused");
+            .expect_err("with another action running it must wait");
         assert_eq!(err.code, Code::ResourceExhausted, "{err}");
         assert!(
             err.to_string().contains("Not enough free disk"),
             "the refusal should name the disk: {err}"
         );
+        other.cleanup().await?;
+
+        let alone = running_actions_manager
+            .create_and_add_action(WORKER_ID.to_string(), too_large())
+            .await?;
+        let result = run_action(alone).await?;
+        assert_eq!(result.exit_code, 0, "alone, the action runs");
         Ok(())
     }
 
