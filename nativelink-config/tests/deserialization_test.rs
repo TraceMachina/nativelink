@@ -901,3 +901,31 @@ fn simple_spec_from_config_defaults_matches_an_empty_section() {
         )
     );
 }
+
+/// `default` takes the same `name` and `value` as `add`, and nothing else.
+#[test]
+fn property_modifier_default_refuses_unknown_fields() {
+    use nativelink_config::schedulers::{PropertyModification, PropertyModifierSpec};
+
+    let spec: PropertyModifierSpec = serde_json5::from_str(
+        r#"{
+            modifications: [{ default: { name: "pool", value: "default" } }],
+            scheduler: { simple: {} },
+        }"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            spec.modifications.as_slice(),
+            [PropertyModification::Default(addition)]
+                if addition.name == "pool" && addition.value == "default"
+        ),
+        "{spec:?}"
+    );
+    assert!(
+        serde_json5::from_str::<PropertyModification>(
+            r#"{ default: { name: "pool", value: "default", overwrite: true } }"#
+        )
+        .is_err()
+    );
+}
