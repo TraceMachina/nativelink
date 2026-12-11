@@ -1856,6 +1856,22 @@ pub struct GrpcSpec {
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
     pub rpc_timeout_s: u64,
 
+    /// Maximum time (seconds) a single request waits for a connection to
+    /// the upstream to open. When it is exceeded the request fails with
+    /// `Unavailable`.
+    ///
+    /// A request waits when no connection is open, for instance while the
+    /// upstream is unreachable: the requests on a connection that breaks
+    /// fail at once, and later ones wait for the store to reconnect. With
+    /// `max_concurrent_requests` set, the wait for a free slot counts too.
+    ///
+    /// A value of 0 (the default) waits until a connection opens, however
+    /// long that takes.
+    ///
+    /// Default: 0 (no limit)
+    #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
+    pub connection_wait_timeout_s: u64,
+
     /// Use legacy `ByteStream` resource name format, omitting the digest
     /// function component from the path.
     ///
