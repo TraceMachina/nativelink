@@ -464,9 +464,9 @@ pub const fn memory_ceiling_breached(
 
 /// The share of its memory limit, in percent, past which the worker's
 /// cgroup is near it: an action then gets no second sample over its
-/// ceiling. A worker packed to its reservations with the default 20%
-/// headroom sits below it.
-pub const POD_MEMORY_NEAR_LIMIT_PERCENT: u64 = 80;
+/// ceiling. A worker packed to its advertisement with the default 20%
+/// headroom holds reservations of 83% of its limit, so it sits below it.
+pub const POD_MEMORY_NEAR_LIMIT_PERCENT: u64 = 90;
 
 /// Whether a cgroup with `free_kb` of `limit_kb` left is near its limit.
 pub const fn pod_near_memory_limit(free_kb: u64, limit_kb: u64) -> bool {
@@ -480,10 +480,10 @@ pub const fn pod_near_memory_limit(free_kb: u64, limit_kb: u64) -> bool {
 #[cfg(target_os = "linux")]
 const POD_MEMORY_GUARD_INTERVAL: Duration = Duration::from_millis(10);
 
-/// One disk sample every this many memory samples: a walk of the action
-/// directory is a stat per file, so it runs every ten seconds, not four
-/// times a second.
-const DISK_SAMPLE_EVERY: u32 = 40;
+/// How often the action directory is walked: a stat per file, so on its own
+/// clock rather than per memory sample, which runs every 10 ms near the
+/// pod's limit.
+const DISK_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// `oom_limit_kb` is what a SIGKILL nobody here sent is judged against (see
 /// [`classify_outcome`]): the enforced ceiling, or the pod's limit without
@@ -646,7 +646,7 @@ async fn sample_action_resource_usage(
     let mut last_memory_kb = 0;
     let mut peak_disk_kb = 0;
     let mut samples_over_limit = 0u32;
-    let mut samples_since_disk = DISK_SAMPLE_EVERY;
+    let mut last_disk_sample: Option<Instant> = None;
     // The walk in flight, if one is; polled, never awaited, from the loop.
     let mut disk_sample: Option<JoinHandleDropGuard<u64>> = None;
     // CPU time is cumulative per process and a process that exits stops
@@ -753,12 +753,11 @@ async fn sample_action_resource_usage(
         }
         // The periodic walk belongs to the soft limit; the guard alone
         // measures once, at the end, and pays no walk while running.
-        samples_since_disk += 1;
         if ceilings.disk_limit_kb.is_some()
-            && samples_since_disk >= DISK_SAMPLE_EVERY
             && disk_sample.is_none()
+            && last_disk_sample.is_none_or(|at| at.elapsed() >= DISK_SAMPLE_INTERVAL)
         {
-            samples_since_disk = 0;
+            last_disk_sample = Some(Instant::now());
             disk_sample = start_disk_sample(disk_directory.as_ref());
         }
 
@@ -7289,5 +7288,66 @@ mod tests {
             retries.retried();
         }
         assert_eq!(*recorded.borrow(), vec!["retried", "abandoned"]);
+    }
+
+    /// Near the pod's limit the guard wakes the sampler every 10 ms; memory
+    /// is read that often, but the directory walk stays on its own clock.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn near_limit_wakes_sample_memory_fast_but_not_the_disk()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir()?;
+        let since = directory_stamp(dir.path())?;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()?;
+        let (over_limit_tx, mut over_limit_rx) = oneshot::channel();
+        let (near_tx, near_rx) = watch::channel(false);
+        let memory = Arc::new(ActionMemoryWatch::default());
+        let sampler = start_action_resource_usage_sampler(
+            child.id(),
+            Ceilings {
+                memory_limit_kb: None,
+                disk_limit_kb: Some(1),
+                over_limit_tx: Some(over_limit_tx),
+                watch: memory.clone(),
+                pod_near_limit: Some(near_rx),
+            },
+            None,
+            Some((dir.path().to_path_buf(), since)),
+            Arc::new(ProcessTableCache::new(RESOURCE_USAGE_SAMPLE_INTERVAL)),
+        );
+        // The first pass walks the empty directory; the file comes after it.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while memory.last_memory_kb() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::write(dir.path().join("out"), vec![1u8; 64 * 1024])?;
+
+        let mut samples = 0;
+        for _ in 0..150 {
+            if memory.last_memory_kb.swap(0, Ordering::Relaxed) != 0 {
+                samples += 1;
+            }
+            near_tx.send_replace(true);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let breach = over_limit_rx.try_recv().ok();
+        let usage = finish_action_resource_usage_sampler(sampler).await;
+        drop(child.kill());
+        drop(child.wait());
+
+        // 1.5 s at the sampler's own 250 ms is six samples.
+        assert!(samples > 20, "{samples} memory samples in 1.5 s");
+        assert!(breach.is_none(), "walked again within 1.5 s: {breach:?}");
+        // The final walk sees the file, so only the cadence kept it unseen.
+        assert!(usage.is_some_and(|usage| usage.peak_disk_kb >= 64));
+        Ok(())
     }
 }

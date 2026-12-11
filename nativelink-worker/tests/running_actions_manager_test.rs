@@ -8190,8 +8190,11 @@ exit 0
         assert!(!memory_ceiling_breached(1000, 1000, 0, true));
         assert!(memory_ceiling_breached(1001, 1000, 2, false));
         assert!(memory_ceiling_breached(2000, 1000, 1, false));
-        assert!(pod_near_memory_limit(199, 1000));
-        assert!(!pod_near_memory_limit(200, 1000));
+        assert!(pod_near_memory_limit(99, 1000));
+        assert!(!pod_near_memory_limit(100, 1000));
+        // Packed to its advertisement with 20% headroom, reservations are
+        // the limit over 1.2; actions using them must not be near.
+        assert!(!pod_near_memory_limit(1000 - 1000 * 100 / 120, 1000));
     }
 
     /// The failure this guards against, on a real kernel: the test process
