@@ -1562,4 +1562,396 @@ mod tests {
         assert!(message.contains("BAD_AC"), "{message}");
         Ok(())
     }
+
+    /// A listener with a client CA serves a client only when it presents a
+    /// current certificate that CA issued and its CRL does not list.
+    mod mtls {
+        use std::path::PathBuf;
+
+        use nativelink_config::stores::ClientTlsConfig;
+        use nativelink_proto::build::bazel::remote::execution::v2::GetCapabilitiesRequest;
+        use nativelink_proto::build::bazel::remote::execution::v2::capabilities_client::CapabilitiesClient;
+        use nativelink_util::task::JoinHandleDropGuard;
+        use nativelink_util::tls_utils::{endpoint_from, load_client_config};
+        use rcgen::{
+            BasicConstraints, CertificateParams, CertificateRevocationListParams, CertifiedIssuer,
+            DnType, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair, RevokedCertParams,
+            SerialNumber, date_time_ymd,
+        };
+        use tokio::time::timeout;
+
+        use super::*;
+
+        type Ca = CertifiedIssuer<'static, KeyPair>;
+        type Running = JoinHandleDropGuard<Result<Vec<()>, Error>>;
+
+        /// `der` as PEM. rcgen writes PEM only with its `pem` feature, which
+        /// this workspace does not enable.
+        fn pem(label: &str, der: &[u8]) -> String {
+            const ALPHABET: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut body = String::new();
+            for (i, chunk) in der.chunks(3).enumerate() {
+                if i > 0 && i % 16 == 0 {
+                    body.push('\n');
+                }
+                let bits = chunk.iter().enumerate().fold(0usize, |bits, (j, byte)| {
+                    bits | (usize::from(*byte) << (16 - 8 * j))
+                });
+                for j in 0..4 {
+                    body.push(if j <= chunk.len() {
+                        char::from(ALPHABET[(bits >> (18 - 6 * j)) & 63])
+                    } else {
+                        '='
+                    });
+                }
+            }
+            format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+        }
+
+        fn ca(name: &str, parent: Option<&Ca>) -> Ca {
+            let mut params = CertificateParams::default();
+            params.distinguished_name.push(DnType::CommonName, name);
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let key = KeyPair::generate().unwrap();
+            match parent {
+                None => CertifiedIssuer::self_signed(params, key),
+                Some(parent) => CertifiedIssuer::signed_by(params, key, parent),
+            }
+            .unwrap()
+        }
+
+        fn client_params(serial: u64) -> CertificateParams {
+            let mut params = CertificateParams::default();
+            params.distinguished_name.push(DnType::CommonName, "client");
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+            params.serial_number = Some(SerialNumber::from(serial));
+            params
+        }
+
+        fn server_params() -> CertificateParams {
+            let mut params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            params
+        }
+
+        /// The CAs of one deployment and the files they are written to.
+        /// Clients trust `root`; the listener trusts `workers`, an issuing
+        /// CA under `root`, and nothing else.
+        struct Pki {
+            dir: PathBuf,
+            root: Ca,
+            workers: Ca,
+        }
+
+        impl Pki {
+            fn new(test: &str) -> Self {
+                // As the binary does at startup.
+                drop(tokio_rustls::rustls::crypto::ring::default_provider().install_default());
+                let dir = std::env::temp_dir()
+                    .join(format!("nativelink-mtls-{test}-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let root = ca("root", None);
+                let workers = ca("workers", Some(&root));
+                Self { dir, root, workers }
+            }
+
+            fn write(&self, name: &str, contents: &str) -> String {
+                let path = self.dir.join(name);
+                std::fs::write(&path, contents).unwrap();
+                path.to_str().unwrap().to_string()
+            }
+
+            /// A certificate and key from `issuer`, written as `name`. The
+            /// certificate file carries the issuer after the leaf.
+            fn issue(
+                &self,
+                name: &str,
+                issuer: &Ca,
+                params: &CertificateParams,
+            ) -> (String, String) {
+                let key = KeyPair::generate().unwrap();
+                let cert = params.signed_by(&key, issuer).unwrap();
+                (
+                    self.write(
+                        &format!("{name}.crt"),
+                        &(pem("CERTIFICATE", cert.der()) + &pem("CERTIFICATE", issuer.der())),
+                    ),
+                    self.write(
+                        &format!("{name}.key"),
+                        &pem("PRIVATE KEY", &key.serialize_der()),
+                    ),
+                )
+            }
+
+            fn root_file(&self) -> String {
+                self.write("root.crt", &pem("CERTIFICATE", self.root.der()))
+            }
+
+            /// Starts a listener serving capabilities over TLS with
+            /// `server`'s certificate, requiring a client certificate from
+            /// `workers`, checked against `crl` when given.
+            async fn serve(
+                &self,
+                server: &(String, String),
+                crl: Option<&[u8]>,
+            ) -> Result<(u16, Running), Error> {
+                let client_ca = self.write("workers.crt", &pem("CERTIFICATE", self.workers.der()));
+                let crl = crl.map_or_else(String::new, |crl| {
+                    format!(
+                        "client_crl_file: {:?},",
+                        self.write("workers.crl", &pem("X509 CRL", crl))
+                    )
+                });
+                let port = get_ephemeral_port()?;
+                let (cert, key) = server;
+                let config = CasConfig::try_from_json5_str(&format!(
+                    r#"{{
+                        stores: [],
+                        servers: [{{
+                            listener: {{ http: {{
+                                socket_address: "127.0.0.1:{port}",
+                                tls: {{
+                                    cert_file: {cert:?},
+                                    key_file: {key:?},
+                                    client_ca_file: {client_ca:?},
+                                    {crl}
+                                }},
+                            }} }},
+                            services: {{ capabilities: [{{ instance_name: "main" }}] }},
+                        }}],
+                    }}"#
+                ))?;
+                let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+                let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+                let server = build_server(config, shutdown_tx, scheduler_shutdown_tx).await?;
+                Ok((
+                    port,
+                    spawn!("mtls_test_server", try_join_all(server.root_futures)),
+                ))
+            }
+        }
+
+        impl Drop for Pki {
+            fn drop(&mut self) {
+                drop(std::fs::remove_dir_all(&self.dir));
+            }
+        }
+
+        /// One `GetCapabilities` call to `port` from a client that trusts
+        /// `ca_file` and presents `identity` when given.
+        async fn call(
+            port: u16,
+            ca_file: &str,
+            identity: Option<&(String, String)>,
+        ) -> Result<(), Error> {
+            call_with(
+                port,
+                ClientTlsConfig {
+                    ca_file: Some(ca_file.to_string()),
+                    cert_file: identity.map(|(cert, _)| cert.clone()),
+                    key_file: identity.map(|(_, key)| key.clone()),
+                    use_native_roots: None,
+                },
+            )
+            .await
+        }
+
+        async fn call_with(port: u16, config: ClientTlsConfig) -> Result<(), Error> {
+            let tls = load_client_config(&Some(config))?;
+            let endpoint = endpoint_from(&format!("grpcs://127.0.0.1:{port}"), tls)?;
+            let call = async {
+                let channel = endpoint
+                    .connect()
+                    .await
+                    .map_err(|e| make_err!(Code::Unavailable, "{e:?}"))?;
+                CapabilitiesClient::new(channel)
+                    .get_capabilities(GetCapabilitiesRequest {
+                        instance_name: "main".to_string(),
+                    })
+                    .await?;
+                Ok(())
+            };
+            timeout(Duration::from_secs(10), call)
+                .await
+                .map_err(|_| make_err!(Code::DeadlineExceeded, "call to port {port} hung"))?
+        }
+
+        #[nativelink_test]
+        async fn mtls_listener_refuses_a_client_without_a_certificate() -> Result<(), Error> {
+            let pki = Pki::new("no-cert");
+            let server = pki.issue("server", &pki.root, &server_params());
+            let worker = pki.issue("worker", &pki.workers, &client_params(1));
+            let (port, _running) = pki.serve(&server, None).await?;
+            let root = pki.root_file();
+            call(port, &root, Some(&worker)).await?;
+            assert!(call(port, &root, None).await.is_err());
+            Ok(())
+        }
+
+        /// A client that trusts native roots presents its certificate too.
+        /// Native roots come from `SSL_CERT_FILE`, which is read for the
+        /// whole process, so the calls run in a child copy of this test
+        /// binary with it set there; this process's environment is never
+        /// changed.
+        #[nativelink_test]
+        async fn mtls_listener_serves_a_client_that_trusts_native_roots() -> Result<(), Error> {
+            let pki = Pki::new("native-roots");
+            let server = pki.issue("server", &pki.root, &server_params());
+            let (cert, key) = pki.issue("worker", &pki.workers, &client_params(1));
+            let (port, _running) = pki.serve(&server, None).await?;
+            let root = pki.root_file();
+            // Test names are module paths without the crate name.
+            let test = format!(
+                "{}::native_roots_calls",
+                module_path!().split_once("::").map_or("", |(_, path)| path)
+            );
+            let output = nativelink_util::spawn_blocking!("native_roots_child", move || {
+                std::process::Command::new(std::env::current_exe()?)
+                    .args([test.as_str(), "--exact", "--ignored"])
+                    .env("SSL_CERT_FILE", root)
+                    .env_remove("SSL_CERT_DIR")
+                    .env("NL_MTLS_PORT", port.to_string())
+                    .env("NL_MTLS_CERT", cert)
+                    .env("NL_MTLS_KEY", key)
+                    .output()
+            })
+            .await
+            .map_err(|e| make_err!(Code::Internal, "{e:?}"))??;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        }
+
+        /// Run only by `mtls_listener_serves_a_client_that_trusts_native_roots`,
+        /// in a child process whose `SSL_CERT_FILE` names the test root.
+        #[nativelink_test]
+        #[ignore = "run in a child process by mtls_listener_serves_a_client_that_trusts_native_roots"]
+        async fn native_roots_calls() -> Result<(), Error> {
+            drop(tokio_rustls::rustls::crypto::ring::default_provider().install_default());
+            let var = |name: &str| {
+                std::env::var(name).map_err(|e| make_err!(Code::Internal, "{name}: {e}"))
+            };
+            let port = var("NL_MTLS_PORT")?
+                .parse()
+                .map_err(|e| make_err!(Code::Internal, "NL_MTLS_PORT: {e}"))?;
+            let native = |identity: Option<(String, String)>| ClientTlsConfig {
+                ca_file: None,
+                cert_file: identity.as_ref().map(|(cert, _)| cert.clone()),
+                key_file: identity.map(|(_, key)| key),
+                use_native_roots: Some(true),
+            };
+            call_with(
+                port,
+                native(Some((var("NL_MTLS_CERT")?, var("NL_MTLS_KEY")?))),
+            )
+            .await?;
+            assert!(call_with(port, native(None)).await.is_err());
+            Ok(())
+        }
+
+        #[nativelink_test]
+        async fn mtls_listener_refuses_a_certificate_from_another_ca() -> Result<(), Error> {
+            let pki = Pki::new("other-ca");
+            let server = pki.issue("server", &pki.root, &server_params());
+            let worker = pki.issue("worker", &pki.workers, &client_params(1));
+            let other = pki.issue("other", &ca("other", None), &client_params(1));
+            let (port, _running) = pki.serve(&server, None).await?;
+            let root = pki.root_file();
+            call(port, &root, Some(&worker)).await?;
+            assert!(call(port, &root, Some(&other)).await.is_err());
+            Ok(())
+        }
+
+        /// The listener trusts an issuing CA, not the root above it, so a
+        /// certificate from a sibling issuing CA under the same root is
+        /// refused.
+        #[nativelink_test]
+        async fn mtls_listener_refuses_a_certificate_from_a_sibling_issuing_ca() -> Result<(), Error>
+        {
+            let pki = Pki::new("sibling-ca");
+            let server = pki.issue("server", &pki.root, &server_params());
+            let worker = pki.issue("worker", &pki.workers, &client_params(1));
+            let sibling = ca("provisioners", Some(&pki.root));
+            let provisioner = pki.issue("provisioner", &sibling, &client_params(2));
+            let (port, _running) = pki.serve(&server, None).await?;
+            let root = pki.root_file();
+            call(port, &root, Some(&worker)).await?;
+            assert!(call(port, &root, Some(&provisioner)).await.is_err());
+            Ok(())
+        }
+
+        #[nativelink_test]
+        async fn mtls_listener_refuses_a_certificate_in_the_crl() -> Result<(), Error> {
+            let pki = Pki::new("crl");
+            let server = pki.issue("server", &pki.root, &server_params());
+            let worker = pki.issue("worker", &pki.workers, &client_params(1));
+            let revoked = pki.issue("revoked", &pki.workers, &client_params(2));
+            let crl = CertificateRevocationListParams {
+                this_update: date_time_ymd(2020, 1, 1),
+                next_update: date_time_ymd(2100, 1, 1),
+                crl_number: SerialNumber::from(1u64),
+                issuing_distribution_point: None,
+                revoked_certs: vec![RevokedCertParams {
+                    serial_number: SerialNumber::from(2u64),
+                    revocation_time: date_time_ymd(2020, 1, 1),
+                    reason_code: None,
+                    invalidity_date: None,
+                }],
+                key_identifier_method: KeyIdMethod::Sha256,
+            }
+            .signed_by(&pki.workers)
+            .unwrap();
+            let (port, _running) = pki.serve(&server, Some(crl.der())).await?;
+            let root = pki.root_file();
+            call(port, &root, Some(&worker)).await?;
+            assert!(call(port, &root, Some(&revoked)).await.is_err());
+            Ok(())
+        }
+
+        #[nativelink_test]
+        async fn mtls_listener_refuses_an_expired_certificate() -> Result<(), Error> {
+            let pki = Pki::new("expired");
+            let server = pki.issue("server", &pki.root, &server_params());
+            let worker = pki.issue("worker", &pki.workers, &client_params(1));
+            let mut params = client_params(2);
+            params.not_before = date_time_ymd(2000, 1, 1);
+            params.not_after = date_time_ymd(2001, 1, 1);
+            let expired = pki.issue("expired", &pki.workers, &params);
+            let (port, _running) = pki.serve(&server, None).await?;
+            let root = pki.root_file();
+            call(port, &root, Some(&worker)).await?;
+            assert!(call(port, &root, Some(&expired)).await.is_err());
+            Ok(())
+        }
+
+        /// A server certificate reissued under the same root, with a new
+        /// key, is accepted by an unchanged client; one from another root
+        /// is not.
+        #[nativelink_test]
+        async fn client_accepts_a_reissued_server_certificate_from_the_same_root()
+        -> Result<(), Error> {
+            let pki = Pki::new("reissued");
+            let worker = pki.issue("worker", &pki.workers, &client_params(1));
+            let root = pki.root_file();
+            for (name, issuer, accepted) in [
+                ("server", &pki.root, true),
+                ("reissued", &pki.root, true),
+                ("foreign", &ca("other", None), false),
+            ] {
+                let server = pki.issue(name, issuer, &server_params());
+                let (port, _running) = pki.serve(&server, None).await?;
+                assert_eq!(
+                    call(port, &root, Some(&worker)).await.is_ok(),
+                    accepted,
+                    "{name}"
+                );
+            }
+            Ok(())
+        }
+    }
 }

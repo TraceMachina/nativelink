@@ -12,6 +12,8 @@ mode=${1:?check, assets, publish, refs or config-reference}
 tag=${NL_TAG:-}
 version=${tag#v}
 release=${NL_RELEASE:-false}
+# GitHub still releases, with its Windows build, until the windows queue has agents.
+[[ ${NL_WINDOWS:-0} == 1 ]] || release=false
 
 # The tag must name this build's commit: no build signs another commit as it.
 release_tag "$tag"
@@ -19,7 +21,7 @@ release_tag "$tag"
 tools() { nix shell --no-write-lock-file --inputs-from . "$@"; }
 
 off() {
-    buildkite-agent annotate --style info --context "release-$mode" "$1 NL_RELEASE is off."
+    buildkite-agent annotate --style info --context "release-$mode" "$1 Releasing is off: NL_RELEASE isn't true, or the windows queue has no agents."
     exit 0
 }
 

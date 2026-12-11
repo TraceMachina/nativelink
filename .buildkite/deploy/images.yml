@@ -6,8 +6,7 @@ agents:
   queue: deploy
 
 env:
-  # Off until the cutover: GitHub still pushes these.
-  NL_PUSH: "false"
+  NL_PUSH: "true"
 
 steps:
   - label: ":docker: Publish {{matrix}}"
