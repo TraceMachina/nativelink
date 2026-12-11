@@ -88,10 +88,6 @@ const DEFAULT_MAX_DECODING_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 /// Note: This must be kept in sync with the documentation in `AdminConfig::path`.
 const DEFAULT_ADMIN_API_PATH: &str = "/admin";
 
-/// Note: This must be kept in sync with the documentation in
-/// `HttpListener::shutdown_drain_timeout_s`.
-const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_S: u64 = 40;
-
 /// Serves one connection until it ends, or until `go_away` resolves: then
 /// the client is sent GOAWAY, so that it opens its next streams on another
 /// connection, and the streams already open are served to their end.
@@ -825,10 +821,7 @@ async fn construct_server(
         http.http2().timer(TokioTimer::new());
 
         let tcp_nodelay = http_config.tcp_nodelay;
-        let drain_timeout = Duration::from_secs(match http_config.shutdown_drain_timeout_s {
-            0 => DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_S,
-            secs => secs,
-        });
+        let drain_timeout = Duration::from_secs(http_config.shutdown_drain_timeout_s);
         let http_config = &http_config.advanced_http;
         if let Some(value) = http_config.http2_keep_alive_interval {
             http.http2()
@@ -1344,7 +1337,7 @@ mod tests {
         const WRITE_SIZE: usize = 1024 * 1024;
         let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
         let port = get_ephemeral_port()?;
-        let mut client = serve_bytestream(port, 0, &shutdown_tx).await?;
+        let mut client = serve_bytestream(port, 60, &shutdown_tx).await?;
 
         let stored = format!("blobs/{}/{SIZE}", "bb".repeat(32));
         let upload_name = format!("uploads/5c3d4e6f-1389-4ab5-b188-4a59f22ceb4b/{stored}");
@@ -1430,6 +1423,27 @@ mod tests {
             waited >= Duration::from_millis(900),
             "the process did not wait for the open stream: {waited:?}"
         );
+        Ok(())
+    }
+
+    // A drain timeout of 0 does not hold the process for an open stream.
+    #[nativelink_test]
+    async fn shutdown_does_not_wait_with_a_drain_timeout_of_0()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port()?;
+        let client = serve_bytestream(port, 0, &shutdown_tx).await?;
+        let upload = format!(
+            "uploads/4dcec57e-1389-4ab5-b188-4a59f22ceb4b/blobs/{}/1024",
+            "aa".repeat(32)
+        );
+        let (_never_finished, _write) = half_written(&client, &upload, 1024).await?;
+
+        let mut binary_guard = ShutdownGuard::default();
+        shutdown_tx.send(binary_guard.clone())?;
+        timeout(Duration::from_secs(5), binary_guard.wait_for(Priority::P0))
+            .await
+            .map_err(|_| "the process waited for the open stream")?;
         Ok(())
     }
 
