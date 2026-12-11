@@ -20,6 +20,7 @@ use async_trait::async_trait;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, BytesMut};
 use futures::future::FutureExt;
+use futures::stream::{self, StreamExt};
 use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 use nativelink_config::stores::CompressionSpec;
 use nativelink_error::{Code, Error, ResultExt, error_if, make_err};
@@ -33,6 +34,7 @@ use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 use wincode::{SchemaRead, SchemaWrite};
 
 use crate::cas_utils::is_zero_digest;
@@ -112,6 +114,14 @@ pub const CHUNK_FRAME_TYPE: u8 = 0;
 
 /// Number representing the footer.
 pub const FOOTER_FRAME_TYPE: u8 = 1;
+
+/// Bytes from the last byte of a framed object back through
+/// `uncompressed_data_sz`. That field sits at a fixed offset from EOF:
+/// version (u8), `block_size` (u32), then `uncompressed_data_sz` (u64).
+const FOOTER_UNCOMPRESSED_SIZE_TAIL_LEN: u64 = 1 + 4 + 8;
+
+/// Upper bound on footer reads `has_with_results` keeps in flight at once.
+const MAX_CONCURRENT_FOOTER_READS: usize = 64;
 
 /// This is a partial mirror of `nativelink_config::stores::Lz4Config`.
 /// We cannot use that natively here because it could cause our
@@ -340,6 +350,62 @@ impl CompressionStore {
         }
         Ok(())
     }
+
+    /// Reads `Footer.uncompressed_data_size` from its fixed place relative
+    /// to the last byte of the framed object. A truncated or unreadable
+    /// footer is an error, matching `get_part`; we do not fall back to
+    /// `digest.size_bytes()`, which is the Action size for an AC entry.
+    /// `has_with_results` turns that error into `None` for the one key.
+    async fn uncompressed_payload_size(
+        &self,
+        key: StoreKey<'_>,
+        framed_size: u64,
+    ) -> Result<u64, Error> {
+        if framed_size < FOOTER_UNCOMPRESSED_SIZE_TAIL_LEN {
+            return Err(make_err!(
+                Code::Internal,
+                "Compressed object {} is too small to hold a frame footer ({} < {})",
+                key.as_str(),
+                framed_size,
+                FOOTER_UNCOMPRESSED_SIZE_TAIL_LEN
+            ));
+        }
+        let tail = self
+            .inner_store
+            .get_part_unchunked(
+                key.borrow(),
+                framed_size - FOOTER_UNCOMPRESSED_SIZE_TAIL_LEN,
+                Some(FOOTER_UNCOMPRESSED_SIZE_TAIL_LEN),
+            )
+            .await
+            .err_tip(|| {
+                format!(
+                    "Failed to read compression frame footer for {}",
+                    key.as_str()
+                )
+            })?;
+        let tail_len = u64::try_from(tail.len()).unwrap_or(u64::MAX);
+        if tail_len != FOOTER_UNCOMPRESSED_SIZE_TAIL_LEN {
+            return Err(make_err!(
+                Code::Internal,
+                "Expected {} footer tail bytes for {}, got {}",
+                FOOTER_UNCOMPRESSED_SIZE_TAIL_LEN,
+                key.as_str(),
+                tail_len
+            ));
+        }
+        let version = tail[tail.len() - 1];
+        if version != CURRENT_STREAM_FORMAT_VERSION {
+            return Err(make_err!(
+                Code::Internal,
+                "Expected footer version {} for {}, got {}",
+                CURRENT_STREAM_FORMAT_VERSION,
+                key.as_str(),
+                version
+            ));
+        }
+        Ok(LittleEndian::read_u64(&tail[..8]))
+    }
 }
 
 #[async_trait]
@@ -357,14 +423,48 @@ impl StoreDriver for CompressionStore {
         self.inner_has_with_results(digests, results).await?;
         // The inner store holds the framed, compressed bytes, so the sizes it
         // reports are the compressed ones. Callers size fast-tier writes and
-        // buffers from this answer, so for a digest key report the length the
-        // digest declares, which is what a read of this store delivers. A
-        // string key declares no length and keeps the stored size; reading
-        // the uncompressed one back from the frame header is a follow-up.
-        for (key, result) in digests.iter().zip(results.iter_mut()) {
-            if let (StoreKey::Digest(digest), Some(_)) = (key.borrow(), result.as_ref()) {
-                *result = Some(digest.size_bytes());
-            }
+        // buffers from this answer, so for a present digest key report the
+        // stored uncompressed payload length from the frame footer. That is
+        // what a read of this store delivers. For a CAS blob it equals
+        // `digest.size_bytes()`; for an action-cache entry the digest is the
+        // Action size and the footer is the ActionResult length. A string
+        // key declares no uncompressed length and keeps the stored size.
+        // Missing keys stay `None`. Zero-digest keys stay size 0.
+        //
+        // The footer reads run concurrently. A key whose footer cannot be
+        // read or is invalid reports `None` for that key only: a read of it
+        // would fail too, so it is treated as absent and gets rewritten,
+        // and the rest of the batch keeps its answers.
+        let lookups: Vec<(usize, u64)> = digests
+            .iter()
+            .zip(results.iter())
+            .enumerate()
+            .filter_map(|(index, (key, result))| {
+                let framed_size = (*result)?;
+                (matches!(key.borrow(), StoreKey::Digest(_)) && !is_zero_digest(key.borrow()))
+                    .then_some((index, framed_size))
+            })
+            .collect();
+        let sizes: Vec<(usize, Option<u64>)> = stream::iter(lookups)
+            .map(|(index, framed_size)| async move {
+                let key = digests[index].borrow();
+                match self.uncompressed_payload_size(key.borrow(), framed_size).await {
+                    Ok(size) => (index, Some(size)),
+                    Err(err) => {
+                        warn!(
+                            key = %key.as_str(),
+                            ?err,
+                            "CompressionStore::has_with_results: unreadable frame footer, reporting key as missing"
+                        );
+                        (index, None)
+                    }
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_FOOTER_READS)
+            .collect()
+            .await;
+        for (index, size) in sizes {
+            results[index] = size;
         }
         Ok(())
     }
