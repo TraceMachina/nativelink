@@ -6,9 +6,9 @@ agents:
   queue: deploy
 
 env:
-  # Off until the cutover: GitHub still pushes the images and signs releases.
-  NL_PUSH: "false"
-  NL_RELEASE: "false"
+  NL_PUSH: "true"
+  # release.sh signs and publishes only once NL_WINDOWS is 1.
+  NL_RELEASE: "true"
   # From the upload step: 1 once the windows queue has agents.
   NL_WINDOWS: "${NL_WINDOWS:-0}"
 
