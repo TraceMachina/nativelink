@@ -3,6 +3,99 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.9.5](https://github.com/TraceMachina/nativelink/compare/v1.9.4..v1.9.5) - 2026-12-09
+
+### Upgrade and rollback
+
+- Existing configs upgrade to v1.9.5 and roll back to v1.9.4 unchanged.
+  A new optional store kind, `external`, names a provider the embedding
+  binary registered and passes that provider a `config` value. The stock
+  binary registers none, so an `external` store fails at startup and names
+  the missing provider. v1.9.4 rejects the variant, so remove any
+  `external` store before rolling that config back. Stores nested inside
+  the provider's `config` are opaque to config-wide processing, including
+  `grpc` store adjustments.
+- v1.9.4 still has the Action Cache bug below, so a rollback brings it back.
+- A `FastSlowStore` in front of a `GrpcStore` with `store_type: "ac"` failed
+  every non-empty Action Cache miss with `DataLoss` (`Expected
+  18446744073709551615 upload bytes`). Existence checks now report the
+  protobuf encoded length, and a missing entry is a miss rather than an
+  error. CAS and event-sink stores are unchanged.
+- `serde_json` moves from 1.0.150 to 1.0.157 for three RustSec advisories.
+  No config or API change.
+- The dev shell no longer provides `build-chromium-tests`.
+  `deploy/chromium-example/build_chromium_tests.sh` is gone.
+
+### ⛰️  Features
+
+- Add external store provider hooks ([#3221](https://github.com/TraceMachina/nativelink/issues/3221)) - ([bffdd32](https://github.com/TraceMachina/nativelink/commit/bffdd32d70945aed8b05b94d3f71021f8d8cfe74))
+
+### 🐛 Bug Fixes
+
+- Fix GrpcStore AC existence sizing and FastSlowStore cache fills ([#3385](https://github.com/TraceMachina/nativelink/issues/3385)) - ([c05c3b5](https://github.com/TraceMachina/nativelink/commit/c05c3b5599c9e374683191f3e6a185e0ad761f57))
+
+### 🧪 Testing & CI
+
+- Make the canonical-path worker test pass on Windows ([#3384](https://github.com/TraceMachina/nativelink/issues/3384)) - ([92d1da7](https://github.com/TraceMachina/nativelink/commit/92d1da7dda81afdbd2eabf1f15afc09bb4dbdb7c))
+
+### ⚙️ Miscellaneous
+
+- Remove the Chromium example script ([#3382](https://github.com/TraceMachina/nativelink/issues/3382)) - ([4453f20](https://github.com/TraceMachina/nativelink/commit/4453f2003733556243f422ab28d88ef1031a12bd))
+
+### ⬆️ Bumps & Version Updates
+
+- Update vulnerable dependencies for nine OSV advisories ([#3386](https://github.com/TraceMachina/nativelink/issues/3386)) - ([f6ede93](https://github.com/TraceMachina/nativelink/commit/f6ede93eb44359f62ad7b0205ce6d815ef326b2a))
+
+## [1.9.4](https://github.com/TraceMachina/nativelink/compare/v1.9.3..v1.9.4) - 2026-12-08
+
+### Upgrade and rollback
+
+- No wire-breaking changes; rolling upgrades from and rollbacks to v1.9.3
+  are safe. Workers gain one optional field, `private_inode_libraries`
+  (macOS only, default `["libjvm.dylib"]`). v1.9.3 rejects unknown worker
+  fields, so remove it from the config before rolling a worker back.
+- With `reservation_hold` set, a queued action that later, smaller arrivals
+  keep passing over now gets a hold once a worker could run it after one
+  completion. Small actions can wait longer on an oversubscribed fleet;
+  `max_held_workers` bounds it. New gauge: `scheduler.hold.waiting_turn`.
+- macOS workers give main executables and the listed libraries a cloned
+  inode instead of a shared hardlink, which fixes JVM actions that
+  intermittently read `java.home` files from a deleted directory. Expect
+  about 280 ms more per JVM action on a Mac with SIP enabled. `.exec` gains a
+  `main/` folder, wiped at startup, so no migration is needed.
+- Linux workers keep the executable bit on empty input files marked
+  executable.
+- Rust API: `get_executable_hardlink_source(s)` in `nativelink-store` is now
+  `get_executable_source(s)` with a new return type, and `download_to_directory_bounded` and
+  `prepare_action_inputs` in `nativelink-worker` take the library list as a
+  new last argument.
+
+### 🐛 Bug Fixes
+
+- hold a worker for a queued action that is passed over while one completion would fit it ([#3377](https://github.com/TraceMachina/nativelink/issues/3377)) - ([59d894d](https://github.com/TraceMachina/nativelink/commit/59d894dcc57034b40ba11519179b90bd2b6252ec))
+- Give macOS main executables and listed libraries their own inode when staging inputs ([#3138](https://github.com/TraceMachina/nativelink/issues/3138)) - ([4ff578e](https://github.com/TraceMachina/nativelink/commit/4ff578e0e2a0c4c508574a702eb8a55a36375bff))
+- Keep the executable bit on empty executable inputs on Linux ([#3161](https://github.com/TraceMachina/nativelink/issues/3161)) - ([a3fc361](https://github.com/TraceMachina/nativelink/commit/a3fc36127e402f6eb0f5d2bc4f3ebe4ab404d0e5))
+
+### 🧪 Testing & CI
+
+- Make three macOS Cargo tests independent of the runner ([#3378](https://github.com/TraceMachina/nativelink/issues/3378)) - ([430c739](https://github.com/TraceMachina/nativelink/commit/430c7395a32b26533885e288a650e13496d5dbb7))
+- Keep Bazelisk's download across RBE toolchain runs ([#3374](https://github.com/TraceMachina/nativelink/issues/3374)) - ([a26ea0c](https://github.com/TraceMachina/nativelink/commit/a26ea0ca391bdba9b967261b7ccdc96a47dc8216))
+- Group CI builds by stage and retire duplicate GitHub Actions CI ([#3371](https://github.com/TraceMachina/nativelink/issues/3371)) - ([94889de](https://github.com/TraceMachina/nativelink/commit/94889de0f30be8b77fb18b48c03776b28ca6f318))
+- Fail pre-commit on unreferenced configs and dev-shell packages ([#3360](https://github.com/TraceMachina/nativelink/issues/3360)) - ([156eb34](https://github.com/TraceMachina/nativelink/commit/156eb341d614ca329c7dd0f6a646061a176e19d0))
+- Require PR screenshots for website and docs changes ([#3367](https://github.com/TraceMachina/nativelink/issues/3367)) - ([f0d0df2](https://github.com/TraceMachina/nativelink/commit/f0d0df2623d7f7d3540bfd0d9e70b55ddc34313a))
+- Fix main's asan lint failure, retry a remote 502, and size fork-lane tests to the pod ([#3365](https://github.com/TraceMachina/nativelink/issues/3365)) - ([b3a8292](https://github.com/TraceMachina/nativelink/commit/b3a829262022596e2b51d44651e3c41ef1e89ef9))
+- Run Vale, Web and Release references on branch builds of pull requests ([#3347](https://github.com/TraceMachina/nativelink/issues/3347)) - ([f9d9fb2](https://github.com/TraceMachina/nativelink/commit/f9d9fb2a19e122fc1b2f3847e2aa1d1c0ab408f6))
+- Fix the nightly Simulation pin, weekly link sweep, and duplicate Slack alerts ([#3362](https://github.com/TraceMachina/nativelink/issues/3362)) - ([6f628bb](https://github.com/TraceMachina/nativelink/commit/6f628bbf25d8a1b0aa09da45dc801cc4c014eb3d))
+
+### ⚙️ Miscellaneous
+
+- replace Third Wave logo with Alibaba on home page ([#3373](https://github.com/TraceMachina/nativelink/issues/3373)) - ([1f53bcc](https://github.com/TraceMachina/nativelink/commit/1f53bcc1ffbce90f7f06b07bd6b4fdc520899d5b))
+- simplify pricing page to starting at $149 per engineer per month ([#3372](https://github.com/TraceMachina/nativelink/issues/3372)) - ([3ff47cf](https://github.com/TraceMachina/nativelink/commit/3ff47cf5c64e8313de68b40103ef9b36ea5c95e2))
+- Linux build requires hermetic setup ([#3363](https://github.com/TraceMachina/nativelink/issues/3363)) - ([cdf4143](https://github.com/TraceMachina/nativelink/commit/cdf4143b43f41e338edfa2dcbd48238fb8b2293f))
+- Remove leftover Pulumi tooling and broken kustomizations ([#3358](https://github.com/TraceMachina/nativelink/issues/3358)) - ([32c5fb5](https://github.com/TraceMachina/nativelink/commit/32c5fb58e9cfc6a7b7c143e090dab7469c8fa901))
+- Remove leftover native-cli config files. ([#3357](https://github.com/TraceMachina/nativelink/issues/3357)) - ([70a547d](https://github.com/TraceMachina/nativelink/commit/70a547ddaf077e9ec5ef7ae486f67bc617097640))
+- Remove kubernetes folder ([#3356](https://github.com/TraceMachina/nativelink/issues/3356)) - ([3c664e7](https://github.com/TraceMachina/nativelink/commit/3c664e7cfbc26b4c356267561bbe4953b632f022))
+
 ## [1.9.3](https://github.com/TraceMachina/nativelink/compare/v1.9.2..v1.9.3) - 2026-12-03
 
 ### Upgrade and rollback

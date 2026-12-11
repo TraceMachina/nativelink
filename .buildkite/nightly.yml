@@ -1,12 +1,10 @@
 ---
-# nativelink-ci-nightly's daily schedule on main, trusted lane only.
+# nativelink-post-merge-scheduled's daily schedule on main, trusted lane only.
 # Runs what GitHub runs only on its nightly schedule.
 # Every step has priority -1 and shares a limit of 3 running jobs with the
 # weekly steps, so pull request and merge queue jobs get the warm agents first.
-notify:
-  - slack: "#nightly-alerts"
-    if: build.state == "failed"
-
+# Failed builds on main post to #nightly-alerts through Buildkite's Slack
+# notification service, so there's no notify block here.
 steps:
   - label: ":rust: Cargo"
     key: cargo
@@ -34,6 +32,18 @@ steps:
         - exit_status: "*"
           signal_reason: stack_error
           limit: 2
+
+  # CI / Cargo's macOS job, on a Buildkite-hosted Mac in the trusted cluster
+  # (queue macos, cloud-platform's Buildkite Terraform).
+  - label: ":rust: Cargo on macOS"
+    key: cargo-macos
+    agents:
+      queue: macos
+    command: .buildkite/cargo-macos.sh
+    timeout_in_minutes: 90
+    retry: *retry
+
+  # CI / Cargo's Windows job runs on nativelink-deploy: deploy/cargo-windows.yml.
 
   - label: ":nix: Cargo in the dev shell"
     key: nix-cargo
@@ -89,4 +99,14 @@ steps:
     concurrency_group: nativelink-nightly
     command: .buildkite/fuzz.sh
     timeout_in_minutes: 45
+    retry: *retry
+
+  # CI / Coverage. The HTML report is an artifact.
+  - label: ":rust: Coverage"
+    key: coverage
+    priority: -1
+    concurrency: 3
+    concurrency_group: nativelink-nightly
+    command: .buildkite/coverage.sh
+    timeout_in_minutes: 180
     retry: *retry

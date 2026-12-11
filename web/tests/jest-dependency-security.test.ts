@@ -4,12 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { expect, test } from "@jest/globals";
+import semver from "semver";
 
 // Exercise the dependencies Jest actually loads, rather than separate copies
 // added solely for these tests.
 const require = createRequire(import.meta.url);
 const fromJest = createRequire(require.resolve("jest"));
 const fromCore = createRequire(fromJest.resolve("@jest/core"));
+const fromChangedFiles = createRequire(fromCore.resolve("jest-changed-files"));
+const fromExeca = createRequire(fromChangedFiles.resolve("execa"));
 const fromConfig = createRequire(fromCore.resolve("jest-config"));
 const fromGlob = createRequire(fromConfig.resolve("glob"));
 const fromTransform = createRequire(fromCore.resolve("@jest/transform"));
@@ -69,3 +72,30 @@ test.each([
     expect(ordinary.match("x/a/b/y/c/other")).toBe(false);
   },
 );
+
+test.each([
+  ["glob", fromGlob("minimatch").minimatch],
+  ["test-exclude", fromExclude("minimatch").minimatch],
+])(
+  "%s does not let a __proto__ options key poison minimatch's shared cache",
+  (_name, minimatch) => {
+    // GHSA-3924-r96c-gp9w: an own __proto__ key in options must not bypass
+    // cache-key weighting and leak nocase: true to subsequent default calls.
+    const pattern = "*.ghsa-3924-r96c-gp9w.txt";
+    const poisonedOpts = JSON.parse('{"__proto__":null,"nocase":true}');
+    expect(
+      minimatch("FOO.GHSA-3924-R96C-GP9W.TXT", pattern, poisonedOpts),
+    ).toBe(true);
+    expect(minimatch("FOO.GHSA-3924-R96C-GP9W.TXT", pattern)).toBe(false);
+    expect(minimatch("foo.ghsa-3924-r96c-gp9w.txt", pattern)).toBe(true);
+  },
+);
+
+test("jest-changed-files loads patched cross-spawn 7.x", () => {
+  // GHSA-ghv9-86vm-4v8m / GHSA-m6qr-m48x-3xhh / GHSA-w3gc-668g-rf8f:
+  // Windows batch/argument/command injection fixes landed in 7.1.1.
+  const crossSpawnPkg = fromExeca("cross-spawn/package.json") as {
+    version: string;
+  };
+  expect(semver.gte(crossSpawnPkg.version, "7.1.1")).toBe(true);
+});

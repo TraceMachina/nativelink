@@ -77,13 +77,23 @@ class BazelRetryTest(unittest.TestCase):
         "ERROR: GoCompilePkg failed: Failed to fetch blobs because of a remote "
         "cache error.: Multiple errors during bulk transfer:"
     )
+    STALLED_DOWNLOAD = (
+        "ERROR: compiler-rt/BUILD.bazel:533:11: Compiling cmpdi2.c failed: (Exit 34): "
+        "io.grpc.StatusRuntimeException: DEADLINE_EXCEEDED: Remote download idle "
+        "timeout exceeded after PT1M for google.bytestream.ByteStream/Read"
+    )
+    BAD_GATEWAY = (
+        "ERROR: nativelink-sim/BUILD.bazel:67:16: Testing "
+        "//nativelink-sim:integration_tests/sim_catalogue_test_test failed: "
+        "(Exit 34): UNAVAILABLE: HTTP status code 502"
+    )
 
     def test_unreachable_remote_gets_one_cached_retry_then_goes_local(self):
         # A generic blob-fetch failure is a transfer problem, not a missing
         # input: it takes the same cached retry as an unreachable remote.
         args = ["test", "//...", "--test_output=errors", "--lockfile_mode=error"]
         local_args = ["test", "--remote_cache=", "--remote_executor=", *args[1:]]
-        for error in (self.UNREACHABLE, self.MISSING_BLOBS):
+        for error in (self.UNREACHABLE, self.MISSING_BLOBS, self.STALLED_DOWNLOAD, self.BAD_GATEWAY):
             for status in (0, 3):
                 with self.subTest(error=error[:40], status=status):
                     outcomes = [(1, error), (1, error), (status, "finished")]
@@ -123,6 +133,12 @@ class BazelRetryTest(unittest.TestCase):
     def test_application_connection_failure_is_not_retried(self):
         args = ["test", "//github-app/api:api_test"]
         error = "ERROR: api_test failed: Connection refused: localhost:5432"
+        self.assertEqual(self.run_wrapper([(1, error)], args), (1, [args]))
+
+    def test_test_failing_with_its_own_unavailable_is_not_retried(self):
+        # Only Exit 34, a remote execution failure, marks UNAVAILABLE as the remote's.
+        args = ["test", "//nativelink-store:unit_test"]
+        error = "ERROR: Testing //nativelink-store:unit_test failed: (Exit 1): UNAVAILABLE: HTTP status code 502"
         self.assertEqual(self.run_wrapper([(1, error)], args), (1, [args]))
 
     def test_fetch_retry_keeps_cache(self):

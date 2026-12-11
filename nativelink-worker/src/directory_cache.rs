@@ -33,19 +33,16 @@ use nativelink_proto::build::bazel::remote::execution::v2::{
 use nativelink_store::ac_utils::get_and_decode_digest;
 use nativelink_store::cas_utils::is_zero_digest;
 use nativelink_store::fast_slow_store::FastSlowStore;
-#[cfg(target_os = "macos")]
-use nativelink_store::filesystem_store::make_temp_key;
-use nativelink_store::filesystem_store::{FileEntry, FilesystemStore};
+use nativelink_store::filesystem_store::{FileEntry, FilesystemStore, make_temp_key};
 use nativelink_store::grpc_store::GrpcStore;
-use nativelink_util::background_spawn;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, default_digest_hasher_func};
-#[cfg(target_os = "macos")]
-use nativelink_util::fs_util::clone_file_pristine;
 use nativelink_util::fs_util::{
-    CloneMethod, hardlink_directory_tree_with_guard, set_dir_writable_recursive,
+    CloneMethod, clone_file_pristine, hardlink_directory_tree_with_guard,
+    set_dir_writable_recursive,
 };
 use nativelink_util::store_trait::{StoreKey, StoreLike};
+use nativelink_util::{background_spawn, fs as nl_fs};
 use prost::Message;
 use tokio::fs;
 
@@ -75,7 +72,6 @@ const TOMBSTONE_PREFIX: &str = ".del-";
 /// Name of the file the `experimental_clone_executables` startup probe
 /// clones into `cache_root`. Removed by the probe itself; a leftover from a
 /// crash is swept with the rest of `cache_root` at the next startup.
-#[cfg(target_os = "macos")]
 const CLONE_PROBE_NAME: &str = ".clone-probe";
 
 /// Minimum interval between summary log lines, in nanoseconds (one minute).
@@ -151,20 +147,16 @@ tokio::task_local! {
     static SCRATCH_CLEANUP_STARTED: Arc<Notify>;
 }
 
-// Keep the guard in the blocking closure so dropping its waiter cannot
-// release scratch cleanup before the syscall returns.
-async fn leaf_io<F>(operation: F) -> Result<(), Error>
-where
-    F: FnOnce() -> std::io::Result<()> + Send + 'static,
-{
+async fn leaf_io(
+    operation: impl Future<Output = Result<(), Error>> + Send + 'static,
+) -> Result<(), Error> {
     let guard = LEAF_SCOPE.try_with(DirectoryWorkScope::register).ok();
-    nativelink_util::spawn_blocking!("directory_leaf_io", move || {
+    background_spawn!("directory_leaf_io", async move {
         let _guard = guard;
-        operation()
+        operation.await
     })
     .await
-    .err_tip(|| "Directory file operation failed")??;
-    Ok(())
+    .err_tip(|| "Directory file operation failed")?
 }
 
 impl Drop for DirectoryWorkGuard {
@@ -385,10 +377,10 @@ pub struct DirectoryCache {
     /// Count of materializations that used per-file `fs::hard_link`.
     hardlink_hits: AtomicU64,
     /// Whether executable files are cloned from the CAS blob instead of
-    /// copied: `experimental_clone_executables` is set, the fast tier is a
-    /// `FilesystemStore`, and the startup probe could clone from it into
-    /// `cache_root`. Fixed for the life of the cache.
-    #[cfg(target_os = "macos")]
+    /// copied: `experimental_clone_executables` is set, the platform supports
+    /// copy-on-write cloning, the fast tier is a `FilesystemStore`, and the
+    /// startup probe could clone from it into `cache_root`. Fixed for the life
+    /// of the cache.
     clone_executables: bool,
     /// Count of executable files given their private inode by cloning the
     /// CAS blob with APFS `clonefile(2)`. Only ever non-zero on macOS with
@@ -472,24 +464,23 @@ impl DirectoryCache {
             );
         }
 
-        #[cfg(target_os = "macos")]
-        let clone_executables = config.experimental_clone_executables
-            && if let Some(filesystem_store) = &filesystem_store {
-                Self::probe_clone_executables(filesystem_store, &config.cache_root).await
-            } else {
-                warn!(
-                    "experimental_clone_executables needs a FilesystemStore fast store; \
-                     executable files will be copied"
-                );
-                false
-            };
-        #[cfg(not(target_os = "macos"))]
-        if config.experimental_clone_executables {
+        let clone_executables = if !config.experimental_clone_executables {
+            false
+        } else if !nl_fs::SUPPORTS_CLONEFILE {
             warn!(
                 "experimental_clone_executables only has an effect on macOS; \
                  executable files will be copied"
             );
-        }
+            false
+        } else if let Some(filesystem_store) = &filesystem_store {
+            Self::probe_clone_executables(filesystem_store, &config.cache_root).await
+        } else {
+            warn!(
+                "experimental_clone_executables needs a FilesystemStore fast store; \
+                 executable files will be copied"
+            );
+            false
+        };
 
         let cache = Self {
             config,
@@ -497,7 +488,6 @@ impl DirectoryCache {
             construction_locks: Arc::new(Mutex::new(HashMap::new())),
             cas_store,
             filesystem_store,
-            #[cfg(target_os = "macos")]
             clone_executables,
             fetch_permits: Semaphore::new(max_concurrent_fetches),
             clonefile_hits: AtomicU64::new(0),
@@ -525,7 +515,6 @@ impl DirectoryCache {
     /// already creates and prunes scratch files. A failure is logged once
     /// and turns cloning off for the life of the cache, so a layout that
     /// can never clone does not pay a failed `clonefile(2)` per file.
-    #[cfg(target_os = "macos")]
     async fn probe_clone_executables(
         filesystem_store: &FilesystemStore,
         cache_root: &Path,
@@ -1381,17 +1370,12 @@ impl DirectoryCache {
     async fn create_dir_writable(dir: &Path, scope: &Arc<DirectoryWorkScope>) -> Result<(), Error> {
         let dir = dir.to_owned();
         let guard = scope.register();
-        nativelink_util::spawn_blocking!("create_cache_directory", move || {
+        background_spawn!("create_cache_directory", async move {
             let _guard = guard;
-            std::fs::create_dir_all(&dir)
+            fs::create_dir_all(&dir)
+                .await
                 .err_tip(|| format!("Failed to create directory: {}", dir.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
-                    .err_tip(|| format!("Failed to set directory mode: {}", dir.display()))?;
-            }
-            Ok(())
+            nl_fs::ensure_dir_writable_mode(dir).await
         })
         .await
         .err_tip(|| "Directory creation task failed")?
@@ -1436,45 +1420,19 @@ impl DirectoryCache {
         // Short-circuit and write the empty file directly.
         if is_zero_digest(digest) {
             let dst = file_path.clone();
-            leaf_io(move || std::fs::write(dst, b""))
-                .await
-                .err_tip(|| format!("Failed to write empty file: {}", file_path.display()))?;
-            // macOS: read-only like every other materialized input, and +x
-            // when asked for, so an empty wrapper script still execs.
-            #[cfg(target_os = "macos")]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = if file_node.is_executable {
-                    0o555
-                } else {
-                    0o444
-                };
-                let dst = file_path.clone();
-                leaf_io(move || {
-                    std::fs::set_permissions(dst, std::fs::Permissions::from_mode(mode))
-                })
-                .await
-                .err_tip(|| format!("Failed to set permissions: {}", file_path.display()))?;
-            }
-            // Other Unix hosts keep the default mode from `fs::write`, as
-            // before, so the many empty marker files cost no extra chmod.
-            // Only an executable one is changed: REv2 `FileNode.is_executable`
-            // means it must exec, and an empty wrapper script cannot without
-            // +x. 0o755 keeps it owner-writable, like the other empty files.
-            #[cfg(all(unix, not(target_os = "macos")))]
-            if file_node.is_executable {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o755))
-                    .await
-                    .err_tip(|| format!("Failed to set permissions: {}", file_path.display()))?;
-            }
+            let executable = file_node.is_executable;
+            leaf_io(async move {
+                fs::write(&dst, b"").await?;
+                nl_fs::set_empty_input_file_mode(dst, executable).await
+            })
+            .await
+            .err_tip(|| format!("Failed to create empty file: {}", file_path.display()))?;
             return Ok(());
         }
 
         // Executable files need their own inode to carry the +x bit without
         // mutating the shared CAS blob — clone or copy, never hardlink.
         if file_node.is_executable {
-            #[cfg(target_os = "macos")]
             if self.clone_executables
                 && let Some(filesystem_store) = &self.filesystem_store
             {
@@ -1564,8 +1522,7 @@ impl DirectoryCache {
             digest,
             "hardlink",
             move |src| async move {
-                let dst = file_path.clone();
-                leaf_io(move || std::fs::hard_link(src, dst))
+                leaf_io(nl_fs::hard_link(src, file_path.clone()))
                     .await
                     .err_tip(|| {
                         format!(
@@ -1635,7 +1592,6 @@ impl DirectoryCache {
     /// `file_path`, and callers fall back to `copy_file_to`; a rejected
     /// clone that could not be removed is the exception, which `create_file`
     /// checks for.
-    #[cfg(target_os = "macos")]
     async fn clone_cas_blob_executable(
         &self,
         filesystem_store: &FilesystemStore,
@@ -1644,17 +1600,16 @@ impl DirectoryCache {
     ) -> Result<(), Error> {
         let dst = file_path.to_path_buf();
         self.with_cas_blob_path_locked(filesystem_store, digest, "clone", move |src| async move {
-            nativelink_util::fs_util::clone_file_pristine_with_guard(
-                Path::new(&src),
-                &dst,
-                0o555,
-                LEAF_SCOPE.try_with(DirectoryWorkScope::register).ok(),
-            )
+            leaf_io(async move {
+                clone_file_pristine(Path::new(&src), &dst, 0o555)
+                    .await
+                    .map_err(Into::into)
+            })
             .await
             .err_tip(|| {
                 format!(
                     "Failed to clone CAS blob into cache entry: {}",
-                    dst.display()
+                    file_path.display()
                 )
             })
         })
@@ -1680,27 +1635,12 @@ impl DirectoryCache {
         };
 
         let dst = file_path.to_owned();
-        leaf_io(move || std::fs::write(dst, data.as_ref()))
-            .await
-            .err_tip(|| format!("Failed to write file: {}", file_path.display()))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Read-only, matching the hermeticity contract for materialized
-            // inputs: 0o555 (r-xr-xr-x) for executables so the +x bit survives,
-            // 0o444 (r--r--r--) for data files. This file has its own private
-            // inode (just written above), so chmoding it cannot affect any CAS
-            // blob or another action's hardlink — unlike the hardlink path,
-            // where the shared read-only blob must never be chmod'd.
-            let mode = if executable { 0o555 } else { 0o444 };
-            let dst = file_path.to_owned();
-            leaf_io(move || std::fs::set_permissions(dst, std::fs::Permissions::from_mode(mode)))
-                .await
-                .err_tip(|| format!("Failed to set permissions: {}", file_path.display()))?;
-        }
-        #[cfg(not(unix))]
-        let _ = executable;
+        leaf_io(async move {
+            fs::write(&dst, data.as_ref()).await?;
+            nl_fs::set_file_mode_readonly(dst, executable).await
+        })
+        .await
+        .err_tip(|| format!("Failed to write file: {}", file_path.display()))?;
 
         self.file_copy_hits.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -1773,25 +1713,9 @@ impl DirectoryCache {
 
         trace!(?link_path, ?target, "Creating symlink");
 
-        #[cfg(unix)]
-        {
-            let dst = link_path.clone();
-            let target = target.to_owned();
-            leaf_io(move || std::os::unix::fs::symlink(target, dst))
-                .await
-                .err_tip(|| format!("Failed to create symlink: {}", link_path.display()))?;
-        }
-
-        #[cfg(windows)]
-        {
-            // On Windows, we need to know if target is a directory
-            // For now, assume files (can be improved later)
-            let dst = link_path.clone();
-            let target = target.to_owned();
-            leaf_io(move || std::os::windows::fs::symlink_file(target, dst))
-                .await
-                .err_tip(|| format!("Failed to create symlink: {}", link_path.display()))?;
-        }
+        leaf_io(nl_fs::symlink(target.to_owned(), link_path.clone()))
+            .await
+            .err_tip(|| format!("Failed to create symlink: {}", link_path.display()))?;
 
         Ok(())
     }
@@ -2165,11 +2089,18 @@ mod tests {
             let _guard = guard;
             DirectoryCache::create_dir_writable(&late_directory, &scope).await
         });
-        let pending = {
-            let _entered = runtime.enter();
-            let mut cx = core::task::Context::from_waker(futures::task::noop_waker_ref());
-            operation.as_mut().poll(&mut cx).is_pending()
-        };
+        let pending = std::thread::scope(|threads| {
+            threads
+                .spawn(|| {
+                    runtime.block_on(async {
+                        let pending = futures::poll!(&mut operation).is_pending();
+                        tokio::task::yield_now().await;
+                        pending
+                    })
+                })
+                .join()
+                .expect("filesystem worker scheduled")
+        });
         drop(operation);
         let waits_for_io = futures::poll!(Box::pin(scope.wait())).is_pending();
         if !waits_for_io {
@@ -2181,8 +2112,13 @@ mod tests {
             .spawn_blocking(|| ())
             .await
             .expect("filesystem queue drained");
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| runtime.block_on(scope.wait()))
+                .join()
+                .expect("filesystem worker finished");
+        });
         runtime.shutdown_background();
-        scope.wait().await;
         let recreated = scratch.exists();
         DirectoryCache::remove_tree_best_effort(&scratch).await;
         assert!(pending, "filesystem operation must have been queued");
@@ -2486,6 +2422,69 @@ mod tests {
         let dir_digest = upload_blob(&slow_store, 2, &dir_data).await;
 
         (cas_store, dir_digest)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    #[ignore = "requires a filesystem with a hardlink limit below 70000 (e.g. ext4)"]
+    async fn link_limit_copies_cas_and_cached_files() -> Result<(), Error> {
+        use std::os::unix::fs::MetadataExt;
+
+        fn saturate(src: &Path, links: &Path) -> Result<(), Error> {
+            std::fs::create_dir(links)?;
+            for index in 0..70_000 {
+                match std::fs::hard_link(src, links.join(index.to_string())) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::TooManyLinks => return Ok(()),
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Err(make_err!(
+                Code::FailedPrecondition,
+                "hardlink limit not reached"
+            ))
+        }
+
+        let temp = TempDir::new()?;
+        let (store, digest) = setup_test_store(&temp).await;
+        let file = DigestInfo::new([1; 32], 13);
+        store.populate_fast_store(StoreKey::Digest(file)).await?;
+        let cas = store
+            .fast_store()
+            .downcast_ref::<FilesystemStore>(None)
+            .unwrap()
+            .get_file_entry_for_digest(&file)
+            .await?
+            .get_file_path_locked(|path| async move { Ok(PathBuf::from(path)) })
+            .await?;
+        let cache = DirectoryCache::new(
+            DirectoryCacheConfig {
+                cache_root: temp.path().join("cache"),
+                ..Default::default()
+            },
+            store,
+        )
+        .await?;
+        let entry = cache.get_cache_path(&digest).join("test.txt");
+        let cold = temp.path().join("cold");
+        let hot = temp.path().join("hot");
+        saturate(&cas, &temp.path().join("cas-links"))?;
+        assert!(!cache.get_or_create(digest, &cold).await?);
+        assert_eq!(
+            fs::metadata(cold.join("test.txt")).await?.ino(),
+            fs::metadata(&entry).await?.ino()
+        );
+        saturate(&entry, &temp.path().join("entry-links"))?;
+        assert!(cache.get_or_create(digest, &hot).await?);
+        let output = hot.join("test.txt");
+        for (src, dst) in [(&cas, &entry), (&entry, &output)] {
+            let source = fs::metadata(src).await?;
+            let copy = fs::metadata(dst).await?;
+            assert_ne!(source.ino(), copy.ino());
+            assert_eq!(source.mode(), copy.mode());
+            assert_eq!(fs::read(dst).await?, b"Hello, World!");
+        }
+        Ok(())
     }
 
     #[nativelink_test]
@@ -3642,6 +3641,10 @@ mod tests {
     /// complete blob (fetched back into the fast tier if the eviction got
     /// there first) or finds it gone and falls back to the copy. Every
     /// materialized executable must be byte-exact and 0o555 either way.
+    ///
+    /// The copy fallback reads through `FastSlowStore::get_part`, which
+    /// retries when the fast tier is evicted out from under it. That retry
+    /// used to recurse and overflow this test's stack.
     #[cfg(target_os = "macos")]
     #[nativelink_test]
     async fn test_executable_clone_races_cas_eviction() -> Result<(), Error> {

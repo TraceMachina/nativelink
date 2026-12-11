@@ -94,6 +94,7 @@ fn base_spec(hints_file: String, cold_start: Option<ColdStartSpec>) -> Historica
         class_by_mnemonic: HashMap::new(),
         class_by_timeout: vec![],
         cold_start,
+        worker_affinity: None,
         scheduler: Box::new(SchedulerSpec::Simple(SimpleSpec::default())),
     }
 }

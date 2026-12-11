@@ -30,6 +30,14 @@ deployment, say which one and what you observed. If you could not verify part
 of it, say that too: an honest gap is far more useful than a confident
 guess. -->
 
+## Screenshots
+
+<!-- Required for any change to the website or documentation (`web/`).
+
+Drag and drop a screenshot of the rendered page here (before and after when
+changing an existing page). Leave blank or remove this section if your change
+does not touch `web/`. -->
+
 ## Risk
 
 <!-- What breaks if this is wrong, and who notices first.

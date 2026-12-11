@@ -58,6 +58,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::callback_utils::RemoveCallbackHolder;
 use crate::cas_utils::is_zero_digest;
+use crate::durability::DurabilityBarrier;
 
 // Default size to allocate memory of the buffer when reading files.
 const DEFAULT_BUFF_SIZE: usize = 32 * 1024;
@@ -79,13 +80,53 @@ enum Version {
 
 /// Suffix for the sibling directory that holds per-digest read-only
 /// **executable** (0o555) variants of CAS blobs (see
-/// [`FilesystemStore::get_executable_hardlink_source`]). It is a sibling of
+/// [`FilesystemStore::get_executable_source`]). It is a sibling of
 /// `content_path` rather than a child so the normal content/temp scan and prune
 /// logic never touches it. Cleared on writable startup; entries are
 /// regenerable. If the wipe is blocked by a read-only filesystem, executable
 /// variants are disabled so surviving files are never trusted.
 #[cfg(unix)]
 const EXECUTABLE_DIR_SUFFIX: &str = ".exec";
+
+/// The folder of the executable directory that holds the variants of Mach-O
+/// main executables, beside [`DIGEST_FOLDER_V2`] for every other variant. The
+/// folder a variant is in says how callers materialize it (see
+/// [`ExecutableSource`]), so that knowledge is created, wiped and evicted with
+/// the file itself. Only used on macOS.
+#[cfg(unix)]
+const MAIN_EXECUTABLE_FOLDER: &str = "main";
+
+/// Path of `digest`'s executable variant in `folder` of the executable
+/// directory.
+#[cfg(unix)]
+fn executable_variant_path(content_path: &str, folder: &str, digest: &DigestInfo) -> OsString {
+    format!("{content_path}{EXECUTABLE_DIR_SUFFIX}/{folder}/{digest}").into()
+}
+
+/// The executable variant to materialize an input from, and how.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecutableSource {
+    /// Hardlink it into the input tree; every action shares its inode.
+    Shared(OsString),
+    /// Clone it into the input tree, giving the action a private inode,
+    /// because it is a Mach-O main executable. dyld resolves `@executable_path`
+    /// from the name the kernel last associated with the executable's vnode,
+    /// not from the path that was exec'd, so through a shared inode a tool can
+    /// look for its libraries next to the variant, or in another action's tree,
+    /// which that action may already have deleted. Libraries are unaffected,
+    /// since dyld resolves `@loader_path` from the path it opened; and every
+    /// other input has to keep sharing its inode, because clang tells two paths
+    /// to one header apart by inode. Only macOS produces this.
+    Private(OsString),
+}
+
+impl ExecutableSource {
+    pub fn path(&self) -> &OsStr {
+        match self {
+            Self::Shared(path) | Self::Private(path) => path,
+        }
+    }
+}
 
 const MAX_CONCURRENT_VARIANT_LOOKUPS: usize = 32;
 
@@ -460,235 +501,6 @@ pub fn make_temp_key(key: &StoreKey) -> StoreKey<'static> {
     StoreKey::Digest(make_temp_digest(key.borrow().into_digest()))
 }
 
-/// Group-commit flush coalescer (macOS only).
-///
-/// On macOS, `File::sync_all` issues `fcntl(F_FULLFSYNC)` — a full
-/// device-cache flush — once per call. The flush is serialized at the
-/// device, costs multiple milliseconds, and dominates uploads of many
-/// small blobs (a 4,400-tiny-file action input tree spends ~12s of its
-/// ~14.5s materialization in these flushes). Linux does not have this
-/// problem because concurrent `fsync` calls coalesce inside the
-/// filesystem journal's group commit.
-///
-/// This applies the same group-commit idea in userspace, exploiting an
-/// asymmetry in `F_FULLFSYNC`: writing a file's pages to the storage
-/// device is per-file work (plain `fsync(2)`, cheap), while the expensive
-/// device-cache drain is device-wide by nature. Each writer first pushes
-/// its own data to the device with `fsync(2)`, then joins the current
-/// commit round; a single long-lived flusher task per DEVICE issues one
-/// `F_FULLFSYNC` (on a dedicated sentinel file) per round, covering every
-/// previously-`fsync`ed blob at once. Rounds self-batch exactly like a
-/// journal: while one flush is running, later writers accumulate into
-/// the next round.
-///
-/// The coalescer (and its flusher task) is per store instance. Sharing
-/// one coalescer across all stores on a device would amortize further —
-/// the flush is device-wide — but a process-global flusher task cannot
-/// safely outlive the tokio runtime that spawned it (multiple runtimes
-/// coexist in one process, e.g. one per test); doing this correctly
-/// needs a runtime-agnostic flusher (a dedicated OS thread) and is left
-/// as a follow-up.
-///
-/// Durability is identical to per-file `F_FULLFSYNC`: a writer only
-/// proceeds (and only renames its blob into the content directory) after
-/// a device-cache flush that started after its own `fsync(2)` completed.
-#[cfg(target_os = "macos")]
-#[derive(Debug)]
-struct FlushCoalescer {
-    /// The round currently accepting waiters. Swapped out by the flusher
-    /// right before it flushes, so writers whose `fsync(2)` finished
-    /// after the flush began land in the next round.
-    current_round: parking_lot::Mutex<Arc<FlushRound>>,
-    /// Wakes the flusher task. Writers notify after subscribing to their
-    /// round, so a wakeup can never be observed before its waiter.
-    wake: Arc<tokio::sync::Notify>,
-    /// Dedicated file the `F_FULLFSYNC` is issued on. A SIBLING of the
-    /// store's content path (like the `.exec` variant directory), so
-    /// neither the startup scan nor `move_old_cache`'s legacy root sweep
-    /// ever sees it.
-    sentinel: Arc<std::fs::File>,
-    /// Number of device-wide barriers issued. Kept separately from the
-    /// per-file `fsync(2)` count so tests can pin the coalescing invariant.
-    full_flush_count: Arc<AtomicU64>,
-}
-
-#[cfg(target_os = "macos")]
-#[derive(Debug)]
-struct FlushRound {
-    /// Broadcasts the flush outcome to every writer in the round.
-    result_tx: tokio::sync::watch::Sender<Option<Result<(), Error>>>,
-}
-
-#[cfg(target_os = "macos")]
-impl FlushRound {
-    fn new() -> Arc<Self> {
-        let (result_tx, _) = tokio::sync::watch::channel(None);
-        Arc::new(Self { result_tx })
-    }
-}
-
-/// Guarantees a [`FlushRound`]'s waiters always receive a result: if the
-/// flusher task is cancelled at an await point (runtime shutdown), waiters
-/// must get an error rather than pend forever — their own `Arc<FlushRound>`
-/// keeps the channel alive, so a dropped-sender wakeup can never happen.
-#[cfg(target_os = "macos")]
-struct SendOnDrop(Option<Arc<FlushRound>>);
-
-#[cfg(target_os = "macos")]
-impl SendOnDrop {
-    fn finish(mut self, result: Result<(), Error>) {
-        if let Some(round) = self.0.take() {
-            // Ignore send errors: every waiter may have been cancelled.
-            drop(round.result_tx.send(Some(result)));
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for SendOnDrop {
-    fn drop(&mut self) {
-        if let Some(round) = self.0.take() {
-            drop(round.result_tx.send(Some(Err(make_err!(
-                Code::Internal,
-                "Flush coalescer round task cancelled before completing"
-            )))));
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for FlushCoalescer {
-    fn drop(&mut self) {
-        // Wake the flusher so it observes the dead Weak and exits instead
-        // of parking forever.
-        self.wake.notify_one();
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl FlushCoalescer {
-    /// Creates the coalescer for a store and spawns its flusher task on
-    /// the current runtime (the same runtime the store's uploads run on).
-    async fn for_content_path(content_path: &str) -> Result<Arc<Self>, Error> {
-        // Sibling of `content_path` (never inside it): the startup scan
-        // and `move_old_cache` sweep everything under the content root.
-        let sentinel_path = format!("{content_path}.flush_sentinel");
-        let sentinel = spawn_blocking!("filesystem_store_flush_sentinel_open", move || {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&sentinel_path)
-                .map_err(|e| {
-                    make_err!(
-                        Code::Internal,
-                        "Failed to create flush sentinel {sentinel_path}: {e:?}"
-                    )
-                })
-        })
-        .await
-        .err_tip(|| "Failed to join flush sentinel open task")??;
-
-        let coalescer = Arc::new(Self {
-            current_round: parking_lot::Mutex::new(FlushRound::new()),
-            wake: Arc::new(tokio::sync::Notify::new()),
-            sentinel: Arc::new(sentinel),
-            full_flush_count: Arc::new(AtomicU64::new(0)),
-        });
-
-        let weak = Arc::downgrade(&coalescer);
-        let wake = coalescer.wake.clone();
-        background_spawn!("filesystem_store_flush_coalescer", async move {
-            loop {
-                wake.notified().await;
-                let Some(coalescer) = weak.upgrade() else {
-                    return;
-                };
-                coalescer.flush_one_round().await;
-                // Drop the strong ref before parking so the store can be
-                // torn down while the flusher is idle.
-            }
-        });
-        Ok(coalescer)
-    }
-
-    /// Waits until a device-cache flush that started after this call has
-    /// completed. Callers must have already `fsync(2)`ed their own file.
-    async fn commit(&self) -> Result<(), Error> {
-        let round = self.current_round.lock().clone();
-        let mut result_rx = round.result_tx.subscribe();
-        // Notify strictly after subscribing: the flusher skips rounds
-        // with no receivers, so this ordering makes lost wakeups
-        // impossible (a permit is stored even while the flusher is busy).
-        self.wake.notify_one();
-        let result_ref = result_rx
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| make_err!(Code::Internal, "Flush coalescer round dropped"))?;
-        result_ref
-            .clone()
-            .unwrap_or_else(|| Err(make_err!(Code::Internal, "Flush round result missing")))
-    }
-
-    async fn flush_one_round(&self) {
-        let round = self.current_round.lock().clone();
-        if round.result_tx.receiver_count() == 0 {
-            // Spurious wakeup (e.g. a permit left over from a round that
-            // a previous iteration already served).
-            return;
-        }
-        let send_guard = SendOnDrop(Some(round.clone()));
-
-        // Brief accumulation window, only when this round actually has
-        // multiple waiters: lets a burst pack more writers into the round
-        // before it closes, trading ~3ms of publish latency (about the
-        // cost of one device flush) for fewer device flushes. A solo
-        // writer on an idle store skips it and pays only its own flush.
-        if round.result_tx.receiver_count() > 1 {
-            tokio::time::sleep(Duration::from_millis(3)).await;
-        }
-        // Close the round: writers arriving from here on cannot assume
-        // this flush covers them, so they must get a fresh round.
-        {
-            let mut current = self.current_round.lock();
-            if Arc::ptr_eq(&*current, &round) {
-                *current = FlushRound::new();
-            }
-        }
-        let sentinel = self.sentinel.clone();
-        let full_flush_count = self.full_flush_count.clone();
-        let flush_result = spawn_blocking!("filesystem_store_full_flush", move || {
-            use std::os::fd::AsRawFd;
-            use std::os::unix::fs::FileExt;
-            // Keep the sentinel dirty so the flush is never a no-op.
-            // Best-effort: a failed write (e.g. ENOSPC on a full CoW
-            // volume) must not fail the whole round — the fcntl below is
-            // what provides the device-cache drain.
-            if let Err(err) = sentinel.write_at(b"f", 0) {
-                warn!(?err, "Flush sentinel write failed; issuing flush anyway");
-            }
-            // Count the actual blocking operation, rather than merely counting
-            // rounds scheduled by the async task.
-            full_flush_count.fetch_add(1, Ordering::Relaxed);
-            loop {
-                if unsafe { libc::fcntl(sentinel.as_raw_fd(), libc::F_FULLFSYNC) } != -1 {
-                    return Ok(());
-                }
-                let err = std::io::Error::last_os_error();
-                // std's sync_all retries EINTR (cvt_r); match it.
-                if err.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(Error::from(err).append("F_FULLFSYNC failed in flush coalescer"));
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|e| {
-            Err(Error::from_std_err(Code::Internal, &e).append("Flush coalescer task failed"))
-        });
-        send_guard.finish(flush_result);
-    }
-}
-
 #[cfg(unix)]
 async fn prepare_executable_dir(content_path: &str) -> Result<bool, Error> {
     fn is_non_writable_error(err: &std::io::Error) -> bool {
@@ -699,7 +511,10 @@ async fn prepare_executable_dir(content_path: &str) -> Result<bool, Error> {
     }
 
     let executable_dir = format!("{content_path}{EXECUTABLE_DIR_SUFFIX}");
-    let executable_digest_dir = format!("{executable_dir}/{DIGEST_FOLDER_V2}");
+    let mut variant_dirs = vec![format!("{executable_dir}/{DIGEST_FOLDER_V2}")];
+    if fs::SEPARATES_MAIN_EXECUTABLES {
+        variant_dirs.push(format!("{executable_dir}/{MAIN_EXECUTABLE_FOLDER}"));
+    }
     spawn_blocking!("filesystem_store_prepare_executable_dir", move || {
         match std::fs::remove_dir_all(&executable_dir) {
             Ok(()) => {}
@@ -714,13 +529,17 @@ async fn prepare_executable_dir(content_path: &str) -> Result<bool, Error> {
             }
         }
 
-        match std::fs::create_dir_all(&executable_digest_dir) {
-            Ok(()) => Ok(true),
-            Err(err) if is_non_writable_error(&err) => Ok(false),
-            Err(err) => Err(Error::from(err).append(format!(
-                "Failed to create executable dir {executable_digest_dir}"
-            ))),
+        for variant_dir in variant_dirs {
+            match std::fs::create_dir_all(&variant_dir) {
+                Ok(()) => {}
+                Err(err) if is_non_writable_error(&err) => return Ok(false),
+                Err(err) => {
+                    return Err(Error::from(err)
+                        .append(format!("Failed to create executable dir {variant_dir}")));
+                }
+            }
         }
+        Ok(true)
     })
     .await
     .err_tip(|| "Failed to join executable-dir preparation task")?
@@ -1290,7 +1109,7 @@ where
 }
 
 /// Deletes a digest's `.exec` variant (see
-/// [`FilesystemStore::get_executable_hardlink_source`]) when that digest is
+/// [`FilesystemStore::get_executable_source`]) when that digest is
 /// evicted or replaced in the primary CAS `evicting_map`. Without this, the
 /// `.exec` directory is invisible to `max_bytes` and is only ever cleared by
 /// the startup `remove_dir_all`, so it grows without bound at runtime (#2474).
@@ -1312,22 +1131,34 @@ impl RemoveItemCallback for ExecutableVariantRemover {
             let StoreKey::Digest(digest) = store_key else {
                 return;
             };
-            let variant_path = format!(
-                "{}{EXECUTABLE_DIR_SUFFIX}/{DIGEST_FOLDER_V2}/{digest}",
-                self.content_path
-            );
-            match fs::remove_file(&variant_path).await {
-                Ok(()) => debug!(
-                    ?variant_path,
-                    "Deleted executable variant for evicted digest"
-                ),
-                // Common case: no variant was ever materialized for this digest.
-                Err(err) if err.code == Code::NotFound => {}
-                Err(err) => warn!(
-                    ?variant_path,
-                    ?err,
-                    "Failed to delete executable variant for evicted digest"
-                ),
+            // A digest's variant is in one folder at most. macOS also keeps
+            // main executables in their own folder.
+            let folders: &[&str] = if fs::SEPARATES_MAIN_EXECUTABLES {
+                &[DIGEST_FOLDER_V2, MAIN_EXECUTABLE_FOLDER]
+            } else {
+                &[DIGEST_FOLDER_V2]
+            };
+            for folder in folders {
+                let variant_path = executable_variant_path(&self.content_path, folder, &digest);
+                match fs::remove_file(&variant_path).await {
+                    Ok(()) => {
+                        debug!(
+                            ?variant_path,
+                            "Deleted executable variant for evicted digest"
+                        );
+                        return;
+                    }
+                    // Common case: no variant was ever materialized for this digest.
+                    Err(err) if err.code == Code::NotFound => {}
+                    Err(err) => {
+                        warn!(
+                            ?variant_path,
+                            ?err,
+                            "Failed to delete executable variant for evicted digest"
+                        );
+                        return;
+                    }
+                }
             }
         })
     }
@@ -1352,13 +1183,10 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     write_semaphore: Option<Semaphore>,
     /// A monotonic counter by which we stamp newly added files.
     next_generation: AtomicU64,
-    /// See [`FlushCoalescer`]: amortizes the per-blob `F_FULLFSYNC` cost
-    /// across concurrent uploads without weakening durability. `None` when
-    /// the sentinel could not be created (e.g. read-only content volume);
-    /// uploads then fall back to per-file `sync_all`, matching the old
-    /// behavior (and such stores fail at write time anyway).
-    #[cfg(target_os = "macos")]
-    flush_coalescer: Option<Arc<FlushCoalescer>>,
+    /// See [`DurabilityBarrier`]: amortizes device-wide durability barriers on
+    /// platforms that require it (macOS) and compiles to a zero-sized `sync_all`
+    /// wrapper elsewhere.
+    durability: DurabilityBarrier,
     /// Per-digest single-flight locks guarding creation of the executable
     /// variant in `{content_path}.exec`, so each variant's writable fd is
     /// opened exactly once. The outer lock is sync and only ever held to
@@ -1411,8 +1239,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let migrate = temp_dirs_writable && content_dirs_writable;
 
         // Executable-variant directory: a sibling of `content_path` holding
-        // per-digest 0o555 copies used as hardlink sources for executable
-        // inputs (see `get_executable_hardlink_source`). Cleared on writable
+        // per-digest 0o555 copies used as link sources for executable
+        // inputs (see `get_executable_source`). Cleared on writable
         // startup — the variants are regenerable and we never want a stale one
         // to leak across runs. If a read-only filesystem prevents the wipe,
         // ordinary CAS reads remain enabled but executable variants do not.
@@ -1472,19 +1300,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         } else {
             None
         };
-        // Never make construction fail over the durability optimization:
-        // a read-only content volume must still serve reads, exactly as
-        // it did before the coalescer existed.
-        #[cfg(target_os = "macos")]
-        let flush_coalescer = FlushCoalescer::for_content_path(&shared_context.content_path)
-            .await
-            .inspect_err(|err| {
-                warn!(
-                    ?err,
-                    "Failed to create flush coalescer; falling back to per-file sync_all"
-                );
-            })
-            .ok();
+        let durability = DurabilityBarrier::for_content_path(&shared_context.content_path).await;
 
         Ok(Arc::new_cyclic(|weak_self| Self {
             shared_context,
@@ -1496,8 +1312,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             rename_fn,
             next_generation: AtomicU64::new(next_generation.inner()),
             write_semaphore,
-            #[cfg(target_os = "macos")]
-            flush_coalescer,
+            durability,
             #[cfg(unix)]
             executable_locks: std::sync::Mutex::new(HashMap::new()),
             #[cfg(unix)]
@@ -1537,14 +1352,11 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             })
     }
 
-    /// Path of the read-only executable (0o555) variant for `digest`.
+    /// Path of the read-only executable (0o555) variant for `digest` in
+    /// `folder`.
     #[cfg(unix)]
-    fn executable_variant_path(&self, digest: &DigestInfo) -> OsString {
-        format!(
-            "{}{EXECUTABLE_DIR_SUFFIX}/{DIGEST_FOLDER_V2}/{digest}",
-            self.shared_context.content_path
-        )
-        .into()
+    fn variant_path(&self, folder: &str, digest: &DigestInfo) -> OsString {
+        executable_variant_path(&self.shared_context.content_path, folder, digest)
     }
 
     /// Resolves the executable variant for many digests at once, batching the
@@ -1565,10 +1377,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// A variant whose blob is no longer indexed is reported `NotFound`, not
     /// handed out: the caller then fills the fast store again, which puts the
     /// blob back in the index so its next eviction deletes the variant too.
-    pub async fn get_executable_hardlink_sources(
+    pub async fn get_executable_sources(
         &self,
         digests: &[DigestInfo],
-    ) -> Vec<Result<OsString, Error>> {
+    ) -> Vec<Result<ExecutableSource, Error>> {
         let hits = self.materialized_variants(digests).await;
         let hit_keys: Vec<StoreKey<'static>> = digests
             .iter()
@@ -1593,8 +1405,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                         Code::NotFound,
                         "{digest} has an executable variant on disk but no indexed blob; fill the fast store again"
                     )),
-                    Some(path) => Ok(path),
-                    None => self.get_executable_hardlink_source(&digest).await,
+                    Some(source) => Ok(source),
+                    None => self.get_executable_source(&digest).await,
                 }
             });
         }
@@ -1604,45 +1416,89 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .await
     }
 
-    /// Reports which digests already have an executable variant on disk, in one
-    /// batched existence check.
+    /// Reports which digests already have an executable variant on disk, and
+    /// where, in one batched existence check per folder: the shared folder for
+    /// every digest, then, on macOS, the main-executable folder for the few
+    /// that missed.
     #[cfg(unix)]
-    async fn materialized_variants(&self, digests: &[DigestInfo]) -> Vec<Option<OsString>> {
-        let paths: Vec<OsString> = digests
-            .iter()
-            .map(|digest| self.executable_variant_path(digest))
-            .collect();
-
+    async fn materialized_variants(&self, digests: &[DigestInfo]) -> Vec<Option<ExecutableSource>> {
+        let mut found = vec![None; digests.len()];
         // Variants disabled and a failed batch are the same situation: nothing
         // is known to exist, so every digest takes the per-digest path, which
         // reports real errors per file.
-        let exists = if self.executable_variants_enabled {
-            fs::exists_many(paths.iter().map(Into::into).collect())
-                .await
-                .ok()
-        } else {
-            None
+        if !self.executable_variants_enabled {
+            return found;
         }
-        .unwrap_or_else(|| vec![false; paths.len()]);
+        self.find_variants(
+            digests,
+            &mut found,
+            DIGEST_FOLDER_V2,
+            ExecutableSource::Shared,
+        )
+        .await;
+        if fs::SEPARATES_MAIN_EXECUTABLES {
+            self.find_variants(
+                digests,
+                &mut found,
+                MAIN_EXECUTABLE_FOLDER,
+                ExecutableSource::Private,
+            )
+            .await;
+        }
+        found
+    }
 
-        paths
-            .into_iter()
-            .zip(exists)
-            .map(|(path, hit)| hit.then_some(path))
-            .collect()
+    /// Fills in each digest `found` has no variant for whose variant is in
+    /// `folder`. A failed batch finds nothing.
+    #[cfg(unix)]
+    async fn find_variants(
+        &self,
+        digests: &[DigestInfo],
+        found: &mut [Option<ExecutableSource>],
+        folder: &str,
+        source: fn(OsString) -> ExecutableSource,
+    ) {
+        let candidates: Vec<(usize, OsString)> = found
+            .iter()
+            .zip(digests)
+            .enumerate()
+            .filter(|(_, (hit, _))| hit.is_none())
+            .map(|(index, (_, digest))| (index, self.variant_path(folder, digest)))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let exists = fs::exists_many(candidates.iter().map(|(_, path)| path.into()).collect())
+            .await
+            .unwrap_or_default();
+        for ((index, path), hit) in candidates.into_iter().zip(exists) {
+            if hit {
+                found[index] = Some(source(path));
+            }
+        }
     }
 
     /// Non-unix never builds executable variants, so there is never one on disk
     /// to find and nothing to batch.
     #[cfg(not(unix))]
-    async fn materialized_variants(&self, digests: &[DigestInfo]) -> Vec<Option<OsString>> {
+    async fn materialized_variants(&self, digests: &[DigestInfo]) -> Vec<Option<ExecutableSource>> {
         vec![None; digests.len()]
+    }
+
+    /// The executable variant for `digest` already on disk, if there is one.
+    #[cfg(unix)]
+    async fn materialized_variant(&self, digest: &DigestInfo) -> Option<ExecutableSource> {
+        self.materialized_variants(core::slice::from_ref(digest))
+            .await
+            .pop()
+            .flatten()
     }
 
     /// Returns the path to a private, read-only **executable** (0o555) copy of
     /// the blob for `digest`, creating it at most once. Callers **hardlink**
     /// the returned path into action input trees instead of copying the
-    /// executable per action.
+    /// executable per action, or, for a Mach-O main executable on macOS, clone
+    /// it (see [`ExecutableSource::Private`]).
     ///
     /// Why this exists: a CAS blob is stored read-only **0o444** and shared
     /// across actions by hardlink, so it cannot carry the executable bit and
@@ -1654,24 +1510,24 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// with `ETXTBSY` ("Text file busy", os error 26). Creating the 0o555 inode
     /// **once** — writer fd fsync'd and closed, then atomically renamed into
     /// place before the inode is ever hardlinked or executed — and hardlinking
-    /// it thereafter keeps the per-action path hardlink-only.
+    /// it thereafter keeps the per-action path hardlink-only. A clone opens no
+    /// file descriptor either.
     #[cfg(unix)]
-    pub async fn get_executable_hardlink_source(
+    pub async fn get_executable_source(
         &self,
         digest: &DigestInfo,
-    ) -> Result<OsString, Error> {
+    ) -> Result<ExecutableSource, Error> {
         if !self.executable_variants_enabled {
             return Err(make_err!(
                 Code::FailedPrecondition,
                 "Executable hardlink sources are disabled because the startup wipe could not safely clear the read-only executable directory"
             ));
         }
-        let variant_path = self.executable_variant_path(digest);
 
-        // Fast path: the variant already exists, so the caller can hardlink it
+        // Fast path: the variant already exists, so the caller can link it
         // with no writable fd anywhere in sight.
-        if fs::metadata(&variant_path).await.is_ok() {
-            return Ok(variant_path);
+        if let Some(source) = self.materialized_variant(digest).await {
+            return Ok(source);
         }
 
         // Single-flight: exactly one task ever opens a writable fd for this
@@ -1691,12 +1547,12 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let _guard = lock.lock().await;
 
         // Re-check: another task may have constructed it while we waited.
-        if fs::metadata(&variant_path).await.is_ok() {
+        if let Some(source) = self.materialized_variant(digest).await {
             self.forget_executable_lock(digest);
-            return Ok(variant_path);
+            return Ok(source);
         }
 
-        let result = self.create_executable_variant(digest, &variant_path).await;
+        let result = self.create_executable_variant(digest).await;
 
         // The digest may have been evicted mid-copy: its eviction callback ran
         // before the rename published the variant, so nothing owns the file
@@ -1706,10 +1562,12 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         // materialization) that it's a self-limiting leak, not a systemic one
         // — cheaper to log and let this action succeed with the still-valid
         // file than to fail an otherwise-successful action over it.
-        if result.is_ok() && self.evicting_map.get(&digest.into()).await.is_none() {
+        if let Ok(source) = &result
+            && self.evicting_map.get(&digest.into()).await.is_none()
+        {
             warn!(
                 %digest,
-                ?variant_path,
+                variant_path = ?source.path(),
                 "Digest evicted while materializing its executable variant; \
                  variant is now untracked by eviction accounting"
             );
@@ -1718,19 +1576,19 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         // Drop the per-digest lock entry regardless of outcome so the map
         // cannot grow unbounded; a concurrent waiter already cloned the Arc.
         self.forget_executable_lock(digest);
-        result.map(|()| variant_path)
+        result
     }
 
     /// Non-unix has no executable bit and no `ETXTBSY`, so just hardlink the
     /// CAS blob directly.
     #[cfg(not(unix))]
-    pub async fn get_executable_hardlink_source(
+    pub async fn get_executable_source(
         &self,
         digest: &DigestInfo,
-    ) -> Result<OsString, Error> {
+    ) -> Result<ExecutableSource, Error> {
         let file_entry = self.get_file_entry_for_digest(digest).await?;
         file_entry
-            .get_file_path_locked(|p| async move { Ok(p) })
+            .get_file_path_locked(|p| async move { Ok(ExecutableSource::Shared(p)) })
             .await
     }
 
@@ -1742,14 +1600,14 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .remove(digest);
     }
 
-    /// Materializes the 0o555 executable variant for `digest`. Must be called
-    /// under the per-digest single-flight guard.
+    /// Materializes the 0o555 executable variant for `digest`, in the folder
+    /// that says how callers materialize it. Must be called under the
+    /// per-digest single-flight guard.
     #[cfg(unix)]
     async fn create_executable_variant(
         &self,
         digest: &DigestInfo,
-        variant_path: &OsStr,
-    ) -> Result<(), Error> {
+    ) -> Result<ExecutableSource, Error> {
         // Resolve the on-disk CAS blob (0o444) to copy from. Must be present in
         // this tier; callers populate the fast store first.
         let file_entry = self
@@ -1760,8 +1618,9 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .get_file_path_locked(|p| async move { Ok(p) })
             .await?;
 
-        let variant_owned = variant_path.to_os_string();
-        let mut temp_owned = variant_path.to_os_string();
+        let shared_path = self.variant_path(DIGEST_FOLDER_V2, digest);
+        let private_path = self.variant_path(MAIN_EXECUTABLE_FOLDER, digest);
+        let mut temp_owned = shared_path.clone();
         temp_owned.push(".tmp");
         let rename_fn = self.rename_fn;
 
@@ -1771,51 +1630,43 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         // an open writer.
         spawn_blocking!(
             "filesystem_store_executable_variant",
-            move || -> Result<(), Error> {
-                use std::os::unix::fs::PermissionsExt;
+            move || -> Result<ExecutableSource, Error> {
                 std::fs::copy(&src_path, &temp_owned).map_err(|e| {
                     make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
                 })?;
-                std::fs::set_permissions(&temp_owned, std::fs::Permissions::from_mode(0o555))
-                    .map_err(|e| {
-                        make_err!(
-                            Code::Internal,
-                            "executable-variant chmod 0o555 failed: {e:?}"
-                        )
-                    })?;
+                fs::set_file_mode_readonly_sync(&temp_owned, true).map_err(|e| {
+                    make_err!(
+                        Code::Internal,
+                        "executable-variant chmod 0o555 failed: {e:?}"
+                    )
+                })?;
                 // Belt-and-suspenders flush before publish. The `.exec`
                 // directory is cleared before executable variants are enabled,
                 // so durability is not needed across process restarts. The
                 // flush still ensures a published variant is complete for the
-                // current process. Non-macOS keeps the prior `sync_all`
-                // behavior; macOS uses plain `fsync(2)` (data handed to the
-                // device, no multi-ms `F_FULLFSYNC` device-cache drain), which
-                // covers kernel panics — the next writable startup wipe covers
-                // power loss.
+                // current process.
                 let f = std::fs::File::open(&temp_owned)
                     .map_err(|e| make_err!(Code::Internal, "executable-variant reopen: {e:?}"))?;
-                #[cfg(target_os = "macos")]
-                let flush_result = {
-                    use std::os::fd::AsRawFd;
-                    loop {
-                        if unsafe { libc::fsync(f.as_raw_fd()) } == 0 {
-                            break Ok(());
-                        }
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() != std::io::ErrorKind::Interrupted {
-                            break Err(err);
-                        }
-                    }
-                };
-                #[cfg(not(target_os = "macos"))]
-                let flush_result = f.sync_all();
-                flush_result
+                // Decided before the variant is published, so it is only ever
+                // found in the folder that says how to materialize it.
+                let main_executable =
+                    fs::requires_private_executable_inode(&mut &f).map_err(|e| {
+                        make_err!(Code::Internal, "executable-variant header read: {e:?}")
+                    })?;
+                // Plain `fsync` on macOS, `sync_all` elsewhere. The macOS
+                // full barrier is the coalescer's job, not this publish.
+                DurabilityBarrier::sync_for_publish(&f)
                     .map_err(|e| make_err!(Code::Internal, "executable-variant fsync: {e:?}"))?;
                 drop(f);
-                rename_fn(temp_owned.as_os_str(), variant_owned.as_os_str()).map_err(|e| {
+                let source = if main_executable {
+                    ExecutableSource::Private(private_path)
+                } else {
+                    ExecutableSource::Shared(shared_path)
+                };
+                rename_fn(temp_owned.as_os_str(), source.path()).map_err(|e| {
                     make_err!(Code::Internal, "executable-variant rename failed: {e:?}")
                 })?;
-                Ok(())
+                Ok(source)
             }
         )
         .await
@@ -1946,15 +1797,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 // read-only file mode is safe for both overwrite-by-rename and
                 // eviction. Best-effort: a failure here (e.g. the temp file was
                 // already evicted out from under us) must not abort the emplace.
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Err(err) =
-                        fs::set_permissions(&from_path, std::fs::Permissions::from_mode(0o444))
-                            .await
-                    {
-                        warn!(?err, ?from_path, "Failed to set CAS blob read-only");
-                    }
+                if let Err(err) = fs::set_file_mode_readonly(&from_path, false).await {
+                    warn!(?err, ?from_path, "Failed to set CAS blob read-only");
                 }
                 let result = (rename_fn)(&from_path, &final_path).err_tip(|| {
                     format!(
@@ -1993,58 +1837,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     }
 
     /// Makes `file`'s contents durable with `sync_all` semantics.
-    ///
-    /// On macOS the naive equivalent (`fcntl(F_FULLFSYNC)` per file) is a
-    /// full device-cache flush that serializes at the device and dominates
-    /// many-small-blob uploads, so the flush is split into the cheap
-    /// per-file part (`fsync(2)`: push this file's pages to the device)
-    /// and a device-wide cache drain shared with every concurrent upload
-    /// via [`FlushCoalescer`]. Other platforms get their journal's group
-    /// commit for free and keep plain `sync_all`.
     async fn flush_durably(&self, file: &FileSlot) -> Result<(), Error> {
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::fd::AsRawFd;
-            let Some(flush_coalescer) = &self.flush_coalescer else {
-                return file.as_ref().sync_all().await.map_err(Into::into);
-            };
-            // Dup the handle so the blocking task owns its own fd: if
-            // this future is cancelled mid-await, the temp file's fd can
-            // close and be reused, and an already-started blocking task
-            // must never fsync an unrelated descriptor.
-            let file_dup = file
-                .as_ref()
-                .try_clone()
-                .await
-                .err_tip(|| "Failed to dup fd for fsync in filesystem store")?
-                .into_std()
-                .await;
-            // Deliberately NOT via `fs::call_with_permit`: the caller's
-            // `FileSlot` already holds an open-file permit, so requiring a
-            // second one here deadlocks when the semaphore is drained (the
-            // exact scenario the #2051 regression test pins at one
-            // permit). Concurrency is still bounded: every in-flight fsync
-            // belongs to an upload holding a `FileSlot` permit.
-            spawn_blocking!("filesystem_store_fsync", move || {
-                loop {
-                    if unsafe { libc::fsync(file_dup.as_raw_fd()) } == 0 {
-                        return Ok(());
-                    }
-                    let err = std::io::Error::last_os_error();
-                    // std's sync_all retries EINTR (cvt_r); match it.
-                    if err.kind() != std::io::ErrorKind::Interrupted {
-                        return Err(Error::from(err).append("fsync failed in filesystem store"));
-                    }
-                }
-            })
-            .await
-            .err_tip(|| "Failed to join fsync task in filesystem store")??;
-            flush_coalescer.commit().await
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            file.as_ref().sync_all().await.map_err(Into::into)
-        }
+        self.durability.flush_file(file).await
     }
 
     pub fn get_eviction_snapshot(&self) -> EvictionSnapshot {
@@ -2057,13 +1851,9 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     }
 
     /// Returns the number of device-wide durability barriers issued by this
-    /// store's macOS flush coalescer. Exposed so the integration test can pin
-    /// the batching behavior rather than only checking data correctness.
-    #[cfg(target_os = "macos")]
+    /// store's flush coalescer, or `None` on platforms without one.
     pub fn full_flush_count_for_test(&self) -> Option<u64> {
-        self.flush_coalescer
-            .as_ref()
-            .map(|coalescer| coalescer.full_flush_count.load(Ordering::Relaxed))
+        self.durability.full_flush_count_for_test()
     }
 
     // Separated out so tests can use this

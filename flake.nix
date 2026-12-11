@@ -257,11 +257,6 @@
 
         generate-toolchains = pkgs.callPackage ./tools/generate-toolchains.nix {};
 
-        build-chromium-tests =
-          pkgs.writeShellScriptBin
-          "build-chromium-tests"
-          ./deploy/chromium-example/build_chromium_tests.sh;
-
         docs = pkgs.callPackage ./tools/docs.nix {rust = pkgs.lre.stable-rust;};
 
         bazel = pkgs.writeShellScriptBin "bazel" ''
@@ -619,7 +614,6 @@
               pkgs.playwright-test
 
               # Additional tools from within our development environment.
-              build-chromium-tests
               docs
               generate-toolchains
               pkgs.lre.clang
@@ -647,6 +641,18 @@
               # Generate nativelink.bazelrc which gives Bazel invocations access
               # to NativeLink's read-only cache.
               ${config.nativelink.installationScript}
+
+              # Tag an engineer's own builds core-eng-individual. CI also enters
+              # this shell but tags its builds itself (tools/ci/ci_stage.py),
+              # so it gets no file.
+              if NL_GIT_WC=$(${pkgs.git}/bin/git rev-parse --show-toplevel 2> /dev/null); then
+                if [ -z "''${CI:-}''${BUILDKITE:-}''${GITHUB_ACTIONS:-}" ]; then
+                  echo 'build --build_metadata=pipeline=core-eng-individual' > "$NL_GIT_WC/local-metadata.bazelrc"
+                else
+                  rm -f "$NL_GIT_WC/local-metadata.bazelrc"
+                fi
+              fi
+              unset NL_GIT_WC
 
               # If on NixOS, generate nixos.bazelrc, which adds the required
               # NixOS binary paths to the bazel environment.
