@@ -5128,6 +5128,7 @@ mod worker_affinity_tests {
     };
     use nativelink_error::Error;
     use nativelink_metric::MetricsComponent;
+    use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::UpdateForWorker;
     use nativelink_util::action_messages::{
         ActionUniqueKey, ActionUniqueQualifier, OperationId, WorkerId,
     };
@@ -5201,8 +5202,23 @@ mod worker_affinity_tests {
             .collect()
     }
 
+    /// A scheduler and its workers' receiving ends, which keep their
+    /// channels open for as long as the test holds it.
+    struct Fleet {
+        scheduler: Arc<ApiWorkerScheduler>,
+        _workers: Vec<mpsc::Receiver<UpdateForWorker>>,
+    }
+
+    impl core::ops::Deref for Fleet {
+        type Target = Arc<ApiWorkerScheduler>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.scheduler
+        }
+    }
+
     /// A scheduler with `ids` connected, each with 4 CPUs.
-    fn scheduler_with(ids: &[WorkerId]) -> Arc<ApiWorkerScheduler> {
+    fn scheduler_with(ids: &[WorkerId]) -> Fleet {
         scheduler_of(
             &ids.iter()
                 .map(|id| (id.clone(), props(4)))
@@ -5247,7 +5263,7 @@ mod worker_affinity_tests {
     }
 
     /// A scheduler with each worker connected with its properties.
-    fn scheduler_of(workers: &[(WorkerId, PlatformProperties)]) -> Arc<ApiWorkerScheduler> {
+    fn scheduler_of(workers: &[(WorkerId, PlatformProperties)]) -> Fleet {
         let scheduler = ApiWorkerScheduler::new(
             Arc::new(NoopWorkerStateManager {}),
             Arc::new(PlatformPropertyManager::new(HashMap::from([(
@@ -5270,6 +5286,7 @@ mod worker_affinity_tests {
             Duration::from_secs(15),
             "scheduler".into(),
         );
+        let mut receivers = Vec::with_capacity(workers.len());
         {
             let mut inner = scheduler
                 .inner
@@ -5277,7 +5294,7 @@ mod worker_affinity_tests {
                 .expect("nothing else holds the lock yet");
             for (id, properties) in workers {
                 let (tx, rx) = mpsc::channel(8);
-                core::mem::forget(rx);
+                receivers.push(rx);
                 let worker = Worker::new(id.clone(), properties.clone(), tx, 0, 1);
                 inner
                     .capability_index
@@ -5286,7 +5303,10 @@ mod worker_affinity_tests {
             }
             inner.fleet_changed();
         }
-        scheduler
+        Fleet {
+            scheduler,
+            _workers: receivers,
+        }
     }
 
     /// A plan in which `warm` ran the key, last first, with `max_wait_s`.
