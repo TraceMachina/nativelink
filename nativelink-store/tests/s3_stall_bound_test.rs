@@ -186,6 +186,8 @@ async fn store_and_endpoint_with_streams(
     let address = listener.local_addr()?;
     // Windows of 64 KiB, so a slow reader here slows the sender, as a slow
     // link would, instead of the endpoint buffering the whole body.
+    // TCP_NODELAY on both ends: a small write held for the peer's delayed
+    // ACK waits tens of real milliseconds, and a paused clock runs past it.
     let server = tonic::transport::Server::builder()
         .initial_stream_window_size(65_535)
         .initial_connection_window_size(65_535)
@@ -198,7 +200,9 @@ async fn store_and_endpoint_with_streams(
         ))
         .unwrap()
         .add_service(endpoint.clone())
-        .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener));
+        .serve_with_incoming(
+            tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true)),
+        );
     let server = spawn!("s3_endpoint", async move {
         drop(server.await);
     });
@@ -208,11 +212,14 @@ async fn store_and_endpoint_with_streams(
     let tls = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
+    let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+    http.enforce_http(false);
+    http.set_nodelay(true);
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls)
         .https_only()
         .enable_http2()
-        .build();
+        .wrap_connector(http);
     let common = CommonObjectSpec {
         retry: Retry {
             max_retries,

@@ -232,6 +232,7 @@ rust_test_suite(
         "@crates//:http-body",
         "@crates//:http-body-util",
         "@crates//:hyper-rustls",
+        "@crates//:hyper-util",
         "@crates//:jiff",
         "@crates//:libc",
         "@crates//:memory-stats",
