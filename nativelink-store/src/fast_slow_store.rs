@@ -1405,7 +1405,8 @@ impl StoreDriver for FastSlowStore {
             .optimized_for(StoreOptimizations::NoopUpdates)
             || self.fast_direction == StoreDirection::ReadOnly
             || self.fast_direction == StoreDirection::Get
-            || (self.fast_is_cache(&key) && self.cache_skipped());
+            // With no slow tier to keep the write, the cache is its only home.
+            || (!ignore_slow && self.fast_is_cache(&key) && self.cache_skipped());
         if ignore_slow && ignore_fast {
             // We need to drain the reader to avoid the writer complaining that we dropped
             // the connection prematurely.

@@ -3641,6 +3641,32 @@ async fn a_write_the_cache_missed_drops_its_older_value() -> Result<(), Error> {
     Ok(())
 }
 
+/// Over a slow tier that takes no writes, the cache tier is a write's only
+/// home, so the cool-off never skips it: the write fails while the cache
+/// does, and lands in it once it answers.
+#[nativelink_test(start_paused = true)]
+async fn the_cool_off_never_skips_a_write_only_the_cache_tier_takes() -> Result<(), Error> {
+    let stores = cache_over_memory(true, StoreDirection::ReadOnly, None);
+    let digest = cached_digest();
+    stores.failing.store(true, Ordering::Release);
+    assert_eq!(stores.fast_slow.has(digest).await?, None);
+    assert!(
+        stores
+            .fast_slow
+            .update_oneshot(digest, CACHED.into())
+            .await
+            .is_err(),
+        "a write stored nowhere succeeded"
+    );
+    stores.failing.store(false, Ordering::Release);
+    stores
+        .fast_slow
+        .update_oneshot(digest, CACHED.into())
+        .await?;
+    assert_eq!(stores.cache.has(digest).await?, Some(CACHED.len() as u64));
+    Ok(())
+}
+
 /// After a cache tier fails it is skipped for a short cool-off, reads and
 /// writes alike, and tried again after it.
 #[nativelink_test(start_paused = true)]
