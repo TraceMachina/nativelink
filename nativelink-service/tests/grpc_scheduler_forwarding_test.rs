@@ -322,6 +322,7 @@ async fn grpc_scheduler_forwards_the_client_and_resolves_its_operation() -> Resu
         connections_per_endpoint: 0,
         // Mixed case on purpose, header names are case-insensitive.
         forward_headers: vec!["Authorization".to_string()],
+        answer_timeout_s: 0,
     })?);
     let front = make_execution_server(&store_manager, scheduler.clone())?;
 
@@ -441,6 +442,7 @@ async fn grpc_scheduler_reports_a_lost_upstream_as_unavailable() -> Result<(), E
         max_concurrent_requests: 0,
         connections_per_endpoint: 0,
         forward_headers: vec![],
+        answer_timeout_s: 0,
     })?);
     let front = make_execution_server(&store_manager, scheduler)?;
 
@@ -664,6 +666,7 @@ async fn grpc_scheduler_ends_the_client_stream_however_the_upstream_ends() -> Re
                 max_concurrent_requests: 0,
                 connections_per_endpoint: 0,
                 forward_headers: vec![],
+                answer_timeout_s: 0,
             })?);
             let front = make_execution_server(&store_manager, scheduler)?;
             let mut client_stream = if wait_execution {
@@ -725,11 +728,12 @@ async fn grpc_scheduler_ends_the_client_stream_however_the_upstream_ends() -> Re
 }
 
 /// The upstream never answers the first call, as one stuck on its way in.
-/// The forwarding scheduler gives it up and calls again, so the client's
-/// Execute, or its own `WaitExecution`, is answered and not left waiting for
-/// good.
+/// The forwarding scheduler gives it up, so the client is not left waiting
+/// for good. A `WaitExecution` is made again and answered. An Execute is sent
+/// once and the client gets `DeadlineExceeded`: the upstream may have queued
+/// it, and an uncacheable action sent again would run twice.
 #[nativelink_test]
-async fn a_call_the_upstream_never_answers_is_made_again() -> Result<(), Error> {
+async fn a_call_the_upstream_never_answers_is_given_up() -> Result<(), Error> {
     let store_manager = Arc::new(StoreManager::new());
     store_manager.add_store(
         "main_cas",
@@ -767,31 +771,29 @@ async fn a_call_the_upstream_never_answers_is_made_again() -> Result<(), Error> 
             unanswered_left: AtomicUsize::new(1),
         })
         .await?;
-        let scheduler = Arc::new(
-            GrpcScheduler::new_with_jitter(
-                &GrpcSpec {
-                    endpoint: GrpcEndpoint {
-                        address: format!("http://127.0.0.1:{port}"),
-                        tls_config: None,
-                        concurrency_limit: None,
-                        connect_timeout_s: 0,
-                        tcp_keepalive_s: 0,
-                        http2_keepalive_interval_s: 0,
-                        http2_keepalive_timeout_s: 0,
-                    },
-                    retry: Retry {
-                        max_retries: 1,
-                        delay: 0.0,
-                        ..Retry::default()
-                    },
-                    max_concurrent_requests: 0,
-                    connections_per_endpoint: 0,
-                    forward_headers: vec![],
+        let scheduler = Arc::new(GrpcScheduler::new_with_jitter(
+            &GrpcSpec {
+                endpoint: GrpcEndpoint {
+                    address: format!("http://127.0.0.1:{port}"),
+                    tls_config: None,
+                    concurrency_limit: None,
+                    connect_timeout_s: 0,
+                    tcp_keepalive_s: 0,
+                    http2_keepalive_interval_s: 0,
+                    http2_keepalive_timeout_s: 0,
                 },
-                Arc::new(|delay| delay),
-            )?
-            .with_answer_bound(Duration::from_millis(500)),
-        );
+                retry: Retry {
+                    max_retries: 1,
+                    delay: 0.0,
+                    ..Retry::default()
+                },
+                max_concurrent_requests: 0,
+                connections_per_endpoint: 0,
+                forward_headers: vec![],
+                answer_timeout_s: 1,
+            },
+            Arc::new(|delay| delay),
+        )?);
         let front = make_execution_server(&store_manager, scheduler)?;
         let answered = tokio::time::timeout(Duration::from_secs(10), async {
             let mut operations = if wait_execution {
@@ -827,9 +829,14 @@ async fn a_call_the_upstream_never_answers_is_made_again() -> Result<(), Error> 
                 "wait_execution {wait_execution}: the client was left waiting"
             )
         })?;
+        let expected = if wait_execution {
+            Ok(true)
+        } else {
+            Err(Code::DeadlineExceeded)
+        };
         assert_eq!(
             answered.map_err(|status| status.code()),
-            Ok(true),
+            expected,
             "wait_execution {wait_execution}"
         );
     }
