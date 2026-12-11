@@ -536,10 +536,10 @@ most automatically generated changelogs provide.
    ```
 
    The tag push starts a `nativelink-post-merge` build of the tag on
-   Buildkite. A hosted Mac builds and tests the macOS binary, then a
-   `nativelink-deploy` build named `Release v1.x.y` builds the Linux binaries,
-   pushes the four images tagged `v1.x.y` to GHCR, signs every asset and
-   uploads them to a draft release. Don't create or publish the release in
+   Buildkite, which starts a `nativelink-deploy` build named `Release v1.x.y`.
+   That build builds the Linux, macOS and Windows binaries, pushes the four
+   images tagged `v1.x.y` to GHCR, signs every asset and uploads them to a
+   draft release. Don't create or publish the release in
    GitHub's Releases page first: a tag that page creates sends Buildkite no
    push, so nothing builds. Forks run nothing, so there is no dry run
    in your fork: to try the images of the release commit first, start a

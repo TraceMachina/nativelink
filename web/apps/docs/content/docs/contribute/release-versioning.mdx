@@ -70,9 +70,9 @@ The shape of it:
   </li>
   <li>
     **Push the tag upstream.** That starts a `nativelink-post-merge` build of
-    the tag on Buildkite, which builds the macOS binary on a hosted Mac and
-    then a `nativelink-deploy` build that pushes the images, signs every
-    asset and uploads them to a draft release. Forks run nothing, so to try
+    the tag on Buildkite, which starts a `nativelink-deploy` build that
+    builds the binaries, pushes the images, signs every asset and uploads
+    them to a draft release. Forks run nothing, so to try
     the images first, start a `nativelink-core-eng-individual` build of the
     release commit with `CI_FULL=1`.
   </li>
@@ -98,8 +98,8 @@ The shape of it:
 
 | Buildkite step file | Runs on | Produces |
 | --- | --- | --- |
-| `.buildkite/release.yml` | `nativelink-post-merge`, for a `v*.*.*` tag push | The macOS tarball, built and tested on a hosted Mac |
-| `.buildkite/deploy/release.yml` | `nativelink-deploy`, started by the above | Four OCI images tagged with the release, signed assets on a draft release, then publishing, the release references check and the config reference PR |
+| `.buildkite/release.yml` | `nativelink-post-merge`, for a `v*.*.*` tag push | A `nativelink-deploy` release build of the tag |
+| `.buildkite/deploy/release.yml` | `nativelink-deploy`, started by the above | Four OCI images tagged with the release; the Linux binaries, the macOS binary from a hosted Mac and the Windows binary, signed on a draft release; then publishing, the release references check and the config reference PR |
 | `.buildkite/deploy/images.yml` | `nativelink-deploy`, for each push to `main` | A `YYYY-MM-DD-<sha>` image plus a Trivy scan |
 | `.buildkite/deploy/config-reference.yml` | `nativelink-deploy`, weekly | Regenerated config reference PR |
 
