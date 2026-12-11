@@ -141,6 +141,7 @@ impl InputTree {
                     .to_str()
                     .ok_or_else(|| make_input_err!("non-UTF8 test path"))?,
                 &self.downloads,
+                &[],
             )
             .await?;
         }
