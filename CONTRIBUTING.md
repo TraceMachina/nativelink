@@ -542,7 +542,7 @@ most automatically generated changelogs provide.
    uploads them to a draft release. Don't create or publish the release in
    GitHub's Releases page first: a tag that page creates sends Buildkite no
    push, so nothing builds. Forks run nothing, so there is no dry run
-   in your fork: to try the release commit's images first, start a
+   in your fork: to try the images of the release commit first, start a
    `nativelink-core-eng-individual` build of it with `CI_FULL=1`.
 
 7. Wait for the `Sign and upload v1.x.y` step, then check that the draft
