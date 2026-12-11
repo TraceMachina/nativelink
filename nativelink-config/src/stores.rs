@@ -1763,7 +1763,9 @@ pub struct ClientTlsConfig {
     #[serde(default, deserialize_with = "convert_optional_string_with_shellexpand")]
     pub key_file: Option<String>,
 
-    /// If set the client will use the native roots for TLS connections.
+    /// If set the client will use the native roots for TLS connections,
+    /// instead of `ca_file`. A client certificate set with `cert_file` and
+    /// `key_file` is still presented.
     ///
     /// Default: false
     #[serde(default)]
