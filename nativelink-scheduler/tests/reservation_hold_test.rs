@@ -12,33 +12,42 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::ops::Bound;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use futures::{Stream, StreamExt};
 use mock_instant::thread_local::MockClock;
 use nativelink_config::schedulers::{PropertyType, ReservationHoldSpec, SimpleSpec};
 use nativelink_error::{Error, ResultExt};
 use nativelink_macro::nativelink_test;
+use nativelink_metric::MetricsComponent;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     UpdateForWorker, WorkerLoad, update_for_worker,
 };
 use nativelink_scheduler::api_worker_scheduler::hold_owner;
-use nativelink_scheduler::awaited_action_db::PeerScheduler;
+use nativelink_scheduler::awaited_action_db::{
+    ActionListingOptions, AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, PeerScheduler,
+    SortedAwaitedAction, SortedAwaitedActionState,
+};
 use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_util::action_messages::{
-    ActionResult, ActionStage, ActionUniqueQualifier, OperationId, WorkerId,
+    ActionInfo, ActionResult, ActionStage, ActionUniqueQualifier, OperationId, WorkerId,
 };
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
+use nativelink_util::metrics::AgeBuckets;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ClientStateManager, UpdateOperationType,
 };
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
+use nativelink_util::store_trait::ListingCompleteness;
 use pretty_assertions::assert_eq;
 use tokio::sync::{Notify, mpsc};
 use utils::scheduler_utils::make_base_action_info;
@@ -151,18 +160,32 @@ async fn add_worker(
     add_worker_with(scheduler, name, false).await
 }
 
+/// The priority `make_base_action_info` gives an action.
+const DEFAULT_PRIORITY: i32 = 0;
+
 async fn add_action(
     scheduler: &SimpleScheduler,
     listeners: &mut Listeners,
     digest_byte: u8,
     kb: u64,
 ) -> Result<ActionUniqueQualifier, Error> {
+    add_action_with_priority(scheduler, listeners, digest_byte, kb, DEFAULT_PRIORITY).await
+}
+
+async fn add_action_with_priority(
+    scheduler: &SimpleScheduler,
+    listeners: &mut Listeners,
+    digest_byte: u8,
+    kb: u64,
+    priority: i32,
+) -> Result<ActionUniqueQualifier, Error> {
     let mut action_info = make_base_action_info(
         UNIX_EPOCH + MockClock::time(),
         DigestInfo::new([digest_byte; 32], 512),
     );
-    Arc::make_mut(&mut action_info).platform_properties =
-        HashMap::from([("memory_kb".to_string(), kb.to_string())]);
+    let info = Arc::make_mut(&mut action_info);
+    info.platform_properties = HashMap::from([("memory_kb".to_string(), kb.to_string())]);
+    info.priority = priority;
     let unique_qualifier = action_info.unique_qualifier.clone();
     let listener = scheduler
         .add_action(OperationId::default(), action_info)
@@ -427,6 +450,632 @@ async fn an_action_one_completion_makes_room_for_gets_no_hold() -> Result<(), Er
     add_action(&scheduler, &mut listeners, 12, WORKER_KB - 3 * SMALL_KB).await?;
     pass_after(&scheduler, HOLD_AFTER_S).await?;
     assert_eq!(held(&scheduler).await, Vec::<String>::new());
+    Ok(())
+}
+
+/// Fills a worker four at a time, so room on a worker of these opens a
+/// quarter at a time.
+const MEDIUM_KB: u64 = 25_000;
+/// Fits a worker beside one medium action and no more: beside another
+/// heavy action there is room for it once that one finishes.
+const HEAVY_KB: u64 = 60_000;
+
+/// One heavy action running beside a medium one on one worker, four medium
+/// ones filling the other, and a heavy action queued for each of `queued`
+/// (their digest bytes): one completion (the running heavy one) would make
+/// room for any of them, on that worker only. Returns the worker running
+/// the heavy action and the other one, the operation ids of the medium
+/// actions on the other, and the queued heavy actions.
+async fn a_heavy_action_running_and_queued(
+    scheduler: &SimpleScheduler,
+    listeners: &mut Listeners,
+    a: &mut mpsc::Receiver<UpdateForWorker>,
+    b: &mut mpsc::Receiver<UpdateForWorker>,
+    queued: &[u8],
+) -> Result<
+    (
+        &'static str,
+        &'static str,
+        Vec<String>,
+        Vec<ActionUniqueQualifier>,
+    ),
+    Error,
+> {
+    add_action(scheduler, listeners, 1, HEAVY_KB).await?;
+    let (on_a, on_b) = (dispatches(a), dispatches(b));
+    let (heavy_worker, other) = match (on_a.len(), on_b.len()) {
+        (1, 0) => ("a", "b"),
+        (0, 1) => ("b", "a"),
+        got => panic!("the first heavy action runs on one worker, got {got:?}"),
+    };
+    for digest in 2..7 {
+        add_action(scheduler, listeners, digest, MEDIUM_KB).await?;
+    }
+    let (on_a, on_b) = (dispatches(a), dispatches(b));
+    let (beside_heavy, on_other) = if heavy_worker == "a" {
+        (on_a, on_b)
+    } else {
+        (on_b, on_a)
+    };
+    assert_eq!(
+        (beside_heavy.len(), on_other.len()),
+        (1, 4),
+        "one medium action beside the heavy one, four on the other worker"
+    );
+    let mut heavy = Vec::new();
+    for digest in queued {
+        heavy.push(add_action(scheduler, listeners, *digest, HEAVY_KB).await?);
+    }
+    assert_eq!(
+        (dispatches(a).len(), dispatches(b).len()),
+        (0, 0),
+        "the queued heavy actions fit neither worker"
+    );
+    Ok((
+        heavy_worker,
+        other,
+        on_other.into_iter().map(|(id, _)| id).collect(),
+        heavy,
+    ))
+}
+
+/// `a_heavy_action_running_and_queued` with two heavy actions queued.
+async fn a_heavy_action_running_and_two_queued(
+    scheduler: &SimpleScheduler,
+    listeners: &mut Listeners,
+    a: &mut mpsc::Receiver<UpdateForWorker>,
+    b: &mut mpsc::Receiver<UpdateForWorker>,
+) -> Result<(&'static str, &'static str, Vec<String>), Error> {
+    let (heavy_worker, other, medium_on_other, _) =
+        a_heavy_action_running_and_queued(scheduler, listeners, a, b, &[7, 8]).await?;
+    Ok((heavy_worker, other, medium_on_other))
+}
+
+/// One medium action on `worker` finishes and a medium action that joins
+/// the queue now takes the quarter that opened, with `priority`: too small
+/// a piece for a heavy action. Returns the newer action's operation id.
+async fn a_newer_medium_action_takes_a_quarter(
+    scheduler: &SimpleScheduler,
+    listeners: &mut Listeners,
+    worker: &str,
+    rx: &mut mpsc::Receiver<UpdateForWorker>,
+    finishing: &str,
+    digest_byte: u8,
+    priority: i32,
+) -> Result<String, Error> {
+    complete(scheduler, worker, finishing).await?;
+    add_action_with_priority(scheduler, listeners, digest_byte, MEDIUM_KB, priority).await?;
+    let newer = dispatches(rx);
+    assert_eq!(
+        memory_of(&newer),
+        vec![MEDIUM_KB],
+        "the newer medium action takes the room a heavy one cannot use"
+    );
+    Ok(newer[0].0.clone())
+}
+
+/// Heavy actions queue while one of their size runs: one completion would
+/// make room for one of them, and until anything newer is placed that is a
+/// turn to wait for. But the other worker hands its room out a quarter at
+/// a time to medium actions that joined the queue after the heavy ones had
+/// waited `hold_after_s`. Once what it has given those, with what it has
+/// free, would have held a heavy action, the turn is not coming on its
+/// own, and that worker is held for a heavy action though one completion
+/// elsewhere would make room for it.
+///
+/// The worker held is the one that gave its room away, whose room is known
+/// to come free. The worker running the first heavy action has the fewest
+/// actions and is not held: a hold there would wait on that one action,
+/// which is the turn the other queued heavy action already has. Each
+/// further hold takes another worker that is giving its room away, as
+/// `hold_many_queued_test` shows on a fleet.
+#[nativelink_test]
+async fn actions_passed_over_while_one_completion_would_fit_them_are_held() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options {
+        max_held_workers: 2,
+        ..Options::default()
+    });
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    let (heavy_worker, other, medium_on_other) =
+        a_heavy_action_running_and_two_queued(&scheduler, &mut listeners, &mut a, &mut b).await?;
+    let (heavy_rx, other_rx) = if heavy_worker == "a" {
+        (&mut a, &mut b)
+    } else {
+        (&mut b, &mut a)
+    };
+
+    // Waited long enough, but nothing newer has been given room.
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "nothing has passed the heavy actions over yet"
+    );
+
+    // One newer medium action, then two: room that would not have held a
+    // heavy action even if the worker had kept all of it.
+    let mut newer = Vec::new();
+    for (index, digest) in [(0, 9), (1, 10)] {
+        newer.push(
+            a_newer_medium_action_takes_a_quarter(
+                &scheduler,
+                &mut listeners,
+                other,
+                other_rx,
+                &medium_on_other[index],
+                digest,
+                DEFAULT_PRIORITY,
+            )
+            .await?,
+        );
+        pass_after(&scheduler, 1).await?;
+        assert_eq!(
+            held(&scheduler).await,
+            Vec::<String>::new(),
+            "{} of the worker given to newer actions is less than a heavy action needs",
+            (index + 1) * 25_000
+        );
+    }
+
+    // A third quarter opens: with the half given to newer actions that
+    // is three quarters of the worker, more than a heavy action needs.
+    // That worker is held; the one running the first heavy action, which
+    // gave nothing away, is not, though a second hold is allowed.
+    complete(&scheduler, other, &medium_on_other[2]).await?;
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        vec![other.to_string()],
+        "the worker that gave its room away is held, and only it"
+    );
+
+    // The room on the held worker is kept: a medium action queued now gets
+    // none of it, and once the worker has drained a queued heavy action
+    // runs there, while the first heavy action is still running.
+    add_action(&scheduler, &mut listeners, 11, MEDIUM_KB).await?;
+    assert_eq!(
+        (dispatches(heavy_rx).len(), dispatches(other_rx).len()),
+        (0, 0),
+        "the held worker takes nothing but its action"
+    );
+    complete(&scheduler, other, &medium_on_other[3]).await?;
+    for operation_id in &newer {
+        complete(&scheduler, other, operation_id).await?;
+    }
+    scheduler.do_try_match_for_test().await?;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        memory_of(&dispatches(other_rx)),
+        vec![HEAVY_KB],
+        "the drained worker runs the heavy action it was held for"
+    );
+    Ok(())
+}
+
+/// A build queues its actions in a burst: the medium actions join the
+/// queue a moment after the heavy ones, long before those have waited
+/// `hold_after_s`, and are still being placed long after. They are behind
+/// the heavy actions in the queue all the same, and each one placed once
+/// the heavy actions were due a hold is room given away. One placed before
+/// that is not: no hold was due then.
+#[nativelink_test]
+async fn actions_queued_in_a_burst_pass_one_over_once_it_is_due() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options {
+        max_held_workers: 2,
+        ..Options::default()
+    });
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    let (heavy_worker, other, medium_on_other) =
+        a_heavy_action_running_and_two_queued(&scheduler, &mut listeners, &mut a, &mut b).await?;
+    let other_rx = if heavy_worker == "a" { &mut b } else { &mut a };
+
+    // The burst, a second behind the heavy actions: no worker has a
+    // quarter free, so all of it waits.
+    MockClock::advance(Duration::from_secs(1));
+    for digest in 9..14 {
+        add_action(&scheduler, &mut listeners, digest, MEDIUM_KB).await?;
+    }
+    assert_eq!(dispatches(other_rx).len(), 0);
+
+    // A quarter opens before the heavy actions are due a hold, and the
+    // first of the burst takes it.
+    let mut burst_running = Vec::new();
+    complete(&scheduler, other, &medium_on_other[0]).await?;
+    scheduler.do_try_match_for_test().await?;
+    tokio::task::yield_now().await;
+    let placed = dispatches(other_rx);
+    assert_eq!(memory_of(&placed), vec![MEDIUM_KB]);
+    burst_running.push(placed[0].0.clone());
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    assert_eq!(held(&scheduler).await, Vec::<String>::new());
+
+    // Two more quarters go to the burst once the heavy actions are due.
+    // With the one given before, that is three quarters of the worker,
+    // but only two count: less than a heavy action needs.
+    for index in [1, 2] {
+        complete(&scheduler, other, &medium_on_other[index]).await?;
+        pass_after(&scheduler, 1).await?;
+        let placed = dispatches(other_rx);
+        assert_eq!(memory_of(&placed), vec![MEDIUM_KB]);
+        burst_running.push(placed[0].0.clone());
+        assert_eq!(
+            held(&scheduler).await,
+            Vec::<String>::new(),
+            "{index} of the burst placed since the heavy actions were due is not enough room"
+        );
+    }
+
+    // A fourth quarter opens: with the two given since the heavy actions
+    // were due, the worker would have held one. It is held, and the next
+    // of the burst does not get the quarter.
+    complete(&scheduler, other, &medium_on_other[3]).await?;
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        vec![other.to_string()],
+        "actions that joined before the heavy ones were due still pass them over"
+    );
+    assert_eq!(dispatches(other_rx).len(), 0);
+
+    for operation_id in &burst_running {
+        complete(&scheduler, other, operation_id).await?;
+    }
+    scheduler.do_try_match_for_test().await?;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        memory_of(&dispatches(other_rx)),
+        vec![HEAVY_KB],
+        "the drained worker runs the heavy action it was held for"
+    );
+    Ok(())
+}
+
+/// Fits a worker alone, and beside another of its size once that one
+/// finishes.
+const HEAVIER_KB: u64 = 80_000;
+
+/// A worker that declined a heavy action while idle is not offered that
+/// much again until it reports it free, so it is not a worker the action
+/// can be held on, and room it gives to later arrivals is not room the
+/// action was passed over for. The only other worker is running the action
+/// it waits its turn behind: nothing is held, least of all that one.
+#[nativelink_test]
+async fn room_on_a_worker_that_declined_idle_is_not_room_given_away() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options {
+        live_memory_veto: true,
+        max_held_workers: 2,
+        ..Options::default()
+    });
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    add_action(&scheduler, &mut listeners, 1, HEAVIER_KB).await?;
+    let (on_a, on_b) = (dispatches(&mut a), dispatches(&mut b));
+    let (declining, declining_rx) = match (on_a.len(), on_b.len()) {
+        (1, 0) => ("b", &mut b),
+        (0, 1) => ("a", &mut a),
+        got => panic!("the first heavy action runs on one worker, got {got:?}"),
+    };
+
+    // The second goes to the idle worker, which declines it and then
+    // reports less free than it asks.
+    add_action(&scheduler, &mut listeners, 2, HEAVIER_KB).await?;
+    let sent = dispatches(declining_rx);
+    assert_eq!(memory_of(&sent), vec![HEAVIER_KB]);
+    scheduler
+        .worker_dispatch_declined(
+            &worker_id(declining),
+            &OperationId::from(sent[0].0.as_str()),
+            "load".to_string(),
+            Some(HEAVIER_KB),
+        )
+        .await?;
+    tokio::task::yield_now().await;
+    report_free(&scheduler, declining, HEAVIER_KB - 5_000).await?;
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    assert_eq!(dispatches(declining_rx).len(), 0, "not offered it again");
+    assert_eq!(held(&scheduler).await, Vec::<String>::new());
+
+    // A medium action that joins now runs on the worker that declined.
+    MockClock::advance(Duration::from_secs(1));
+    add_action(&scheduler, &mut listeners, 3, MEDIUM_KB).await?;
+    assert_eq!(memory_of(&dispatches(declining_rx)), vec![MEDIUM_KB]);
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "the heavy action could not be held on the worker that gave the room"
+    );
+    Ok(())
+}
+
+/// With replicas sharing a queue, the one the hash names holds for an
+/// action. For an action passed over it does so only when its own workers
+/// show it, and the workers giving their room away may all be connected to
+/// another replica. That replica leaves the owner its turn, as long as a
+/// hold may last, and then holds for the action itself.
+#[nativelink_test]
+async fn an_action_passed_over_here_is_held_for_once_its_owner_had_its_turn() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options::default());
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    let (heavy_worker, other, medium_on_other, heavy) =
+        a_heavy_action_running_and_queued(&scheduler, &mut listeners, &mut a, &mut b, &[7]).await?;
+    let other_rx = if heavy_worker == "a" { &mut b } else { &mut a };
+
+    // A peer whose workers would fit the heavy action, under whichever
+    // name makes the hash give the action to it.
+    let local = scheduler.scheduler_id_for_test().to_string();
+    let peer = ["!peer", "~peer"]
+        .into_iter()
+        .find(|peer| {
+            let mut owners = vec![local.as_str(), *peer];
+            owners.sort_unstable();
+            hold_owner(&heavy[0], &owners) == *peer
+        })
+        .expect("one of the names sorts where the hash points");
+    scheduler
+        .set_peer_schedulers_for_test(vec![PeerScheduler {
+            scheduler_id: peer.to_string(),
+            workers: vec![PlatformProperties::new(HashMap::from([(
+                "memory_kb".to_string(),
+                PlatformPropertyValue::Minimum(WORKER_KB),
+            )]))],
+            renews_worker_leases: true,
+        }])
+        .await;
+
+    // The heavy action is passed over on this scheduler's workers.
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    for (index, digest) in [(0, 9), (1, 10)] {
+        a_newer_medium_action_takes_a_quarter(
+            &scheduler,
+            &mut listeners,
+            other,
+            other_rx,
+            &medium_on_other[index],
+            digest,
+            DEFAULT_PRIORITY,
+        )
+        .await?;
+        pass_after(&scheduler, 1).await?;
+    }
+    complete(&scheduler, other, &medium_on_other[2]).await?;
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "the peer's turn to hold for it"
+    );
+
+    // The clock is three seconds past when the action was due a hold.
+    pass_after(&scheduler, MAX_HOLD_S - 4).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "the peer's turn lasts as long as a hold may"
+    );
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        vec![other.to_string()],
+        "still passed over here after the peer's turn: held for here"
+    );
+    Ok(())
+}
+
+/// Newer actions that are more urgent are placed first by the order of the
+/// queue, which is not the heavy actions being passed over: no worker is
+/// held until actions no more urgent than they are have taken that room.
+#[nativelink_test]
+async fn more_urgent_newer_actions_do_not_pass_one_over() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options {
+        max_held_workers: 2,
+        ..Options::default()
+    });
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    let (heavy_worker, other, medium_on_other) =
+        a_heavy_action_running_and_two_queued(&scheduler, &mut listeners, &mut a, &mut b).await?;
+    let other_rx = if heavy_worker == "a" { &mut b } else { &mut a };
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+
+    let mut urgent = Vec::new();
+    for (index, digest) in [(0, 9), (1, 10), (2, 11)] {
+        urgent.push(
+            a_newer_medium_action_takes_a_quarter(
+                &scheduler,
+                &mut listeners,
+                other,
+                other_rx,
+                &medium_on_other[index],
+                digest,
+                DEFAULT_PRIORITY + 1,
+            )
+            .await?,
+        );
+    }
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "more urgent actions placed first are the queue's order"
+    );
+
+    // The same room given to newer actions no more urgent than the heavy
+    // ones is their being passed over.
+    for (index, digest) in [(0, 12), (1, 13)] {
+        a_newer_medium_action_takes_a_quarter(
+            &scheduler,
+            &mut listeners,
+            other,
+            other_rx,
+            &urgent[index],
+            digest,
+            DEFAULT_PRIORITY,
+        )
+        .await?;
+    }
+    complete(&scheduler, other, &urgent[2]).await?;
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(held(&scheduler).await, vec![other.to_string()]);
+    Ok(())
+}
+
+/// Room a worker has free but the action cannot use there is not room
+/// given away: a worker that reports too little memory free for a heavy
+/// action is vetoed for it, whatever the ledger says is left. A small
+/// action placed there later took nothing the heavy one was waiting for,
+/// so no worker is held.
+#[nativelink_test]
+async fn room_an_action_cannot_use_is_not_its_being_passed_over() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options {
+        live_memory_veto: true,
+        ..Options::default()
+    });
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    report_free(&scheduler, "a", 2 * SMALL_KB).await?;
+    add_action(&scheduler, &mut listeners, 1, HEAVY_KB).await?;
+    assert_eq!(
+        dispatches(&mut a).len(),
+        0,
+        "the worker reports too little free for the heavy action"
+    );
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    assert_eq!(held(&scheduler).await, Vec::<String>::new());
+
+    add_action(&scheduler, &mut listeners, 2, SMALL_KB).await?;
+    assert_eq!(memory_of(&dispatches(&mut a)), vec![SMALL_KB]);
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "the ledger had room for the heavy action all along; the small one took none of it"
+    );
+    Ok(())
+}
+
+/// An action that ran and comes back to the queue keeps the time it first
+/// joined. What was placed while it ran did not pass it over: it was not
+/// waiting. It is passed over only by what joins the queue after it has
+/// waited `hold_after_s` since it was queued again.
+#[nativelink_test]
+async fn a_requeued_action_is_not_passed_over_by_what_ran_meanwhile() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options::default());
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    add_action(&scheduler, &mut listeners, 1, HEAVY_KB).await?;
+    let (on_a, on_b) = (dispatches(&mut a), dispatches(&mut b));
+    let (heavy_worker, other) = match (on_a.len(), on_b.len()) {
+        (1, 0) => ("a", "b"),
+        (0, 1) => ("b", "a"),
+        got => panic!("the heavy action runs on one worker, got {got:?}"),
+    };
+    let (heavy_rx, other_rx) = if heavy_worker == "a" {
+        (&mut a, &mut b)
+    } else {
+        (&mut b, &mut a)
+    };
+
+    // While the heavy action runs, and long after it first joined the
+    // queue, medium actions arrive. Leave two on the other worker and none
+    // beside the heavy action.
+    MockClock::advance(Duration::from_secs(HOLD_AFTER_S + 10));
+    for digest in 2..5 {
+        add_action(&scheduler, &mut listeners, digest, MEDIUM_KB).await?;
+    }
+    for (operation_id, _) in dispatches(heavy_rx) {
+        complete(&scheduler, heavy_worker, &operation_id).await?;
+    }
+    let mut medium_on_other: Vec<String> =
+        dispatches(other_rx).into_iter().map(|(id, _)| id).collect();
+    while medium_on_other.len() > 2 {
+        let operation_id = medium_on_other.remove(0);
+        complete(&scheduler, other, &operation_id).await?;
+    }
+    assert_eq!(medium_on_other.len(), 2);
+
+    // The heavy action's worker is lost and the action queues again. The
+    // other worker has half its room free: one medium action finishing
+    // would make room. Past the wait for a worker it did not fail on,
+    // nothing has been placed since it queued again, so nothing is held.
+    scheduler.remove_worker(&worker_id(heavy_worker)).await?;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        dispatches(other_rx).len(),
+        0,
+        "the heavy action does not fit yet"
+    );
+    // Five seconds back in the queue it is not yet due a hold, though it
+    // first joined the queue long ago, and is not counted as left waiting
+    // its turn for one.
+    pass_after(&scheduler, 5).await?;
+    assert_eq!(
+        scheduler.waiting_turn_for_test().await,
+        AgeBuckets::default(),
+        "an action just queued again has not waited `hold_after_s`"
+    );
+    pass_after(&scheduler, HOLD_AFTER_S - 4).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "what was placed while the action ran did not pass it over"
+    );
+    // Now it is, by how long it has waited since it was queued again.
+    let waiting = scheduler.waiting_turn_for_test().await;
+    assert_eq!(waiting.counts().iter().sum::<u64>(), 1);
+    assert_eq!(waiting.oldest(), Duration::from_secs(HOLD_AFTER_S + 1));
+
+    // It was only waiting its turn: one medium action finishes and it runs.
+    complete(&scheduler, other, &medium_on_other[0]).await?;
+    scheduler.do_try_match_for_test().await?;
+    tokio::task::yield_now().await;
+    assert_eq!(memory_of(&dispatches(other_rx)), vec![HEAVY_KB]);
+    Ok(())
+}
+
+/// A full fleet served in turn holds nothing: as actions finish the oldest
+/// queued action takes the room, so what runs never joined the queue long
+/// after what still waits.
+#[nativelink_test]
+async fn a_queue_served_in_turn_gets_no_hold() -> Result<(), Error> {
+    let scheduler = make_scheduler(Options {
+        max_held_workers: 2,
+        ..Options::default()
+    });
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    for digest in 1..9 {
+        add_action(&scheduler, &mut listeners, digest, SMALL_KB).await?;
+    }
+    let mut running: Vec<(&str, String)> = Vec::new();
+    running.extend(dispatches(&mut a).into_iter().map(|(id, _)| ("a", id)));
+    running.extend(dispatches(&mut b).into_iter().map(|(id, _)| ("b", id)));
+    assert_eq!(running.len(), 8);
+    // A backlog that arrives over several times `hold_after_s`, and is
+    // served one completion at a time, oldest first.
+    for digest in 9..15 {
+        add_action(&scheduler, &mut listeners, digest, SMALL_KB).await?;
+        pass_after(&scheduler, HOLD_AFTER_S / 2).await?;
+    }
+    for _ in 0..6 {
+        let (worker, operation_id) = running.remove(0);
+        complete(&scheduler, worker, &operation_id).await?;
+        pass_after(&scheduler, HOLD_AFTER_S).await?;
+        running.extend(dispatches(&mut a).into_iter().map(|(id, _)| ("a", id)));
+        running.extend(dispatches(&mut b).into_iter().map(|(id, _)| ("b", id)));
+        assert_eq!(running.len(), 8, "the room went to a queued action");
+        assert_eq!(held(&scheduler).await, Vec::<String>::new());
+    }
     Ok(())
 }
 
@@ -891,6 +1540,266 @@ async fn replicas_take_turns_holding() -> Result<(), Error> {
         usize::from(!local_owns),
         "the other action falls to the other owner ({})",
         hold_owner(&other, &owners)
+    );
+    Ok(())
+}
+
+/// A mid-listing rewrite can drop a queued row from a deferred-`LOAD` pass,
+/// and concurrent peer dispatches can make a listing incomplete. When a pass
+/// reports an incomplete listing, `do_try_match` checks each unseen held action
+/// directly in the store:
+/// - if the held action is still `Queued`, its worker hold stays intact so
+///   smaller actions cannot steal the draining worker;
+/// - if the held action is no longer `Queued` (e.g. a peer replica placed it),
+///   its hold is released immediately instead of waiting out `max_hold_s`;
+/// - holds past `max_hold_s` still expire even while the listing is incomplete;
+/// - a complete pass releases any unseen hold without per-action point reads.
+#[nativelink_test]
+async fn incomplete_listing_verifies_held_actions_directly() -> Result<(), Error> {
+    #[derive(MetricsComponent)]
+    struct DroppingDb<A: AwaitedActionDb> {
+        inner: Arc<A>,
+        drop_large: Arc<AtomicBool>,
+        mark_incomplete: Arc<AtomicBool>,
+    }
+
+    impl<A: AwaitedActionDb> AwaitedActionDb for DroppingDb<A> {
+        type Subscriber = A::Subscriber;
+
+        async fn get_awaited_action_by_id(
+            &self,
+            client_operation_id: &OperationId,
+        ) -> Result<Option<Self::Subscriber>, Error> {
+            self.inner
+                .get_awaited_action_by_id(client_operation_id)
+                .await
+        }
+
+        async fn get_all_awaited_actions(
+            &self,
+        ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+            self.inner.get_all_awaited_actions().await
+        }
+
+        async fn get_by_operation_id(
+            &self,
+            operation_id: &OperationId,
+        ) -> Result<Option<Self::Subscriber>, Error> {
+            self.inner.get_by_operation_id(operation_id).await
+        }
+
+        async fn get_range_of_actions(
+            &self,
+            state: SortedAwaitedActionState,
+            start: Bound<SortedAwaitedAction>,
+            end: Bound<SortedAwaitedAction>,
+            desc: bool,
+        ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+            self.get_range_of_actions_tracked(
+                state,
+                start,
+                end,
+                desc,
+                ActionListingOptions::default(),
+            )
+            .await
+            .map(|(stream, _)| stream)
+        }
+
+        async fn get_range_of_actions_tracked(
+            &self,
+            state: SortedAwaitedActionState,
+            start: Bound<SortedAwaitedAction>,
+            end: Bound<SortedAwaitedAction>,
+            desc: bool,
+            options: ActionListingOptions,
+        ) -> Result<
+            (
+                impl Stream<Item = Result<Self::Subscriber, Error>> + Send,
+                ListingCompleteness,
+            ),
+            Error,
+        > {
+            let (raw_stream, completeness) = self
+                .inner
+                .get_range_of_actions_tracked(state, start, end, desc, options)
+                .await?;
+            let mut items: Vec<_> = raw_stream.collect().await;
+            if matches!(state, SortedAwaitedActionState::Queued) {
+                if self.drop_large.load(Ordering::Acquire) {
+                    let mut filtered = Vec::with_capacity(items.len());
+                    for item in items {
+                        let is_large = match &item {
+                            Ok(sub) => sub.borrow().await.is_ok_and(|action| {
+                                action
+                                    .action_info()
+                                    .platform_properties
+                                    .get("memory_kb")
+                                    .is_some_and(|v| v == &LARGE_KB.to_string())
+                            }),
+                            Err(_) => false,
+                        };
+                        if !is_large {
+                            filtered.push(item);
+                        }
+                    }
+                    items = filtered;
+                }
+                if self.mark_incomplete.load(Ordering::Acquire) {
+                    completeness.mark_incomplete();
+                }
+            }
+            Ok((futures::stream::iter(items), completeness))
+        }
+
+        async fn update_awaited_action(
+            &self,
+            new_awaited_action: AwaitedAction,
+        ) -> Result<(), Error> {
+            self.inner.update_awaited_action(new_awaited_action).await
+        }
+
+        async fn add_action(
+            &self,
+            client_operation_id: OperationId,
+            action_info: Arc<ActionInfo>,
+            no_event_action_timeout: Duration,
+        ) -> Result<Self::Subscriber, Error> {
+            self.inner
+                .add_action(client_operation_id, action_info, no_event_action_timeout)
+                .await
+        }
+    }
+
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let spec = SimpleSpec {
+        supported_platform_properties: Some(HashMap::from([(
+            "memory_kb".to_string(),
+            PropertyType::Minimum,
+        )])),
+        reservation_hold: Some(ReservationHoldSpec {
+            hold_after_s: HOLD_AFTER_S,
+            max_hold_s: MAX_HOLD_S,
+            max_held_workers: 0,
+        }),
+        client_action_timeout_s: 100_000,
+        ..SimpleSpec::default()
+    };
+    let drop_large = Arc::new(AtomicBool::new(false));
+    let mark_incomplete = Arc::new(AtomicBool::new(true));
+    let task_change_notify = Arc::new(Notify::new());
+    let db_inner = Arc::new(memory_awaited_action_db_factory(
+        100_000,
+        &task_change_notify,
+        MockInstantWrapped::default,
+    ));
+    let (scheduler, _worker_scheduler) = SimpleScheduler::new_with_callback(
+        &spec,
+        DroppingDb {
+            inner: db_inner.clone(),
+            drop_large: drop_large.clone(),
+            mark_incomplete: mark_incomplete.clone(),
+        },
+        || async move {},
+        task_change_notify,
+        MockInstantWrapped::default,
+        None,
+    );
+
+    let mut listeners = Listeners::new();
+    let mut a = add_worker(&scheduler, "a").await?;
+    let mut b = add_worker(&scheduler, "b").await?;
+    let (_, _, large_qualifier) =
+        two_busy_workers_and_a_large_action(&scheduler, &mut listeners, &mut a, &mut b).await?;
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    let initial_held = held(&scheduler).await;
+    assert_eq!(initial_held.len(), 1, "one worker must be held");
+
+    // 1. Simulate the large action dropping out of an incomplete pass while it
+    //    is still Queued in the store. The direct store check sees it is still
+    //    Queued, so the hold stays intact and small actions cannot steal it.
+    drop_large.store(true, Ordering::Release);
+    pass_after(&scheduler, 5).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        initial_held,
+        "an incomplete listing must preserve a hold whose action is still queued"
+    );
+    drop(add_action(&scheduler, &mut listeners, 20, SMALL_KB).await?);
+    pass_after(&scheduler, 1).await?;
+    let (on_a, on_b) = (dispatches(&mut a), dispatches(&mut b));
+    let held_dispatches = if initial_held[0] == "a" { on_a } else { on_b };
+    assert_eq!(
+        held_dispatches,
+        Vec::new(),
+        "smaller actions must not steal the held worker while the large action is still queued"
+    );
+
+    // 2. Simulate a peer replica taking the large action (moving it out of
+    //    Queued to Executing) while listings are STILL incomplete. The direct
+    //    check sees it is no longer Queued and releases the hold immediately
+    //    instead of holding the worker for the full `max_hold_s`.
+    let mut queued_stream = db_inner
+        .get_range_of_actions(
+            SortedAwaitedActionState::Queued,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            true,
+        )
+        .await?;
+    let mut large_action = None;
+    while let Some(sub) = queued_stream.next().await {
+        let action = sub?.borrow().await?;
+        if action.action_info().unique_qualifier == large_qualifier {
+            large_action = Some(action);
+            break;
+        }
+    }
+    let mut placed_by_peer = large_action.expect("large action must exist in queued state");
+    let now = UNIX_EPOCH + MockClock::time();
+    let mut next_state = placed_by_peer.state().as_ref().clone();
+    next_state.stage = ActionStage::Executing;
+    next_state.last_transition_timestamp = now;
+    placed_by_peer.set_worker_id(Some(WorkerId("peer-worker".to_string())), now);
+    placed_by_peer.worker_set_state(Arc::new(next_state), now);
+    db_inner.update_awaited_action(placed_by_peer).await?;
+
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "an incomplete pass must still release a hold once a direct check confirms the action is no longer queued"
+    );
+
+    // 3. Re-establish a hold for a new large action, drop it from incomplete
+    //    listings while it stays Queued, and verify holds past `max_hold_s`
+    //    still expire.
+    drop_large.store(false, Ordering::Release);
+    drop(add_action(&scheduler, &mut listeners, 21, LARGE_KB).await?);
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    assert_eq!(held(&scheduler).await.len(), 1);
+    drop_large.store(true, Ordering::Release);
+    pass_after(&scheduler, MAX_HOLD_S).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "expired holds must still be released on an incomplete listing"
+    );
+
+    // 4. Re-establish a hold after cooldown, then run a *complete* pass where
+    //    the large action is absent: the hold is released immediately.
+    drop_large.store(false, Ordering::Release);
+    pass_after(&scheduler, MAX_HOLD_S).await?;
+    drop(add_action(&scheduler, &mut listeners, 22, LARGE_KB).await?);
+    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    assert_eq!(held(&scheduler).await.len(), 1);
+    mark_incomplete.store(false, Ordering::Release);
+    drop_large.store(true, Ordering::Release);
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(
+        held(&scheduler).await,
+        Vec::<String>::new(),
+        "a complete pass releases the hold once the action is gone"
     );
     Ok(())
 }

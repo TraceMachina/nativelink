@@ -35,7 +35,10 @@ rust_library(
         "src/compression_store.rs",
         "src/dedup_store.rs",
         "src/default_store_factory.rs",
+        "src/durability/mod.rs",
+        "src/durability/sys/mod.rs",
         "src/existence_cache_store.rs",
+        "src/external_store.rs",
         "src/fast_slow_store.rs",
         "src/filesystem_store.rs",
         "src/gcs_client/client.rs",
@@ -68,7 +71,14 @@ rust_library(
         "src/size_partitioning_store.rs",
         "src/store_manager.rs",
         "src/verify_store.rs",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["src/durability/sys/linux.rs"],
+        "@platforms//os:macos": [
+            "src/durability/sys/coalescer.rs",
+            "src/durability/sys/macos.rs",
+        ],
+        "@platforms//os:windows": ["src/durability/sys/windows.rs"],
+    }),
     proc_macro_deps = [
         "@crates//:async-trait",
     ],
@@ -153,6 +163,7 @@ rust_test_suite(
         "tests/compression_store_test.rs",
         "tests/dedup_store_test.rs",
         "tests/existence_store_test.rs",
+        "tests/external_store_test.rs",
         "tests/fast_slow_store_test.rs",
         "tests/filesystem_store_test.rs",
         "tests/gcs_client_test.rs",
@@ -225,6 +236,7 @@ rust_test_suite(
         "@crates//:opentelemetry",
         "@crates//:parking_lot",
         "@crates//:pretty_assertions",
+        "@crates//:prost",
         "@crates//:rand",
         "@crates//:rcgen",
         "@crates//:redis",
@@ -276,6 +288,8 @@ rust_test(
         "@crates//:redis",
         "@crates//:serde_json",
         "@crates//:sha2",
+        "@crates//:tempfile",
+        "@crates//:tracing-test",
     ],
 )
 

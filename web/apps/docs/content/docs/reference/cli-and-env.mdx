@@ -59,7 +59,11 @@ The check covers:
 
 A scheduler name declared more than once is a warning, not a failure: startup
 accepts it, and later definitions replace earlier ones, so `--check` prints a
-`WARN:` line on stderr and still exits `0`. Startup logs the same warning, and
+`WARN:` line on stderr and still exits `0`. An unknown key in a service
+entry, such as a misspelled optional field, is also a warning: startup ignores
+it today, but will be rejected in a future release. Both modes name the key and the entry,
+such as
+``servers[0].services.cas[main] unknown field `typo`: ignored currently, will be an error in the future``. Startup logs the same warning, and
 any warning the parser logs, such as for deprecated syntax, reaches stderr in
 both modes.
 
@@ -87,7 +91,9 @@ looking for a knob, it is in the configuration file; see the
 ## Telemetry variables [#telemetry-variables]
 
 These are read once, at startup, by `nativelink-util`'s tracing initialiser.
-They are the only variables that change the binary's own behaviour.
+Apart from the one
+[runtime variable](#runtime-variables) below, they are the only variables
+that change the binary's own behaviour.
 
 <SourceLink file="nativelink-util/src/telemetry.rs" symbol="init_tracing" />
 
@@ -193,6 +199,23 @@ names explicitly.
   `Property` entries). Unless you pass `PATH` that way, use an absolute path,
   and shell syntax (pipes, globs, `&&`) is not interpreted.
 </Callout>
+
+## Runtime variables [#runtime-variables]
+
+<SourceLink file="src/bin/nativelink.rs" symbol="main" />
+
+NativeLink builds its Tokio runtime without setting a thread stack size, so
+the Rust standard library decides it.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `RUST_MIN_STACK` | `2097152` (2 MiB) | Stack size, in bytes, of every thread spawned without an explicit size. That includes the Tokio worker threads that poll every request and the blocking-pool threads. Read once, when the first such thread starts. |
+
+A request is polled through every store in its chain, so a deep chain of
+nested stores needs more stack on a single poll than a flat one. If a server
+aborts with `thread 'tokio-rt-worker' has overflowed its stack`, raising this
+(to `8388608`, 8 MiB, say) is a mitigation, not a fix. Please report the
+crash with your store configuration.
 
 ## What NativeLink does not read [#what-nativelink-does-not-read]
 

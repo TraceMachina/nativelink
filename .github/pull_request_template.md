@@ -5,7 +5,13 @@ replace the prompts below with your own words. The comments themselves are
 invisible once posted; leaving them in is fine.
 
 You do not need to confirm that tests, formatting or lints pass. CI checks
-that, and it is better at it than either of us. -->
+that, and it is better at it than either of us.
+
+Add the labels that fit this change before requesting review. Reviewers
+filter the queue by label. Use any that apply: type:bug,
+type:enhancement, type:question, type:documentation, dependencies,
+security, area:macos, area:windows, no-effect-in-production.
+Leave a label off when unsure. CI sets the size: label. -->
 
 ## What and why
 
@@ -23,6 +29,14 @@ and how you know they fail without the change. If you tested against a real
 deployment, say which one and what you observed. If you could not verify part
 of it, say that too: an honest gap is far more useful than a confident
 guess. -->
+
+## Screenshots
+
+<!-- Required for any change to the website or documentation (`web/`).
+
+Drag and drop a screenshot of the rendered page here (before and after when
+changing an existing page). Leave blank or remove this section if your change
+does not touch `web/`. -->
 
 ## Risk
 

@@ -15,10 +15,10 @@
 use core::cmp::Reverse;
 use core::hash::{Hash, Hasher};
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -44,10 +44,11 @@ use nativelink_util::action_messages::{
     STORE_UNREACHABLE_ERROR_TIP, WorkerId,
 };
 use nativelink_util::metrics::{
-    WorkerDisconnectReason, record_dispatch_requeue, record_execution_cpu_time,
-    record_execution_peak_memory, record_held_workers, record_worker_connected,
-    record_worker_disconnected, record_worker_hold, record_worker_keepalive,
-    record_worker_keepalive_gap, record_worker_state, record_worker_tripwire,
+    AgeBuckets, WorkerDisconnectReason, record_dispatch_requeue, record_execution_cpu_time,
+    record_execution_peak_memory, record_held_workers, record_hold_waiting_turn,
+    record_worker_affinity, record_worker_connected, record_worker_disconnected,
+    record_worker_hold, record_worker_keepalive, record_worker_keepalive_gap, record_worker_state,
+    record_worker_tripwire,
 };
 use nativelink_util::operation_state_manager::{
     Decline, Escalation, LossEscalation, UpdateOperationType, WorkerStateManager,
@@ -55,7 +56,7 @@ use nativelink_util::operation_state_manager::{
 use nativelink_util::origin_event::get_node_id;
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use nativelink_util::shutdown_guard::ShutdownGuard;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tonic::async_trait;
 use tracing::{debug, error, info, trace, warn};
 
@@ -240,65 +241,162 @@ fn publish_attempt_ended(
 /// its requeue is not reported.
 const MAX_LOST_RESULTS: usize = 4096;
 
-/// A result the state manager refused: the worker that sent it, its
-/// attempt's start, and the result.
+/// Bound concurrent worker completion writes to the state manager, matching
+/// `MAX_CONCURRENT_LEASE_WRITES` (64) and staying well below Redis's default
+/// `client_permits` (500). Keeps the worker-pool mutex unlocked during store
+/// I/O while sustaining high completion throughput even under elevated store
+/// RTT without letting a synchronized burst saturate the connection pool.
+const MAX_CONCURRENT_ACTION_UPDATES: usize = 64;
+
+/// A result kept for the executing sweep: the worker that sent it, its
+/// attempt's start, the result, and whether its original writer was cancelled.
 #[derive(Debug)]
 struct LostResult {
+    cancelled: Arc<AtomicBool>,
     worker_id: WorkerId,
     action_info: ActionInfoWithProps,
     stage: ActionStage,
 }
 
-/// Results the state manager refused, oldest first, so a store that refuses
-/// everything cannot grow it without bound. The executing sweep writes each
-/// once the store takes writes again; one pushed out by the bound is
-/// requeued instead, as before results were kept.
+/// Marks an in-flight completion write as cancelled if the `update_action`
+/// future is dropped before `finish_action_update` runs, exposing its held
+/// result to the executing sweep only after cancellation or write failure.
+#[derive(Debug)]
+struct InFlightGuard {
+    cancelled: Arc<AtomicBool>,
+    disarmed: bool,
+}
+
+impl InFlightGuard {
+    fn disarm(mut self) -> Arc<AtomicBool> {
+        self.disarmed = true;
+        self.cancelled.clone()
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Results held for the executing sweep: completions whose store write is still
+/// in flight (hidden from the sweep as `Running` until cancelled so the sweep
+/// cannot double-write them), and results the store refused, bounded at
+/// `MAX_LOST_RESULTS` oldest-first so a store that refuses everything cannot
+/// grow it without bound.
+///
+/// Keeping in-flight writes separate from refused results ensures a burst of
+/// slow completions during a store stall cannot evict results that are already
+/// held because their write failed.
 ///
 /// A result belongs to one attempt, on the worker that sent it. It is only
 /// handed back for that worker, and it is dropped when the operation is
 /// dispatched again, so it never completes a later attempt.
 #[derive(Debug, Default)]
 struct LostResults {
-    by_operation: HashMap<OperationId, LostResult>,
-    order: VecDeque<OperationId>,
+    in_flight: HashMap<OperationId, LostResult>,
+    refused: HashMap<OperationId, LostResult>,
+    refused_order: VecDeque<OperationId>,
 }
 
 impl LostResults {
-    fn insert(
+    fn insert_in_flight(
         &mut self,
         operation_id: OperationId,
         worker_id: WorkerId,
         action_info: ActionInfoWithProps,
         stage: ActionStage,
-    ) {
+    ) -> InFlightGuard {
+        let cancelled = Arc::new(AtomicBool::new(false));
         let lost = LostResult {
+            cancelled: cancelled.clone(),
             worker_id,
             action_info,
             stage,
         };
-        if self
-            .by_operation
-            .insert(operation_id.clone(), lost)
-            .is_none()
-        {
-            self.order.push_back(operation_id);
+        drop(self.forget_refused(&operation_id));
+        self.in_flight.insert(operation_id, lost);
+        if self.in_flight.len() > MAX_LOST_RESULTS {
+            self.prune_cancelled_in_flight();
         }
-        while self.order.len() > MAX_LOST_RESULTS {
-            if let Some(oldest) = self.order.pop_front() {
-                self.by_operation.remove(&oldest);
+        InFlightGuard {
+            cancelled,
+            disarmed: false,
+        }
+    }
+
+    /// Moves cancelled in-flight entries (dropped writers whose sweep never
+    /// claimed them) into the bounded `refused` queue so `in_flight` cannot
+    /// grow without bound, without ever letting active writes evict refused
+    /// results.
+    fn prune_cancelled_in_flight(&mut self) {
+        let cancelled_ids: Vec<OperationId> = self
+            .in_flight
+            .iter()
+            .filter(|(_, lost)| lost.cancelled.load(Ordering::Acquire))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in cancelled_ids {
+            if let Some(lost) = self.in_flight.remove(&id) {
+                self.push_refused(id, lost);
             }
         }
     }
 
-    /// The result `worker_id` sent for `operation_id`, if one is held.
-    fn stage(&self, worker_id: &WorkerId, operation_id: &OperationId) -> Option<&ActionStage> {
-        self.by_operation
+    fn push_refused(&mut self, operation_id: OperationId, lost: LostResult) {
+        if self.refused.insert(operation_id.clone(), lost).is_none() {
+            self.refused_order.push_back(operation_id);
+        }
+        while self.refused_order.len() > MAX_LOST_RESULTS {
+            if let Some(oldest) = self.refused_order.pop_front() {
+                self.refused.remove(&oldest);
+            }
+        }
+    }
+
+    /// Moves a still-current in-flight result into the bounded refused queue
+    /// after its store write failed.
+    fn mark_refused(&mut self, operation_id: &OperationId, guard: InFlightGuard) {
+        let token = guard.disarm();
+        if !self
+            .in_flight
             .get(operation_id)
+            .is_some_and(|lost| Arc::ptr_eq(&lost.cancelled, &token))
+        {
+            return;
+        }
+        let Some(lost) = self.in_flight.remove(operation_id) else {
+            return;
+        };
+        self.push_refused(operation_id.clone(), lost);
+    }
+
+    /// True while `worker_id`'s completion write for `operation_id` is still
+    /// actively running (neither finished nor cancelled). The executing sweep
+    /// treats this as still running so it neither requeues the operation nor
+    /// writes the result concurrently with its own writer.
+    fn has_active_in_flight(&self, worker_id: &WorkerId, operation_id: &OperationId) -> bool {
+        self.in_flight.get(operation_id).is_some_and(|lost| {
+            lost.worker_id == *worker_id && !lost.cancelled.load(Ordering::Acquire)
+        })
+    }
+
+    /// The result `worker_id` sent for `operation_id`, if held for the sweep
+    /// (its write failed or was cancelled).
+    fn stage(&self, worker_id: &WorkerId, operation_id: &OperationId) -> Option<&ActionStage> {
+        self.in_flight
+            .get(operation_id)
+            .filter(|lost| lost.cancelled.load(Ordering::Acquire))
+            .or_else(|| self.refused.get(operation_id))
             .filter(|lost| lost.worker_id == *worker_id)
             .map(|lost| &lost.stage)
     }
 
-    /// Removes and returns the result `worker_id` sent for `operation_id`.
+    /// Removes and returns the sweep-visible result `worker_id` sent for
+    /// `operation_id`.
     fn take(
         &mut self,
         worker_id: &WorkerId,
@@ -309,11 +407,76 @@ impl LostResults {
             .map(|lost| (lost.action_info, lost.stage))
     }
 
+    fn forget_refused(&mut self, operation_id: &OperationId) -> Option<LostResult> {
+        let lost = self.refused.remove(operation_id)?;
+        self.refused_order.retain(|id| id != operation_id);
+        Some(lost)
+    }
+
     /// Removes whatever is held for `operation_id`, whoever sent it.
     fn forget(&mut self, operation_id: &OperationId) -> Option<LostResult> {
-        let lost = self.by_operation.remove(operation_id)?;
-        self.order.retain(|id| id != operation_id);
-        Some(lost)
+        self.in_flight
+            .remove(operation_id)
+            .or_else(|| self.forget_refused(operation_id))
+    }
+
+    /// A delayed writer must not remove a later attempt's held result.
+    fn forget_if_current(&mut self, operation_id: &OperationId, guard: InFlightGuard) -> bool {
+        let token = guard.disarm();
+        if self
+            .in_flight
+            .get(operation_id)
+            .is_some_and(|lost| Arc::ptr_eq(&lost.cancelled, &token))
+        {
+            self.in_flight.remove(operation_id);
+            return true;
+        }
+        if self
+            .refused
+            .get(operation_id)
+            .is_some_and(|lost| Arc::ptr_eq(&lost.cancelled, &token))
+        {
+            drop(self.forget_refused(operation_id));
+            return true;
+        }
+        false
+    }
+}
+
+/// Everything the store write needs after the worker ledger has settled.
+/// Owns no worker-pool lock, so unrelated completions and placement proceed
+/// while the write waits on the store.
+struct PreparedActionUpdate {
+    update: Option<UpdateOperationType>,
+    worker_node: Option<String>,
+    attempt_ended: Option<((AttemptEndReason, String), ActionInfoWithProps)>,
+    held_result: Option<InFlightGuard>,
+    completion_result: Result<(), Error>,
+}
+
+impl PreparedActionUpdate {
+    const fn has_write(&self) -> bool {
+        self.update.is_some()
+    }
+
+    async fn write(
+        &mut self,
+        manager: &dyn WorkerStateManager,
+        worker_id: &WorkerId,
+        operation_id: &OperationId,
+    ) -> Result<(), Error> {
+        match self.update.take() {
+            Some(update) => manager
+                .update_operation_on_node(
+                    operation_id,
+                    worker_id,
+                    self.worker_node.as_deref(),
+                    update,
+                )
+                .await
+                .err_tip(|| "in update_operation on SimpleScheduler::update_action"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -341,6 +504,7 @@ fn priority_matches(action: &PlatformProperties, worker: &Worker) -> usize {
 /// equally, and a dimension the worker does not advertise is ignored.
 fn fit_leftover_permille(action: &PlatformProperties, worker: &Worker) -> u64 {
     let mut leftover = 0u64;
+    let available_properties = worker.available_properties();
     for (name, value) in &action.properties {
         let PlatformPropertyValue::Minimum(needed) = value else {
             continue;
@@ -349,7 +513,7 @@ fn fit_leftover_permille(action: &PlatformProperties, worker: &Worker) -> u64 {
             Some(PlatformPropertyValue::Minimum(available)),
             Some(PlatformPropertyValue::Minimum(total)),
         ) = (
-            worker.platform_properties.properties.get(name),
+            available_properties.properties.get(name),
             worker.total_platform_properties.properties.get(name),
         )
         else {
@@ -408,9 +572,10 @@ use crate::platform_property_manager::PlatformPropertyManager;
 use crate::resource_sketch::{Observation, ResourceSketch, SketchKey};
 use crate::simple_scheduler_state_manager::OnWorker;
 use crate::worker::{
-    ActionInfoWithProps, PendingActionInfoData, TripwireState, Worker, WorkerIdChosenBy,
-    WorkerTimestamp, WorkerUpdate,
+    ActionInfoWithProps, DispatchReservation, PendingActionInfoData, TripwireState, Worker,
+    WorkerIdChosenBy, WorkerTimestamp, WorkerUpdate,
 };
+use crate::worker_affinity::{self, AffinityPlan, WorkerAffinity};
 use crate::worker_capability_index::WorkerCapabilityIndex;
 use crate::worker_registry::SharedWorkerRegistry;
 use crate::worker_scheduler::{WorkerScheduler, WorkerSummary};
@@ -454,6 +619,10 @@ impl MetricsComponent for Workers {
 struct Hold {
     /// The action the worker is kept for.
     action: ActionUniqueQualifier,
+    /// The operation id of the queued action, when known, so an incomplete
+    /// listing pass can check directly whether the action is still queued
+    /// instead of holding the worker until `until`.
+    operation_id: Option<OperationId>,
     /// When the hold is given up.
     until: SystemTime,
     /// The last matching pass that read the action, by `pass_generation`.
@@ -516,7 +685,10 @@ fn node_name_of(worker: &Worker) -> Option<&str> {
 #[derive(Debug, Clone, Copy)]
 pub struct QueuedAction<'a> {
     pub unique_qualifier: &'a ActionUniqueQualifier,
+    pub operation_id: Option<&'a OperationId>,
     pub insert_timestamp: SystemTime,
+    /// The action's priority; a higher value runs sooner.
+    pub priority: i32,
     /// Workers this action failed or timed out on: any other worker that
     /// can run it is preferred, and these only when none other has taken
     /// it within `AVOID_FALLBACK_AFTER` of its last requeue.
@@ -526,6 +698,19 @@ pub struct QueuedAction<'a> {
     pub avoid_nodes: &'a [String],
     /// When the action was last queued, from its state.
     pub queued_since: SystemTime,
+    /// The matching pass that met the action, from `begin_pass_holds`.
+    pub pass: u64,
+    /// The action's key for worker affinity, when affinity is configured
+    /// (see `worker_affinity`); `None` matches it without affinity.
+    pub affinity_key: Option<&'a SketchKey>,
+}
+
+/// Worker affinity for one match: where the action is preferred, and until
+/// when it may wait for one of those workers while another is free.
+#[derive(Debug, Clone, Copy)]
+struct Affinity<'a> {
+    plan: &'a AffinityPlan,
+    wait_until: Option<SystemTime>,
 }
 
 /// What a requeued action asks the matcher to keep off: the workers it
@@ -606,6 +791,153 @@ fn fits_after_one_finishes(platform_properties: &PlatformProperties, worker: &Wo
     })
 }
 
+/// A queued action's place in the queue, for telling which running actions
+/// were given room ahead of its turn; see
+/// `ApiWorkerSchedulerImpl::passed_over`.
+#[derive(Debug, Clone, Copy)]
+struct Turn {
+    /// When the action joined the queue.
+    insert_timestamp: SystemTime,
+    /// When it had waited `hold_after_s` since it was last queued.
+    due: SystemTime,
+    priority: i32,
+}
+
+impl Turn {
+    /// Whether `pending` was given its room ahead of this action's turn: it
+    /// is behind the action in the queue (it joined later and is no more
+    /// urgent) and was sent to its worker once the action was due a hold.
+    /// When it joined does not have to be after that moment: a build queues
+    /// thousands of actions within seconds, and the ones still being placed
+    /// minutes later pass a large action over as surely as later arrivals.
+    ///
+    /// The dispatch is recorded in whole seconds, rounded down, so one sent
+    /// in the second the action became due is not counted.
+    fn passed_by(&self, pending: &PendingActionInfoData) -> bool {
+        let action = &pending.action_info.inner;
+        action.priority <= self.priority
+            && action.insert_timestamp > self.insert_timestamp
+            && UNIX_EPOCH
+                .checked_add(Duration::from_secs(pending.dispatched_at))
+                .is_some_and(|dispatched| dispatched >= self.due)
+    }
+}
+
+/// Whether `worker` declined as much memory as `needed_kb` while idle and
+/// has not reported that much free since. It is not offered that much
+/// again until it does, so a hold on it for such an action would wait for
+/// the worker, not for its actions.
+const fn declined_idle(worker: &Worker, needed_kb: Option<u64>) -> bool {
+    matches!(
+        (needed_kb, worker.idle_declined_kb),
+        (Some(needed_kb), Some(declined_kb)) if needed_kb >= declined_kb
+    )
+}
+
+/// Whether `worker` lacks room for `platform_properties` now and would
+/// have it had it kept the room it has given to actions behind `turn` in
+/// the queue since that action was due a hold (`Turn::passed_by`). Some
+/// `Minimum` the action asks is more than the worker has available, and
+/// every one is within what it has available plus what those actions
+/// reserved there. A hold placed on this worker when the action was due
+/// one would have run it by now.
+///
+/// What the worker has available is the ledger less the dispatches in
+/// flight to it, which are room already given to an action the pass
+/// placed ahead of this one. A worker with room enough as it is keeps the
+/// action off for some other reason (its own report of free memory, a
+/// pause, its limit of actions), which is not room given away.
+fn gave_its_room_to_later_arrivals(
+    platform_properties: &PlatformProperties,
+    worker: &Worker,
+    turn: Turn,
+) -> bool {
+    let available = worker.available_properties();
+    let mut short_as_it_is = false;
+    platform_properties.properties.iter().all(|(name, value)| {
+        let PlatformPropertyValue::Minimum(needed) = value else {
+            return true;
+        };
+        let left = match available.properties.get(name) {
+            Some(PlatformPropertyValue::Minimum(left)) => *left,
+            _ => 0,
+        };
+        if *needed <= left {
+            return true;
+        }
+        short_as_it_is = true;
+        let given = worker
+            .running_action_infos
+            .values()
+            .filter(|pending| turn.passed_by(pending))
+            .filter_map(|pending| {
+                match pending.action_info.platform_properties.properties.get(name) {
+                    Some(PlatformPropertyValue::Minimum(reserved)) => Some(*reserved),
+                    _ => None,
+                }
+            })
+            .fold(0u64, u64::saturating_add);
+        *needed <= left.saturating_add(given)
+    }) && short_as_it_is
+}
+
+/// Where a queued action that found no room stands with the busy workers
+/// that could run it; see `ApiWorkerSchedulerImpl::room_on_busy_workers`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusyRoom {
+    /// No worker that could run it has an action running.
+    NoBusyWorker,
+    /// It fits none of them until more than one of the worker's actions
+    /// finish: only an idle worker fits it.
+    OnlyWhenIdle,
+    /// One action finishing on some worker would make room for it.
+    AfterOneCompletion,
+}
+
+/// The newest of the actions of one priority running on one worker; see
+/// `TurnWatch::newest_running`.
+#[derive(Debug)]
+struct NewestRunning {
+    /// When the one that joined the queue last joined it.
+    joined: SystemTime,
+    /// When the one sent to the worker last was sent.
+    dispatched_at: WorkerTimestamp,
+    worker_id: WorkerId,
+}
+
+/// What a matching pass has worked out about the actions it left waiting
+/// their turn; see `ApiWorkerSchedulerImpl::passed_over`.
+#[derive(Debug, Default)]
+struct TurnWatch {
+    /// The pass and the capacity generation `newest_running` was read at.
+    /// It is read again when either moves, so a caller that begins no
+    /// pass still sees what has finished since; an action placed with
+    /// neither moving counts from the next reading.
+    read_at: Option<(u64, u64)>,
+    /// By priority, then per worker that is neither draining nor paused
+    /// and has an action of that priority running: the newest of those,
+    /// the one that joined the queue last first. An action is only passed
+    /// over by actions no more urgent than it, so it reads the priorities
+    /// up to its own and nothing above.
+    newest_running: BTreeMap<i32, Vec<NewestRunning>>,
+    /// By the shape of what an action asks and its priority: the place in
+    /// the queue (when it joined, when it was due a hold) of an action
+    /// this reading found was not passed over. Every action of that shape
+    /// and priority behind it on both counts has fewer running actions to
+    /// be passed over by, so it is not passed over either and the workers
+    /// are not read again for it: a deep queue of one size costs one
+    /// reading a pass, not one per action. Emptied with `newest_running`.
+    not_passed_over: HashMap<(PropertyShape, i32), (SystemTime, SystemTime)>,
+    /// The pass `waiting` and `waiting_ages` count for: the last begun.
+    counting_for: u64,
+    /// The actions that pass left waiting their turn, by a hash of the
+    /// action, so one met twice in a pass is counted once.
+    waiting: HashSet<u64>,
+    /// The same actions by how long they have waited since they were last
+    /// queued.
+    waiting_ages: AgeBuckets,
+}
+
 /// A collection of workers that are available to run tasks.
 #[derive(MetricsComponent)]
 struct ApiWorkerSchedulerImpl {
@@ -644,6 +976,8 @@ struct ApiWorkerSchedulerImpl {
     /// Counts matching passes, so a hold can record the last pass that
     /// met its action; see `Hold::seen_in`.
     pass_generation: u64,
+    /// The actions the pass under way left waiting their turn.
+    turn_watch: TurnWatch,
     /// A channel to notify the matching engine that the worker pool has changed.
     worker_change_notify: Arc<Notify>,
     /// Bumped with every notification, under the same lock as placement, so
@@ -717,6 +1051,19 @@ struct ApiWorkerSchedulerImpl {
     /// depends only on what workers registered with, so it holds until the
     /// fleet changes, at which point the map is emptied.
     static_verdicts: HashMap<PropertyShape, Option<Arc<UnsatisfiableReason>>>,
+
+    /// Shapes that could run here but found no room at this capacity
+    /// generation. Only shared decisions are cached: holds and retry
+    /// avoidance still need an individual decision for each action.
+    full_shapes: HashSet<PropertyShape>,
+    full_shapes_generation: u64,
+
+    /// Worker affinity: keys (with their shape) an action of which waited
+    /// for a preferred worker at this capacity generation. Until a worker
+    /// frees, joins or resumes, another action of the key with no retry
+    /// avoidance and no hold of its own would wait too, so it is answered
+    /// without looking at the workers again. Emptied with `full_shapes`.
+    deferred_keys: HashSet<(SketchKey, PropertyShape)>,
 }
 
 /// Whether peer-absence can be trusted to fail an action, given the census
@@ -957,6 +1304,7 @@ impl ApiWorkerSchedulerImpl {
         self.fleet_shape_set = shapes;
         self.fleet_generation += 1;
         self.static_verdicts.clear();
+        self.full_shapes.clear();
     }
 
     /// Something about the fleet's room to run actions changed: a worker
@@ -1022,6 +1370,7 @@ impl ApiWorkerSchedulerImpl {
         // clocks already running were right and keep their start.
         if self.peer_fleet.is_some() != peer_fleet.is_some() {
             self.static_verdicts.clear();
+            self.full_shapes.clear();
         }
         self.peer_fleet = peer_fleet;
         self.fleet_changed();
@@ -1160,7 +1509,9 @@ impl ApiWorkerSchedulerImpl {
 
     /// A queued action found no room. Once it has waited `hold_after_s`,
     /// if it fits no busy worker until more than one of that worker's
-    /// actions finish, and it is this scheduler's turn to hold for it, a
+    /// actions finish, or one completion would make room for it but
+    /// actions behind it in the queue have been given the room meanwhile
+    /// (`passed_over`), and it is this scheduler's turn to hold for it, a
     /// worker is held for it here, under the lock the match ran under.
     fn consider_hold(
         &mut self,
@@ -1176,12 +1527,16 @@ impl ApiWorkerSchedulerImpl {
         if self.holds_by_action.contains_key(action) {
             return;
         }
+        let hold_after = Duration::from_secs(spec.hold_after_s);
         let waited = now
             .duration_since(asking.insert_timestamp)
             .unwrap_or_default();
-        if waited < Duration::from_secs(spec.hold_after_s) {
+        if waited < hold_after {
             return;
         }
+        // No hold is to be had for this action in either case, and both
+        // are answered without reading a worker: with the cap reached, a
+        // deep queue costs a pass nothing more here.
         if self
             .hold_cooldowns
             .get(action)
@@ -1197,30 +1552,88 @@ impl ApiWorkerSchedulerImpl {
         if self.holds.len() >= cap {
             return;
         }
-        if !self.only_an_idle_worker_fits(platform_properties) {
-            if full_worker_logging {
-                info!("No hold: one action finishing on some worker would make room for this one");
+        // Set when the hold is for an action passed over.
+        let mut passed_over = None;
+        match self.room_on_busy_workers(platform_properties) {
+            // The idle workers refuse it for a reason a hold does not
+            // change.
+            BusyRoom::NoBusyWorker => return,
+            BusyRoom::OnlyWhenIdle => {}
+            BusyRoom::AfterOneCompletion => {
+                // A requeued action still keeping off the workers it
+                // failed on is waiting for another worker, not for room,
+                // and is left to that. The test is the matcher's own.
+                let avoids = !asking.avoid.is_empty() || !asking.avoid_nodes.is_empty();
+                let fallback_ok = now
+                    .duration_since(asking.queued_since)
+                    .is_ok_and(|waited| waited >= AVOID_FALLBACK_AFTER);
+                if avoids && !fallback_ok {
+                    return;
+                }
+                // An action that ran and came back was not waiting while
+                // it ran: its turn is judged, and its wait counted, from
+                // when it was queued again.
+                let queued_at = asking.insert_timestamp.max(asking.queued_since);
+                let waited_here = now.duration_since(queued_at).unwrap_or_default();
+                let Some(due) = queued_at.checked_add(hold_after) else {
+                    return;
+                };
+                if waited_here < hold_after {
+                    return;
+                }
+                let turn = Turn {
+                    insert_timestamp: asking.insert_timestamp,
+                    due,
+                    priority: asking.priority,
+                };
+                if !self.passed_over(turn, platform_properties) {
+                    self.note_waiting_turn(&asking, waited_here);
+                    if full_worker_logging {
+                        info!(
+                            "No hold: one action finishing on some worker would make room for this one, and no worker has given its room to actions behind it in the queue"
+                        );
+                    }
+                    return;
+                }
+                passed_over = Some(turn);
             }
-            return;
         }
         if !self.owns_hold(action, platform_properties) {
-            if full_worker_logging {
-                info!("No hold here: a peer scheduler holds a worker for this action");
+            // The owner holds for an action passed over only when its own
+            // workers show it, and the workers giving their room away may
+            // all be connected here. The owner has first turn for as long
+            // as a hold of its own could have lasted; an action still
+            // passed over here after that is held for here.
+            let owner_had_its_turn = passed_over.is_some_and(|turn| {
+                turn.due
+                    .checked_add(hold_duration(spec))
+                    .is_some_and(|turn_over| now >= turn_over)
+            });
+            if !owner_had_its_turn {
+                if full_worker_logging {
+                    info!("No hold here: this action is a peer scheduler's to hold a worker for");
+                }
+                return;
             }
-            return;
         }
-        self.hold_worker_for(action, platform_properties, now, spec);
+        self.hold_worker_for(
+            action,
+            asking.operation_id,
+            platform_properties,
+            now,
+            spec,
+            passed_over,
+        );
     }
 
-    /// Whether `platform_properties` fits no matching worker that has an
-    /// action running until more than one of its actions finish: on each
-    /// such worker some `Minimum` the action asks exceeds what the worker
-    /// has left plus the most any one of its running actions reserved. An
-    /// action one completion would make room for is only waiting its turn,
-    /// which the pass order gives it; a hold for it would idle slots for
-    /// nothing. False too when no matching worker is busy: the idle ones
-    /// refuse it for a reason a hold does not change.
-    fn only_an_idle_worker_fits(&self, platform_properties: &PlatformProperties) -> bool {
+    /// Where `platform_properties` stands with the matching workers that
+    /// have an action running. It fits one of them after one completion
+    /// when every `Minimum` it asks is within what the worker has left plus
+    /// the most any one of its running actions reserved; an action in that
+    /// case is waiting its turn, which the pass order gives it, and a hold
+    /// for it would idle slots for nothing unless it is being passed over.
+    /// When that is so of none of them, only an idle worker fits it.
+    fn room_on_busy_workers(&self, platform_properties: &PlatformProperties) -> BusyRoom {
         let mut any_busy = false;
         for (_, worker) in self.workers.iter() {
             if worker.is_draining
@@ -1231,10 +1644,159 @@ impl ApiWorkerSchedulerImpl {
             }
             any_busy = true;
             if fits_after_one_finishes(platform_properties, worker) {
-                return false;
+                return BusyRoom::AfterOneCompletion;
             }
         }
-        any_busy
+        if any_busy {
+            BusyRoom::OnlyWhenIdle
+        } else {
+            BusyRoom::NoBusyWorker
+        }
+    }
+
+    /// Whether an action one completion would make room for is not getting
+    /// that turn: some worker that could run it, and is free to, has given
+    /// actions behind it in the queue room that would have held it
+    /// (`gave_its_room_to_later_arrivals`). Behind it means joined the
+    /// queue after it and no more urgent; the room counts when it was
+    /// given once the action was due a hold, having waited `hold_after_s`
+    /// since it was last queued. An action that ran and came back was not
+    /// waiting while it ran, and what was placed then did not pass it
+    /// over.
+    ///
+    /// "One completion would make room" is one turn, on the worker running
+    /// that action, however many queued actions it is true for at once:
+    /// while one large action runs anywhere it is true for every queued
+    /// action of that size, and the rest of the fleet goes on handing its
+    /// room out a small action at a time. A queue served in turn never
+    /// shows this, since what runs joined the queue before what waits; nor
+    /// does a more urgent arrival placed first, which is the queue's
+    /// order; nor one small action slipped into a gap, which a hold would
+    /// not have turned into room for this one.
+    ///
+    /// The workers read are the ones the action could be held on
+    /// (`hold_worker_for`): not one held for another action, whose room is
+    /// spoken for, nor one that declined this much while idle. With none
+    /// left, the workers this action could be held on are running actions
+    /// it is waiting its turn behind.
+    ///
+    /// Only this scheduler's workers are read; see `consider_hold` for
+    /// what that means with several replicas.
+    fn passed_over(&mut self, turn: Turn, platform_properties: &PlatformProperties) -> bool {
+        let read_at = (
+            self.pass_generation,
+            self.capacity_generation.load(Ordering::Relaxed),
+        );
+        if self.turn_watch.read_at != Some(read_at) {
+            let mut newest_running: BTreeMap<i32, Vec<NewestRunning>> = BTreeMap::new();
+            for (worker_id, worker) in self.workers.iter() {
+                if worker.is_draining || worker.is_paused {
+                    continue;
+                }
+                let mut newest_here: BTreeMap<i32, (SystemTime, WorkerTimestamp)> = BTreeMap::new();
+                for pending in worker.running_action_infos.values() {
+                    let action = &pending.action_info.inner;
+                    newest_here
+                        .entry(action.priority)
+                        .and_modify(|(joined, dispatched_at)| {
+                            *joined = (*joined).max(action.insert_timestamp);
+                            *dispatched_at = (*dispatched_at).max(pending.dispatched_at);
+                        })
+                        .or_insert((action.insert_timestamp, pending.dispatched_at));
+                }
+                for (priority, (joined, dispatched_at)) in newest_here {
+                    newest_running
+                        .entry(priority)
+                        .or_default()
+                        .push(NewestRunning {
+                            joined,
+                            dispatched_at,
+                            worker_id: worker_id.clone(),
+                        });
+                }
+            }
+            for workers in newest_running.values_mut() {
+                workers.sort_unstable_by_key(|newest| Reverse(newest.joined));
+            }
+            self.turn_watch.newest_running = newest_running;
+            self.turn_watch.not_passed_over.clear();
+            self.turn_watch.read_at = Some(read_at);
+        }
+        let shape = (PropertyShape::from(platform_properties), turn.priority);
+        if self
+            .turn_watch
+            .not_passed_over
+            .get(&shape)
+            .is_some_and(|(joined, due)| turn.insert_timestamp >= *joined && turn.due >= *due)
+        {
+            return false;
+        }
+        // Dispatches are recorded in whole seconds. One at or after `due`
+        // is at or after `due` rounded down to the second, so a worker
+        // whose latest is before that has none that counts.
+        let due_s = turn
+            .due
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since_epoch| since_epoch.as_secs());
+        let needed_kb = self.live_memory_veto_kb(platform_properties);
+        // The one that joined last first within each priority, so a queue
+        // served in turn ends this at the first worker: nothing running
+        // anywhere, of a priority that counts, joined after the action.
+        let holds = &self.holds;
+        let workers = &self.workers;
+        let passed_over = self
+            .turn_watch
+            .newest_running
+            .range(..=turn.priority)
+            .flat_map(|(_, newest)| {
+                newest
+                    .iter()
+                    .take_while(|newest| newest.joined > turn.insert_timestamp)
+            })
+            .filter(|newest| newest.dispatched_at >= due_s)
+            .filter(|newest| !holds.contains_key(&newest.worker_id))
+            .filter_map(|newest| workers.peek(&newest.worker_id))
+            .any(|worker| {
+                !worker.is_draining
+                    && !worker.is_paused
+                    && !declined_idle(worker, needed_kb)
+                    && platform_properties.is_satisfied_by(&worker.total_platform_properties, false)
+                    && gave_its_room_to_later_arrivals(platform_properties, worker, turn)
+            });
+        if !passed_over {
+            if self.turn_watch.not_passed_over.len() >= MAX_STATIC_VERDICTS {
+                self.turn_watch.not_passed_over.clear();
+            }
+            // It replaces the one there unless that one covers actions
+            // this one does not.
+            let kept = self
+                .turn_watch
+                .not_passed_over
+                .get(&shape)
+                .is_some_and(|(joined, due)| turn.insert_timestamp > *joined || turn.due > *due);
+            if !kept {
+                self.turn_watch
+                    .not_passed_over
+                    .insert(shape, (turn.insert_timestamp, turn.due));
+            }
+        }
+        passed_over
+    }
+
+    /// Counts `asking`, which has waited `waited` since it was last
+    /// queued, among the actions its pass left waiting their turn. Two
+    /// passes can be in flight at once (see `end_pass_holds`); the counts
+    /// are the later one's, and an action the earlier one meets is not
+    /// added to them.
+    fn note_waiting_turn(&mut self, asking: &QueuedAction<'_>, waited: Duration) {
+        if asking.pass != self.turn_watch.counting_for {
+            return;
+        }
+        let mut hasher = DefaultHasher::new();
+        asking.unique_qualifier.hash(&mut hasher);
+        if self.turn_watch.waiting.insert(hasher.finish()) {
+            self.turn_watch.waiting_ages.observe(waited);
+        }
     }
 
     /// Whether `action`, which found no room, is this scheduler's to hold a
@@ -1243,7 +1805,9 @@ impl ApiWorkerSchedulerImpl {
     /// the same action. The schedulers with a worker that would fit it idle
     /// (this one, and the peers as the census last read them) take turns
     /// by a hash of the action; while the census cannot be read, this one
-    /// holds.
+    /// holds. `consider_hold` lets an action passed over on this
+    /// scheduler's workers be held for here once the owner has had its
+    /// turn.
     fn owns_hold(
         &self,
         action: &ActionUniqueQualifier,
@@ -1283,12 +1847,23 @@ impl ApiWorkerSchedulerImpl {
     /// memory free, as last reported or else as the ledger has it. Nothing
     /// is held when no connected worker would fit the action even idle,
     /// which is not a matter of waiting.
+    ///
+    /// An action passed over (`passed_over` is its place in the queue) is
+    /// held for only on a worker that has been giving its room to actions
+    /// behind it. That room is known to come free: the worker has turned
+    /// over that much since the action was due. The worker with the fewest
+    /// actions running is otherwise the one running an action as large as
+    /// this one, which holds few and may hold them long; a hold there
+    /// waits on that one action, the turn the action already has, and
+    /// keeps the rest of the worker idle meanwhile.
     fn hold_worker_for(
         &mut self,
         action: &ActionUniqueQualifier,
+        operation_id: Option<&OperationId>,
         platform_properties: &PlatformProperties,
         now: SystemTime,
         spec: ReservationHoldSpec,
+        passed_over: Option<Turn>,
     ) {
         let needed_kb = self.live_memory_veto_kb(platform_properties);
         let memory_property = self.live_memory_veto.as_deref();
@@ -1314,14 +1889,12 @@ impl ApiWorkerSchedulerImpl {
             .filter(|(_, worker)| {
                 platform_properties.is_satisfied_by(&worker.total_platform_properties, false)
             })
-            // A worker that declined this much while idle is not offered
-            // it again until it reports that much free; a hold on it would
-            // wait for the worker, not for its actions.
+            .filter(|(_, worker)| !declined_idle(worker, needed_kb))
             .filter(|(_, worker)| {
-                !matches!(
-                    (needed_kb, worker.idle_declined_kb),
-                    (Some(needed_kb), Some(declined_kb)) if needed_kb >= declined_kb
-                )
+                passed_over.is_none_or(|turn| {
+                    !worker.is_paused
+                        && gave_its_room_to_later_arrivals(platform_properties, worker, turn)
+                })
             })
             .min_by_key(|(_, worker)| {
                 (
@@ -1337,12 +1910,13 @@ impl ApiWorkerSchedulerImpl {
             ?worker_id,
             ?action,
             max_hold_s = spec.max_hold_s,
-            "Holding a worker for a queued action that fits only an idle one"
+            "Holding a worker for a queued action that keeps finding no room"
         );
         self.holds.insert(
             worker_id.clone(),
             Hold {
                 action: action.clone(),
+                operation_id: operation_id.cloned(),
                 until: now.checked_add(hold_duration(spec)).unwrap_or(now),
                 seen_in: self.pass_generation,
                 dispatched: false,
@@ -1355,29 +1929,58 @@ impl ApiWorkerSchedulerImpl {
 
     /// A matching pass begins; returns its generation, which the holds it
     /// meets record and `end_pass_holds` compares against.
-    const fn begin_pass_holds(&mut self) -> u64 {
+    fn begin_pass_holds(&mut self) -> u64 {
         self.pass_generation += 1;
+        self.turn_watch.counting_for = self.pass_generation;
+        self.turn_watch.waiting.clear();
+        self.turn_watch.waiting_ages = AgeBuckets::default();
         self.pass_generation
+    }
+
+    /// Unexpired, non-dispatched holds that no pass since `pass` began has met.
+    /// When a listing was incomplete, the caller checks each of these directly
+    /// in the store so holds whose action was placed by a peer or cancelled are
+    /// released promptly instead of waiting out `max_hold_s`.
+    fn unseen_held_actions(
+        &self,
+        pass: u64,
+        now: SystemTime,
+    ) -> Vec<(ActionUniqueQualifier, Option<OperationId>)> {
+        self.holds
+            .values()
+            .filter(|hold| hold.until > now && hold.seen_in < pass && !hold.dispatched)
+            .map(|hold| (hold.action.clone(), hold.operation_id.clone()))
+            .collect()
     }
 
     /// Ends the holds past their time, whose action is then not held for
     /// again for as long (twice as long for each such expiry in a row on a
     /// worker that was idle, up to a bound: nothing kept the action off it
     /// but the action itself), and the ones no pass since `pass` began has
-    /// met, whose action is gone. A hold whose action is in flight to a
-    /// worker is not met by passes either and waits for the worker to
-    /// answer. Judged by generation rather than a flag so that two passes
-    /// in flight at once (a test entry point beside the matcher's own loop)
-    /// cannot clear each other's marks. A cooldown no pass has met since is
-    /// dropped the same way.
-    fn end_pass_holds(&mut self, pass: u64, now: SystemTime) {
+    /// met, whose action is gone (either because `listing_complete` is true
+    /// or because a direct store check placed the action in `confirmed_gone`).
+    /// A hold whose action is in flight to a worker is not met by passes
+    /// either and waits for the worker to answer. Judged by generation rather
+    /// than a flag so that two passes in flight at once (a test entry point
+    /// beside the matcher's own loop) cannot clear each other's marks. A
+    /// cooldown no pass has met since is dropped the same way.
+    fn end_pass_holds(
+        &mut self,
+        pass: u64,
+        now: SystemTime,
+        listing_complete: bool,
+        confirmed_gone: &HashSet<ActionUniqueQualifier>,
+    ) {
         let ended: Vec<(WorkerId, &'static str)> = self
             .holds
             .iter()
             .filter_map(|(worker_id, hold)| {
                 if hold.until <= now {
                     Some((worker_id.clone(), "expired"))
-                } else if hold.seen_in < pass && !hold.dispatched {
+                } else if hold.seen_in < pass
+                    && !hold.dispatched
+                    && (listing_complete || confirmed_gone.contains(&hold.action))
+                {
                     Some((worker_id.clone(), "released"))
                 } else {
                     None
@@ -1411,17 +2014,35 @@ impl ApiWorkerSchedulerImpl {
             }
             self.end_hold(&worker_id, outcome);
         }
-        self.hold_cooldowns
-            .retain(|_, cooldown| cooldown.seen_in >= pass);
+        // Two passes can be in flight at once (see above); the counts are
+        // the later one's, and only it records them.
+        if self.reservation_hold.is_some() && self.turn_watch.counting_for == pass {
+            record_hold_waiting_turn(&self.turn_watch.waiting_ages);
+        }
+        if listing_complete {
+            self.hold_cooldowns
+                .retain(|_, cooldown| cooldown.seen_in >= pass);
+        } else if !confirmed_gone.is_empty() {
+            self.hold_cooldowns.retain(|action, cooldown| {
+                cooldown.seen_in >= pass || !confirmed_gone.contains(action)
+            });
+        }
     }
 
     /// Marks the hold and the cooldown for `action`, if any, as met by the
     /// pass under way.
-    fn note_held_action_seen(&mut self, action: &ActionUniqueQualifier) {
+    fn note_held_action_seen(
+        &mut self,
+        action: &ActionUniqueQualifier,
+        operation_id: Option<&OperationId>,
+    ) {
         if let Some(worker_id) = self.holds_by_action.get(action)
             && let Some(hold) = self.holds.get_mut(worker_id)
         {
             hold.seen_in = self.pass_generation;
+            if let Some(operation_id) = operation_id {
+                hold.operation_id = Some(operation_id.clone());
+            }
         }
         if let Some(cooldown) = self.hold_cooldowns.get_mut(action) {
             cooldown.seen_in = self.pass_generation;
@@ -1534,17 +2155,7 @@ impl ApiWorkerSchedulerImpl {
         // replica knows.
         if !avoidance.is_empty() {
             let avoid = avoidance.workers;
-            let shunned: HashSet<&str> = avoidance
-                .nodes
-                .iter()
-                .map(String::as_str)
-                .chain(
-                    avoid
-                        .iter()
-                        .filter_map(|id| self.workers.peek(id))
-                        .filter_map(node_name_of),
-                )
-                .collect();
+            let shunned = self.shunned_nodes(avoidance);
             let others: HashSet<WorkerId> = candidates
                 .iter()
                 .filter(|id| !avoid.contains(id))
@@ -1583,6 +2194,53 @@ impl ApiWorkerSchedulerImpl {
             }
         }
         self.pick_available_worker(platform_properties, candidates, full_worker_logging, asking)
+    }
+
+    /// The nodes a requeued action keeps off: those the record names and
+    /// those of the workers it failed on that this replica knows.
+    fn shunned_nodes<'a>(&'a self, avoidance: Avoidance<'a>) -> HashSet<&'a str> {
+        avoidance
+            .nodes
+            .iter()
+            .map(String::as_str)
+            .chain(
+                avoidance
+                    .workers
+                    .iter()
+                    .filter_map(|id| self.workers.peek(id))
+                    .filter_map(node_name_of),
+            )
+            .collect()
+    }
+
+    /// Worker affinity: the workers `plan` prefers the action on. Only
+    /// those of `candidates` that could take it when idle (not draining or
+    /// paused, and large enough: the capability index only checks that a
+    /// worker has the property), and never one the action failed on or one
+    /// on such a worker's node, so a preferred worker is never a way back
+    /// to a bad host.
+    fn affinity_pool(
+        &self,
+        plan: &AffinityPlan,
+        platform_properties: &PlatformProperties,
+        candidates: &HashSet<WorkerId>,
+        avoidance: Avoidance<'_>,
+    ) -> Vec<WorkerId> {
+        let shunned = self.shunned_nodes(avoidance);
+        let usable: HashSet<WorkerId> = candidates
+            .iter()
+            .filter(|id| {
+                self.workers.peek(id).is_some_and(|worker| {
+                    !worker.is_draining
+                        && !worker.is_paused
+                        && platform_properties
+                            .is_satisfied_by(&worker.total_platform_properties, false)
+                        && node_name_of(worker).is_none_or(|node| !shunned.contains(node))
+                })
+            })
+            .cloned()
+            .collect();
+        plan.pool(&usable, avoidance.workers)
     }
 
     fn pick_available_worker(
@@ -1644,7 +2302,7 @@ impl ApiWorkerSchedulerImpl {
             // only keep from it the actions it is idle for.
             if let (Some(property), Some(needed_kb), Some(load)) =
                 (self.live_memory_veto.as_deref(), needed_kb, w.last_load)
-                && !(w.admits_when_idle && w.running_action_infos.is_empty())
+                && (!w.admits_when_idle || w.has_actions())
                 && needed_kb > load.free_memory_kb
                 && matches!(
                     w.total_platform_properties.properties.get(property),
@@ -1661,7 +2319,7 @@ impl ApiWorkerSchedulerImpl {
             }
 
             // Verify Minimum properties at runtime (their values are dynamic)
-            platform_properties.is_satisfied_by(&w.platform_properties, full_worker_logging)
+            platform_properties.is_satisfied_by(&w.available_properties(), full_worker_logging)
         };
 
         // Now check constraints on filtered candidates.
@@ -1688,7 +2346,7 @@ impl ApiWorkerSchedulerImpl {
                 .rev()
                 .filter(|(worker_id, _)| candidates.contains(worker_id))
                 .filter(&worker_matches)
-                .min_by_key(|(_, w)| w.running_action_infos.len())
+                .min_by_key(|(_, w)| w.inflight_actions())
                 .map(|(_, w)| w.id.clone()),
 
             WorkerAllocationStrategy::BestFit => workers_iter
@@ -1700,7 +2358,7 @@ impl ApiWorkerSchedulerImpl {
                         // More matching priority properties first.
                         usize::MAX - priority_matches(platform_properties, w),
                         fit_leftover_permille(platform_properties, w),
-                        w.running_action_infos.len(),
+                        w.inflight_actions(),
                     )
                 })
                 .map(|(_, w)| w.id.clone()),
@@ -1713,7 +2371,15 @@ impl ApiWorkerSchedulerImpl {
         full_worker_logging: bool,
         now: SystemTime,
         asking: Option<QueuedAction<'_>>,
+        affinity_plan: Option<&AffinityPlan>,
     ) -> MatchOutcome {
+        if let Some(action) = asking {
+            self.note_held_action_seen(action.unique_qualifier, action.operation_id);
+        }
+        let affinity = affinity_plan.map(|plan| Affinity {
+            plan,
+            wait_until: asking.and_then(|action| plan.wait_until(action.queued_since)),
+        });
         let outcome = self.match_worker_for_action(
             platform_properties,
             full_worker_logging,
@@ -1726,6 +2392,7 @@ impl ApiWorkerSchedulerImpl {
                     .duration_since(action.queued_since)
                     .is_ok_and(|waited| waited >= AVOID_FALLBACK_AFTER),
             }),
+            affinity,
         );
         if matches!(outcome, MatchOutcome::WaitingForCapacity) {
             self.consider_hold(asking, platform_properties, now, full_worker_logging);
@@ -1741,15 +2408,62 @@ impl ApiWorkerSchedulerImpl {
         now: SystemTime,
         asking: Option<&ActionUniqueQualifier>,
         avoidance: Avoidance<'_>,
+        affinity: Option<Affinity<'_>>,
     ) -> MatchOutcome {
         if let Some(action) = asking {
-            self.note_held_action_seen(action);
+            self.note_held_action_seen(action, None);
         }
         if self.workers.is_empty() {
             if full_worker_logging {
                 info!("No workers available to match!");
             }
             return MatchOutcome::NoWorkersConnected;
+        }
+
+        let generation = self.capacity_generation.load(Ordering::Relaxed);
+        if generation != self.full_shapes_generation {
+            self.full_shapes.clear();
+            self.deferred_keys.clear();
+            self.full_shapes_generation = generation;
+        }
+        // Only an action that owns a hold can match a worker other actions
+        // cannot. Unrelated actions still share the full-shape cache while
+        // holds exist (ending any hold bumps `capacity_generation`), and an
+        // action with an avoid list can still hit the cache because avoiding
+        // workers cannot create capacity where none exists. Do not populate
+        // the cache when `avoidance` blocked free avoided workers without
+        // fallback, since another action of the same shape could use them.
+        let has_own_hold = asking.is_some_and(|action| self.holds_by_action.contains_key(action));
+        let cache_shape = (!full_worker_logging && !has_own_hold)
+            .then(|| PropertyShape::from(platform_properties));
+        if cache_shape
+            .as_ref()
+            .is_some_and(|shape| self.full_shapes.contains(shape))
+        {
+            return MatchOutcome::WaitingForCapacity;
+        }
+        let cache_on_miss = cache_shape.filter(|_| avoidance.is_empty() || avoidance.fallback_ok);
+
+        // Worker affinity: an action of a key that already waited for its
+        // workers at this capacity generation waits too, unless its own
+        // deadline has passed, or a retry avoidance or a hold of its own
+        // makes its case different.
+        let deferral_key = affinity
+            .filter(|_| avoidance.is_empty() && !has_own_hold)
+            .map(|affinity| {
+                (
+                    affinity.plan.key().clone(),
+                    PropertyShape::from(platform_properties),
+                )
+            });
+        if let (Some(deferral_key), Some(until)) = (
+            deferral_key.as_ref(),
+            affinity.and_then(|affinity| affinity.wait_until),
+        ) && now < until
+            && self.deferred_keys.contains(deferral_key)
+        {
+            record_worker_affinity("deferred");
+            return MatchOutcome::AwaitingPreferredWorker { until };
         }
 
         // Do a fast check to see if any workers are available at all for work allocation
@@ -1760,6 +2474,39 @@ impl ApiWorkerSchedulerImpl {
             let candidates = self
                 .capability_index
                 .find_matching_workers(platform_properties, full_worker_logging);
+            // Worker affinity (Business Source License; worker_affinity.rs):
+            // an action with large inputs tries the few workers that hold
+            // them, best first, before any other.
+            let wait_until = if let Some(affinity) = affinity {
+                let pool =
+                    self.affinity_pool(affinity.plan, platform_properties, &candidates, avoidance);
+                for preferred in &pool {
+                    let one = HashSet::from([preferred.clone()]);
+                    if let Some(worker_id) = self.pick_available_worker(
+                        platform_properties,
+                        &one,
+                        full_worker_logging,
+                        asking,
+                    ) {
+                        record_worker_affinity(if affinity.plan.is_warm(&worker_id) {
+                            "warm"
+                        } else {
+                            "filled"
+                        });
+                        return MatchOutcome::Matched(worker_id);
+                    }
+                }
+                // No preferred worker is free. Wait for one only while the
+                // deadline has not passed, only if one of them holds the
+                // inputs (waiting for a cold worker saves nothing), and not
+                // when a worker is held for this action: it would sit idle,
+                // refusing everything else, until the deadline.
+                affinity.wait_until.filter(|until| {
+                    now < *until && !has_own_hold && pool.iter().any(|id| affinity.plan.is_warm(id))
+                })
+            } else {
+                None
+            };
             if let Some(worker_id) = self.find_available_worker(
                 platform_properties,
                 &candidates,
@@ -1767,6 +2514,29 @@ impl ApiWorkerSchedulerImpl {
                 asking,
                 avoidance,
             ) {
+                if let Some(until) = wait_until {
+                    // Another worker is free, but downloading the inputs
+                    // there costs more than waiting a little for a worker
+                    // that has them. Not cached as a full shape and not a
+                    // reason to hold a worker: the shape has room.
+                    if full_worker_logging {
+                        info!(
+                            ?until,
+                            "Action with large inputs waiting for a worker that already holds them"
+                        );
+                    }
+                    record_worker_affinity("deferred");
+                    if let Some(deferral_key) = deferral_key {
+                        if self.deferred_keys.len() >= MAX_STATIC_VERDICTS {
+                            self.deferred_keys.clear();
+                        }
+                        self.deferred_keys.insert(deferral_key);
+                    }
+                    return MatchOutcome::AwaitingPreferredWorker { until };
+                }
+                if affinity.is_some() {
+                    record_worker_affinity("fell_back");
+                }
                 return MatchOutcome::Matched(worker_id);
             }
             Some(candidates)
@@ -1804,6 +2574,12 @@ impl ApiWorkerSchedulerImpl {
         }
         if full_worker_logging && candidates.is_some() {
             warn!("No workers matched!");
+        }
+        if let Some(shape) = cache_on_miss {
+            if self.full_shapes.len() >= MAX_STATIC_VERDICTS {
+                self.full_shapes.clear();
+            }
+            self.full_shapes.insert(shape);
         }
         MatchOutcome::WaitingForCapacity
     }
@@ -2036,12 +2812,12 @@ impl ApiWorkerSchedulerImpl {
         )
     }
 
-    async fn update_action(
+    fn prepare_action_update(
         &mut self,
         worker_id: &WorkerId,
         operation_id: &OperationId,
         update: UpdateOperationType,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<PreparedActionUpdate>, Error> {
         // Any word from the worker about an action it was sent, other than
         // sending it back, is the worker taking it: a hold for it ends as
         // placed. A decline or a disconnect requeues the action, and its
@@ -2135,7 +2911,7 @@ impl ApiWorkerSchedulerImpl {
                 // the worker until its result arrives, so nothing is released
                 // here; `complete_action` returns the budget and the slot
                 // together.
-                return Ok(());
+                return Ok(None);
             }
         };
 
@@ -2161,105 +2937,116 @@ impl ApiWorkerSchedulerImpl {
             _ => None,
         };
 
-        // Update the operation in the worker state manager.
-        let update_operation_res = if worker.is_kill_requested(operation_id) {
-            debug!(
-                %operation_id,
-                ?worker_id,
-                "Ignoring update for operation the worker was told to kill"
-            );
-            Ok(())
-        } else {
-            let update_operation_res = self
-                .worker_state_manager
-                .update_operation_on_node(operation_id, worker_id, worker_node.as_deref(), update)
-                .await
-                .err_tip(|| "in update_operation on SimpleScheduler::update_action");
-            match &update_operation_res {
-                Ok(()) => {
-                    if let Some(((reason, detail), action_info)) = attempt_ended {
-                        publish_attempt_ended(
-                            self.attempt_events.as_ref(),
-                            &action_info,
-                            worker_id,
-                            operation_id,
-                            reason,
-                            detail,
-                        );
-                    }
-                }
-                Err(err) => {
-                    error!(
-                        %operation_id,
-                        ?worker_id,
-                        ?err,
-                        "Failed to update_operation on update_action"
-                    );
-                    if let Some((action_info, stage)) = lost_result {
-                        self.lost_results.insert(
-                            operation_id.clone(),
-                            worker_id.clone(),
-                            action_info,
-                            stage,
-                        );
-                    }
-                }
-            }
-            update_operation_res
-        };
-
-        if !is_finished {
-            return update_operation_res;
-        }
-        // The worker is done with this action even if the state-manager update
-        // failed (e.g. the operation was already torn down after its clients
-        // timed out). The worker bookkeeping below must still run, or the
-        // worker's platform properties leak until it can never match again.
-        // A result the store refused (Redis at its memory ceiling, a
-        // failover) is kept in `lost_results`; the record stays Executing on
-        // a worker that no longer runs it, and the executing sweep writes it.
-
-        // Clear this action from the current worker if finished.
-        let complete_action_res = {
-            // Note: We need to run this before dealing with backpressure logic.
+        let ignore_update = worker.is_kill_requested(operation_id);
+        let completion_result = if is_finished {
+            // Physical completion returns the slot before the store write.
+            // Eviction now sees only actions still resident on this worker.
             let was_paused = worker.is_paused;
-            let complete_action_res = worker.complete_action(operation_id);
-
-            // Backpressure pauses the worker even when it holds nothing
-            // else: an idle worker that refuses work and is not paused is
-            // offered the same action again at once, and the pair spin
-            // until something changes. The next keepalive clears it.
+            let result = worker.complete_action(operation_id);
             if due_to_backpressure || (!worker.can_accept_work() && worker.has_actions()) {
                 worker.is_paused = true;
             }
-            // complete_action clears is_paused on its way through, so compare
-            // the state either side of it rather than testing the flag after.
-            // Testing afterwards counts a re-pause every time and never
-            // unwinds, which leaves the gauge climbing forever.
             if was_paused != worker.is_paused {
                 record_worker_state("paused", worker.is_paused);
             }
-            complete_action_res
+            self.capacity_changed();
+            if let Some(failed) = outcome {
+                self.note_worker_outcome(worker_id, failed);
+            }
+            result
+        } else {
+            Ok(())
         };
+        // Keep the result before awaiting anything. Cancellation, eviction,
+        // or a refused write leaves it available to the executing sweep.
+        let held_result = if ignore_update {
+            None
+        } else {
+            lost_result.map(|(action_info, stage)| {
+                self.lost_results.insert_in_flight(
+                    operation_id.clone(),
+                    worker_id.clone(),
+                    action_info,
+                    stage,
+                )
+            })
+        };
+        Ok(Some(PreparedActionUpdate {
+            update: (!ignore_update).then_some(update),
+            worker_node,
+            attempt_ended,
+            held_result,
+            completion_result,
+        }))
+    }
 
-        self.capacity_changed();
-
-        if let Some(failed) = outcome {
-            self.note_worker_outcome(worker_id, failed);
+    fn finish_action_update(
+        &mut self,
+        worker_id: &WorkerId,
+        operation_id: &OperationId,
+        prepared: PreparedActionUpdate,
+        written: Result<(), Error>,
+    ) -> Result<(), Error> {
+        match &written {
+            Ok(()) => {
+                // Active in-flight entries are hidden from the executing sweep
+                // until cancelled or refused, so the sweep could not have
+                // settled this attempt while this writer was alive. Drop only
+                // our own entry (a later dispatch may already have replaced
+                // it) and always report this attempt's end.
+                if let Some(guard) = prepared.held_result {
+                    let _ = self.lost_results.forget_if_current(operation_id, guard);
+                }
+                if let Some(((reason, detail), action_info)) = prepared.attempt_ended {
+                    publish_attempt_ended(
+                        self.attempt_events.as_ref(),
+                        &action_info,
+                        worker_id,
+                        operation_id,
+                        reason,
+                        detail,
+                    );
+                }
+            }
+            Err(err) => {
+                if let Some(guard) = prepared.held_result {
+                    self.lost_results.mark_refused(operation_id, guard);
+                }
+                error!(
+                    %operation_id, ?worker_id, ?err, "Failed to update_operation on update_action"
+                );
+            }
         }
+        written.merge(prepared.completion_result)
+    }
 
-        update_operation_res.merge(complete_action_res)
+    async fn update_action(
+        &mut self,
+        worker_id: &WorkerId,
+        operation_id: &OperationId,
+        update: UpdateOperationType,
+    ) -> Result<(), Error> {
+        let Some(mut prepared) = self.prepare_action_update(worker_id, operation_id, update)?
+        else {
+            return Ok(());
+        };
+        let written = prepared
+            .write(self.worker_state_manager.as_ref(), worker_id, operation_id)
+            .await;
+        self.finish_action_update(worker_id, operation_id, prepared, written)
     }
 
     /// Notifies the specified worker to run the given action and handles errors by evicting
-    /// the worker if the notification fails.
+    /// the worker if the notification fails. Returns `Ok(true)` when the run request was
+    /// actually sent to the worker, and `Ok(false)` when it was requeued without sending
+    /// (for example because the worker's channel was full or the worker was no longer present).
     async fn worker_notify_run_action(
         &mut self,
         worker_id: WorkerId,
         operation_id: OperationId,
         action_info: ActionInfoWithProps,
         dispatched_at: WorkerTimestamp,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         // A dispatch starts a new attempt. A result still held for this
         // operation is an earlier attempt's, and must not complete this one.
         self.lost_results.forget(&operation_id);
@@ -2299,7 +3086,8 @@ impl ApiWorkerSchedulerImpl {
                             }),
                         )
                         .await
-                        .err_tip(|| "requeuing a dispatch the worker's channel refused");
+                        .err_tip(|| "requeuing a dispatch the worker's channel refused")
+                        .map(|()| false);
                 }
                 warn!(
                     ?worker_id,
@@ -2308,12 +3096,11 @@ impl ApiWorkerSchedulerImpl {
                     "Worker command failed, removing worker",
                 );
 
-                // A slightly nasty way of figuring out that the worker disconnected
-                // from send_msg_to_worker without introducing complexity to the
-                // code path from here to there.
                 let is_disconnect = notify_worker_result.code == Code::Internal
-                    && notify_worker_result.messages.len() == 1
-                    && notify_worker_result.messages[0] == "Worker Disconnected";
+                    && notify_worker_result
+                        .messages
+                        .iter()
+                        .any(|msg| msg == crate::worker::WORKER_DISCONNECTED_ERR_MSG);
 
                 let err = make_err!(
                     Code::Internal,
@@ -2342,13 +3129,19 @@ impl ApiWorkerSchedulerImpl {
                         }),
                     )
                     .await;
-                return Result::<(), _>::Err(err).merge(evicted).merge(requeued);
+                if is_disconnect {
+                    return evicted.merge(requeued).map(|()| false);
+                }
+                return Result::<(), _>::Err(err)
+                    .merge(evicted)
+                    .merge(requeued)
+                    .map(|()| false);
             }
             // A worker held for the action keeps its hold until the worker
             // the action went to takes it; a decline sends the action back
             // to the queue, and the hold waits for it there again.
             self.note_hold_dispatched(&action_info.inner.unique_qualifier, true);
-            Ok(())
+            Ok(true)
         } else {
             warn!(
                 ?worker_id,
@@ -2368,6 +3161,7 @@ impl ApiWorkerSchedulerImpl {
                     UpdateOperationType::UpdateWithDisconnect(None),
                 )
                 .await
+                .map(|()| false)
         }
     }
 
@@ -2736,6 +3530,10 @@ pub struct ApiWorkerScheduler {
 
     /// Woken when a worker joins or leaves this scheduler.
     local_fleet_change_notify: Arc<Notify>,
+
+    /// Bounds concurrent worker completion store writes without holding the
+    /// worker-pool mutex across store I/O.
+    action_update_permits: Arc<Semaphore>,
 }
 
 impl ApiWorkerScheduler {
@@ -2747,10 +3545,19 @@ impl ApiWorkerScheduler {
         operation_id: &OperationId,
     ) -> Option<OnWorker> {
         let inner = self.inner.lock().await;
-        // Held whether or not the worker is still connected: its result is
-        // the attempt's outcome either way. Only for the worker that sent
-        // it, though: once the record is another worker's, that is a new
-        // attempt and the result is not its outcome.
+        // A completion write that is actively running owns the store write:
+        // report it as still running so the executing sweep neither requeues
+        // the operation nor writes the same result concurrently.
+        if inner
+            .lost_results
+            .has_active_in_flight(worker_id, operation_id)
+        {
+            return Some(OnWorker::Running);
+        }
+        // Held (failed or cancelled write) whether or not the worker is still
+        // connected: its result is the attempt's outcome either way. Only for
+        // the worker that sent it, though: once the record is another worker's,
+        // that is a new attempt and the result is not its outcome.
         if let Some(stage) = inner.lost_results.stage(worker_id, operation_id) {
             return Some(OnWorker::ResultHeld(Box::new(stage.clone())));
         }
@@ -2872,6 +3679,7 @@ impl ApiWorkerScheduler {
                 lost_results: LostResults::default(),
                 holds: HashMap::new(),
                 holds_by_action: HashMap::new(),
+                turn_watch: TurnWatch::default(),
                 hold_cooldowns: HashMap::new(),
                 pass_generation: 0,
                 worker_change_notify,
@@ -2891,6 +3699,9 @@ impl ApiWorkerScheduler {
                 peer_fleet_last_refresh: None,
                 local_fleet_change_notify: local_fleet_change_notify.clone(),
                 static_verdicts: HashMap::new(),
+                full_shapes: HashSet::new(),
+                full_shapes_generation: 0,
+                deferred_keys: HashSet::new(),
             }),
             platform_property_manager,
             worker_timeout_s,
@@ -2902,6 +3713,7 @@ impl ApiWorkerScheduler {
             resource_sketch,
             memory_property,
             local_fleet_change_notify,
+            action_update_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_ACTION_UPDATES)),
             capacity_generation,
             scheduler_id,
         })
@@ -2911,6 +3723,16 @@ impl ApiWorkerScheduler {
     #[must_use]
     pub fn scheduler_id(&self) -> &str {
         &self.scheduler_id
+    }
+
+    /// Whether at least one connected worker can currently accept another task.
+    pub async fn any_worker_can_accept_work(&self) -> bool {
+        self.inner
+            .lock()
+            .await
+            .workers
+            .iter()
+            .any(|(_, w)| w.can_accept_work())
     }
 
     /// Whether no worker is connected here and, as far as a trusted census
@@ -2942,13 +3764,66 @@ impl ApiWorkerScheduler {
         action_info: ActionInfoWithProps,
         dispatched_at: WorkerTimestamp,
     ) -> Result<(), Error> {
-        self.metrics
-            .actions_dispatched
-            .fetch_add(1, Ordering::Relaxed);
         let mut inner = self.inner.lock().await;
-        inner
+        let sent = inner
             .worker_notify_run_action(worker_id, operation_id, action_info, dispatched_at)
-            .await
+            .await?;
+        if sent {
+            self.metrics
+                .actions_dispatched
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Commits the local capacity reservation only after sending to the
+    /// same worker connection that was matched. A reconnect must be matched
+    /// again against its own advertised capacity. Returns `Ok(true)` when the
+    /// worker was actually told to run the action, and `Ok(false)` when it was
+    /// cleanly requeued without sending (worker left/reconnected or channel
+    /// full).
+    pub(crate) async fn worker_notify_reserved_action(
+        &self,
+        worker_id: WorkerId,
+        operation_id: OperationId,
+        action_info: ActionInfoWithProps,
+        dispatched_at: WorkerTimestamp,
+        reservation: DispatchReservation,
+    ) -> Result<bool, Error> {
+        let mut inner = self.inner.lock().await;
+        if !inner
+            .workers
+            .peek(&worker_id)
+            .is_some_and(|worker| reservation.belongs_to(worker))
+        {
+            let reason = if inner.workers.peek(&worker_id).is_some() {
+                "worker_reconnected"
+            } else {
+                "worker_disconnected"
+            };
+            let manager = inner.worker_state_manager.clone();
+            drop(inner);
+            return manager
+                .update_operation(
+                    &operation_id,
+                    &worker_id,
+                    UpdateOperationType::UpdateWithDecline(Decline {
+                        reason: reason.to_string(),
+                    }),
+                )
+                .await
+                .map(|()| false);
+        }
+        let sent = inner
+            .worker_notify_run_action(worker_id, operation_id, action_info, dispatched_at)
+            .await?;
+        if sent {
+            reservation.commit();
+            self.metrics
+                .actions_dispatched
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(sent)
     }
 
     /// A keepalive, or another message standing in for one. Only a
@@ -3049,6 +3924,12 @@ impl ApiWorkerScheduler {
         self.inner.lock().await.holds.keys().cloned().collect()
     }
 
+    /// The actions the last pass begun has left waiting their turn so far,
+    /// by how long they have waited since they were last queued.
+    pub async fn waiting_turn_for_test(&self) -> AgeBuckets {
+        self.inner.lock().await.turn_watch.waiting_ages
+    }
+
     /// Woken when a worker joins or leaves this scheduler.
     #[must_use]
     pub const fn local_fleet_change_notify(&self) -> &Arc<Notify> {
@@ -3077,10 +3958,29 @@ impl ApiWorkerScheduler {
         self.inner.lock().await.begin_pass_holds()
     }
 
-    /// The pass read the whole queue: release the holds no pass since it
-    /// began has met, and the ones past their time.
-    pub async fn end_pass_holds(&self, pass: u64, now: SystemTime) {
-        self.inner.lock().await.end_pass_holds(pass, now);
+    /// Unexpired, non-dispatched holds that no pass since `pass` began has met.
+    pub async fn unseen_held_actions(
+        &self,
+        pass: u64,
+        now: SystemTime,
+    ) -> Vec<(ActionUniqueQualifier, Option<OperationId>)> {
+        self.inner.lock().await.unseen_held_actions(pass, now)
+    }
+
+    /// Releases holds past their expiry, and releases holds that no pass since
+    /// `pass` began met when `listing_complete` is true or a direct store check
+    /// placed the action in `confirmed_gone`.
+    pub async fn end_pass_holds(
+        &self,
+        pass: u64,
+        now: SystemTime,
+        listing_complete: bool,
+        confirmed_gone: &HashSet<ActionUniqueQualifier>,
+    ) {
+        self.inner
+            .lock()
+            .await
+            .end_pass_holds(pass, now, listing_complete, confirmed_gone);
     }
 
     /// `find_worker_for_action`, also returning the capacity generation read
@@ -3095,11 +3995,63 @@ impl ApiWorkerScheduler {
         now: SystemTime,
         asking: Option<QueuedAction<'_>>,
     ) -> (MatchOutcome, u64) {
+        let (outcome, generation, _) = self
+            .find_worker_and_reserve(platform_properties, full_worker_logging, now, asking, false)
+            .await;
+        (outcome, generation)
+    }
+
+    pub(crate) async fn reserve_worker_for_action(
+        &self,
+        platform_properties: &PlatformProperties,
+        full_worker_logging: bool,
+        now: SystemTime,
+        asking: Option<QueuedAction<'_>>,
+    ) -> (MatchOutcome, u64, Option<DispatchReservation>) {
+        self.find_worker_and_reserve(platform_properties, full_worker_logging, now, asking, true)
+            .await
+    }
+
+    /// Worker affinity configured under the `historical_resource` parent.
+    fn worker_affinity(&self) -> Option<&Arc<WorkerAffinity>> {
+        self.resource_sketch
+            .as_ref()
+            .and_then(|sketch| sketch.worker_affinity())
+    }
+
+    /// Whether worker affinity is configured, so a matching pass knows to
+    /// key the actions it reads.
+    #[must_use]
+    pub fn worker_affinity_enabled(&self) -> bool {
+        self.worker_affinity().is_some()
+    }
+
+    /// The affinity plan for the action being matched, if it gets one.
+    fn affinity_plan(
+        &self,
+        asking: Option<&QueuedAction<'_>>,
+        now: SystemTime,
+    ) -> Option<AffinityPlan> {
+        let key = asking?.affinity_key?;
+        let now_s = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.worker_affinity()?.plan(key, now_s)
+    }
+
+    async fn find_worker_and_reserve(
+        &self,
+        platform_properties: &PlatformProperties,
+        full_worker_logging: bool,
+        now: SystemTime,
+        asking: Option<QueuedAction<'_>>,
+        reserve: bool,
+    ) -> (MatchOutcome, u64, Option<DispatchReservation>) {
         let start = Instant::now();
         self.metrics
             .find_worker_calls
             .fetch_add(1, Ordering::Relaxed);
 
+        // Read outside the worker lock; the affinity table has its own.
+        let affinity_plan = self.affinity_plan(asking.as_ref(), now);
         let mut inner = self.inner.lock().await;
         let worker_count = inner.workers.len() as u64;
         let result = inner.inner_find_worker_for_action(
@@ -3107,6 +4059,7 @@ impl ApiWorkerScheduler {
             full_worker_logging,
             now,
             asking,
+            affinity_plan.as_ref(),
         );
         let generation = inner.capacity_generation.load(Ordering::Relaxed);
 
@@ -3129,7 +4082,18 @@ impl ApiWorkerScheduler {
         self.metrics
             .find_worker_time_ns
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        (result, generation)
+        let reservation = if reserve && let MatchOutcome::Matched(worker_id) = &result {
+            inner.workers.peek(worker_id).map(|worker| {
+                worker.reserve_dispatch(
+                    platform_properties,
+                    inner.capacity_generation.clone(),
+                    inner.worker_change_notify.clone(),
+                )
+            })
+        } else {
+            None
+        };
+        (result, generation, reservation)
     }
 
     /// Checks to see if the worker exists in the worker pool. Should only be used in unit tests.
@@ -3228,6 +4192,27 @@ impl WorkerScheduler for ApiWorkerScheduler {
                     outcome.as_str_name(),
                 );
             }
+        }
+
+        // Where an action with large inputs ran, for worker affinity
+        // (Business Source License; worker_affinity.rs). Every report counts,
+        // sampled or not: the inputs were fetched either way.
+        if let (Some(affinity), Some(action_info)) =
+            (self.worker_affinity(), maybe_action_info.as_ref())
+        {
+            affinity.observe(
+                &worker_affinity::key_for(action_info),
+                worker_id,
+                // Fetched, not merely present: a toolchain every worker's
+                // local store already holds saves nothing by going back.
+                resource_usage
+                    .input_bytes
+                    .saturating_sub(resource_usage.input_cached_bytes),
+                resource_usage.input_fetch_ms,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+            );
         }
 
         // What the scheduler learns from: outside the `inner` lock, the
@@ -3380,12 +4365,32 @@ impl WorkerScheduler for ApiWorkerScheduler {
         operation_id: &OperationId,
         update: UpdateOperationType,
     ) -> Result<(), Error> {
-        let mut inner = self.inner.lock().await;
-        let (update, escalated) = inner.maybe_escalate(worker_id, operation_id, update);
-        if escalated {
-            record_dispatch_requeue("memory_escalation");
-        }
-        inner.update_action(worker_id, operation_id, update).await
+        let (mut prepared, manager) = {
+            let mut inner = self.inner.lock().await;
+            let (update, escalated) = inner.maybe_escalate(worker_id, operation_id, update);
+            if escalated {
+                record_dispatch_requeue("memory_escalation");
+            }
+            let Some(prepared) = inner.prepare_action_update(worker_id, operation_id, update)?
+            else {
+                return Ok(());
+            };
+            (prepared, inner.worker_state_manager.clone())
+        };
+        let written = if prepared.has_write() {
+            let _permit = self.action_update_permits.acquire().await.map_err(|err| {
+                make_err!(Code::Internal, "action update semaphore closed: {err}")
+            })?;
+            prepared
+                .write(manager.as_ref(), worker_id, operation_id)
+                .await
+        } else {
+            Ok(())
+        };
+        self.inner
+            .lock()
+            .await
+            .finish_action_update(worker_id, operation_id, prepared, written)
     }
 
     async fn worker_dispatch_accepted(
@@ -3905,5 +4910,743 @@ mod peer_census_trusted_tests {
             TTL,
             at(100)
         ));
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn full_shapes_cache_stays_active_with_holds_and_avoidance() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use async_trait::async_trait;
+        use nativelink_config::schedulers::{PropertyType, WorkerAllocationStrategy};
+        use nativelink_error::Error;
+        use nativelink_metric::MetricsComponent;
+        use nativelink_util::action_messages::{
+            ActionUniqueKey, ActionUniqueQualifier, OperationId, WorkerId,
+        };
+        use nativelink_util::common::DigestInfo;
+        use nativelink_util::digest_hasher::DigestHasherFunc;
+        use nativelink_util::operation_state_manager::{UpdateOperationType, WorkerStateManager};
+        use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
+        use tokio::sync::{Notify, mpsc};
+
+        use super::{
+            ApiWorkerScheduler, Avoidance, Hold, MatchOutcome, PlatformPropertyManager,
+            PropertyShape, Worker,
+        };
+        use crate::worker_registry::WorkerRegistry;
+
+        #[derive(MetricsComponent)]
+        struct NoopWorkerStateManager {}
+
+        #[async_trait]
+        impl WorkerStateManager for NoopWorkerStateManager {
+            async fn update_operation(
+                &self,
+                _operation_id: &OperationId,
+                _worker_id: &WorkerId,
+                _update: UpdateOperationType,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+
+            async fn is_executing_on_worker(
+                &self,
+                _operation_id: &OperationId,
+                _worker_id: &WorkerId,
+            ) -> Result<bool, Error> {
+                Ok(true)
+            }
+        }
+
+        let scheduler = ApiWorkerScheduler::new(
+            Arc::new(NoopWorkerStateManager {}),
+            Arc::new(PlatformPropertyManager::new(HashMap::from([(
+                "cpu_count".into(),
+                PropertyType::Minimum,
+            )]))),
+            WorkerAllocationStrategy::default(),
+            None,
+            None,
+            None,
+            None,
+            Arc::new(Notify::new()),
+            10,
+            3,
+            0,
+            Arc::new(WorkerRegistry::new()),
+            None,
+            None,
+            false,
+            Duration::from_secs(15),
+            "scheduler".into(),
+        );
+
+        let make_props = |cpu: u64| {
+            PlatformProperties::new(HashMap::from([(
+                "cpu_count".into(),
+                PlatformPropertyValue::Minimum(cpu),
+            )]))
+        };
+        let make_qualifier = |byte: u8| {
+            ActionUniqueQualifier::Cacheable(ActionUniqueKey {
+                execution_scope: None,
+                instance_name: "default".into(),
+                digest_function: DigestHasherFunc::Sha256,
+                digest: DigestInfo::new([byte; 32], 1),
+            })
+        };
+
+        let w1 = WorkerId::from(String::from("w1"));
+        let (tx1, _rx1) = mpsc::channel(8);
+        let worker1 = Worker::new(w1.clone(), make_props(4), tx1, 0, 1);
+
+        let mut inner = scheduler.inner.lock().await;
+        inner
+            .capability_index
+            .add_worker(&w1, &worker1.platform_properties);
+        inner.workers.put(w1.clone(), worker1);
+        inner.fleet_changed();
+
+        let held_action = make_qualifier(1);
+        let other_action = make_qualifier(2);
+        let small_shape = make_props(1);
+        let now = at(100);
+
+        // Hold w1 for `held_action`.
+        inner.holds.insert(
+            w1.clone(),
+            Hold {
+                action: held_action.clone(),
+                operation_id: None,
+                until: at(200),
+                seen_in: 1,
+                dispatched: false,
+            },
+        );
+        inner
+            .holds_by_action
+            .insert(held_action.clone(), w1.clone());
+
+        // 1. An unrelated action cannot match w1 and populates `full_shapes`
+        //    even though a hold exists.
+        assert_eq!(
+            inner.match_worker_for_action(
+                &small_shape,
+                false,
+                now,
+                Some(&other_action),
+                Avoidance::NONE,
+                None,
+            ),
+            MatchOutcome::WaitingForCapacity
+        );
+        assert!(
+            inner
+                .full_shapes
+                .contains(&PropertyShape::from(&small_shape)),
+            "unrelated actions must still populate full_shapes while another action holds a worker"
+        );
+
+        // 2. The action that owns the hold bypasses `full_shapes` and matches w1.
+        assert_eq!(
+            inner.match_worker_for_action(
+                &small_shape,
+                false,
+                now,
+                Some(&held_action),
+                Avoidance::NONE,
+                None,
+            ),
+            MatchOutcome::Matched(w1.clone())
+        );
+
+        // 3. Ending the hold bumps `capacity_generation` and invalidates `full_shapes`.
+        inner.end_hold(&w1, "released");
+        assert_eq!(
+            inner.match_worker_for_action(
+                &small_shape,
+                false,
+                now,
+                Some(&other_action),
+                Avoidance::NONE,
+                None,
+            ),
+            MatchOutcome::Matched(w1.clone())
+        );
+
+        // 4. Avoiding w1 without fallback must NOT populate `full_shapes`, so a
+        //    non-avoiding action of the same shape still matches w1 immediately.
+        let avoid = [w1.clone()];
+        assert_eq!(
+            inner.match_worker_for_action(
+                &small_shape,
+                false,
+                now,
+                Some(&other_action),
+                Avoidance {
+                    workers: &avoid,
+                    nodes: &[],
+                    fallback_ok: false,
+                },
+                None,
+            ),
+            MatchOutcome::WaitingForCapacity
+        );
+        assert!(
+            !inner
+                .full_shapes
+                .contains(&PropertyShape::from(&small_shape)),
+            "avoidance without fallback must not pollute full_shapes"
+        );
+        assert_eq!(
+            inner.match_worker_for_action(
+                &small_shape,
+                false,
+                now,
+                Some(&other_action),
+                Avoidance::NONE,
+                None,
+            ),
+            MatchOutcome::Matched(w1)
+        );
+    }
+}
+
+/// Worker affinity in the matcher (the policy itself is in
+/// `worker_affinity.rs`, Business Source License).
+#[cfg(test)]
+mod worker_affinity_tests {
+    use core::time::Duration;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use async_trait::async_trait;
+    use nativelink_config::schedulers::{
+        PropertyType, WorkerAffinitySpec, WorkerAllocationStrategy,
+    };
+    use nativelink_error::Error;
+    use nativelink_metric::MetricsComponent;
+    use nativelink_util::action_messages::{
+        ActionUniqueKey, ActionUniqueQualifier, OperationId, WorkerId,
+    };
+    use nativelink_util::common::DigestInfo;
+    use nativelink_util::digest_hasher::DigestHasherFunc;
+    use nativelink_util::operation_state_manager::{UpdateOperationType, WorkerStateManager};
+    use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
+    use tokio::sync::{Notify, mpsc};
+
+    use super::{
+        Affinity, ApiWorkerScheduler, Avoidance, MatchOutcome, PlatformPropertyManager,
+        PropertyShape, Worker,
+    };
+    use crate::resource_sketch::SketchKey;
+    use crate::worker::DispatchReservation;
+    use crate::worker_affinity::{AffinityPlan, WorkerAffinity};
+    use crate::worker_registry::WorkerRegistry;
+
+    const GIB: u64 = 1 << 30;
+
+    #[derive(MetricsComponent)]
+    struct NoopWorkerStateManager {}
+
+    #[async_trait]
+    impl WorkerStateManager for NoopWorkerStateManager {
+        async fn update_operation(
+            &self,
+            _operation_id: &OperationId,
+            _worker_id: &WorkerId,
+            _update: UpdateOperationType,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn is_executing_on_worker(
+            &self,
+            _operation_id: &OperationId,
+            _worker_id: &WorkerId,
+        ) -> Result<bool, Error> {
+            Ok(true)
+        }
+    }
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn props(cpu: u64) -> PlatformProperties {
+        PlatformProperties::new(HashMap::from([(
+            "cpu_count".into(),
+            PlatformPropertyValue::Minimum(cpu),
+        )]))
+    }
+
+    fn qualifier(byte: u8) -> ActionUniqueQualifier {
+        ActionUniqueQualifier::Cacheable(ActionUniqueKey {
+            execution_scope: None,
+            instance_name: "default".into(),
+            digest_function: DigestHasherFunc::Sha256,
+            digest: DigestInfo::new([byte; 32], 1),
+        })
+    }
+
+    fn key() -> SketchKey {
+        SketchKey::for_attempt(Some("//big:test"), Some("TestRunner"), "c-1")
+    }
+
+    fn worker_ids(count: usize) -> Vec<WorkerId> {
+        (1..=count)
+            .map(|n| WorkerId::from(format!("w{n}")))
+            .collect()
+    }
+
+    /// A scheduler with `ids` connected, each with 4 CPUs.
+    fn scheduler_with(ids: &[WorkerId]) -> Arc<ApiWorkerScheduler> {
+        scheduler_of(
+            &ids.iter()
+                .map(|id| (id.clone(), props(4)))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// 4 CPUs on the node `node`.
+    fn on_node(node: &str) -> PlatformProperties {
+        let mut properties = props(4);
+        properties.properties.insert(
+            super::NODE_NAME_PROPERTY.into(),
+            PlatformPropertyValue::Exact(node.into()),
+        );
+        properties
+    }
+
+    /// Keeps `id` busy, one action in flight on a one-action worker, for as
+    /// long as the returned reservation lives.
+    fn occupy(inner: &super::ApiWorkerSchedulerImpl, id: &WorkerId) -> DispatchReservation {
+        inner.workers.peek(id).expect("connected").reserve_dispatch(
+            &props(1),
+            inner.capacity_generation.clone(),
+            Arc::new(Notify::new()),
+        )
+    }
+
+    /// Keeps `id` from every action but `action`, as a hold does, without
+    /// the capacity change a reservation's end makes.
+    fn hold(inner: &mut super::ApiWorkerSchedulerImpl, id: &WorkerId, action: u8) {
+        inner.holds.insert(
+            id.clone(),
+            super::Hold {
+                action: qualifier(action),
+                operation_id: None,
+                until: at(10_000),
+                seen_in: 1,
+                dispatched: false,
+            },
+        );
+        inner.holds_by_action.insert(qualifier(action), id.clone());
+    }
+
+    /// A scheduler with each worker connected with its properties.
+    fn scheduler_of(workers: &[(WorkerId, PlatformProperties)]) -> Arc<ApiWorkerScheduler> {
+        let scheduler = ApiWorkerScheduler::new(
+            Arc::new(NoopWorkerStateManager {}),
+            Arc::new(PlatformPropertyManager::new(HashMap::from([(
+                "cpu_count".into(),
+                PropertyType::Minimum,
+            )]))),
+            WorkerAllocationStrategy::LeastRecentlyUsed,
+            None,
+            None,
+            None,
+            None,
+            Arc::new(Notify::new()),
+            10,
+            3,
+            0,
+            Arc::new(WorkerRegistry::new()),
+            None,
+            None,
+            false,
+            Duration::from_secs(15),
+            "scheduler".into(),
+        );
+        {
+            let mut inner = scheduler
+                .inner
+                .try_lock()
+                .expect("nothing else holds the lock yet");
+            for (id, properties) in workers {
+                let (tx, _rx) = mpsc::channel(8);
+                let worker = Worker::new(id.clone(), properties.clone(), tx, 0, 1);
+                inner
+                    .capability_index
+                    .add_worker(id, &worker.platform_properties);
+                inner.workers.put(id.clone(), worker);
+            }
+            inner.fleet_changed();
+        }
+        scheduler
+    }
+
+    /// A plan in which `warm` ran the key, last first, with `max_wait_s`.
+    fn plan_for(warm: &[&WorkerId], max_wait_s: u64) -> AffinityPlan {
+        let affinity = WorkerAffinity::new(
+            &WorkerAffinitySpec {
+                max_wait_s,
+                ..WorkerAffinitySpec::default()
+            },
+            Duration::from_hours(7 * 24),
+        );
+        for (n, id) in warm.iter().rev().enumerate() {
+            affinity.observe(&key(), id, 2 * GIB, 0, 100 + n as u64);
+        }
+        affinity.plan(&key(), 200).expect("the key fetched 2 GiB")
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn warm_worker_is_chosen_over_the_strategy_pick() {
+        let ids = worker_ids(5);
+        let scheduler = scheduler_with(&ids);
+        let mut inner = scheduler.inner.lock().await;
+        // Least recently used would take w1; w4 ran the key and holds its inputs.
+        let plan = plan_for(&[&ids[3]], 60);
+        let outcome = inner.match_worker_for_action(
+            &props(1),
+            false,
+            at(200),
+            Some(&qualifier(1)),
+            Avoidance::NONE,
+            Some(Affinity {
+                plan: &plan,
+                wait_until: plan.wait_until(at(200)),
+            }),
+        );
+        assert_eq!(outcome, MatchOutcome::Matched(ids[3].clone()));
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn waits_while_every_preferred_worker_is_busy_then_falls_back() {
+        let ids = worker_ids(6);
+        let scheduler = scheduler_with(&ids);
+        let mut inner = scheduler.inner.lock().await;
+        let plan = plan_for(&[&ids[4]], 60);
+        let eligible: HashSet<WorkerId> = ids.iter().cloned().collect();
+        let pool = plan.pool(&eligible, &[]);
+        assert_eq!(pool.len(), 3, "the pool is capped at the configured three");
+        assert_eq!(pool[0], ids[4], "the warm worker leads the pool");
+        let _busy: Vec<_> = pool.iter().map(|id| occupy(&inner, id)).collect();
+        let queued_since = at(200);
+        let affinity = Affinity {
+            plan: &plan,
+            wait_until: plan.wait_until(queued_since),
+        };
+        let until = at(260);
+
+        // Inside the wait: another worker is free, the action waits for its own.
+        let outcome = inner.match_worker_for_action(
+            &props(1),
+            false,
+            at(230),
+            Some(&qualifier(1)),
+            Avoidance::NONE,
+            Some(affinity),
+        );
+        assert_eq!(outcome, MatchOutcome::AwaitingPreferredWorker { until });
+        // The wait is not a full shape: another action of the shape still runs.
+        assert!(!inner.full_shapes.contains(&PropertyShape::from(&props(1))));
+        let other = inner.match_worker_for_action(
+            &props(1),
+            false,
+            at(230),
+            Some(&qualifier(2)),
+            Avoidance::NONE,
+            None,
+        );
+        assert!(matches!(other, MatchOutcome::Matched(ref id) if !pool.contains(id)));
+
+        // At the deadline any free worker takes it.
+        let outcome = inner.match_worker_for_action(
+            &props(1),
+            false,
+            until,
+            Some(&qualifier(1)),
+            Avoidance::NONE,
+            Some(affinity),
+        );
+        assert!(matches!(outcome, MatchOutcome::Matched(ref id) if !pool.contains(id)));
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn a_free_preferred_worker_is_taken_before_waiting() {
+        let ids = worker_ids(6);
+        let scheduler = scheduler_with(&ids);
+        let mut inner = scheduler.inner.lock().await;
+        let plan = plan_for(&[&ids[4]], 60);
+        let eligible: HashSet<WorkerId> = ids.iter().cloned().collect();
+        let pool = plan.pool(&eligible, &[]);
+        // The warm worker is busy; a filled member of the pool is free.
+        let _busy = occupy(&inner, &pool[0]);
+        let outcome = inner.match_worker_for_action(
+            &props(1),
+            false,
+            at(230),
+            Some(&qualifier(1)),
+            Avoidance::NONE,
+            Some(Affinity {
+                plan: &plan,
+                wait_until: plan.wait_until(at(200)),
+            }),
+        );
+        assert_eq!(outcome, MatchOutcome::Matched(pool[1].clone()));
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn an_avoided_warm_worker_is_not_preferred() {
+        let ids = worker_ids(5);
+        let scheduler = scheduler_with(&ids);
+        let mut inner = scheduler.inner.lock().await;
+        let plan = plan_for(&[&ids[3]], 60);
+        let avoid = [ids[3].clone()];
+        let outcome = inner.match_worker_for_action(
+            &props(1),
+            false,
+            at(230),
+            Some(&qualifier(1)),
+            Avoidance {
+                workers: &avoid,
+                nodes: &[],
+                fallback_ok: false,
+            },
+            Some(Affinity {
+                plan: &plan,
+                wait_until: plan.wait_until(at(200)),
+            }),
+        );
+        assert!(matches!(outcome, MatchOutcome::Matched(ref id) if *id != ids[3]));
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn zero_wait_never_defers() {
+        let ids = worker_ids(6);
+        let scheduler = scheduler_with(&ids);
+        let mut inner = scheduler.inner.lock().await;
+        let plan = plan_for(&[&ids[4]], 0);
+        let eligible: HashSet<WorkerId> = ids.iter().cloned().collect();
+        let _busy: Vec<_> = plan
+            .pool(&eligible, &[])
+            .iter()
+            .map(|id| occupy(&inner, id))
+            .collect();
+        let outcome = inner.match_worker_for_action(
+            &props(1),
+            false,
+            at(201),
+            Some(&qualifier(1)),
+            Avoidance::NONE,
+            Some(Affinity {
+                plan: &plan,
+                wait_until: plan.wait_until(at(200)),
+            }),
+        );
+        assert!(matches!(outcome, MatchOutcome::Matched(_)));
+    }
+
+    /// Matches `action` (queued at 200 s) under `plan` at `now`.
+    fn match_at(
+        inner: &mut super::ApiWorkerSchedulerImpl,
+        plan: &AffinityPlan,
+        action: u8,
+        queued_s: u64,
+        now: u64,
+        avoidance: Avoidance<'_>,
+        action_props: &PlatformProperties,
+    ) -> MatchOutcome {
+        inner.match_worker_for_action(
+            action_props,
+            false,
+            at(now),
+            Some(&qualifier(action)),
+            avoidance,
+            Some(Affinity {
+                plan,
+                wait_until: plan.wait_until(at(queued_s)),
+            }),
+        )
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn a_retry_is_not_sent_back_to_the_node_it_failed_on() {
+        // The action failed on w1. w2 shares w1's node and ran the key, so
+        // it leads the pool. Past the avoidance fallback, a free worker on
+        // another node must still be chosen before w2.
+        let ids = worker_ids(5);
+        let nodes = ["bad", "bad", "good", "good", "good"];
+        let scheduler = scheduler_of(
+            &ids.iter()
+                .zip(nodes)
+                .map(|(id, node)| (id.clone(), on_node(node)))
+                .collect::<Vec<_>>(),
+        );
+        let mut inner = scheduler.inner.lock().await;
+        let plan = plan_for(&[&ids[1]], 60);
+        let avoid = [ids[0].clone()];
+        let avoid_nodes = ["bad".to_string()];
+        let outcome = match_at(
+            &mut inner,
+            &plan,
+            1,
+            200,
+            260,
+            Avoidance {
+                workers: &avoid,
+                nodes: &avoid_nodes,
+                fallback_ok: true,
+            },
+            &props(1),
+        );
+        assert!(
+            matches!(outcome, MatchOutcome::Matched(ref id) if ids[2..].contains(id)),
+            "a worker on a healthy node takes the retry: {outcome:?}"
+        );
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn an_action_takes_the_worker_held_for_it_rather_than_wait() {
+        // Every preferred worker is busy and the one free worker is held for
+        // this very action, so no other action may have it. Waiting would
+        // leave it idle until the deadline.
+        let ids = worker_ids(4);
+        let scheduler = scheduler_with(&ids);
+        let mut inner = scheduler.inner.lock().await;
+        let plan = plan_for(&[&ids[0]], 60);
+        let eligible: HashSet<WorkerId> = ids.iter().cloned().collect();
+        let pool = plan.pool(&eligible, &[]);
+        let _busy: Vec<_> = pool.iter().map(|id| occupy(&inner, id)).collect();
+        let held = ids
+            .iter()
+            .find(|id| !pool.contains(id))
+            .expect("one worker is outside the pool")
+            .clone();
+        hold(&mut inner, &held, 1);
+        let outcome = match_at(&mut inner, &plan, 1, 200, 230, Avoidance::NONE, &props(1));
+        assert_eq!(outcome, MatchOutcome::Matched(held));
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn a_warm_worker_that_cannot_take_the_action_is_not_waited_for() {
+        // The warm worker is draining, or too small for the action. Neither
+        // will ever take it, so it must not be what the action waits for;
+        // the rest of the old pool is busy and a free worker exists.
+        for unusable in ["draining", "too small"] {
+            let ids = worker_ids(6);
+            let scheduler = scheduler_of(
+                &ids.iter()
+                    .enumerate()
+                    .map(|(n, id)| {
+                        let cpus = if n == 0 && unusable == "too small" {
+                            1
+                        } else {
+                            4
+                        };
+                        (id.clone(), props(cpus))
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let mut inner = scheduler.inner.lock().await;
+            if unusable == "draining" {
+                inner
+                    .workers
+                    .get_mut(&ids[0])
+                    .expect("connected")
+                    .is_draining = true;
+            }
+            let plan = plan_for(&[&ids[0]], 60);
+            let eligible: HashSet<WorkerId> = ids.iter().cloned().collect();
+            let old_pool = plan.pool(&eligible, &[]);
+            assert_eq!(
+                old_pool[0], ids[0],
+                "{unusable}: the warm worker led the pool"
+            );
+            let _busy: Vec<_> = old_pool[1..].iter().map(|id| occupy(&inner, id)).collect();
+            let outcome = match_at(&mut inner, &plan, 1, 200, 230, Avoidance::NONE, &props(2));
+            assert!(
+                matches!(outcome, MatchOutcome::Matched(ref id) if *id != ids[0]),
+                "{unusable}: a free worker takes it: {outcome:?}"
+            );
+        }
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn an_action_does_not_wait_for_cold_workers() {
+        // The worker that ran the key is gone (as after a scale-down), so
+        // the pool is all workers chosen by hash, none of which holds the
+        // inputs. Waiting for one of them saves nothing.
+        let ids = worker_ids(6);
+        let scheduler = scheduler_with(&ids);
+        let mut inner = scheduler.inner.lock().await;
+        let plan = plan_for(&[&WorkerId::from("gone".to_string())], 60);
+        let eligible: HashSet<WorkerId> = ids.iter().cloned().collect();
+        let pool = plan.pool(&eligible, &[]);
+        let _busy: Vec<_> = pool.iter().map(|id| occupy(&inner, id)).collect();
+        let outcome = match_at(&mut inner, &plan, 1, 200, 230, Avoidance::NONE, &props(1));
+        assert!(
+            matches!(outcome, MatchOutcome::Matched(ref id) if !pool.contains(id)),
+            "{outcome:?}"
+        );
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn a_deferred_key_is_not_matched_again_until_capacity_changes() {
+        // The pool is kept from these actions by holds for another, so one
+        // can be freed below without a capacity change, which no real
+        // worker does: it shows the second action is answered without
+        // looking at the workers again.
+        let ids = worker_ids(6);
+        let scheduler = scheduler_with(&ids);
+        let mut inner = scheduler.inner.lock().await;
+        let plan = plan_for(&[&ids[4]], 60);
+        let eligible: HashSet<WorkerId> = ids.iter().cloned().collect();
+        let pool = plan.pool(&eligible, &[]);
+        for id in &pool {
+            hold(&mut inner, id, 99);
+        }
+        assert_eq!(
+            match_at(&mut inner, &plan, 1, 200, 230, Avoidance::NONE, &props(1)),
+            MatchOutcome::AwaitingPreferredWorker { until: at(260) }
+        );
+        inner.holds.remove(&pool[0]);
+        assert_eq!(
+            match_at(&mut inner, &plan, 2, 210, 230, Avoidance::NONE, &props(1)),
+            MatchOutcome::AwaitingPreferredWorker { until: at(270) },
+            "the same key in the same generation is not matched again"
+        );
+        // A retry is matched for itself: it avoids workers the others do not.
+        let avoid = [ids[5].clone()];
+        assert_eq!(
+            match_at(
+                &mut inner,
+                &plan,
+                3,
+                210,
+                230,
+                Avoidance {
+                    workers: &avoid,
+                    nodes: &[],
+                    fallback_ok: false,
+                },
+                &props(1),
+            ),
+            MatchOutcome::Matched(pool[0].clone())
+        );
+        // Past its own deadline an action is matched, whatever the others did.
+        assert!(matches!(
+            match_at(&mut inner, &plan, 4, 100, 230, Avoidance::NONE, &props(1)),
+            MatchOutcome::Matched(_)
+        ));
+        inner.capacity_changed();
+        assert_eq!(
+            match_at(&mut inner, &plan, 2, 210, 230, Avoidance::NONE, &props(1)),
+            MatchOutcome::Matched(pool[0].clone())
+        );
     }
 }

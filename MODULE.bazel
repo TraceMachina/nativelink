@@ -1,6 +1,6 @@
 module(
     name = "nativelink",
-    version = "1.9.0",
+    version = "1.9.5",
 )
 
 bazel_dep(name = "rules_cc", version = "0.2.22")
@@ -49,7 +49,7 @@ register_toolchains(
     dev_dependency = True,
 )
 
-bazel_dep(name = "rules_rs", version = "0.0.108")
+bazel_dep(name = "rules_rs", version = "0.2.5")
 
 # AWS-LC, built with Bazel's own C++ toolchain instead of aws-lc-sys's cargo
 # build script. The build script compiles against the host's glibc headers
@@ -65,7 +65,7 @@ use_repo(rules_rust_bindgen, "rules_rust_bindgen")
 register_toolchains("@rules_rust_bindgen//:all")
 
 # Pin rules_rust to the hermeticbuild fork
-# (see https://github.com/hermeticbuild/rules_rs/blob/v0.0.108/rs/rules_rust.bzl)
+# (see https://github.com/hermeticbuild/rules_rs/blob/v0.2.5/rs/rules_rust.bzl)
 # so all `@rules_rust//...` references resolve to the patched ruleset. The
 # bazel_dep + archive_override is the form that keeps `@rules_rust` visible to
 # subsequent `use_extension(...)` calls in this MODULE.bazel — the alternative
@@ -75,15 +75,15 @@ register_toolchains("@rules_rust_bindgen//:all")
 # The local musl-platforms patch is still applied because the hermeticbuild
 # fork does not list x86_64/aarch64-unknown-linux-musl as supported triples in
 # rust/platform/triple_mappings.bzl.
-bazel_dep(name = "rules_rust", version = "0.74.0")
+bazel_dep(name = "rules_rust", version = "0.75.0")
 archive_override(
     module_name = "rules_rust",
-    integrity = "sha256-HlMDBHp6cs2qM2B6HiIXUctf4WG/qWKVhm3Kilsmyto=",
+    integrity = "sha256-VW5jsLPUumvxI8uDmDzavHYsQ2BFXTAUHaQBGcZ0eGE=",
     patch_strip = 1,
     patches = ["//tools:rules_rust-musl-platforms.diff"],
-    strip_prefix = "rules_rust-d11dcf615d6eddeb48d524d464563ca06c3b2a98",
+    strip_prefix = "rules_rust-758147dd86789502a35148530b6e80edb713bc3c",
     urls = [
-        "https://github.com/hermeticbuild/rules_rust/archive/d11dcf615d6eddeb48d524d464563ca06c3b2a98.tar.gz",
+        "https://github.com/hermeticbuild/rules_rust/releases/download/source-758147dd86789502a35148530b6e80edb713bc3c/rules_rust-758147dd86789502a35148530b6e80edb713bc3c.tar.gz",
     ],
 )
 

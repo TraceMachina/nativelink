@@ -54,6 +54,7 @@ use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
 use crate::resource_sketch::{
     Budget, Entry, Family, Policy, ResourceSketch, Shaped, SketchKey, Snapshot, Stats,
 };
+use crate::worker_affinity::WorkerAffinity;
 
 /// The prefix the sketch snapshots are written under in `snapshot_store`,
 /// one key per scheduler replica; see [`snapshot_key`].
@@ -1030,6 +1031,9 @@ impl HistoricalResourceScheduler {
             return Err(make_input_err!(
                 "historical_resource.window_days must be above zero"
             ));
+        }
+        if let Some(affinity) = &spec.worker_affinity {
+            WorkerAffinity::validate(affinity, spec.learn_from_workers)?;
         }
         Ok(())
     }

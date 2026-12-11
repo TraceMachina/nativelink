@@ -78,6 +78,68 @@ commit_parsers = [
 
   # Custom rules for specific commits.
 
+  # v1.9.5: pinned by subject, since their bodies trip the generic word rules.
+  { message = "Add external store provider hooks", group = "<!-- 1 -->⛰️  Features" },
+  { message = "Fix GrpcStore AC existence sizing and FastSlowStore cache fills", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Make the canonical-path worker test pass on Windows", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Remove the Chromium example script", group = "<!-- 6 -->⚙️ Miscellaneous" },
+  { message = "Update vulnerable dependencies for nine OSV advisories", group = "<!-- 7 -->⬆️ Bumps & Version Updates" },
+
+  # v1.9.4: pinned by subject, since their bodies trip the generic word rules.
+  { message = "Fix the nightly Simulation pin, weekly link sweep, and duplicate Slack alerts", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Give macOS main executables and listed libraries their own inode", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Keep Bazelisk's download across RBE toolchain runs", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Keep the executable bit on empty executable inputs on Linux", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Remove kubernetes folder", group = "<!-- 6 -->⚙️ Miscellaneous" },
+  { message = "Remove leftover Pulumi tooling and broken kustomizations", group = "<!-- 6 -->⚙️ Miscellaneous" },
+  { message = "Require PR screenshots for website and docs changes", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run Vale, Web and Release references on branch builds of pull requests", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "hold a worker for a queued action that is passed over", group = "<!-- 2 -->🐛 Bug Fixes" },
+
+  # v1.9.3: pinned by subject, since their bodies trip the generic word rules.
+  { message = "Fix a scheduler wedge behind an abandoned worker-pool lock wait", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Fix main's Buildkite asan and Integration failures", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Name the field in service entry errors and warn on unknown fields", group = "<!-- 1 -->⛰️  Features" },
+  { message = "Run CI / Fuzz on Buildkite", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run CI / Integration on Buildkite", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run the nightly jobs on Buildkite", group = "<!-- 4 -->🧪 Testing & CI" },
+
+  # v1.9.2: pinned by subject, since their bodies trip the generic word rules.
+  { message = "Add Buildkite steps for the nativelink-ci pipelines", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Add the advanced version of the bazel retry script", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Build the Compose image without a separate Bazel output base.", group = "<!-- 6 -->⚙️ Miscellaneous" },
+  { message = "Fix a scheduler startup race that can stop all dispatch, and a missed finish notice", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Redis store: reconnect and retry EXPIRE in update_data::noversion", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Reduce scheduler dispatch latency under deep queues", group = "<!-- 1 -->⛰️  Features" },
+  { message = "Refresh the Compose image ca-certificates pin.", group = "<!-- 7 -->⬆️ Bumps & Version Updates" },
+  { message = "Report nightly and release sanitizer and fuzz failures as issues", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run CI / Cargo's Linux job and asan on Buildkite", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run CodeQL on merge groups", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run integration tests on release pull requests.", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Run the RBE toolchain tests, installation check and Redis store tester on Buildkite", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "grant owner access on non-searchable output directories before upload", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "ignore .claude and .worktrees in .bazelignore", group = "<!-- 6 -->⚙️ Miscellaneous" },
+
+  # v1.9.1: pinned by subject, since their bodies trip the generic word rules.
+  { message = "Accept padded base64 in binary request headers", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Add --check for offline config validation", group = "<!-- 1 -->⛰️  Features" },
+  { message = "Add extra logging to ci_trusted_builds", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Add macOS process-group kill and rusage parity for actions", group = "<!-- 1 -->⛰️  Features" },
+  { message = "Collect config problems as structured values", group = "<!-- 6 -->⚙️ Miscellaneous" },
+  { message = "If BUILD_USER is missing in replay, add it", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Keep action matching alive on Worker API-only servers", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Keep example configs out of the root package", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Keep execution.completed.count attribute sets bounded", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Keep the operation's own id in the memory scheduler's records", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Keep the simulated clock behind a busy store", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Label pull requests by how many lines they change", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "References weren't making links in the Agentic CI blog post", group = "<!-- 3 -->📚 Documentation" },
+  { message = "Show collected config problems when none are expected", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "add \"Agentic Coding Is Breaking Your CI\" post", group = "<!-- 3 -->📚 Documentation" },
+  { message = "add prerequisites to the CMake and BuildStream tutorial post", group = "<!-- 3 -->📚 Documentation" },
+  { message = "judge another replica's worker by a lease in the shared store", group = "<!-- 1 -->⛰️  Features" },
+  { message = "upgrade rules_rs to 0.2.5", group = "<!-- 7 -->⬆️ Bumps & Version Updates" },
+
   # v1.9.0: pinned by subject, since their bodies trip the generic word rules.
   { message = "Bound the pre-build garbage collection wait on the retained client", group = "<!-- 4 -->🧪 Testing & CI" },
   { message = "Clone executable inputs into the directory cache on macOS", group = "<!-- 1 -->⛰️  Features" },

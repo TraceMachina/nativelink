@@ -1213,6 +1213,19 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("{pass}")
             .build(),
 
+        matching_dispatched: meter
+            .u64_counter("scheduler.matching.dispatched")
+            .with_description("Actions sent to workers, counted at the end of each matching pass")
+            .with_unit("{action}")
+            .build(),
+
+        matching_first_attempt: meter
+            .f64_histogram("scheduler.matching.first_attempt")
+            .with_description("Time from the start of a matching pass to its first worker match attempt; empty passes are excluded")
+            .with_unit("s")
+            .with_boundaries(vec![0.0001, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0])
+            .build(),
+
         unsatisfiable_queued: meter
             .u64_gauge("scheduler.unsatisfiable.queued")
             .with_description(
@@ -1271,6 +1284,14 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("{action}")
             .build(),
 
+        worker_affinity: meter
+            .u64_counter("scheduler.matching.worker_affinity")
+            .with_description(
+                "Placements of actions with large inputs under worker affinity, by outcome: warm (a worker that ran it before), filled (a worker its key hashes to), deferred (another worker was free and the action waited), fell_back (the wait ran out and any worker took it)",
+            )
+            .with_unit("{action}")
+            .build(),
+
         parked_dispatched: meter
             .u64_counter("scheduler.matching.parked_dispatched")
             .with_description(
@@ -1291,6 +1312,14 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .u64_gauge("scheduler.worker.held")
             .with_description("Workers this scheduler holds for a queued action right now")
             .with_unit("{worker}")
+            .build(),
+
+        hold_waiting_turn: meter
+            .u64_gauge("scheduler.hold.waiting_turn")
+            .with_description(
+                "Queued actions the last matching pass could have held a worker for and left waiting their turn, by how long they have waited since they were last queued: one action finishing on some worker would make room for them, and no worker has given actions behind them in the queue room that would have held them. Nothing is counted while as many workers are held as may be, nor an action whose last hold expired and is not yet due another",
+            )
+            .with_unit("{action}")
             .build(),
 
         awaited_action_orphans: meter
@@ -1370,6 +1399,11 @@ pub struct SchedulerOtlpMetrics {
     pub matching_duration: metrics::Histogram<f64>,
     /// Matching passes, by result.
     pub matching_passes: metrics::Counter<u64>,
+    /// Successful sends counted once at the end of each pass. Dividing by
+    /// `matching_passes` gives actions dispatched per pass.
+    pub matching_dispatched: metrics::Counter<u64>,
+    /// Time until a nonempty pass first attempts to place an action.
+    pub matching_first_attempt: metrics::Histogram<f64>,
     /// Queued actions seen in the last matching pass that no worker
     /// connected to this scheduler could run even when idle. Per scheduler
     /// instance, judged against that instance's own workers.
@@ -1390,6 +1424,8 @@ pub struct SchedulerOtlpMetrics {
     pub executing_oldest_age: metrics::Gauge<f64>,
     /// Queued actions retired for having no client.
     pub queue_retired: metrics::Counter<u64>,
+    /// Worker affinity decisions for actions with large inputs, by outcome.
+    pub worker_affinity: metrics::Counter<u64>,
     /// Actions a pass parked for want of room and dispatched when room
     /// opened before the pass ended, ahead of the newer actions it was reading.
     pub parked_dispatched: metrics::Counter<u64>,
@@ -1398,6 +1434,9 @@ pub struct SchedulerOtlpMetrics {
     pub worker_holds: metrics::Counter<u64>,
     /// Workers held for such an action right now.
     pub held_workers: metrics::Gauge<u64>,
+    /// Queued actions the last pass left waiting their turn rather than
+    /// hold a worker for, by age bucket.
+    pub hold_waiting_turn: metrics::Gauge<u64>,
     /// Listed operations whose record was gone on read, by site.
     pub awaited_action_orphans: metrics::Counter<u64>,
     /// Abandoned-queue sweeps that failed before finishing.
@@ -1466,6 +1505,18 @@ pub fn record_matching_pass(duration_secs: f64, succeeded: bool) {
             if succeeded { "ok" } else { "error" },
         )],
     );
+}
+
+/// Records successful dispatches in one pass, including parked actions.
+pub fn record_matching_dispatches(count: u64) {
+    SCHEDULER_METRICS.matching_dispatched.add(count, &[]);
+}
+
+/// Records the first placement attempt of a nonempty matching pass.
+pub fn record_matching_first_attempt(duration_secs: f64) {
+    SCHEDULER_METRICS
+        .matching_first_attempt
+        .record(duration_secs, &[]);
 }
 
 /// Records how many unsatisfiable queued actions a matching pass saw.
@@ -1570,6 +1621,14 @@ pub fn record_queue_retired(count: u64) {
     }
 }
 
+/// Records one worker affinity decision: `warm`, `filled`, `deferred` or
+/// `fell_back`. The label set is fixed, so it stays bounded.
+pub fn record_worker_affinity(outcome: &'static str) {
+    SCHEDULER_METRICS
+        .worker_affinity
+        .add(1, &[KeyValue::new("outcome", outcome)]);
+}
+
 /// Records parked actions a pass sent to a worker onto room that opened
 /// mid-pass: confirmed sends, not attempts. A dispatch that failed or lost
 /// the assignment race to another scheduler is not counted.
@@ -1595,6 +1654,18 @@ pub fn record_held_workers(count: usize) {
     SCHEDULER_METRICS
         .held_workers
         .record(u64::try_from(count).unwrap_or(u64::MAX), &[]);
+}
+
+/// Records the queued actions a matching pass considered holding a worker
+/// for and left waiting their turn, by how long they have waited. Every
+/// bucket is written, empty ones as zero. A count that stays in the older
+/// buckets is a size of action whose turn is not coming.
+pub fn record_hold_waiting_turn(ages: &AgeBuckets) {
+    for (label, count) in AGE_BUCKET_LABELS.iter().zip(ages.counts()) {
+        SCHEDULER_METRICS
+            .hold_waiting_turn
+            .record(count, &[KeyValue::new(SCHEDULER_ACTION_AGE, *label)]);
+    }
 }
 
 /// Records an operation state re-sent on an idle `Execute`/`WaitExecution`

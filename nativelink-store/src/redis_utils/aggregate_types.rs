@@ -20,5 +20,11 @@ use redis::Value;
 pub(crate) struct RedisCursorData {
     pub total: i64,
     pub cursor: u64,
+    /// Number of raw rows returned by `RediSearch` in this page, including
+    /// nil/empty rows dropped during parsing.
+    pub raw_count: usize,
+    /// Number of nil/empty rows dropped during parsing on this page (e.g. a
+    /// record deleted or rewritten between the sort phase and deferred `LOAD`).
+    pub dropped_rows: usize,
     pub data: VecDeque<Value>,
 }

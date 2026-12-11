@@ -263,7 +263,7 @@ priority and its platform properties, reservations included. A worker's id
 starts with the name it registered under, which on Kubernetes is the pod
 name, so a drain script can find the ids to drain from the pod.
 
-<SourceLink file="src/bin/nativelink.rs" symbol="set_drain_worker" />
+<SourceLink file="src/lib.rs" symbol="set_drain_worker" />
 
 </li>
 
@@ -300,10 +300,6 @@ process**, as three entries in the `workers` array of a single config. One
 binary, one config file, three registrations with the scheduler. It's a useful
 shape for a machine you want to subdivide, and it is not the same thing as three
 containers.
-
-**`kubernetes/components/worker/worker.yaml`** sets `replicas: 3`. The `lre-cc`
-and `lre-rs` overlays patch it to 1. The `siso-chromium` overlay does not patch
-it, so it inherits 3, which looks unintentional.
 
 **No HorizontalPodAutoscaler, KEDA `ScaledObject`, or VPA exists anywhere in
 the repository for NativeLink.** The single HPA in the tree scales the

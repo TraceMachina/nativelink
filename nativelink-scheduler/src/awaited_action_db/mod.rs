@@ -23,6 +23,7 @@ use nativelink_error::{Error, ResultExt, make_input_err};
 use nativelink_metric::MetricsComponent;
 use nativelink_util::action_messages::{ActionInfo, ActionStage, OperationId};
 use nativelink_util::platform_properties::PlatformProperties;
+use nativelink_util::store_trait::ListingCompleteness;
 use serde::{Deserialize, Serialize};
 
 use crate::worker_registry::SharedWorkerRegistry;
@@ -141,6 +142,40 @@ pub trait AwaitedActionSubscriber: Send + Sync + Sized + 'static {
 
     /// Get the current awaited action.
     fn borrow(&self) -> impl Future<Output = Result<AwaitedAction, Error>> + Send;
+
+    /// Get the current awaited action without fetching any separate client
+    /// keepalive key. Callers that only need the action's stage, worker, or
+    /// version can avoid the extra keepalive round trip.
+    fn borrow_without_keepalive(
+        &self,
+    ) -> impl Future<Output = Result<AwaitedAction, Error>> + Send {
+        self.borrow()
+    }
+
+    /// Re-read the awaited action directly from the backing store, bypassing
+    /// any cached listing snapshot (and refreshing any separate client
+    /// keepalive key). Implementations without a listing cache default to
+    /// `borrow`.
+    fn refresh(&self) -> impl Future<Output = Result<AwaitedAction, Error>> + Send {
+        self.borrow()
+    }
+}
+
+/// Controls how a database range listing reads rows.
+#[derive(Clone, Copy, Debug)]
+pub struct ActionListingOptions {
+    /// Whether to fetch separate client keepalive keys for rows nearing
+    /// `client_keepalive_ttl`. Callers that never judge client timeout
+    /// (such as the executing sweep) set this to `false`.
+    pub include_client_keepalives: bool,
+}
+
+impl Default for ActionListingOptions {
+    fn default() -> Self {
+        Self {
+            include_client_keepalives: true,
+        }
+    }
 }
 
 /// A trait that defines the interface for an `AwaitedActionDb`.
@@ -176,6 +211,50 @@ pub trait AwaitedActionDb: Send + Sync + MetricsComponent + Unpin + 'static {
     ) -> impl Future<
         Output = Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error>,
     > + Send;
+
+    /// Get a range of `AwaitedActions` of a specific state in sorted order,
+    /// returning a per-listing [`ListingCompleteness`] handle and respecting
+    /// `options`.
+    fn get_range_of_actions_tracked(
+        &self,
+        state: SortedAwaitedActionState,
+        start: Bound<SortedAwaitedAction>,
+        end: Bound<SortedAwaitedAction>,
+        desc: bool,
+        _options: ActionListingOptions,
+    ) -> impl Future<
+        Output = Result<
+            (
+                impl Stream<Item = Result<Self::Subscriber, Error>> + Send,
+                ListingCompleteness,
+            ),
+            Error,
+        >,
+    > + Send {
+        async move {
+            let stream = self.get_range_of_actions(state, start, end, desc).await?;
+            Ok((stream, ListingCompleteness::new()))
+        }
+    }
+
+    /// Get all `AwaitedActions` together with a per-listing
+    /// [`ListingCompleteness`] handle.
+    fn get_all_awaited_actions_tracked(
+        &self,
+    ) -> impl Future<
+        Output = Result<
+            (
+                impl Stream<Item = Result<Self::Subscriber, Error>> + Send,
+                ListingCompleteness,
+            ),
+            Error,
+        >,
+    > + Send {
+        async move {
+            let stream = self.get_all_awaited_actions().await?;
+            Ok((stream, ListingCompleteness::new()))
+        }
+    }
 
     /// Process a change changed `AwaitedAction` and notify any listeners.
     fn update_awaited_action(

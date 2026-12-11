@@ -64,9 +64,7 @@ each independently.
   <li>
     **Pick the deployment substrate.** Most teams land on one of:
     - **Kubernetes**: Helm charts for Kubernetes ship with
-      [NativeLink Enterprise](https://enterprise.nativelink.com); the `kubernetes/`
-      directory in this repository holds only Kustomize building blocks used
-      by its own examples.
+      [NativeLink Enterprise](https://enterprise.nativelink.com).
     - **Bare VMs**: `systemd` units, one binary per role, with a load
       balancer in front. See [Deploy on bare metal](/operate/deploy-bare-metal).
     - **Docker Compose**: a reasonable starting point for a handful of
@@ -143,8 +141,8 @@ everything until it warms back up.
   <Accordion title="Is self-hosting free?" id="is-self-hosting-free">
     Yes, for permitted use. Most of the monorepo is
     `FSL-1.1-Apache-2.0`: internal use, modification, and redistribution
-    for non-competing purposes are allowed. Metrics and remote persistent
-    workers are Business Source License modules: fine for an individual
+    for non-competing purposes are allowed. Metrics, remote persistent
+    workers and worker affinity are Business Source License modules: fine for an individual
     developer's cache, but shared, production, or commercial use of those
     modules needs NativeLink Enterprise or an intentionally
     inexpensive commercial license. Meaningful contributors may be
