@@ -75,7 +75,6 @@ rust_test_suite(
         "tests/capacity_test.rs",
         "tests/directory_cache_stress_test.rs",
         "tests/directory_cache_test.rs",
-        "tests/input_stack_test.rs",
         "tests/local_worker_test.rs",
         "tests/namespace_utils_test.rs",
         "tests/process_table_test.rs",
@@ -122,6 +121,24 @@ rust_test_suite(
         "@platforms//os:macos": ["@crates//:libc"],
         "//conditions:default": [],
     }),
+)
+
+rust_test(
+    name = "input_stack_test",
+    timeout = "moderate",
+    srcs = ["tests/input_stack_test.rs"],
+    crate_root = "tests/input_stack_test.rs",
+    deps = [
+        ":nativelink-worker",
+        "//nativelink-config",
+        "//nativelink-error",
+        "//nativelink-proto",
+        "//nativelink-store",
+        "//nativelink-util",
+        "@crates//:bytes",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+    ],
 )
 
 rust_test(
