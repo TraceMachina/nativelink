@@ -1745,12 +1745,20 @@ mod tests {
             ca_file: &str,
             identity: Option<&(String, String)>,
         ) -> Result<(), Error> {
-            let tls = load_client_config(&Some(ClientTlsConfig {
-                ca_file: Some(ca_file.to_string()),
-                cert_file: identity.map(|(cert, _)| cert.clone()),
-                key_file: identity.map(|(_, key)| key.clone()),
-                use_native_roots: None,
-            }))?;
+            call_with(
+                port,
+                ClientTlsConfig {
+                    ca_file: Some(ca_file.to_string()),
+                    cert_file: identity.map(|(cert, _)| cert.clone()),
+                    key_file: identity.map(|(_, key)| key.clone()),
+                    use_native_roots: None,
+                },
+            )
+            .await
+        }
+
+        async fn call_with(port: u16, config: ClientTlsConfig) -> Result<(), Error> {
+            let tls = load_client_config(&Some(config))?;
             let endpoint = endpoint_from(&format!("grpcs://127.0.0.1:{port}"), tls)?;
             let call = async {
                 let channel = endpoint
@@ -1778,6 +1786,71 @@ mod tests {
             let root = pki.root_file();
             call(port, &root, Some(&worker)).await?;
             assert!(call(port, &root, None).await.is_err());
+            Ok(())
+        }
+
+        /// A client that trusts native roots presents its certificate too.
+        /// Native roots come from `SSL_CERT_FILE`, which is read for the
+        /// whole process, so the calls run in a child copy of this test
+        /// binary with it set there; this process's environment is never
+        /// changed.
+        #[nativelink_test]
+        async fn mtls_listener_serves_a_client_that_trusts_native_roots() -> Result<(), Error> {
+            let pki = Pki::new("native-roots");
+            let server = pki.issue("server", &pki.root, &server_params());
+            let (cert, key) = pki.issue("worker", &pki.workers, &client_params(1));
+            let (port, _running) = pki.serve(&server, None).await?;
+            let root = pki.root_file();
+            // Test names are module paths without the crate name.
+            let test = format!(
+                "{}::native_roots_calls",
+                module_path!().split_once("::").map_or("", |(_, path)| path)
+            );
+            let output = nativelink_util::spawn_blocking!("native_roots_child", move || {
+                std::process::Command::new(std::env::current_exe()?)
+                    .args([test.as_str(), "--exact", "--ignored"])
+                    .env("SSL_CERT_FILE", root)
+                    .env_remove("SSL_CERT_DIR")
+                    .env("NL_MTLS_PORT", port.to_string())
+                    .env("NL_MTLS_CERT", cert)
+                    .env("NL_MTLS_KEY", key)
+                    .output()
+            })
+            .await
+            .map_err(|e| make_err!(Code::Internal, "{e:?}"))??;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        }
+
+        /// Run only by `mtls_listener_serves_a_client_that_trusts_native_roots`,
+        /// in a child process whose `SSL_CERT_FILE` names the test root.
+        #[nativelink_test]
+        #[ignore = "run in a child process by mtls_listener_serves_a_client_that_trusts_native_roots"]
+        async fn native_roots_calls() -> Result<(), Error> {
+            drop(tokio_rustls::rustls::crypto::ring::default_provider().install_default());
+            let var = |name: &str| {
+                std::env::var(name).map_err(|e| make_err!(Code::Internal, "{name}: {e}"))
+            };
+            let port = var("NL_MTLS_PORT")?
+                .parse()
+                .map_err(|e| make_err!(Code::Internal, "NL_MTLS_PORT: {e}"))?;
+            let native = |identity: Option<(String, String)>| ClientTlsConfig {
+                ca_file: None,
+                cert_file: identity.as_ref().map(|(cert, _)| cert.clone()),
+                key_file: identity.map(|(_, key)| key),
+                use_native_roots: Some(true),
+            };
+            call_with(
+                port,
+                native(Some((var("NL_MTLS_CERT")?, var("NL_MTLS_KEY")?))),
+            )
+            .await?;
+            assert!(call_with(port, native(None)).await.is_err());
             Ok(())
         }
 
