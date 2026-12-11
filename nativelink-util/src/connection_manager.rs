@@ -216,6 +216,14 @@ impl ConnectionManagerWorker {
         // non-async functions to do all of the work.
         loop {
             tokio::select! {
+                // What became of a connection first: a caller that retries
+                // at once after a channel failed must not be handed it again.
+                biased;
+                maybe_request = connection_rx.recv() => {
+                    if let Some(request) = maybe_request {
+                        self.handle_connection(request);
+                    }
+                }
                 request = worker_rx.recv() => {
                     let Some((reason, request)) = request else {
                         // The ConnectionManager was dropped, shut down the
@@ -223,11 +231,6 @@ impl ConnectionManagerWorker {
                         break;
                     };
                     self.handle_worker(reason, request);
-                }
-                maybe_request = connection_rx.recv() => {
-                    if let Some(request) = maybe_request {
-                        self.handle_connection(request);
-                    }
                 }
                 maybe_connection_result = self.connect_next() => {
                     if let Some(connection_result) = maybe_connection_result {

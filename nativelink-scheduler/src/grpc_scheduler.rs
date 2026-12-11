@@ -43,7 +43,7 @@ use nativelink_util::{background_spawn, tls_utils};
 use parking_lot::Mutex;
 use tokio::select;
 use tokio::sync::watch;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tonic::{Request, Streaming};
 use tracing::{error, info, warn};
 
@@ -109,7 +109,14 @@ pub struct GrpcScheduler {
     retrier: Retrier,
     connection_manager: ConnectionManager,
     forward_headers: Vec<String>,
+    /// How long one call to the upstream may go unanswered before it is
+    /// given up and tried again.
+    answer_within: Duration,
 }
+
+/// Room for what an Execute's answer waits on, yet well inside a client's
+/// own timeout, so the next try still reaches the operation.
+const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 
 impl GrpcScheduler {
     pub fn new(spec: &GrpcSpec) -> Result<Self, Error> {
@@ -141,7 +148,16 @@ impl GrpcScheduler {
                 .iter()
                 .map(|name| name.to_lowercase())
                 .collect(),
+            answer_within: ANSWER_WITHIN,
         })
+    }
+
+    /// Gives up a call the upstream has not answered within `bound` rather
+    /// than `ANSWER_WITHIN`.
+    #[must_use]
+    pub const fn with_answer_bound(mut self, bound: Duration) -> Self {
+        self.answer_within = bound;
+        self
     }
 
     /// Wraps a message for the upstream with what this server was handed: the
@@ -163,6 +179,18 @@ impl GrpcScheduler {
         R: Send,
         I: Send + Clone,
     {
+        // A call never answered would hold its client for good.
+        let answer_within = self.answer_within;
+        let request = move |input| async move {
+            timeout(answer_within, request(input))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(make_err!(
+                        Code::DeadlineExceeded,
+                        "No answer from the upstream scheduler within {answer_within:?}"
+                    ))
+                })
+        };
         self.retrier
             .retry(unfold(input, move |input| async move {
                 let input_clone = input.clone();

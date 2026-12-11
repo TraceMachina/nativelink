@@ -32,6 +32,7 @@ use std::sync::Arc;
 use nativelink_config::stores::Retry;
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
+use nativelink_proto::google::bytestream::byte_stream_client::ByteStreamClient;
 use nativelink_proto::google::bytestream::byte_stream_server::{ByteStream, ByteStreamServer};
 use nativelink_proto::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
@@ -197,5 +198,54 @@ async fn extra_request_above_max_blocks_until_a_release() -> Result<(), Error> {
 
     drop(c2);
     drop(c3);
+    Ok(())
+}
+
+/// A connection whose call failed is not handed to the request made right
+/// after: the manager hears of the failure first, drops the connection and
+/// opens another. Here the upstream is gone, so that request waits for a
+/// connection that cannot open instead of getting the dead one. The order
+/// the two messages are read in was a coin toss, so this tries several
+/// times.
+#[nativelink_test]
+async fn a_failed_connection_is_not_handed_to_the_next_request() -> Result<(), Error> {
+    for attempt in 0..8 {
+        // Takes the connection and never answers, until told to go away.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+        background_spawn!("silent_upstream", async move {
+            let accepted = listener.accept().await;
+            drop(close_rx.await);
+            drop((listener, accepted));
+        });
+        let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{port}")).unwrap();
+        let manager = ConnectionManager::new(vec![endpoint], 1, 0, Retry::default(), no_jitter());
+
+        {
+            let mut client = ByteStreamClient::new(manager.connection("first".into()).await?);
+            let call = client.query_write_status(QueryWriteStatusRequest::default());
+            tokio::pin!(call);
+            assert!(
+                timeout(Duration::from_millis(100), &mut call)
+                    .await
+                    .is_err(),
+                "attempt {attempt}: the silent upstream answered"
+            );
+            close_tx.send(()).unwrap();
+            assert!(call.await.is_err(), "attempt {attempt}: the call survived");
+        }
+
+        // Handed the dead connection, it would return at once.
+        let next = timeout(
+            Duration::from_millis(300),
+            manager.connection("next".into()),
+        )
+        .await;
+        assert!(
+            !matches!(next, Ok(Ok(_))),
+            "attempt {attempt}: handed the failed connection"
+        );
+    }
     Ok(())
 }

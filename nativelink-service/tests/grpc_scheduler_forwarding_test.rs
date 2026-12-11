@@ -18,6 +18,7 @@
 //! resolves again on `WaitExecution`.
 
 use core::pin::Pin;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -492,9 +493,22 @@ struct ScriptedUpstream {
     connections: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
     /// Notified when the client has read a message, for the reset.
     client_read: Arc<tokio::sync::Notify>,
+    /// Calls still to leave unanswered for good, before answering.
+    unanswered_left: AtomicUsize,
 }
 
 impl ScriptedUpstream {
+    async fn maybe_never_answer(&self) {
+        let unanswered =
+            self.unanswered_left
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                });
+        if unanswered.is_ok() {
+            future::pending::<()>().await;
+        }
+    }
+
     fn operations(&self) -> OperationStream {
         let operation = |stage| {
             ActionState {
@@ -542,6 +556,7 @@ impl Execution for ScriptedUpstream {
         &self,
         _request: Request<ExecuteRequest>,
     ) -> Result<Response<Self::ExecuteStream>, Status> {
+        self.maybe_never_answer().await;
         Ok(Response::new(self.operations()))
     }
 
@@ -549,6 +564,7 @@ impl Execution for ScriptedUpstream {
         &self,
         _request: Request<WaitExecutionRequest>,
     ) -> Result<Response<Self::WaitExecutionStream>, Status> {
+        self.maybe_never_answer().await;
         Ok(Response::new(self.operations()))
     }
 }
@@ -631,6 +647,7 @@ async fn grpc_scheduler_ends_the_client_stream_however_the_upstream_ends() -> Re
                 action_digest,
                 connections: Arc::default(),
                 client_read: client_read.clone(),
+                unanswered_left: AtomicUsize::new(0),
             })
             .await?;
             let scheduler = Arc::new(GrpcScheduler::new(&GrpcSpec {
@@ -703,6 +720,118 @@ async fn grpc_scheduler_ends_the_client_stream_however_the_upstream_ends() -> Re
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// The upstream never answers the first call, as one stuck on its way in.
+/// The forwarding scheduler gives it up and calls again, so the client's
+/// Execute, or its own `WaitExecution`, is answered and not left waiting for
+/// good.
+#[nativelink_test]
+async fn a_call_the_upstream_never_answers_is_made_again() -> Result<(), Error> {
+    let store_manager = Arc::new(StoreManager::new());
+    store_manager.add_store(
+        "main_cas",
+        store_factory(
+            &StoreSpec::Memory(MemorySpec::default()),
+            &store_manager,
+            None,
+        )
+        .await?,
+    )?;
+    let cas_store = store_manager.get_store("main_cas").unwrap();
+    let command_digest = serialize_and_upload_message(
+        &Command::default(),
+        cas_store.as_pin(),
+        &mut DigestHasherFunc::Sha256.hasher(),
+    )
+    .await?;
+    let action_digest = serialize_and_upload_message(
+        &Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(command_digest.into()),
+            ..Default::default()
+        },
+        cas_store.as_pin(),
+        &mut DigestHasherFunc::Sha256.hasher(),
+    )
+    .await?;
+
+    for wait_execution in [false, true] {
+        let port = serve_scripted_upstream(ScriptedUpstream {
+            ending: Ending::ResultThenEnd,
+            action_digest,
+            connections: Arc::default(),
+            client_read: Arc::default(),
+            unanswered_left: AtomicUsize::new(1),
+        })
+        .await?;
+        let scheduler = Arc::new(
+            GrpcScheduler::new_with_jitter(
+                &GrpcSpec {
+                    endpoint: GrpcEndpoint {
+                        address: format!("http://127.0.0.1:{port}"),
+                        tls_config: None,
+                        concurrency_limit: None,
+                        connect_timeout_s: 0,
+                        tcp_keepalive_s: 0,
+                        http2_keepalive_interval_s: 0,
+                        http2_keepalive_timeout_s: 0,
+                    },
+                    retry: Retry {
+                        max_retries: 1,
+                        delay: 0.0,
+                        ..Retry::default()
+                    },
+                    max_concurrent_requests: 0,
+                    connections_per_endpoint: 0,
+                    forward_headers: vec![],
+                },
+                Arc::new(|delay| delay),
+            )?
+            .with_answer_bound(Duration::from_millis(500)),
+        );
+        let front = make_execution_server(&store_manager, scheduler)?;
+        let answered = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut operations = if wait_execution {
+                front
+                    .wait_execution(Request::new(WaitExecutionRequest {
+                        name: format!("{INSTANCE_NAME}/{INSTANCE_NAME}/{UPSTREAM_OPERATION_ID}"),
+                    }))
+                    .await?
+                    .into_inner()
+                    .boxed()
+            } else {
+                front
+                    .execute(Request::new(ExecuteRequest {
+                        instance_name: INSTANCE_NAME.to_string(),
+                        digest_function: digest_function::Value::Sha256.into(),
+                        action_digest: Some(action_digest.into()),
+                        ..Default::default()
+                    }))
+                    .await?
+                    .into_inner()
+                    .boxed()
+            };
+            let mut done = false;
+            while let Some(operation) = operations.next().await {
+                done = operation?.done;
+            }
+            Ok::<_, Status>(done)
+        })
+        .await
+        .map_err(|_| {
+            make_err!(
+                Code::DeadlineExceeded,
+                "wait_execution {wait_execution}: the client was left waiting"
+            )
+        })?;
+        assert_eq!(
+            answered.map_err(|status| status.code()),
+            Ok(true),
+            "wait_execution {wait_execution}"
+        );
     }
     Ok(())
 }
