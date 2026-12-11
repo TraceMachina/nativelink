@@ -12,16 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::fs::Metadata;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::macos::fs::MetadataExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use nativelink_error::{Error, ResultExt};
 use tokio::fs;
-use tracing::debug;
+use tracing::{debug, trace};
+
+use crate::common::DigestInfo;
 
 /// Attempts to materialize `src_dir` to `dst_dir` in O(1) using APFS
 /// `clonefile(2)`.
@@ -273,8 +277,11 @@ const MH_MAGIC_64: u32 = 0xfeed_facf;
 const FAT_MAGIC: u32 = 0xcafe_babe;
 const FAT_MAGIC_64: u32 = 0xcafe_babf;
 
-/// The file type of a main executable, as opposed to a dylib, bundle or object.
+/// Mach-O file types (`<mach-o/loader.h>`): main executable, dynamic library,
+/// and loadable bundle.
 const MH_EXECUTE: u32 = 0x2;
+const MH_DYLIB: u32 = 0x6;
+const MH_BUNDLE: u32 = 0x8;
 
 /// A Java class file also starts with `FAT_MAGIC`, followed by its version,
 /// which reads as 45 architectures or more. A universal binary has a handful,
@@ -288,41 +295,85 @@ const MAX_FAT_ARCHS: u32 = 42;
 pub(crate) fn requires_private_executable_inode(
     file: &mut (impl Read + Seek),
 ) -> std::io::Result<bool> {
+    Ok(mach_o_filetype(file)? == Some(MH_EXECUTE))
+}
+
+/// Whether `file` is a dynamic library (`MH_DYLIB`), a loadable bundle
+/// (`MH_BUNDLE`), or a `#!` script, judged by its first bytes. A universal
+/// binary is judged by its first slice.
+pub(crate) fn is_shareable_code(file: &mut (impl Read + Seek)) -> std::io::Result<bool> {
+    let mut header = [0; 24];
+    let filled = read_prefix(file, 0, &mut header)?;
+    if filled >= 2 && header.starts_with(b"#!") {
+        return Ok(true);
+    }
+    Ok(matches!(
+        mach_o_filetype_from_header(file, &header, filled)?,
+        Some(MH_DYLIB | MH_BUNDLE)
+    ))
+}
+
+/// Returns the Mach-O `filetype` of `file` (or of the first slice of a
+/// universal binary), or `None` if `file` is not a little-endian Mach-O file.
+fn mach_o_filetype(file: &mut (impl Read + Seek)) -> std::io::Result<Option<u32>> {
     // A thin header up to its file type, or a universal header and its first
     // architecture up to the end of a 64-bit slice offset.
     let mut header = [0; 24];
-    if !read_at(file, 0, &mut header)? {
-        return Ok(false);
+    let filled = read_prefix(file, 0, &mut header)?;
+    mach_o_filetype_from_header(file, &header, filled)
+}
+
+fn mach_o_filetype_from_header(
+    file: &mut (impl Read + Seek),
+    header: &[u8; 24],
+    filled: usize,
+) -> std::io::Result<Option<u32>> {
+    if filled < 16 {
+        return Ok(None);
     }
-    let magic = be_u32(&header, 0);
+    let magic = be_u32(header, 0);
     if magic != FAT_MAGIC && magic != FAT_MAGIC_64 {
-        return Ok(is_thin_main_executable(&header));
+        return Ok(thin_mach_o_filetype(header));
     }
-    if !(1..=MAX_FAT_ARCHS).contains(&be_u32(&header, 4)) {
-        return Ok(false);
+    if filled < header.len() || !(1..=MAX_FAT_ARCHS).contains(&be_u32(header, 4)) {
+        return Ok(None);
     }
     let slice_offset = if magic == FAT_MAGIC {
-        u64::from(be_u32(&header, 16))
+        u64::from(be_u32(header, 16))
     } else {
-        (u64::from(be_u32(&header, 16)) << 32) | u64::from(be_u32(&header, 20))
+        (u64::from(be_u32(header, 16)) << 32) | u64::from(be_u32(header, 20))
     };
     let mut slice = [0; 16];
-    Ok(read_at(file, slice_offset, &mut slice)? && is_thin_main_executable(&slice))
-}
-
-const fn is_thin_main_executable(header: &[u8]) -> bool {
-    let magic = le_u32(header, 0);
-    (magic == MH_MAGIC || magic == MH_MAGIC_64) && le_u32(header, 12) == MH_EXECUTE
-}
-
-/// Fills `buf` from `offset`, or reports that the file ends first.
-fn read_at(file: &mut (impl Read + Seek), offset: u64, buf: &mut [u8]) -> std::io::Result<bool> {
-    file.seek(SeekFrom::Start(offset))?;
-    match file.read_exact(buf) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(err) => Err(err),
+    if read_prefix(file, slice_offset, &mut slice)? < slice.len() {
+        return Ok(None);
     }
+    Ok(thin_mach_o_filetype(&slice))
+}
+
+const fn thin_mach_o_filetype(header: &[u8]) -> Option<u32> {
+    let magic = le_u32(header, 0);
+    if magic == MH_MAGIC || magic == MH_MAGIC_64 {
+        Some(le_u32(header, 12))
+    } else {
+        None
+    }
+}
+
+/// Reads up to `buf.len()` bytes starting at `offset`, stopping at EOF.
+fn read_prefix(
+    file: &mut (impl Read + Seek),
+    offset: u64,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(filled)
 }
 
 const fn be_u32(bytes: &[u8], at: usize) -> u32 {
@@ -331,6 +382,153 @@ const fn be_u32(bytes: &[u8], at: usize) -> u32 {
 
 const fn le_u32(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+/// The most digests whose shareable-code classification is remembered. Past
+/// this limit the map is cleared and files are classified again.
+const MAX_REMEMBERED_CODE_DIGESTS: usize = 1 << 20;
+
+/// Per-entry list of relative paths to relink as hardlinks after APFS
+/// `clonefile(2)` materializes a cached directory tree.
+#[derive(Clone, Debug)]
+pub struct CodeFileList(Arc<Vec<PathBuf>>);
+
+impl CodeFileList {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Collects, while a cache entry is built on macOS, the files in it that an
+/// action should reach by hardlink even when the rest of the tree is cloned:
+/// dynamic libraries, loadable bundles, and `#!` scripts.
+#[derive(Debug)]
+pub struct CodeFileCollector {
+    root: PathBuf,
+    paths: std::sync::Mutex<Vec<PathBuf>>,
+}
+
+impl CodeFileCollector {
+    #[must_use]
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            paths: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Records `path`, which must be under `root`.
+    pub fn push(&self, path: &Path) {
+        if let Ok(relative) = path.strip_prefix(&self.root) {
+            self.paths
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(relative.to_owned());
+        }
+    }
+
+    /// Merges a cached subtree's code files into this entry under `dir_path`.
+    pub fn extend_from_subtree(&self, dir_path: &Path, subtree: &CodeFileList) {
+        if subtree.0.is_empty() {
+            return;
+        }
+        let Ok(prefix) = dir_path.strip_prefix(&self.root) else {
+            return;
+        };
+        let mut paths = self
+            .paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        paths.extend(subtree.0.iter().map(|relative| prefix.join(relative)));
+    }
+
+    #[must_use]
+    pub fn finish(self) -> CodeFileList {
+        CodeFileList(Arc::new(
+            self.paths
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ))
+    }
+}
+
+/// Remembers whether each seen blob digest is a shareable code file so each
+/// distinct blob is opened and classified once.
+#[derive(Debug, Default)]
+pub struct CodeDigestCache(std::sync::Mutex<HashMap<DigestInfo, bool>>);
+
+impl CodeDigestCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn get(&self, digest: &DigestInfo) -> Option<bool> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(digest)
+            .copied()
+    }
+
+    pub fn insert(&self, digest: DigestInfo, is_code: bool) {
+        let mut map = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= MAX_REMEMBERED_CODE_DIGESTS {
+            map.clear();
+        }
+        map.insert(digest, is_code);
+    }
+}
+
+/// Replaces cloned code files in `dest_path` with hardlinks to `cache_path`.
+///
+/// Strictly best-effort: the cloned file at `destination` is already complete
+/// and valid, so any link or rename error (such as `ENAMETOOLONG` for filenames
+/// longer than 238 bytes, `TooManyLinks`, or `AlreadyExists`) cleans up any
+/// staging name and leaves the clone in place.
+#[must_use]
+pub fn relink_cloned_code_files(
+    cache_path: &Path,
+    dest_path: &Path,
+    code_files: &CodeFileList,
+) -> u64 {
+    let mut linked = 0u64;
+    for relative in code_files.0.iter() {
+        let destination = dest_path.join(relative);
+        let Some(name) = destination.file_name() else {
+            continue;
+        };
+        // Link beside the clone, then rename over it, so the file is never
+        // missing and a link or rename that cannot be made leaves the valid
+        // clone in place.
+        let mut staged = std::ffi::OsString::from(".nativelink-link.");
+        staged.push(name);
+        let staged = destination.with_file_name(staged);
+        if let Err(error) = std::fs::hard_link(cache_path.join(relative), &staged) {
+            trace!(
+                ?relative,
+                ?error,
+                "Could not hardlink code file into cloned tree, keeping clone"
+            );
+            continue;
+        }
+        if let Err(error) = std::fs::rename(&staged, &destination) {
+            drop(std::fs::remove_file(&staged));
+            trace!(
+                ?relative,
+                ?error,
+                "Could not replace cloned code file with hardlink, keeping clone"
+            );
+            continue;
+        }
+        linked += 1;
+    }
+    linked
 }
 
 /// Helpers for tests that need a file carrying the metadata a clone would
@@ -449,14 +647,12 @@ mod mach_o_tests {
     use std::io::Cursor;
 
     use super::{
-        FAT_MAGIC, FAT_MAGIC_64, MH_EXECUTE, MH_MAGIC, MH_MAGIC_64,
-        requires_private_executable_inode,
+        FAT_MAGIC, FAT_MAGIC_64, MH_BUNDLE, MH_DYLIB, MH_EXECUTE, MH_MAGIC, MH_MAGIC_64,
+        is_shareable_code, requires_private_executable_inode,
     };
 
     const MH_OBJECT: u32 = 0x1;
-    const MH_DYLIB: u32 = 0x6;
     const MH_DYLINKER: u32 = 0x7;
-    const MH_BUNDLE: u32 = 0x8;
 
     const CPU_TYPE_ARM64: u32 = 0x0100_000c;
     const SLICE_OFFSET: u32 = 0x4000;
@@ -559,5 +755,44 @@ mod mach_o_tests {
             "/usr/lib/dyld"
         )?)?);
         Ok(())
+    }
+
+    #[test]
+    fn shareable_code_classifies_by_header() {
+        let shareable = |file: &[u8]| is_shareable_code(&mut Cursor::new(file)).unwrap();
+        assert!(shareable(&thin(MH_MAGIC_64, MH_DYLIB)));
+        assert!(shareable(&thin(MH_MAGIC, MH_DYLIB)));
+        assert!(shareable(&thin(MH_MAGIC_64, MH_BUNDLE)));
+        assert!(!shareable(&thin(MH_MAGIC_64, MH_EXECUTE)));
+        assert!(!shareable(&thin(MH_MAGIC_64, MH_OBJECT)));
+        assert!(!shareable(&thin(MH_MAGIC_64, MH_DYLINKER)));
+        for magic in [FAT_MAGIC, FAT_MAGIC_64] {
+            assert!(shareable(&universal(
+                magic,
+                1,
+                &thin(MH_MAGIC_64, MH_DYLIB)
+            )));
+            assert!(shareable(&universal(
+                magic,
+                1,
+                &thin(MH_MAGIC_64, MH_BUNDLE)
+            )));
+            assert!(!shareable(&universal(
+                magic,
+                1,
+                &thin(MH_MAGIC_64, MH_EXECUTE)
+            )));
+        }
+        assert!(!shareable(&universal(
+            FAT_MAGIC,
+            65,
+            &thin(MH_MAGIC_64, MH_DYLIB)
+        )));
+        assert!(shareable(b"#!/bin/sh\necho"));
+        assert!(shareable(b"#!"));
+        assert!(!shareable(b"# not a script, just a comment"));
+        assert!(!shareable(b"#"));
+        assert!(!shareable(b""));
+        assert!(!shareable(&thin(MH_MAGIC_64, MH_DYLIB)[..12]));
     }
 }

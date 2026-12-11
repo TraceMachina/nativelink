@@ -2065,6 +2065,10 @@ pub struct LocalWorkerConfig {
 #[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "one switch per experimental behavior"
+)]
 pub struct DirectoryCacheConfig {
     /// Maximum number of cached directories.
     /// Default: 1000
@@ -2184,6 +2188,50 @@ pub struct DirectoryCacheConfig {
     /// Default: false (executable files are copied; existing behavior)
     #[serde(default)]
     pub experimental_clone_executables: bool,
+
+    /// Optional and experimental, macOS only: after a cached input tree is
+    /// cloned into an action, replace its dynamic libraries, loadable bundles
+    /// and `#!` scripts with hardlinks to the cache's own copies.
+    ///
+    /// macOS caches its exec-time malware assessment (Gatekeeper and
+    /// `XProtect`) per file, keyed on the inode and its change time, never on
+    /// content. A cached tree reaches an action as one APFS `clonefile(2)`
+    /// clone, in which every file is a new inode, so each library an action
+    /// loads and each script it runs is assessed in full again, in every
+    /// action. A hardlink keeps the inode. Making the link still moves the
+    /// inode's change time, which costs a re-evaluation without the malware
+    /// scan: a few milliseconds per megabyte, where a new inode costs about a
+    /// tenth of a second more than that and runs the scanner.
+    ///
+    /// Files are recognized by their first bytes, read once per distinct
+    /// blob, because Bazel marks every input executable. Everything else
+    /// stays a clone, including two kinds of code:
+    /// * Mach-O main executables. `dyld` resolves `@executable_path` from a
+    ///   name the kernel recorded for the inode, and an inode with one name
+    ///   per action can resolve it into another action's tree. A main
+    ///   executable is therefore still assessed once per action.
+    /// * Libraries named in `private_inode_libraries` (by default
+    ///   `libjvm.dylib`), which find their own location the same way.
+    ///
+    /// Risks to weigh before turning this on:
+    /// * A library that locates files relative to itself through `dladdr`, as
+    ///   `libjvm.dylib` does, can find another action's tree once it is
+    ///   hardlinked. Add it to `private_inode_libraries` or leave this off if
+    ///   your actions load one.
+    /// * Linked files share one inode across actions and with the CAS store
+    ///   (the `0o444` blob for non-executable libraries, or the `0o555`
+    ///   executable variant for executable libraries and scripts). Under
+    ///   same-UID local execution on macOS, an action that runs `chmod +w`
+    ///   and modifies one of these inputs (for example `install_name_tool`,
+    ///   `codesign`, `strip`, or a test editing a script in place) mutates
+    ///   the shared inode for all concurrent and future actions.
+    ///
+    /// When the tree cannot be cloned and is hardlinked file by file, this
+    /// option changes nothing.
+    ///
+    /// Default: false
+    #[serde(default)]
+    pub experimental_hardlink_code_files: bool,
 }
 
 fn default_private_inode_libraries() -> Vec<String> {

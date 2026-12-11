@@ -24,7 +24,8 @@ pub(crate) mod sys;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use rlimit::increase_nofile_limit;
 pub use sys::{
-    LOCK_EMPTY_INPUT_FILES, SEPARATES_MAIN_EXECUTABLES, SUPPORTS_CLONEFILE, set_freebind,
+    CodeDigestCache, CodeFileCollector, CodeFileList, LOCK_EMPTY_INPUT_FILES,
+    SEPARATES_MAIN_EXECUTABLES, SUPPORTS_CLONEFILE, relink_cloned_code_files, set_freebind,
 };
 /// We wrap all `tokio::fs` items in our own wrapper so we can limit the number of outstanding
 /// open files at any given time. This will greatly reduce the chance we'll hit open file limit
@@ -436,6 +437,17 @@ pub async fn ensure_dir_writable_mode(dir: impl AsRef<Path>) -> Result<(), Error
 #[allow(clippy::missing_const_for_fn)]
 pub fn requires_private_executable_inode(file: &mut (impl io::Read + Seek)) -> io::Result<bool> {
     sys::requires_private_executable_inode(file)
+}
+
+/// Whether `file` is a dynamic library, a loadable bundle, or a `#!` script
+/// whose inode can be shared across cloned action trees on macOS.
+///
+/// Other hosts always return `false`.
+///
+/// Not `const`: the macOS implementation reads `file`.
+#[allow(clippy::missing_const_for_fn)]
+pub fn is_shareable_code(file: &mut (impl io::Read + Seek)) -> io::Result<bool> {
+    sys::is_shareable_code(file)
 }
 
 /// Applies the platform mode for a newly written zero-byte input file.
