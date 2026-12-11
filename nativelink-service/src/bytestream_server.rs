@@ -382,7 +382,10 @@ async fn process_compressed_client_stream(
     bytes_received: &Arc<AtomicU64>,
 ) -> Result<(), Error> {
     loop {
-        match stream.next().await {
+        let next = tokio::time::timeout(IDLE_CLIENT, stream.next())
+            .await
+            .map_err(|_| idle_writer())?;
+        match next {
             Some(Ok(write_request)) => {
                 if write_request.write_offset < 0 {
                     return Err(make_input_err!(
@@ -427,6 +430,161 @@ async fn process_compressed_client_stream(
 }
 
 type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadResponse, Status>> + Send + 'static>>;
+
+/// How long a client may leave a transfer without moving it before the
+/// transfer is dropped. On HTTP/2 a healthy client's stream can stall behind
+/// a sibling stream that holds the connection's window, so the bound sits
+/// well above that.
+const IDLE_CLIENT: Duration = Duration::from_mins(3);
+
+fn idle_writer() -> Error {
+    make_err!(
+        Code::DeadlineExceeded,
+        "The client sent nothing for {} s; the upload is kept for a resume",
+        IDLE_CLIENT.as_secs()
+    )
+}
+
+/// When a read last handed its client a message, and whether the client is
+/// waiting on it now.
+#[derive(Debug)]
+struct ReadClock {
+    start: tokio::time::Instant,
+    last_ms: AtomicU64,
+    waiting: AtomicBool,
+}
+
+impl ReadClock {
+    fn mark(&self) {
+        let elapsed = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.store(elapsed, Ordering::Release);
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.start
+            .elapsed()
+            .saturating_sub(Duration::from_millis(self.last_ms.load(Ordering::Acquire)))
+    }
+}
+
+type WatchedRead = Arc<Mutex<Option<ReadStream>>>;
+
+/// Passes a read's wake on, and marks the client as no longer waiting: a
+/// read that has its next message waits on its client from the wake on,
+/// whether or not the client ever polls again.
+struct ClockWaker {
+    clock: Arc<ReadClock>,
+    inner: core::task::Waker,
+}
+
+impl futures::task::ArcWake for ClockWaker {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        arc_self.clock.waiting.store(false, Ordering::Release);
+        arc_self.clock.mark();
+        arc_self.inner.wake_by_ref();
+    }
+}
+
+/// A read kept while its client keeps reading. Once the client has asked
+/// for nothing for [`IDLE_CLIENT`], a watchdog drops the read and its
+/// buffers, and the next poll answers `DeadlineExceeded`. Time the client
+/// spends waiting on the store does not count.
+struct IdleBoundedRead {
+    read: WatchedRead,
+    clock: Arc<ReadClock>,
+    /// The waker last passed on, reused while the task's waker is the same.
+    waker: Option<Arc<ClockWaker>>,
+    ended: bool,
+    _watchdog: JoinHandleDropGuard<()>,
+}
+
+impl IdleBoundedRead {
+    fn new(stream: ReadStream) -> Self {
+        let read: WatchedRead = Arc::new(Mutex::new(Some(stream)));
+        let clock = Arc::new(ReadClock {
+            start: tokio::time::Instant::now(),
+            last_ms: AtomicU64::new(0),
+            waiting: AtomicBool::new(false),
+        });
+        let watched = Arc::downgrade(&read);
+        let watch_clock = Arc::clone(&clock);
+        let watchdog = spawn!("bytestream_read_idle_watchdog", async move {
+            loop {
+                let idle = watch_clock.idle_for();
+                if idle < IDLE_CLIENT {
+                    sleep(IDLE_CLIENT.saturating_sub(idle)).await;
+                    continue;
+                }
+                let Some(read) = watched.upgrade() else {
+                    return;
+                };
+                // A client marks itself waiting before it takes the lock, so
+                // one seen idle here cannot be parked on the read dropped.
+                let mut read = read.lock();
+                if watch_clock.waiting.load(Ordering::Acquire) {
+                    drop(read);
+                    sleep(IDLE_CLIENT).await;
+                    continue;
+                }
+                drop(read.take());
+                return;
+            }
+        });
+        Self {
+            read,
+            clock,
+            waker: None,
+            ended: false,
+            _watchdog: watchdog,
+        }
+    }
+}
+
+impl Stream for IdleBoundedRead {
+    type Item = Result<ReadResponse, Status>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.ended {
+            return core::task::Poll::Ready(None);
+        }
+        this.clock.waiting.store(true, Ordering::Release);
+        let mut read = this.read.lock();
+        let Some(stream) = read.as_mut() else {
+            this.ended = true;
+            return core::task::Poll::Ready(Some(Err(Status::deadline_exceeded(format!(
+                "The client read nothing for {} s; the read was dropped",
+                IDLE_CLIENT.as_secs()
+            )))));
+        };
+        let clock_waker = this
+            .waker
+            .take()
+            .filter(|waker| waker.inner.will_wake(cx.waker()))
+            .unwrap_or_else(|| {
+                Arc::new(ClockWaker {
+                    clock: Arc::clone(&this.clock),
+                    inner: cx.waker().clone(),
+                })
+            });
+        let waker = futures::task::waker_ref(this.waker.insert(clock_waker));
+        let item = core::task::ready!(
+            stream
+                .as_mut()
+                .poll_next(&mut core::task::Context::from_waker(&waker))
+        );
+        this.clock.waiting.store(false, Ordering::Release);
+        this.clock.mark();
+        if item.is_none() {
+            *read = None;
+            this.ended = true;
+        }
+        core::task::Poll::Ready(item)
+    }
+}
 type StoreUpdateFuture = Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'static>>;
 
 struct StreamState {
@@ -982,7 +1140,10 @@ impl ByteStreamServer {
             expected_size: u64,
         ) -> Result<(), Error> {
             loop {
-                let write_request = match stream.next().await {
+                let next = tokio::time::timeout(IDLE_CLIENT, stream.next())
+                    .await
+                    .map_err(|_| idle_writer())?;
+                let write_request = match next {
                     // Code path for when client tries to gracefully close the stream.
                     // If this happens it means there's a problem with the data sent,
                     // because we always close the stream from our end before this point
@@ -1590,7 +1751,9 @@ impl ByteStream for ByteStreamServer {
                 )
                 .await
                 .err_tip(|| "In ByteStreamServer::read")
-                .map(|stream| -> Response<Self::ReadStream> { Response::new(Box::pin(stream)) })
+                .map(|stream| -> Response<Self::ReadStream> {
+                    Response::new(Box::pin(IdleBoundedRead::new(Box::pin(stream))))
+                })
         } else {
             // Compressed path — stream the requested raw range through zstd.
             self.inner_read_compressed(instance, digest, wire_compressor, read_request)
@@ -1601,7 +1764,9 @@ impl ByteStream for ByteStreamServer {
                 )
                 .await
                 .err_tip(|| "In ByteStreamServer::read_compressed")
-                .map(|stream| -> Response<Self::ReadStream> { Response::new(Box::pin(stream)) })
+                .map(|stream| -> Response<Self::ReadStream> {
+                    Response::new(Box::pin(IdleBoundedRead::new(Box::pin(stream))))
+                })
         };
 
         // Track metrics based on result
