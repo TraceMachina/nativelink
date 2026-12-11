@@ -56,7 +56,8 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     ActionResourceUsage, HistoricalExecuteResponse, Reservation, ResourceOutcome, StartExecute,
 };
 use nativelink_store::ac_utils::{
-    ESTIMATED_DIGEST_SIZE, compute_buf_digest, get_and_decode_digest, serialize_and_upload_message,
+    ESTIMATED_DIGEST_SIZE, compute_buf_digest, get_and_decode_digest, message_to_digest,
+    serialize_and_upload_message,
 };
 use nativelink_store::cas_utils::is_zero_digest;
 use nativelink_store::fast_slow_store::FastSlowStore;
@@ -72,7 +73,7 @@ use nativelink_util::common::{DigestInfo, fs};
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use nativelink_util::metrics::{INPUT_MOUNT_METRICS, record_input_relink, record_prepare_retry};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
-use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo};
+use nativelink_util::store_trait::{Store, StoreDriver, StoreLike, UploadSizeInfo};
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn, spawn_blocking};
 use parking_lot::Mutex;
@@ -2405,6 +2406,118 @@ fn is_executable(metadata: &std::fs::Metadata, _full_path: &impl AsRef<Path>) ->
 
 type DigestUploader = Arc<tokio::sync::OnceCell<()>>;
 
+/// Runs `upload` again while it fails with a transient store error and
+/// `deadline` leaves room for another attempt, pausing as an input fetch
+/// does. Each call starts from a fresh source: a store that streams the
+/// upload on cannot replay what it already read, so one it gave up on is
+/// only saved by starting over here; failing it would run the whole action
+/// again.
+async fn retry_upload<F, Fut>(
+    digest: &DigestInfo,
+    deadline: Option<Instant>,
+    mut upload: F,
+) -> Result<(), Error>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
+    let started = Instant::now();
+    let mut attempt: u32 = 1;
+    loop {
+        let err = match upload().await {
+            Err(err) if is_transient_fetch_error(&err) => err,
+            result => return result,
+        };
+        let pause = prepare_retry_pause(attempt, digest);
+        if deadline.is_some_and(|deadline| Instant::now() + pause >= deadline) {
+            return Err(err
+                .append(format!(
+                    "Upload of {digest} failed {attempt} time(s) over {}s; the next retry would start after max_upload_timeout",
+                    started.elapsed().as_secs()
+                ))
+                .append(STORE_UNREACHABLE_ERROR_TIP));
+        }
+        warn!(
+            ?digest,
+            attempt,
+            wait_ms = pause.as_millis(),
+            error = %err,
+            "upload_results: upload failed, retrying"
+        );
+        tokio::time::sleep(pause).await;
+        attempt += 1;
+    }
+}
+
+/// Uploads the file at `path`, whose digest is `digest`, starting from
+/// `file`. A failed attempt took the open file with it, so a retry opens
+/// the file again.
+async fn upload_whole_file(
+    store: Pin<&dyn StoreDriver>,
+    path: &Path,
+    file: fs::FileSlot,
+    digest: DigestInfo,
+    deadline: Option<Instant>,
+) -> Result<(), Error> {
+    let mut file = Some(file);
+    retry_upload(&digest, deadline, move || {
+        let file = file.take();
+        async move {
+            let file = match file {
+                Some(file) => file,
+                None => fs::open_file(path, 0, u64::MAX)
+                    .await
+                    .err_tip(|| format!("Could not open file {}", path.display()))?
+                    .into_inner(),
+            };
+            store
+                .update_with_whole_file(
+                    digest.into(),
+                    path.into(),
+                    file,
+                    UploadSizeInfo::ExactSize(digest.size_bytes()),
+                )
+                .await
+                .map(|_slot| ())
+        }
+    })
+    .await
+}
+
+/// Uploads `data`, whose digest is `digest`, retrying as `retry_upload` does.
+async fn upload_bytes(
+    store: Pin<&dyn StoreDriver>,
+    digest: DigestInfo,
+    data: Bytes,
+    deadline: Option<Instant>,
+) -> Result<(), Error> {
+    retry_upload(&digest, deadline, move || {
+        store.update_oneshot(digest.into(), data.clone())
+    })
+    .await
+}
+
+/// `serialize_and_upload_message`, retrying the upload.
+async fn upload_message(
+    message: &impl Message,
+    cas_store: Pin<&impl StoreLike>,
+    hasher: DigestHasherFunc,
+    deadline: Option<Instant>,
+) -> Result<DigestInfo, Error> {
+    let mut buffer = BytesMut::with_capacity(message.encoded_len());
+    let digest = message_to_digest(message, &mut buffer, &mut hasher.hasher())
+        .err_tip(|| "In upload_message")?;
+    upload_bytes(
+        cas_store.as_store_driver_pin(),
+        digest,
+        buffer.freeze(),
+        deadline,
+    )
+    .await
+    .err_tip(|| "In upload_message")?;
+    Ok(digest)
+}
+
 async fn upload_file(
     cas_store: Pin<&impl StoreLike>,
     full_path: impl AsRef<Path> + Debug + Send + Sync,
@@ -2412,6 +2525,7 @@ async fn upload_file(
     metadata: std::fs::Metadata,
     digest_uploaders: Arc<Mutex<HashMap<DigestInfo, DigestUploader>>>,
     uploads: Arc<Semaphore>,
+    deadline: Option<Instant>,
 ) -> Result<FileInfo, Error> {
     // Held from the open to the end of the upload: this is the bound on
     // files open at once for the whole output tree.
@@ -2472,17 +2586,9 @@ async fn upload_file(
             // https://github.com/rust-lang/rust/issues/92096
             // or a similar issue if we try to use the non-store driver function, so we
             // are using the store driver function here.
-            let store_key_for_upload = store_key.clone();
             let file_upload_start = std::time::Instant::now();
-            let upload_result = cas_store
-                .update_with_whole_file(
-                    store_key_for_upload,
-                    full_path.as_ref().into(),
-                    file,
-                    UploadSizeInfo::ExactSize(digest.size_bytes()),
-                )
-                .await
-                .map(|_slot| ());
+            let upload_result =
+                upload_whole_file(cas_store, full_path.as_ref(), file, digest, deadline).await;
             trace!(
                 ?digest,
                 upload_elapsed_ms = file_upload_start.elapsed().as_millis(),
@@ -2754,6 +2860,7 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
     hasher: DigestHasherFunc,
     digest_uploaders: Arc<Mutex<HashMap<DigestInfo, DigestUploader>>>,
     uploads: Arc<Semaphore>,
+    deadline: Option<Instant>,
 ) -> BoxFuture<'a, Result<(Directory, VecDeque<ProtoDirectory>), Error>> {
     Box::pin(async move {
         let mut file_futures = Vec::new();
@@ -2792,8 +2899,9 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                             hasher,
                             digest_uploaders.clone(),
                             uploads.clone(),
+                            deadline,
                         )
-                        .and_then(|(dir, all_dirs)| async move {
+                        .and_then(move |(dir, all_dirs)| async move {
                             let directory_name = full_path
                                 .file_name()
                                 .err_tip(|| {
@@ -2809,10 +2917,9 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                                 })?
                                 .to_string();
 
-                            let digest =
-                                serialize_and_upload_message(&dir, cas_store, &mut hasher.hasher())
-                                    .await
-                                    .err_tip(|| format!("for {}", full_path.display()))?;
+                            let digest = upload_message(&dir, cas_store, hasher, deadline)
+                                .await
+                                .err_tip(|| format!("for {}", full_path.display()))?;
 
                             Result::<(DirectoryNode, VecDeque<Directory>), Error>::Ok((
                                 DirectoryNode {
@@ -2842,6 +2949,7 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                             metadata,
                             digest_uploaders,
                             uploads,
+                            deadline,
                         )
                         .map_ok(TryInto::try_into)
                         .await?
@@ -3182,12 +3290,12 @@ async fn upload_captured_output(
     output: CapturedOutput,
     hasher: DigestHasherFunc,
     what: &str,
+    deadline: Option<Instant>,
 ) -> Result<DigestInfo, Error> {
     match output {
         CapturedOutput::Memory(data) => {
             let digest = compute_buf_digest(&data, &mut hasher.hasher());
-            cas_store
-                .update_oneshot(digest, data)
+            upload_bytes(cas_store.as_store_driver_pin(), digest, data, deadline)
                 .await
                 .err_tip(|| format!("Uploading {what}"))?;
             Ok(digest)
@@ -3201,15 +3309,15 @@ async fn upload_captured_output(
                 .digest_for_file(&path, file.into_inner(), Some(len))
                 .await
                 .err_tip(|| format!("Failed to hash {what} spill file {}", path.display()))?;
-            cas_store
-                .update_with_whole_file(
-                    digest,
-                    path.clone().into_os_string(),
-                    file,
-                    UploadSizeInfo::ExactSize(len),
-                )
-                .await
-                .err_tip(|| format!("Uploading {what} from {}", path.display()))?;
+            upload_whole_file(
+                cas_store.as_store_driver_pin(),
+                &path,
+                file,
+                digest,
+                deadline,
+            )
+            .await
+            .err_tip(|| format!("Uploading {what} from {}", path.display()))?;
             Ok(digest)
         }
     }
@@ -4760,6 +4868,8 @@ impl RunningActionImpl {
         }
         let digest_uploaders = Arc::new(Mutex::new(HashMap::new()));
         let uploads = Arc::new(Semaphore::new(UPLOAD_CONCURRENCY));
+        // When `max_upload_timeout` ends the upload; retries stop short of it.
+        let deadline = Instant::now().checked_add(self.running_actions_manager.max_upload_timeout);
         for entry in output_paths {
             let full_path = OsString::from(if command_proto.working_directory.is_empty() {
                 format!("{}/{}", self.work_directory, entry)
@@ -4804,6 +4914,7 @@ impl RunningActionImpl {
                                     metadata,
                                     digest_uploaders,
                                     uploads,
+                                    deadline,
                                 )
                                 .await
                                 .map(|mut file_info| {
@@ -4824,19 +4935,17 @@ impl RunningActionImpl {
                                 hasher,
                                 digest_uploaders,
                                 uploads,
+                                deadline,
                             )
                             .and_then(|(root_dir, children)| async move {
                                 let tree = ProtoTree {
                                     root: Some(root_dir),
                                     children: children.into(),
                                 };
-                                let tree_digest = serialize_and_upload_message(
-                                    &tree,
-                                    cas_store.as_pin(),
-                                    &mut hasher.hasher(),
-                                )
-                                .await
-                                .err_tip(|| format!("While processing {entry}"))?;
+                                let tree_digest =
+                                    upload_message(&tree, cas_store.as_pin(), hasher, deadline)
+                                        .await
+                                        .err_tip(|| format!("While processing {entry}"))?;
                                 Ok(DirectoryInfo {
                                     path: entry,
                                     tree_digest,
@@ -4871,16 +4980,18 @@ impl RunningActionImpl {
                                                 hasher,
                                                 digest_uploaders,
                                                 uploads,
+                                                deadline,
                                             )
                                             .and_then(|(root_dir, children)| async move {
                                                 let tree = ProtoTree {
                                                     root: Some(root_dir),
                                                     children: children.into(),
                                                 };
-                                                let tree_digest = serialize_and_upload_message(
+                                                let tree_digest = upload_message(
                                                     &tree,
                                                     cas_store.as_pin(),
-                                                    &mut hasher.hasher(),
+                                                    hasher,
+                                                    deadline,
                                                 )
                                                 .await
                                                 .err_tip(|| format!("While processing {entry}"))?;
@@ -4909,6 +5020,7 @@ impl RunningActionImpl {
                                                 resolved_meta,
                                                 digest_uploaders,
                                                 uploads,
+                                                deadline,
                                             )
                                             .await
                                             .map(|mut file_info| {
@@ -5030,6 +5142,7 @@ impl RunningActionImpl {
                 data,
                 hasher,
                 "stdout",
+                deadline,
             ))
             .await?;
             debug!(
@@ -5051,6 +5164,7 @@ impl RunningActionImpl {
                 data,
                 hasher,
                 "stderr",
+                deadline,
             ))
             .await?;
             debug!(
