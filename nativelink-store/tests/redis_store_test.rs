@@ -20,7 +20,9 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use futures::{StreamExt, TryStreamExt};
-use nativelink_config::stores::{ExistenceCacheSpec, RedisMode, RedisSpec, StoreSpec};
+use nativelink_config::stores::{
+    ExistenceCacheSpec, MemorySpec, RedisMode, RedisSpec, StoreSpec, VerifySpec,
+};
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_redis_tester::{
@@ -32,8 +34,10 @@ use nativelink_store::cas_utils::ZERO_BYTE_DIGESTS;
 use nativelink_store::existence_cache_store::ExistenceCacheStore;
 use nativelink_store::redis_store::{
     ClusterRedisManager, DEFAULT_MAX_CHUNK_UPLOADS_PER_UPDATE, DEFAULT_MAX_COUNT_PER_CURSOR,
-    LUA_VERSION_SET_SCRIPT, RedisStore, RedisSubscriptionManager, decode_key,
+    LUA_DELETE_IF_NOT_LENGTH_SCRIPT, LUA_VERSION_SET_SCRIPT, RedisStore, RedisSubscriptionManager,
+    decode_key,
 };
+use nativelink_store::verify_store::VerifyStore;
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::health_utils::HealthStatus;
@@ -785,6 +789,84 @@ async fn an_empty_value_under_a_digest_is_missing() -> Result<(), Error> {
         Code::NotFound,
         "{result:?}"
     );
+    Ok(())
+}
+
+// A copy shorter than its digest fails the read, and so does the read again,
+// so the verify store's repair drops it, as the copy's length is not the
+// digest's: it is then missing and gets uploaded again, rather than failing
+// every read until it is evicted.
+#[nativelink_test]
+async fn a_short_copy_that_fails_its_read_is_dropped() -> Result<(), Error> {
+    let digest = DigestInfo::try_new(VALID_HASH1, 100)?;
+    let real_key = format!("{digest}");
+    let short_read = || {
+        MockCmd::new(
+            redis::cmd("GETRANGE")
+                .arg(real_key.clone())
+                .arg(0)
+                .arg(DEFAULT_READ_CHUNK_SIZE.try_into().unwrap_or(i64::MAX) - 1),
+            Ok(Value::BulkString(vec![b'a'; 50])),
+        )
+    };
+
+    let commands = vec![
+        short_read(),
+        short_read(),
+        MockCmd::new(
+            redis::cmd("EVAL")
+                .arg(LUA_DELETE_IF_NOT_LENGTH_SCRIPT)
+                .arg(1)
+                .arg(real_key.clone())
+                .arg(100),
+            Ok(Value::Int(1)),
+        ),
+        MockCmd::with_values(
+            redis::pipe()
+                .cmd("STRLEN")
+                .arg(real_key.clone())
+                .cmd("EXISTS")
+                .arg(real_key),
+            Ok(vec![Value::Int(0), Value::Boolean(false)]),
+        ),
+    ];
+    let store = Store::new(VerifyStore::new(
+        &VerifySpec {
+            backend: StoreSpec::Memory(MemorySpec::default()),
+            verify_size: true,
+            verify_hash: false,
+        },
+        Store::new(Arc::new(make_mock_store(commands).await)),
+    ));
+
+    let result = store.get_part_unchunked(digest, 0, None).await;
+    assert_eq!(
+        result.as_ref().unwrap_err().code,
+        Code::DataLoss,
+        "{result:?}"
+    );
+    assert_eq!(store.has(digest).await?, None);
+    Ok(())
+}
+
+// `remove` on a string key, or on a digest whose copy has its length, sends
+// the guarded delete only for the digest, and reports nothing dropped when
+// the script keeps the value.
+#[nativelink_test]
+async fn remove_keeps_a_whole_copy_and_ignores_string_keys() -> Result<(), Error> {
+    let digest = DigestInfo::try_new(VALID_HASH1, 100)?;
+    let commands = vec![MockCmd::new(
+        redis::cmd("EVAL")
+            .arg(LUA_DELETE_IF_NOT_LENGTH_SCRIPT)
+            .arg(1)
+            .arg(format!("{digest}"))
+            .arg(100),
+        Ok(Value::Int(0)),
+    )];
+    let store = make_mock_store(commands).await;
+    let store = Pin::new(&store);
+    assert!(!store.remove(StoreKey::new_str("action-result")).await?);
+    assert!(!store.remove(digest.into()).await?);
     Ok(())
 }
 

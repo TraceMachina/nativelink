@@ -1825,6 +1825,30 @@ where
             .err_tip(|| "Failed to write EOF in redis store get_part")
     }
 
+    /// Deletes a digest's value only while its length is not the digest's,
+    /// so it cannot be the blob. A store above that finds a short copy
+    /// (`VerifyStore`'s repair, a `FastSlowStore` with Redis as its fast
+    /// tier) drops it this way, and the next upload or fill writes it whole.
+    /// A value of the right length, and any other key, is kept, so a repair
+    /// never deletes a good copy; see [`LUA_DELETE_IF_NOT_LENGTH_SCRIPT`]
+    /// for where that does not hold.
+    async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        let StoreKey::Digest(digest) = key.borrow() else {
+            return Ok(false);
+        };
+        let encoded_key = self.encode_key(&key);
+        let mut client = self.get_client().await?;
+        let deleted: u64 = redis::cmd("EVAL")
+            .arg(LUA_DELETE_IF_NOT_LENGTH_SCRIPT)
+            .arg(1)
+            .arg(encoded_key.as_ref())
+            .arg(digest.size_bytes())
+            .query_async(&mut client.connection_manager)
+            .await
+            .err_tip(|| "In RedisStore::remove")?;
+        Ok(deleted > 0)
+    }
+
     fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
         self
     }
@@ -2008,6 +2032,15 @@ where
         }
     }
 }
+
+/// Deletes `KEYS[1]` unless its length is `ARGV[1]`; returns how many keys
+/// it deleted. Atomic, so a whole copy written meanwhile is kept.
+///
+/// The guard holds only where the value under a digest is that digest's
+/// blob. Under a `CompressionStore` or a `DedupStore` over Redis it is not
+/// (compressed bytes, or an index of chunks), so there its length never
+/// matches and a copy is deleted whenever a read check above asks.
+pub const LUA_DELETE_IF_NOT_LENGTH_SCRIPT: &str = "if redis.call('STRLEN', KEYS[1]) ~= tonumber(ARGV[1]) then return redis.call('DEL', KEYS[1]) end return 0";
 
 // -------------------------------------------------------------------
 // Below this line are specific to the redis scheduler implementation.
