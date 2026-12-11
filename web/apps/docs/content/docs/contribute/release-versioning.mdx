@@ -72,9 +72,16 @@ The shape of it:
     **Push the tag upstream.** That starts a `nativelink-post-merge` build of
     the tag on Buildkite, which starts a `nativelink-deploy` build that
     builds the binaries, pushes the images, signs every asset and uploads
-    them to a draft release. Forks run nothing, so to try
+    them to a draft release, in about an hour. Forks run nothing, so to try
     the images first, start a `nativelink-core-eng-individual` build of the
     release commit with `CI_FULL=1`.
+  </li>
+  <li>
+    **Check the draft's assets** once `Sign and upload v1.x.y` is green: 29
+    files. For each target, a `.tar.gz` (Unix) or `.zip` (Windows) and an
+    `.spdx.json` SBOM, each with its `.sig` and `.pem`; then the release's
+    `.sha256` checksums, with their `.sig` and `.pem`, and the
+    `.intoto.jsonl` provenance over them, with its `.pem`.
   </li>
   <li>
     **Write the release notes on the draft**, attributing every entry to its
@@ -82,15 +89,11 @@ The shape of it:
   </li>
   <li>
     **Publish** by unblocking the deploy build's `Publish v1.x.y` step once
-    its image steps are green. The same build then checks the release
-    references and opens the config reference pull request. If that step
-    failed, regenerate by hand with
+    its image steps are green, and not before: opened early, it publishes as
+    soon as signing ends. The same build then checks the release references
+    and opens the config reference pull request. If that step failed,
+    regenerate by hand with
     `pnpm run --filter @nativelink/docs gen:config-reference v1.x.y`.
-  </li>
-  <li>
-    **Verify the assets landed**: for each target, a `.tar.gz` (Unix) or `.zip`
-    (Windows) plus its `.sig` and `.pem`, an `.spdx.json` SBOM, the release's
-    `.sha256` checksums and the `.intoto.jsonl` provenance over them.
   </li>
 </Steps>
 

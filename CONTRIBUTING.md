@@ -539,17 +539,19 @@ most automatically generated changelogs provide.
    Buildkite, which starts a `nativelink-deploy` build named `Release v1.x.y`.
    That build builds the Linux, macOS and Windows binaries, pushes the four
    images tagged `v1.x.y` to GHCR, signs every asset and uploads them to a
-   draft release. Don't create or publish the release in
+   draft release. It takes about an hour; when CI is busy the Windows build
+   can wait a while for a machine. Don't create or publish the release in
    GitHub's Releases page first: a tag that page creates sends Buildkite no
    push, so nothing builds. Forks run nothing, so there is no dry run
    in your fork: to try the images of the release commit first, start a
    `nativelink-core-eng-individual` build of it with `CI_FULL=1`.
 
 7. Wait for the `Sign and upload v1.x.y` step, then check that the draft
-   release lists, for each target, a `*.tar.gz` (Unix) or `*.zip` (Windows)
-   plus its `*.sig` and `*.pem`, an `*.spdx.json` SBOM with its own `*.sig`
-   and `*.pem`, and the release-wide `nativelink-1.x.y.sha256` checksums with
-   the `nativelink-1.x.y.intoto.jsonl` provenance that covers them. Go to the
+   release lists 29 files: for each of the four targets, a `*.tar.gz` (Unix)
+   or `*.zip` (Windows) plus its `*.sig` and `*.pem`, and an `*.spdx.json`
+   SBOM with its own `*.sig` and `*.pem`; then the release-wide
+   `nativelink-1.x.y.sha256` checksums with their `*.sig` and `*.pem`, and the
+   `nativelink-1.x.y.intoto.jsonl` provenance over them with its `*.pem`. Go to the
    [Tags](https://github.com/TraceMachina/nativelink/tags) tab and
    double-check that the tag has a green `Verified` marker next to it.
 
@@ -578,6 +580,9 @@ changes`. This is a fairly free-form section that doesn't have any explicit
 
 9. Once all notes are in line and the deploy build's `Publish` image steps
    are green, unblock its `Publish v1.x.y` step. That publishes the draft.
+   Don't unblock it earlier: Buildkite lets you open it while the build is
+   still running, and the release then publishes as soon as signing ends,
+   before anyone has checked the draft or written the notes.
    Publishing moves `/releases/latest`, which is what the README and docs
    quickstart snippets pull, so the block step waits for the images.
 
