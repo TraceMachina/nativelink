@@ -1604,6 +1604,7 @@ async fn get_tree_prefetch_follows_server_pagination() -> Result<(), Error> {
         max_concurrent_requests: 0,
         connections_per_endpoint: 0,
         rpc_timeout_s: 1,
+        connection_wait_timeout_s: 0,
         use_legacy_resource_names: false,
         headers: HashMap::new(),
         forward_headers: vec![],

@@ -146,6 +146,7 @@ fn grpc_spec(port: u16, compression: bool) -> GrpcSpec {
         max_concurrent_requests: 0,
         connections_per_endpoint: 0,
         rpc_timeout_s: 120,
+        connection_wait_timeout_s: 0,
         use_legacy_resource_names: false,
         headers: HashMap::new(),
         forward_headers: vec![],
