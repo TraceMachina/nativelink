@@ -12,12 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
 use aws_sdk_s3::config::{BehaviorVersion, Builder, Region};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
+use aws_smithy_runtime_api::client::http::{
+    HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpConnector,
+};
+use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
+use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use aws_smithy_types::body::SdkBody;
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::join;
@@ -35,7 +41,7 @@ use nativelink_util::channel_body_for_tests::ChannelBody;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::spawn;
-use nativelink_util::store_trait::{StoreDriver, StoreLike, UploadSizeInfo};
+use nativelink_util::store_trait::{StoreDriver, StoreKey, StoreLike, UploadSizeInfo};
 use pretty_assertions::assert_eq;
 use sha2::{Digest, Sha256};
 
@@ -1144,5 +1150,99 @@ async fn update_accepts_its_advertised_max_upload_size() -> Result<(), Error> {
         .map(|request| request.method().to_string())
         .collect();
     assert_eq!(methods, vec!["POST", "PUT", "POST"]);
+    Ok(())
+}
+
+/// Holds every request until released, then answers it with a 404, and
+/// records the most requests it ever held at once.
+#[derive(Clone, Debug)]
+struct InFlightCounter {
+    in_flight: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+    released: tokio::sync::watch::Receiver<bool>,
+}
+
+impl HttpConnector for InFlightCounter {
+    fn call(&self, _request: HttpRequest) -> HttpConnectorFuture {
+        let this = self.clone();
+        HttpConnectorFuture::new(async move {
+            let now = this.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            this.peak.fetch_max(now, Ordering::SeqCst);
+            let mut released = this.released.clone();
+            released.wait_for(|released| *released).await.unwrap();
+            this.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(HttpResponse::new(
+                aws_smithy_runtime_api::http::StatusCode::try_from(404).unwrap(),
+                SdkBody::empty(),
+            ))
+        })
+    }
+}
+
+impl HttpClient for InFlightCounter {
+    fn http_connector(
+        &self,
+        _settings: &HttpConnectorSettings,
+        _components: &RuntimeComponents,
+    ) -> SharedHttpConnector {
+        SharedHttpConnector::new(self.clone())
+    }
+}
+
+// Every key of a FindMissingBlobs reaches the bucket as a HEAD, and each one
+// in flight holds a request (and over HTTP/1.1 a connection). A request
+// naming 100,000 inputs must not send them all at once.
+#[nativelink_test]
+async fn has_with_results_bounds_requests_in_flight() -> Result<(), Error> {
+    const KEYS: usize = 2_000;
+    let (release, released) = tokio::sync::watch::channel(false);
+    let client = InFlightCounter {
+        in_flight: Arc::default(),
+        peak: Arc::default(),
+        released,
+    };
+    let store = S3Store::new_with_http_clients(
+        &ExperimentalAwsSpec {
+            region: REGION.to_string(),
+            bucket: BUCKET_NAME.to_string(),
+            access_key_id: Some("AKIDTEST".to_string()),
+            secret_access_key: Some("SECRETTEST".to_string()),
+            ..Default::default()
+        },
+        client.clone(),
+        client.clone(),
+        NOW_FN,
+    )
+    .await?;
+    let keys: Vec<StoreKey<'static>> = (0..KEYS)
+        .map(|i| DigestInfo::try_new(&format!("{i:064x}"), 1).map(Into::into))
+        .collect::<Result<_, _>>()?;
+    let checks = spawn!("has_with_results_bounds_requests_in_flight", async move {
+        let mut results = vec![Some(1); KEYS];
+        store
+            .has_with_results(&keys, &mut results)
+            .await
+            .map(|()| results)
+    });
+
+    // Let the requests arrive until no more do, then answer them all.
+    let mut held = 0;
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = client.in_flight.load(Ordering::SeqCst);
+        if now == held {
+            break;
+        }
+        held = now;
+    }
+    release.send(true).unwrap();
+    let results = checks.await.unwrap()?;
+
+    assert!(results.iter().all(Option::is_none));
+    let peak = client.peak.load(Ordering::SeqCst);
+    assert!(
+        held > 1 && peak <= 256,
+        "{peak} existence checks were in flight at once"
+    );
     Ok(())
 }

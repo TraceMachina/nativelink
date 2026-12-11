@@ -32,7 +32,7 @@ use aws_sdk_s3::types::builders::{CompletedMultipartUploadBuilder, CompletedPart
 use aws_smithy_runtime_api::client::http::HttpClient as SmithyHttpClient;
 use aws_smithy_types::body::SdkBody;
 use futures::future::FusedFuture;
-use futures::stream::{FuturesUnordered, unfold};
+use futures::stream::{self, FuturesUnordered, unfold};
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 use nativelink_config::stores::ExperimentalAwsSpec;
 // Note: S3 store should be very careful about the error codes it returns
@@ -82,6 +82,11 @@ const DEFAULT_MAX_RETRY_BUFFER_PER_REQUEST: usize = 5 * 1024 * 1024; // 5MB.
 // Default limit for concurrent part uploads per multipart upload.
 // Note: If you change this, adjust the docs in the config.
 const DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS: usize = 10;
+
+/// Most existence checks one `has_with_results` call keeps in flight. Each
+/// holds a request, and over HTTP/1.1 a connection, so a `FindMissingBlobs`
+/// naming 100,000 digests would otherwise open 100,000 at once.
+const MAX_CONCURRENT_HAS_REQUESTS: usize = 256;
 
 #[derive(Debug, MetricsComponent)]
 pub struct S3Store<NowFn> {
@@ -299,20 +304,22 @@ where
         keys: &[StoreKey<'_>],
         results: &mut [Option<u64>],
     ) -> Result<(), Error> {
-        keys.iter()
-            .zip(results.iter_mut())
-            .map(|(key, result)| async move {
+        // Each check is made only when it can start: one holds the whole
+        // request future, which is large.
+        let mut checks = stream::iter(0..keys.len())
+            .map(|i| async move {
+                let key = keys[i].borrow();
                 // We need to do a special pass to ensure our zero key exist.
                 if is_zero_digest(key.borrow()) {
-                    *result = Some(0);
-                    return Ok::<_, Error>(());
+                    return Ok::<_, Error>((i, Some(0)));
                 }
-                *result = self.has(key.borrow()).await?;
-                Ok::<_, Error>(())
+                Ok((i, self.has(key).await?))
             })
-            .collect::<FuturesUnordered<_>>()
-            .try_collect()
-            .await
+            .buffer_unordered(MAX_CONCURRENT_HAS_REQUESTS);
+        while let Some((i, size)) = checks.try_next().await? {
+            results[i] = size;
+        }
+        Ok(())
     }
 
     fn optimized_for(&self, optimization: StoreOptimizations) -> bool {
