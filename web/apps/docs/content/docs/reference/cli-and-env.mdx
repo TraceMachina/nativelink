@@ -191,13 +191,16 @@ names explicitly.
 | `SideChannelFile` | A path (a fresh UUID under the action directory) the action may write JSON to in order to influence how its result is interpreted; `{"failure": "timeout"}` marks the action as timed out. |
 | `ActionDirectory` | A scratch directory that is purged after the action completes. The usual pattern is an `entrypoint` script that creates a `tmp` subdirectory under it and exports `TMPDIR`. |
 
-<Callout type="warn" title="The precondition script and property-query commands inherit almost nothing">
-  `experimental_precondition_script` and any `query_cmd` platform property are
-  run with `env_clear()` and split with `shlex` rather than through a shell.
-  The only variables they receive are the `Value` and `FromEnvironment`
-  entries of `additional_environment` (the precondition script also gets
-  `Property` entries). Unless you pass `PATH` that way, use an absolute path,
-  and shell syntax (pipes, globs, `&&`) is not interpreted.
+<Callout type="warn" title="Property queries inherit the worker environment">
+  At registration, `query_cmd` inherits the worker's environment, including
+  `PATH` and any credentials. Use trusted commands and keep sensitive values
+  out of their output. The `Value` and `FromEnvironment` entries in
+  `additional_environment` override inherited values, even when empty.
+
+  `experimental_precondition_script` still starts with a cleared environment
+  and receives only `Value`, `FromEnvironment`, and `Property` entries.
+  Both commands use `shlex` to split arguments. Neither invokes a shell
+  implicitly.
 </Callout>
 
 ## Runtime variables [#runtime-variables]

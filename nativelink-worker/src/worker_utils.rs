@@ -60,7 +60,7 @@ pub async fn make_connect_worker_request<S: BuildHasher>(
                         }
                     };
                     let mut process = process::Command::new(command);
-                    process.env_clear();
+                    // Registration probes run on the worker host, outside the action environment.
                     process.envs(extra_envs);
                     process.args(args);
                     process.stdin(Stdio::null());
