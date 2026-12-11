@@ -4600,3 +4600,18 @@ async fn search_by_index_tracks_incomplete_listings_on_dropped_rows() -> Result<
     assert!(!resp3_completeness.is_complete());
     Ok(())
 }
+
+/// Redis declares itself a cache tier, and a store that wraps it says so
+/// for it.
+#[nativelink_test]
+async fn redis_declares_itself_a_cache_tier_and_wrappers_forward_it() -> Result<(), Error> {
+    use nativelink_util::store_trait::StoreOptimizations;
+    let store = Store::new(Arc::new(make_mock_store(vec![]).await));
+    assert!(
+        store
+            .inner_store(None::<StoreKey<'_>>)
+            .optimized_for(StoreOptimizations::CacheTier)
+    );
+    assert!(!store.optimized_for(StoreOptimizations::NoopUpdates));
+    Ok(())
+}

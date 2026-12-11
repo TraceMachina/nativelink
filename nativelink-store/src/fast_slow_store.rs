@@ -32,13 +32,13 @@ use nativelink_util::buf_channel::{
     DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair,
 };
 use nativelink_util::digest_hasher::digest_hasher_func_from_context;
-use nativelink_util::fs;
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::metrics::{record_store_tier_io, record_store_tier_read};
 use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, StoreOptimizations, UploadSizeInfo,
     slow_update_store_with_file,
 };
+use nativelink_util::{background_spawn, fs};
 use parking_lot::Mutex;
 use tokio::sync::OnceCell;
 use tracing::{debug, info, trace, warn};
@@ -88,6 +88,101 @@ pub struct FastSlowStore {
     /// See [`FastSlowSpec::leader_inactivity_timeout_s`]. `None` never
     /// times a fill out.
     leader_inactivity_timeout: Option<Duration>,
+    /// When a cache tier's error was last logged, in ms since `start`.
+    last_cache_warning_ms: AtomicU64,
+    /// Until when the cache tier is skipped after an error, in ms since
+    /// `start`; 0 when it is not.
+    cache_skipped_until_ms: AtomicU64,
+    /// Waits over [`CACHE_WAIT`] since the cache last answered a call, and
+    /// when the first of them was, in ms since `start`.
+    cache_slow_streak: AtomicU64,
+    cache_slow_streak_since_ms: AtomicU64,
+    start: tokio::time::Instant,
+}
+
+/// A cache tier's errors are logged at most once in this long.
+const CACHE_WARNING_INTERVAL: Duration = Duration::from_secs(10);
+
+/// After a cache tier fails, it is skipped for this long: a hung or
+/// refusing cache would otherwise slow every read and write behind it, and
+/// a full `noeviction` server would take a write it refuses every time.
+const CACHE_COOL_OFF: Duration = Duration::from_secs(10);
+
+/// How long a read or write waits on a cache tier at a time: its `has`, each
+/// chunk of its read, each chunk sent to it, and its commit once the slow
+/// tier is done. A cache that hangs rather than fails would otherwise hold
+/// everything behind it for its own timeouts and retries.
+const CACHE_WAIT: Duration = Duration::from_secs(2);
+
+/// A busy cache (a Redis whose client permits are all held by transfers
+/// paced by slow clients) still answers some calls; a hung one (behind a
+/// silent partition) answers none. This many waits over [`CACHE_WAIT`] with no
+/// call answered between them, within [`CACHE_SLOW_WINDOW`], start the
+/// cool-off. Five is past what one stalled transfer or a short burst of busy
+/// calls causes, and a hung cache reaches it within one wait under load, or
+/// within five waits (10 s) for a single caller, which the window allows.
+const CACHE_SLOW_STREAK: u64 = 5;
+
+/// How long a streak of slow waits may take to count, the same as the
+/// cool-off it starts: older waits are history, not a hung cache.
+const CACHE_SLOW_WINDOW: Duration = CACHE_COOL_OFF;
+
+/// What a wait over [`CACHE_WAIT`] fails with.
+const CACHE_SLOW: &str = "The cache tier did not answer in time";
+
+/// `call` to a cache tier, failed when it takes longer than [`CACHE_WAIT`].
+async fn bounded<T>(cache: bool, call: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+    if !cache {
+        return call.await;
+    }
+    tokio::time::timeout(CACHE_WAIT, call)
+        .await
+        .unwrap_or_else(|_| Err(cache_slow()))
+}
+
+fn cache_slow() -> Error {
+    make_err!(Code::DeadlineExceeded, "{CACHE_SLOW}")
+}
+
+/// Whether `err` is a cache tier taking longer than [`CACHE_WAIT`], not
+/// failing.
+fn cache_was_slow(err: &Error) -> bool {
+    err.messages.iter().any(|message| message == CACHE_SLOW)
+}
+
+/// Runs `rest` and the fast tier's side of a fill or write together. Over a
+/// cache tier, once `rest` is done the cache gets [`CACHE_WAIT`] more, so a
+/// hung cache cannot hold up what the slow tier has finished.
+async fn join_fast<R, F>(
+    cache: bool,
+    rest: impl Future<Output = R>,
+    fast: impl Future<Output = Result<F, Error>>,
+) -> (R, Result<F, Error>) {
+    if !cache {
+        return join!(rest, fast);
+    }
+    // Boxed, as is the cache read: stores nest deeply, and the ones without
+    // a cache tier should not carry this on the stack.
+    Box::pin(join_cache(rest, fast)).await
+}
+
+async fn join_cache<R, F>(
+    rest: impl Future<Output = R>,
+    fast: impl Future<Output = Result<F, Error>>,
+) -> (R, Result<F, Error>) {
+    tokio::pin!(rest, fast);
+    let mut fast_res = None;
+    let rest_res = loop {
+        tokio::select! {
+            res = &mut fast, if fast_res.is_none() => fast_res = Some(res),
+            res = &mut rest => break res,
+        }
+    };
+    let fast_res = match fast_res {
+        Some(res) => res,
+        None => bounded(true, fast).await,
+    };
+    (rest_res, fast_res)
 }
 
 /// One slow-store write in flight. `has()` waiters wait on `size` for as
@@ -270,6 +365,11 @@ impl FastSlowStore {
                 .then(|| Duration::from_secs(spec.has_slow_write_wait_timeout_s as u64)),
             leader_inactivity_timeout: (spec.leader_inactivity_timeout_s > 0)
                 .then(|| Duration::from_secs(spec.leader_inactivity_timeout_s as u64)),
+            last_cache_warning_ms: AtomicU64::new(0),
+            cache_skipped_until_ms: AtomicU64::new(0),
+            cache_slow_streak: AtomicU64::new(0),
+            cache_slow_streak_since_ms: AtomicU64::new(0),
+            start: tokio::time::Instant::now(),
         })
     }
 
@@ -402,6 +502,127 @@ impl FastSlowStore {
         )
     }
 
+    /// Whether the fast tier holding `key` is a cache tier: its failures
+    /// are misses, and the slow tier holds the data.
+    fn fast_is_cache(&self, key: &StoreKey<'_>) -> bool {
+        self.fast_store
+            .inner_store(Some(key.borrow()))
+            .optimized_for(StoreOptimizations::CacheTier)
+    }
+
+    /// A cache tier failed: counted, logged at most once per
+    /// [`CACHE_WARNING_INTERVAL`], and not passed on. One that was only slow
+    /// is busy, not failing (a Redis whose client permits are all held by
+    /// transfers paced by slow clients): the call misses it, and the
+    /// cool-off is left for errors the cache returns itself.
+    fn cache_failed(&self, op: &'static str, err: &Error) {
+        let now = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let cool_off_starts = if cache_was_slow(err) {
+            self.slow_streak_reached(now)
+        } else {
+            record_store_tier_read("fast", "error");
+            true
+        };
+        if cool_off_starts {
+            let cool_off = u64::try_from(CACHE_COOL_OFF.as_millis()).unwrap_or(u64::MAX);
+            self.cache_skipped_until_ms
+                .store(now.saturating_add(cool_off), Ordering::Relaxed);
+        }
+        let last = self.last_cache_warning_ms.load(Ordering::Relaxed);
+        let interval = u64::try_from(CACHE_WARNING_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        if (last == 0 || now.saturating_sub(last) >= interval)
+            && self
+                .last_cache_warning_ms
+                .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            warn!(
+                op,
+                ?err,
+                "The cache tier failed; serving from the slow store"
+            );
+        }
+    }
+
+    /// Counts a wait over [`CACHE_WAIT`]; whether it ends a streak of
+    /// [`CACHE_SLOW_STREAK`] within [`CACHE_SLOW_WINDOW`].
+    fn slow_streak_reached(&self, now: u64) -> bool {
+        let window = u64::try_from(CACHE_SLOW_WINDOW.as_millis()).unwrap_or(u64::MAX);
+        let since = self.cache_slow_streak_since_ms.load(Ordering::Relaxed);
+        let streak = if self.cache_slow_streak.load(Ordering::Relaxed) == 0
+            || now.saturating_sub(since) > window
+        {
+            self.cache_slow_streak_since_ms
+                .store(now, Ordering::Relaxed);
+            self.cache_slow_streak.store(1, Ordering::Relaxed);
+            1
+        } else {
+            self.cache_slow_streak.fetch_add(1, Ordering::Relaxed) + 1
+        };
+        if streak < CACHE_SLOW_STREAK {
+            return false;
+        }
+        self.cache_slow_streak.store(0, Ordering::Relaxed);
+        true
+    }
+
+    /// The cache tier answered a call: it is not hung, whatever it was slow
+    /// at before.
+    fn cache_answered(&self) {
+        self.cache_slow_streak.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether the cache tier is being skipped after an error.
+    fn cache_skipped(&self) -> bool {
+        let now = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        now < self.cache_skipped_until_ms.load(Ordering::Relaxed)
+    }
+
+    /// Reads from the cache tier through a channel of its own, so each wait
+    /// on the cache is bounded by [`CACHE_WAIT`] and a wait on the reader is
+    /// not. `Err` when the cache failed or hung, `Ok(Err)` when the reader
+    /// did.
+    async fn read_cache(
+        &self,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<Result<(), Error>, Error> {
+        let (tx, mut rx) = make_buf_channel_pair();
+        // `tx` goes with the read, so a read that fails ends the channel at
+        // once.
+        let read = async move {
+            let mut tx = tx;
+            self.fast_store.get_part(key, &mut tx, offset, length).await
+        };
+        let forward = async {
+            loop {
+                let chunk = bounded(true, rx.recv()).await?;
+                if chunk.is_empty() {
+                    return Ok(writer.send_eof());
+                }
+                if let Err(err) = writer.send(chunk).await {
+                    return Ok(Err(err));
+                }
+            }
+        };
+        // What the cache sent before it failed still reaches the reader, as
+        // when it wrote to the reader itself; a hung cache is dropped.
+        tokio::pin!(read, forward);
+        let mut read_res = None;
+        let forward_res = loop {
+            tokio::select! {
+                res = &mut read, if read_res.is_none() => read_res = Some(res),
+                res = &mut forward => break res,
+            }
+        };
+        match read_res {
+            Some(Err(err)) => Err(err),
+            _ => forward_res,
+        }
+    }
+
     async fn populate_and_maybe_stream(
         self: Pin<&Self>,
         key: StoreKey<'_>,
@@ -491,8 +712,15 @@ impl FastSlowStore {
         let data_stream_activity = fill_activity.clone();
         let (mut fast_tx, fast_rx) = make_buf_channel_pair();
         let (slow_tx, mut slow_rx) = make_buf_channel_pair();
+        let cache = self.fast_is_cache(&key);
+        // The fill gave up on a slow cache: what its side then fails with is
+        // that, not the cache failing.
+        let fast_slow = AtomicBool::new(false);
+        let fast_slow_ref = &fast_slow;
         let data_stream_fut = async move {
             let mut maybe_writer_pin = maybe_writer.map(Pin::new);
+            // A cache tier that failed takes no more of the fill.
+            let mut fast_gone = false;
             loop {
                 let output_buf = slow_rx
                     .recv()
@@ -511,7 +739,11 @@ impl FastSlowStore {
                     // Write out our EOF.
                     // We are dropped as soon as we send_eof to writer_pin, so
                     // we wait until we've finished all of our joins to do that.
-                    let fast_res = fast_tx.send_eof();
+                    let fast_res = if fast_gone {
+                        Ok(())
+                    } else {
+                        fast_tx.send_eof()
+                    };
                     return Ok::<_, Error>((fast_res, maybe_writer_pin));
                 }
 
@@ -545,8 +777,20 @@ impl FastSlowStore {
                     activity.ticks.fetch_add(1, Ordering::Release);
                 }
 
-                let (fast_tx_res, writer_res) = join!(fast_tx.send(output_buf), writer_fut);
-                fast_tx_res.err_tip(|| "Failed to write to fast store in fast_slow store")?;
+                let fast_fut = if fast_gone {
+                    futures::future::ready(Ok(())).left_future()
+                } else {
+                    bounded(cache, fast_tx.send(output_buf)).right_future()
+                };
+                let (fast_tx_res, writer_res) = join!(fast_fut, writer_fut);
+                if let Err(err) = fast_tx_res {
+                    if !cache {
+                        return Err(err.append("Failed to write to fast store in fast_slow store"));
+                    }
+                    self.cache_failed("fill", &err);
+                    fast_slow_ref.store(cache_was_slow(&err), Ordering::Relaxed);
+                    fast_gone = true;
+                }
                 writer_res.err_tip(|| "Failed to write result to writer in fast_slow store")?;
                 if let Some(activity) = &data_stream_activity {
                     // Delivery completing is progress too: without this tick
@@ -572,7 +816,15 @@ impl FastSlowStore {
         // further full window — grace for a slow local sync that must not
         // cost a completed transfer, still a bound when the fast tier is a
         // remote store whose commit can wedge.
-        let joined_fut = async { join!(data_stream_fut, slow_store_fut, fast_store_fut) };
+        let joined_fut = async {
+            let ((data_stream_res, slow_res), fast_res) = join_fast(
+                cache,
+                async { join!(data_stream_fut, slow_store_fut) },
+                fast_store_fut,
+            )
+            .await;
+            (data_stream_res, slow_res, fast_res)
+        };
         let (data_stream_res, slow_res, fast_res) =
             match self.leader_inactivity_timeout.zip(fill_activity) {
                 None => joined_fut.await,
@@ -610,6 +862,22 @@ impl FastSlowStore {
                     }
                 }
             };
+        // A cache tier's failed fill costs nothing but the fill. When the
+        // read itself failed (the slow tier has no such key, the reader went)
+        // the cache only lost its input, which is not the cache failing.
+        let fast_res = if cache {
+            match (&data_stream_res, &fast_res) {
+                (Ok(_), Err(_)) if fast_slow.load(Ordering::Relaxed) => {
+                    self.cache_failed("fill", &cache_slow());
+                }
+                (Ok(_), Err(err)) => self.cache_failed("fill", err),
+                (_, Ok(_)) => self.cache_answered(),
+                _ => {}
+            }
+            Ok(())
+        } else {
+            fast_res.map(|_| ())
+        };
         match data_stream_res {
             Ok((fast_eof_res, maybe_writer_pin)) =>
             // Sending the EOF will drop us almost immediately in bytestream_server
@@ -723,17 +991,43 @@ impl FastSlowStore {
         let length_slot = length;
         let mut offset = *offset_slot;
         let mut length = *length_slot;
-        let in_fast_store = self.fast_store.has(key.borrow()).await?.is_some();
+        let cache = self.fast_is_cache(&key);
+        let mut skip_cache = cache && self.cache_skipped();
+        let in_fast_store = if skip_cache {
+            false
+        } else {
+            match bounded(cache, self.fast_store.has(key.borrow())).await {
+                Ok(size) => {
+                    self.cache_answered();
+                    size.is_some()
+                }
+                Err(err) if cache => {
+                    self.cache_failed("has", &err);
+                    skip_cache = true;
+                    false
+                }
+                Err(err) => return Err(err),
+            }
+        };
         if !in_fast_store {
             record_store_tier_read("fast", "miss");
         }
         if in_fast_store {
             let bytes_before = writer.get_bytes_written();
-            match self
-                .fast_store
-                .get_part(key.borrow(), writer.borrow_mut(), offset, length)
-                .await
-            {
+            let fast_read = if cache {
+                let read =
+                    Box::pin(self.read_cache(key.borrow(), &mut *writer, offset, length)).await;
+                // A reader that went away ends the read; the cache did not fail.
+                if let Ok(Err(reader_gone)) = read {
+                    return Err(reader_gone);
+                }
+                read.map(|_| ())
+            } else {
+                self.fast_store
+                    .get_part(key.borrow(), writer.borrow_mut(), offset, length)
+                    .await
+            };
+            match fast_read {
                 Ok(()) => {
                     self.metrics
                         .fast_store_hit_count
@@ -746,8 +1040,13 @@ impl FastSlowStore {
                     return Ok(false);
                 }
                 Err(e)
-                    if e.code == Code::NotFound && writer.get_bytes_written() == bytes_before =>
+                    if (e.code == Code::NotFound || cache)
+                        && writer.get_bytes_written() == bytes_before =>
                 {
+                    if e.code != Code::NotFound {
+                        self.cache_failed("read", &e);
+                        skip_cache = true;
+                    }
                     self.metrics
                         .fast_store_stale_map_falls_through
                         .fetch_add(1, Ordering::Acquire);
@@ -755,7 +1054,13 @@ impl FastSlowStore {
                     warn!(%key, ?e, "Stale fast-store map entry; falling through to slow store");
                     // fall through to populate path
                 }
-                Err(e) if e.code == Code::NotFound && matches!(key, StoreKey::Digest(_)) => {
+                Err(e)
+                    if (e.code == Code::NotFound || cache)
+                        && matches!(key, StoreKey::Digest(_)) =>
+                {
+                    if cache && e.code != Code::NotFound {
+                        self.cache_failed("read", &e);
+                    }
                     let sent = writer.get_bytes_written() - bytes_before;
                     if let Some(wanted) = length {
                         let rest = wanted.saturating_sub(sent);
@@ -781,11 +1086,15 @@ impl FastSlowStore {
             }
         }
 
-        // If the fast store is noop or read only or update only then bypass it.
-        if self
-            .fast_store
-            .inner_store(Some(key.borrow()))
-            .optimized_for(StoreOptimizations::NoopUpdates)
+        // If the fast store is noop or read only or update only, or a cache
+        // tier being skipped after an error, or one this read found failing
+        // or slow, then bypass it.
+        if skip_cache
+            || (cache && self.cache_skipped())
+            || self
+                .fast_store
+                .inner_store(Some(key.borrow()))
+                .optimized_for(StoreOptimizations::NoopUpdates)
             || self.fast_direction == StoreDirection::ReadOnly
             || self.fast_direction == StoreDirection::Update
         {
@@ -974,7 +1283,23 @@ impl StoreDriver for FastSlowStore {
             self.slow_direction,
             StoreDirection::ReadOnly | StoreDirection::Get
         ) {
-            self.fast_store.has_with_results(key, results).await?;
+            let all_cache = key.iter().all(|key| self.fast_is_cache(key));
+            let fast_result = if all_cache && self.cache_skipped() {
+                results.fill(None);
+                Ok(())
+            } else {
+                bounded(all_cache, self.fast_store.has_with_results(key, results)).await
+            };
+            if fast_result.is_ok() {
+                self.cache_answered();
+            }
+            if let Err(err) = fast_result {
+                if !all_cache {
+                    return Err(err);
+                }
+                self.cache_failed("has", &err);
+                results.fill(None);
+            }
             let missing: Vec<usize> = results
                 .iter()
                 .enumerate()
@@ -1076,7 +1401,8 @@ impl StoreDriver for FastSlowStore {
             .inner_store(Some(key.borrow()))
             .optimized_for(StoreOptimizations::NoopUpdates)
             || self.fast_direction == StoreDirection::ReadOnly
-            || self.fast_direction == StoreDirection::Get;
+            || self.fast_direction == StoreDirection::Get
+            || (self.fast_is_cache(&key) && self.cache_skipped());
         if ignore_slow && ignore_fast {
             // We need to drain the reader to avoid the writer complaining that we dropped
             // the connection prematurely.
@@ -1107,8 +1433,17 @@ impl StoreDriver for FastSlowStore {
         );
         let update_start = std::time::Instant::now();
 
+        let cache = self.fast_is_cache(&key);
+        // The tee gave up on a slow cache: what its side then fails with is
+        // that, not the cache failing.
+        let fast_slow = AtomicBool::new(false);
+        let fast_slow_ref = &fast_slow;
         let data_stream_fut = async move {
             let mut bytes_sent: u64 = 0;
+            // A cache tier whose side of the tee failed takes no more of it,
+            // and no EOF. Sending one only closes a channel and cannot fail,
+            // so the slow side always gets its own.
+            let mut fast_gone = false;
             loop {
                 let buffer = reader
                     .recv()
@@ -1116,9 +1451,11 @@ impl StoreDriver for FastSlowStore {
                     .err_tip(|| "Failed to read buffer in fastslow store")?;
                 if buffer.is_empty() {
                     // EOF received.
-                    fast_tx.send_eof().err_tip(
-                        || "Failed to write eof to fast store in fast_slow store update",
-                    )?;
+                    if !fast_gone {
+                        fast_tx.send_eof().err_tip(
+                            || "Failed to write eof to fast store in fast_slow store update",
+                        )?;
+                    }
                     slow_tx
                         .send_eof()
                         .err_tip(|| "Failed to write eof to writer in fast_slow store update")?;
@@ -1131,8 +1468,20 @@ impl StoreDriver for FastSlowStore {
 
                 let chunk_len = buffer.len();
                 let send_start = std::time::Instant::now();
-                let (fast_result, slow_result) =
-                    join!(fast_tx.send(buffer.clone()), slow_tx.send(buffer));
+                let fast_fut = if fast_gone {
+                    futures::future::ready(Ok(())).left_future()
+                } else {
+                    bounded(cache, fast_tx.send(buffer.clone())).right_future()
+                };
+                let (fast_result, slow_result) = join!(fast_fut, slow_tx.send(buffer));
+                let fast_result = match fast_result {
+                    Err(err) if cache => {
+                        fast_slow_ref.store(cache_was_slow(&err), Ordering::Relaxed);
+                        fast_gone = true;
+                        Ok(())
+                    }
+                    other => other,
+                };
                 let send_elapsed = send_start.elapsed();
                 if send_elapsed.as_secs() >= 5 {
                     warn!(
@@ -1164,8 +1513,12 @@ impl StoreDriver for FastSlowStore {
         let fast_store_fut = self.fast_store.update(key.borrow(), fast_rx, size_info);
         let slow_store_fut = self.slow_store.update(key.borrow(), slow_rx, size_info);
 
-        let (data_stream_res, fast_res, slow_res) =
-            join!(data_stream_fut, fast_store_fut, slow_store_fut);
+        let ((data_stream_res, slow_res), fast_res) = join_fast(
+            cache,
+            async { join!(data_stream_fut, slow_store_fut) },
+            fast_store_fut,
+        )
+        .await;
 
         if let Ok(size) = slow_res {
             slow_in_flight_guard.complete(Some(size));
@@ -1206,6 +1559,31 @@ impl StoreDriver for FastSlowStore {
                 elapsed_ms = total_elapsed.as_millis(),
                 "FastSlowStore::update: completed successfully",
             );
+        }
+        if cache && fast_res.is_ok() {
+            self.cache_answered();
+        }
+        if cache {
+            // The slow tier is the record. A cache that missed this write
+            // may still hold an older value under the key (an action result
+            // can be replaced), so it is asked to drop it, best effort. A
+            // write its client broke ends the cache's side too, which is not
+            // the cache failing.
+            if let (Ok(_), Err(err)) = (&data_stream_res, &fast_res) {
+                if fast_slow.load(Ordering::Relaxed) {
+                    self.cache_failed("write", &cache_slow());
+                } else {
+                    self.cache_failed("write", err);
+                }
+                if slow_res.is_ok() {
+                    let fast_store = self.fast_store.clone();
+                    let key = key.into_owned();
+                    background_spawn!("fast_slow_drop_missed_cache_write", async move {
+                        drop(fast_store.as_store_driver_pin().remove(key).await);
+                    });
+                }
+            }
+            return data_stream_res.merge(slow_res);
         }
         data_stream_res.merge(fast_res).merge(slow_res)
     }

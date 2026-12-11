@@ -41,7 +41,7 @@ use nativelink_util::store_trait::{
     BoolValue, ListingCompleteness, RemoveCallback, SchedulerCurrentVersionProvider,
     SchedulerIndexProvider, SchedulerStore, SchedulerStoreDataProvider, SchedulerStoreDecodeTo,
     SchedulerStoreKeyProvider, SchedulerSubscription, SchedulerSubscriptionManager, StoreDriver,
-    StoreKey, UploadSizeInfo,
+    StoreKey, StoreOptimizations, UploadSizeInfo,
 };
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn};
@@ -1404,6 +1404,10 @@ where
     C: ConnectionLike + Clone + Send + Sync + Unpin + 'static,
     M: RedisManager<C> + Unpin + Send + Sync + 'static,
 {
+    fn optimized_for(&self, optimization: StoreOptimizations) -> bool {
+        optimization == StoreOptimizations::CacheTier
+    }
+
     async fn post_init(self: Arc<Self>) -> Result<(), Error> {
         Ok(())
     }

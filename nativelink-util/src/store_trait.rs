@@ -181,6 +181,11 @@ pub enum StoreOptimizations {
     /// channel overhead for direct Bytes writes. Stores with this optimization can
     /// accept complete data directly without going through the MPSC channel.
     SubscribesToUpdateOneshot,
+
+    /// The store may lose any key at any time (it evicts, it fails over), so
+    /// it is never the only home of data: a store above treats its failures
+    /// as misses and keeps the data in a store of record.
+    CacheTier,
 }
 
 /// A wrapper struct for [`StoreKey`] to work around
