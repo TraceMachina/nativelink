@@ -8177,6 +8177,133 @@ exit 0
         Ok(())
     }
 
+    /// One sample over the ceiling is not a kill while the worker has room,
+    /// so a spike passes; with the worker's cgroup near its limit it is.
+    /// Two samples over it, or one at twice it, always are.
+    #[test]
+    fn a_first_sample_over_the_ceiling_kills_only_near_the_pod_limit() {
+        use nativelink_worker::running_actions_manager::{
+            memory_ceiling_breached, pod_near_memory_limit,
+        };
+        assert!(!memory_ceiling_breached(1001, 1000, 1, false));
+        assert!(memory_ceiling_breached(1001, 1000, 1, true));
+        assert!(!memory_ceiling_breached(1000, 1000, 0, true));
+        assert!(memory_ceiling_breached(1001, 1000, 2, false));
+        assert!(memory_ceiling_breached(2000, 1000, 1, false));
+        assert!(pod_near_memory_limit(199, 1000));
+        assert!(!pod_near_memory_limit(200, 1000));
+    }
+
+    /// The failure this guards against, on a real kernel: the test process
+    /// in a cgroup limited to 2 GiB with `memory.oom.group` set, as
+    /// Kubernetes sets a container's, so a kernel OOM kill takes all of it.
+    /// One action holds 500 MiB inside its reservation; a second, reserving
+    /// 850 MiB, allocates 1.8 GiB at once, from its ceiling to the limit in
+    /// less than one sampler interval. The second must end as a memory kill,
+    /// the first must finish, and the kernel must kill nothing.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test(flavor = "multi_thread")]
+    #[ignore = "moves the test process into a new cgroup: needs root and a writable cgroup v2 mount (a privileged container); run alone with --ignored"]
+    async fn an_overrun_near_the_pod_limit_is_killed_before_the_kernel_kills_the_worker()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+        let root = Path::new("/sys/fs/cgroup");
+        // A cgroup with processes in it cannot give its children controllers.
+        let init = root.join("init");
+        std::fs::create_dir_all(&init)?;
+        for pid in std::fs::read_to_string(root.join("cgroup.procs"))?.lines() {
+            drop(std::fs::write(init.join("cgroup.procs"), pid));
+        }
+        std::fs::write(root.join("cgroup.subtree_control"), "+memory")?;
+        let pod = root.join(format!("pod-{}", std::process::id()));
+        std::fs::create_dir_all(&pod)?;
+        std::fs::write(pod.join("memory.max"), (2u64 << 30).to_string())?;
+        drop(std::fs::write(pod.join("memory.swap.max"), "0"));
+        std::fs::write(pod.join("memory.oom.group"), "1")?;
+        std::fs::write(pod.join("cgroup.procs"), std::process::id().to_string())?;
+
+        let (_, _, cas_store, _ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        let manager = enforcing_manager(
+            &root_action_directory,
+            &cas_store,
+            ExecutionConfiguration {
+                resource_enforcement: Some(ResourceEnforcement {
+                    memory: Some(MemoryLimit {
+                        property_name: "memory_kb".to_string(),
+                        headroom_percent: 20,
+                    }),
+                    disk_property_name: None,
+                    disk_soft: false,
+                    disk_headroom_percent: 20,
+                    pressure_kill: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        // Grows a string to `mib` in one zero fill and holds it.
+        let hog = |mib: u64, hold_s: u64| Command {
+            arguments: vec![
+                "perl".to_string(),
+                "-e".to_string(),
+                format!("vec($x, {mib} * 1024 * 1024 - 1, 8) = 1; sleep {hold_s}"),
+            ],
+            working_directory: ".".to_string(),
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".to_string(),
+                value: env::var("PATH").unwrap(),
+            }],
+            ..Default::default()
+        };
+        let within = manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                dispatch_with_properties(
+                    upload_action(&cas_store, &hog(500, 4)).await?,
+                    &[("memory_kb", (600 * 1024).to_string())],
+                ),
+            )
+            .await?;
+        let over = manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                dispatch_with_properties(
+                    upload_action(&cas_store, &hog(1800, 10)).await?,
+                    &[("memory_kb", (850 * 1024).to_string())],
+                ),
+            )
+            .await?;
+        // Boxed: two actions' futures side by side overflow the test's stack.
+        let (within_result, over_result) =
+            tokio::join!(Box::pin(run_action(within.clone())), async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Box::pin(run_action(over.clone())).await
+            });
+
+        let events = std::fs::read_to_string(pod.join("memory.events"))?;
+        std::fs::write(init.join("cgroup.procs"), std::process::id().to_string())?;
+        drop(std::fs::remove_dir(&pod));
+        assert!(
+            events.lines().any(|line| line == "oom_kill 0"),
+            "the kernel killed in the pod: {events}"
+        );
+        assert_eq!(within_result?.exit_code, 0);
+        let err = over_result?
+            .error
+            .expect("the overrunning action must fail with an error");
+        assert!(err.to_string().contains("memory reservation"), "{err}");
+        let usage = over.resource_usage().expect("usage is reported");
+        assert_eq!(
+            usage.outcome,
+            ResourceOutcome::KilledMemory as i32,
+            "{usage:?}"
+        );
+        assert!(usage.enforced, "{usage:?}");
+        Ok(())
+    }
+
     #[cfg_attr(feature = "nix", ignore)]
     #[nativelink_test]
     async fn entrypoint_sends_timeout_via_side_channel() -> Result<(), Box<dyn core::error::Error>>
