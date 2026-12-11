@@ -32,6 +32,14 @@ pub(crate) async fn ensure_dir_writable_mode(dir: &Path) -> Result<(), Error> {
         .err_tip(|| format!("Failed to set directory mode: {}", dir.display()))
 }
 
+/// Makes `dir` read-only (`0o555`) so a sealed cache entry cannot gain or lose
+/// names. File modes are left alone.
+pub(crate) async fn set_dir_readonly(dir: &Path) -> Result<(), Error> {
+    tokio::fs::set_permissions(dir, Permissions::from_mode(0o555))
+        .await
+        .err_tip(|| format!("Failed to seal directory: {}", dir.display()))
+}
+
 /// Makes `path` (which must be a directory) writable (`0o755`).
 pub(crate) async fn set_dir_writable(path: &Path, metadata: &Metadata) -> Result<(), Error> {
     let mut perms = metadata.permissions();
