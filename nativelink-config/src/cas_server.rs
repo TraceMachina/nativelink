@@ -2210,11 +2210,21 @@ pub struct DirectoryCacheConfig {
     ///   name the kernel recorded for the inode, and an inode with one name
     ///   per action can resolve it into another action's tree. A main
     ///   executable is therefore still assessed once per action.
-    /// * `libjvm.dylib`, which finds its own location the same way.
+    /// * Libraries named in `private_inode_libraries` (by default
+    ///   `libjvm.dylib`), which find their own location the same way.
     ///
-    /// A library that locates files relative to itself through `dladdr`, as
-    /// `libjvm.dylib` does, can find another action's tree once it is
-    /// hardlinked. Leave this off if your actions load one.
+    /// Risks to weigh before turning this on:
+    /// * A library that locates files relative to itself through `dladdr`, as
+    ///   `libjvm.dylib` does, can find another action's tree once it is
+    ///   hardlinked. Add it to `private_inode_libraries` or leave this off if
+    ///   your actions load one.
+    /// * Linked files share one inode across actions and with the CAS store
+    ///   (the `0o444` blob for non-executable libraries, or the `0o555`
+    ///   executable variant for executable libraries and scripts). Under
+    ///   same-UID local execution on macOS, an action that runs `chmod +w`
+    ///   and modifies one of these inputs (for example `install_name_tool`,
+    ///   `codesign`, `strip`, or a test editing a script in place) mutates
+    ///   the shared inode for all concurrent and future actions.
     ///
     /// When the tree cannot be cloned and is hardlinked file by file, this
     /// option changes nothing.

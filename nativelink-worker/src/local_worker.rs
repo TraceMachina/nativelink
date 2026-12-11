@@ -1185,6 +1185,7 @@ pub async fn new_local_worker(
             experimental_get_tree_prefetch: cache_config.experimental_get_tree_prefetch,
             experimental_clone_executables: cache_config.experimental_clone_executables,
             experimental_hardlink_code_files: cache_config.experimental_hardlink_code_files,
+            private_inode_libraries: config.private_inode_libraries.clone(),
         };
 
         match DirectoryCache::new(worker_cache_config, fast_slow_store.clone()).await {

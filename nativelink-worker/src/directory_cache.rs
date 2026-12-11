@@ -33,7 +33,9 @@ use nativelink_proto::build::bazel::remote::execution::v2::{
 use nativelink_store::ac_utils::get_and_decode_digest;
 use nativelink_store::cas_utils::is_zero_digest;
 use nativelink_store::fast_slow_store::FastSlowStore;
-use nativelink_store::filesystem_store::{FileEntry, FilesystemStore, make_temp_key};
+use nativelink_store::filesystem_store::{
+    ExecutableSource, FileEntry, FilesystemStore, make_temp_key,
+};
 use nativelink_store::grpc_store::GrpcStore;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, default_digest_hasher_func};
@@ -121,6 +123,9 @@ pub struct DirectoryCacheConfig {
     pub experimental_clone_executables: bool,
     /// See `nativelink-config`'s `DirectoryCacheConfig::experimental_hardlink_code_files`.
     pub experimental_hardlink_code_files: bool,
+    /// Library file names kept on private inodes (never hardlinked across
+    /// actions on macOS); see `LocalWorkerConfig::private_inode_libraries`.
+    pub private_inode_libraries: Vec<String>,
 }
 
 /// Receives every CAS digest before the directory cache starts materializing
@@ -147,6 +152,7 @@ impl Default for DirectoryCacheConfig {
             experimental_get_tree_prefetch: false,
             experimental_clone_executables: false,
             experimental_hardlink_code_files: false,
+            private_inode_libraries: vec!["libjvm.dylib".to_string()],
         }
     }
 }
@@ -169,8 +175,9 @@ struct CachedDirectoryMetadata {
     /// the future holding the pin is cancelled mid-await. Eviction skips
     /// entries with a non-zero count.
     ref_count: Arc<AtomicUsize>,
-    /// The entry's code files, relative to `path`; see [`CodeFiles`].
-    code_files: Arc<Vec<PathBuf>>,
+    /// The entry's code files, relative to `path`; see
+    /// [`nl_fs::CodeFileCollector`].
+    code_files: nl_fs::CodeFileList,
 }
 
 /// RAII pin on a cache entry: while alive, eviction will not select the
@@ -198,122 +205,20 @@ pub struct PreparedDirectory {
     path: PathBuf,
     size: u64,
     pin: EntryPin,
-    code_files: Arc<Vec<PathBuf>>,
+    code_files: nl_fs::CodeFileList,
 }
 
-/// Collects, while an entry is built, the files in it that an action should
-/// reach by hardlink even when the rest of the tree is cloned: dynamic
-/// libraries, loadable bundles and `#!` scripts. macOS assesses each of them
-/// on first use per inode, and a clone is a new inode in every action.
-///
-/// Mach-O main executables are deliberately left out. dyld resolves
-/// `@executable_path` from a name the kernel recorded for the inode, and an
-/// inode with one name per action can resolve it into another action's tree.
-#[derive(Debug)]
-struct CodeFiles {
-    /// The root of the tree under construction.
-    root: PathBuf,
-    paths: std::sync::Mutex<Vec<PathBuf>>,
-}
-
-impl CodeFiles {
-    fn new(root: &Path) -> Self {
-        Self {
-            root: root.to_owned(),
-            paths: std::sync::Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Records `path`, which must be under the root.
-    fn push(&self, path: &Path) {
-        if let Ok(relative) = path.strip_prefix(&self.root) {
-            self.paths
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(relative.to_owned());
-        }
-    }
-
-    fn finish(self) -> Arc<Vec<PathBuf>> {
-        Arc::new(
-            self.paths
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-}
-
-/// Libraries that find their own location through `dladdr`, which reads the
-/// same kernel-recorded name `@executable_path` does. They stay clones.
-#[cfg(target_os = "macos")]
-const SELF_LOCATING_LIBRARIES: &[&str] = &["libjvm.dylib"];
-
-/// The most digests whose classification is remembered. Past this the memory
-/// is dropped and files are read again.
-#[cfg(target_os = "macos")]
-const MAX_REMEMBERED_CODE_DIGESTS: usize = 1 << 20;
-
-/// Whether the file is a dynamic library, a loadable bundle or a `#!` script,
-/// judged by its first bytes: Bazel marks every input executable, so the mode
-/// says nothing. A universal binary is judged by its first slice.
-#[cfg(target_os = "macos")]
-fn is_shareable_code(file: &mut (impl std::io::Read + std::io::Seek)) -> std::io::Result<bool> {
-    // From `<mach-o/loader.h>` and `<mach-o/fat.h>`. A thin header is
-    // little-endian on every Mac that runs today; a universal one big-endian.
-    const MH_MAGIC: u32 = 0xfeed_face;
-    const MH_MAGIC_64: u32 = 0xfeed_facf;
-    const FAT_MAGIC: u32 = 0xcafe_babe;
-    const FAT_MAGIC_64: u32 = 0xcafe_babf;
-    const MH_DYLIB: u32 = 0x6;
-    const MH_BUNDLE: u32 = 0x8;
-    // A Java class file starts with `FAT_MAGIC` too, followed by a version
-    // that reads as 45 architectures or more.
-    const MAX_FAT_ARCHS: u32 = 42;
-
-    fn fill(file: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
-        let mut filled = 0;
-        while filled < buf.len() {
-            match file.read(&mut buf[filled..])? {
-                0 => break,
-                n => filled += n,
-            }
-        }
-        Ok(filled)
-    }
-    let word = |bytes: &[u8], at: usize| [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
-
-    let mut header = [0; 24];
-    let filled = fill(file, &mut header)?;
-    if filled >= 2 && header.starts_with(b"#!") {
-        return Ok(true);
-    }
-    if filled < 16 {
-        return Ok(false);
-    }
-    let mut thin = [0; 16];
-    let fat_magic = u32::from_be_bytes(word(&header, 0));
-    if fat_magic == FAT_MAGIC || fat_magic == FAT_MAGIC_64 {
-        if filled < header.len()
-            || !(1..=MAX_FAT_ARCHS).contains(&u32::from_be_bytes(word(&header, 4)))
-        {
-            return Ok(false);
-        }
-        let offset = u64::from(u32::from_be_bytes(word(&header, 16)));
-        let offset = if fat_magic == FAT_MAGIC {
-            offset
-        } else {
-            (offset << 32) | u64::from(u32::from_be_bytes(word(&header, 20)))
-        };
-        file.seek(std::io::SeekFrom::Start(offset))?;
-        if fill(file, &mut thin)? < thin.len() {
-            return Ok(false);
-        }
-    } else {
-        thin.copy_from_slice(&header[..16]);
-    }
-    let magic = u32::from_le_bytes(word(&thin, 0));
-    Ok((magic == MH_MAGIC || magic == MH_MAGIC_64)
-        && matches!(u32::from_le_bytes(word(&thin, 12)), MH_DYLIB | MH_BUNDLE))
+/// Result of attempting to materialize an executable code file directly from
+/// the store's shared executable variant before falling back to cloning/copying.
+enum SharedExecutableOutcome {
+    /// Directly hardlinked the shared executable variant to `file_path`.
+    Linked(PathBuf),
+    /// Confirmed not a shareable code file (main executable, private-inode
+    /// library, or non-code data); create normally and do not record.
+    NotCode,
+    /// Could not directly link the shared variant (blob not in fast store,
+    /// variants disabled, or link failed); fall back to `create_file_inode`.
+    FallbackCopy { known_code: Option<bool> },
 }
 
 impl PreparedDirectory {
@@ -395,12 +300,12 @@ pub struct DirectoryCache {
     /// `experimental_clone_executables` enabled.
     executable_clone_hits: AtomicU64,
     /// Whether code files are hardlinked into a cloned tree:
-    /// `experimental_hardlink_code_files` is set and this is macOS.
+    /// `experimental_hardlink_code_files` is set and the host supports
+    /// `clonefile(2)`.
     hardlink_code_files: bool,
     /// Whether the blob with a given digest is a code file, so each blob is
-    /// read once however many trees it appears in.
-    #[cfg(target_os = "macos")]
-    code_digests: std::sync::Mutex<HashMap<DigestInfo, bool>>,
+    /// read once however many trees it appears in (zero-sized on non-macOS).
+    code_digests: nl_fs::CodeDigestCache,
     /// Count of code files hardlinked from a cache entry into a cloned tree.
     /// Only ever non-zero on macOS with `experimental_hardlink_code_files`.
     code_file_hardlinks: AtomicU64,
@@ -501,8 +406,7 @@ impl DirectoryCache {
         };
 
         let config_hardlink_code_files = config.experimental_hardlink_code_files;
-        #[cfg(not(target_os = "macos"))]
-        if config_hardlink_code_files {
+        if config_hardlink_code_files && !nl_fs::SUPPORTS_CLONEFILE {
             warn!("experimental_hardlink_code_files only has an effect on macOS");
         }
         let cache = Self {
@@ -516,9 +420,8 @@ impl DirectoryCache {
             clonefile_hits: AtomicU64::new(0),
             hardlink_hits: AtomicU64::new(0),
             executable_clone_hits: AtomicU64::new(0),
-            hardlink_code_files: cfg!(target_os = "macos") && config_hardlink_code_files,
-            #[cfg(target_os = "macos")]
-            code_digests: std::sync::Mutex::new(HashMap::new()),
+            hardlink_code_files: nl_fs::SUPPORTS_CLONEFILE && config_hardlink_code_files,
+            code_digests: nl_fs::CodeDigestCache::new(),
             code_file_hardlinks: AtomicU64::new(0),
             executable_clone_misses: AtomicU64::new(0),
             file_copy_hits: AtomicU64::new(0),
@@ -764,7 +667,7 @@ impl DirectoryCache {
         protos: Option<&HashMap<DigestInfo, ProtoDirectory>>,
         prefetch_on_miss: bool,
         lease: Option<&dyn DigestLease>,
-    ) -> Result<(bool, u64, Arc<Vec<PathBuf>>), Error> {
+    ) -> Result<(bool, u64, nl_fs::CodeFileList), Error> {
         self.maybe_log_summary();
         acquire_digest(lease, &digest);
 
@@ -825,7 +728,7 @@ impl DirectoryCache {
         &self,
         digest: &DigestInfo,
         dest_path: &Path,
-    ) -> Result<Option<(u64, Arc<Vec<PathBuf>>)>, Error> {
+    ) -> Result<Option<(u64, nl_fs::CodeFileList)>, Error> {
         let Some(PreparedDirectory {
             path: cache_path,
             size,
@@ -873,7 +776,7 @@ impl DirectoryCache {
         protos: Option<&HashMap<DigestInfo, ProtoDirectory>>,
         prefetch_on_miss: bool,
         lease: Option<&dyn DigestLease>,
-    ) -> Result<(bool, u64, Arc<Vec<PathBuf>>), Error> {
+    ) -> Result<(bool, u64, nl_fs::CodeFileList), Error> {
         // Re-check: another task may have just constructed this digest while
         // we waited on the construction lock. If the entry turns out to be
         // damaged it is invalidated and we fall through to rebuild it fresh
@@ -900,7 +803,7 @@ impl DirectoryCache {
     async fn materialize(
         &self,
         cache_path: &Path,
-        code_files: &Arc<Vec<PathBuf>>,
+        code_files: &nl_fs::CodeFileList,
         dest_path: &Path,
     ) -> Result<(), Error> {
         let method = hardlink_directory_tree(cache_path, dest_path).await?;
@@ -911,32 +814,10 @@ impl DirectoryCache {
         let (cache_path, dest_path) = (cache_path.to_owned(), dest_path.to_owned());
         let code_files = code_files.clone();
         let linked = nativelink_util::spawn_blocking!("directory_cache_link_code", move || {
-            let mut linked = 0u64;
-            for relative in code_files.iter() {
-                let destination = dest_path.join(relative);
-                let Some(name) = destination.file_name() else {
-                    continue;
-                };
-                // Link beside the clone, then rename over it, so the file is
-                // never missing and a link that cannot be made leaves the
-                // clone in place.
-                let mut staged = std::ffi::OsString::from(".nativelink-link.");
-                staged.push(name);
-                let staged = destination.with_file_name(staged);
-                match std::fs::hard_link(cache_path.join(relative), &staged) {
-                    Ok(()) => {}
-                    // The inode has as many links as the filesystem allows.
-                    Err(e) if e.kind() == std::io::ErrorKind::TooManyLinks => continue,
-                    Err(e) => return Err(e),
-                }
-                std::fs::rename(&staged, &destination)?;
-                linked += 1;
-            }
-            Ok(linked)
+            nl_fs::relink_cloned_code_files(&cache_path, &dest_path, &code_files)
         })
         .await
-        .map_err(|e| make_err!(Code::Internal, "Linking code files panicked: {e:?}"))?
-        .err_tip(|| "Failed to hardlink code files into a cloned directory")?;
+        .map_err(|e| make_err!(Code::Internal, "Linking code files panicked: {e:?}"))?;
         self.code_file_hardlinks
             .fetch_add(linked, Ordering::Relaxed);
         Ok(())
@@ -982,7 +863,7 @@ impl DirectoryCache {
         let protos = prefetched.as_ref().or(protos);
         let temp_path = self.allocate_scratch_path(TEMP_PREFIX);
         let mut temp_guard = ScratchGuard::new(temp_path.clone());
-        let code_files = CodeFiles::new(&temp_path);
+        let code_files = nl_fs::CodeFileCollector::new(&temp_path);
         let size = match self
             .construct_directory(digest, &temp_path, protos, lease, &code_files)
             .await
@@ -1288,7 +1169,7 @@ impl DirectoryCache {
         dest_path: &'a Path,
         protos: Option<&'a HashMap<DigestInfo, ProtoDirectory>>,
         lease: Option<&'a dyn DigestLease>,
-        code_files: &'a CodeFiles,
+        code_files: &'a nl_fs::CodeFileCollector,
     ) -> Pin<Box<dyn Future<Output = Result<u64, Error>> + Send + 'a>> {
         Box::pin(async move {
             debug!(?digest, ?dest_path, "Constructing directory");
@@ -1400,29 +1281,55 @@ impl DirectoryCache {
         &self,
         parent: &Path,
         file_node: &FileNode,
-        code_files: &CodeFiles,
+        code_files: &nl_fs::CodeFileCollector,
     ) -> Result<(), Error> {
+        if self.hardlink_code_files && file_node.is_executable {
+            match self
+                .try_create_shared_executable_code_file(parent, file_node)
+                .await?
+            {
+                SharedExecutableOutcome::Linked(file_path) => {
+                    code_files.push(&file_path);
+                    return Ok(());
+                }
+                SharedExecutableOutcome::NotCode => {
+                    return self.create_file_inode(parent, file_node).await;
+                }
+                SharedExecutableOutcome::FallbackCopy { known_code } => {
+                    self.create_file_inode(parent, file_node).await?;
+                    let file_path = parent.join(&file_node.name);
+                    let is_code = match known_code {
+                        Some(is_code) => is_code,
+                        None => self.is_code_file(file_node, &file_path).await?,
+                    };
+                    if is_code {
+                        code_files.push(&file_path);
+                    }
+                    return Ok(());
+                }
+            }
+        }
         self.create_file_inode(parent, file_node).await?;
-        #[cfg(target_os = "macos")]
         if self.hardlink_code_files {
             let file_path = parent.join(&file_node.name);
             if self.is_code_file(file_node, &file_path).await? {
-                if file_node.is_executable {
-                    self.share_executable_inode(file_node, &file_path).await?;
-                }
                 code_files.push(&file_path);
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = code_files;
         Ok(())
     }
 
+    fn is_private_inode_library(&self, file_name: &str) -> bool {
+        self.config
+            .private_inode_libraries
+            .iter()
+            .any(|name| name == file_name)
+    }
+
     /// Whether an action should reach this file of an entry by hardlink; see
-    /// [`CodeFiles`]. Reads the start of each distinct blob once.
-    #[cfg(target_os = "macos")]
+    /// [`nl_fs::CodeFileCollector`]. Reads the start of each distinct blob once.
     async fn is_code_file(&self, file_node: &FileNode, file_path: &Path) -> Result<bool, Error> {
-        if SELF_LOCATING_LIBRARIES.contains(&file_node.name.as_str()) {
+        if self.is_private_inode_library(&file_node.name) {
             return Ok(false);
         }
         let Some(digest) = file_node
@@ -1435,58 +1342,92 @@ impl DirectoryCache {
         if is_zero_digest(digest) {
             return Ok(false);
         }
-        let remembered = self
-            .code_digests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&digest)
-            .copied();
-        if let Some(is_code) = remembered {
+        if let Some(is_code) = self.code_digests.get(&digest) {
             return Ok(is_code);
         }
         let path = file_path.to_owned();
         let is_code = nativelink_util::spawn_blocking!("directory_cache_classify", move || {
-            is_shareable_code(&mut std::fs::File::open(&path)?)
+            nl_fs::is_shareable_code(&mut std::fs::File::open(&path)?)
         })
         .await
         .map_err(|e| make_err!(Code::Internal, "Classifying a file panicked: {e:?}"))?
         .err_tip(|| format!("Failed to read the start of {}", file_path.display()))?;
-        let mut code_digests = self
-            .code_digests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if code_digests.len() >= MAX_REMEMBERED_CODE_DIGESTS {
-            code_digests.clear();
-        }
-        code_digests.insert(digest, is_code);
+        self.code_digests.insert(digest, is_code);
         Ok(is_code)
     }
 
-    /// Replaces an entry's private copy of an executable code file with a
-    /// hardlink to the store's executable variant of the blob. An entry is
-    /// built per `Directory` digest, so its private copy is a new inode
-    /// whenever anything else in the tree changed; the variant is one inode
-    /// per blob for as long as the blob stays in the store, the same one an
-    /// uncached action links. A non-executable code file needs none of this:
-    /// it is already a link to the blob.
-    ///
-    /// Best effort: without a variant to link, the private copy stays.
-    #[cfg(target_os = "macos")]
-    async fn share_executable_inode(
+    /// For an executable file when `experimental_hardlink_code_files` is
+    /// enabled, classifies the blob in the fast store and links its shared
+    /// `0o555` executable variant directly into the cache entry before falling
+    /// back to `create_file_inode`. This avoids writing a throwaway private
+    /// copy only to replace it immediately when `experimental_clone_executables`
+    /// is off, and keeps `ExecutableSource::Private` (Mach-O main executables)
+    /// and `private_inode_libraries` on private inodes.
+    async fn try_create_shared_executable_code_file(
         &self,
+        parent: &Path,
         file_node: &FileNode,
-        file_path: &Path,
-    ) -> Result<(), Error> {
-        let (Some(filesystem_store), Some(digest)) = (
-            &self.filesystem_store,
-            file_node
-                .digest
-                .as_ref()
-                .and_then(|digest| DigestInfo::try_from(digest).ok()),
-        ) else {
-            return Ok(());
+    ) -> Result<SharedExecutableOutcome, Error> {
+        if self.is_private_inode_library(&file_node.name) {
+            return Ok(SharedExecutableOutcome::NotCode);
+        }
+        let Some(digest) = file_node
+            .digest
+            .as_ref()
+            .and_then(|digest| DigestInfo::try_from(digest).ok())
+        else {
+            return Ok(SharedExecutableOutcome::NotCode);
         };
-        {
+        if is_zero_digest(digest) {
+            return Ok(SharedExecutableOutcome::NotCode);
+        }
+        let Some(filesystem_store) = &self.filesystem_store else {
+            return Ok(SharedExecutableOutcome::FallbackCopy { known_code: None });
+        };
+
+        let populated_fast_store = match self.code_digests.get(&digest) {
+            Some(false) => return Ok(SharedExecutableOutcome::NotCode),
+            Some(true) => false,
+            None => {
+                match self
+                    .with_cas_blob_path_locked(
+                        filesystem_store,
+                        &digest,
+                        "classify",
+                        move |src| async move {
+                            nativelink_util::spawn_blocking!(
+                                "directory_cache_classify",
+                                move || nl_fs::is_shareable_code(&mut std::fs::File::open(&src)?)
+                            )
+                            .await
+                            .map_err(|e| {
+                                make_err!(Code::Internal, "Classifying a file panicked: {e:?}")
+                            })?
+                            .err_tip(|| "Failed to read the start of CAS blob")
+                        },
+                    )
+                    .await
+                {
+                    Ok(is_code) => {
+                        self.code_digests.insert(digest, is_code);
+                        if !is_code {
+                            return Ok(SharedExecutableOutcome::NotCode);
+                        }
+                        true
+                    }
+                    Err(error) if error.code == Code::NotFound => {
+                        trace!(
+                            ?digest,
+                            "Blob not in the fast store for classification, falling back"
+                        );
+                        return Ok(SharedExecutableOutcome::FallbackCopy { known_code: None });
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+
+        if !populated_fast_store {
             let _permit = self.acquire_fetch_permit().await?;
             if let Err(error) = self
                 .cas_store
@@ -1496,38 +1437,43 @@ impl DirectoryCache {
                 trace!(
                     ?digest,
                     ?error,
-                    "Blob not in the fast store, keeping the copy"
+                    "Blob not in the fast store, falling back to private copy"
                 );
-                return Ok(());
+                return Ok(SharedExecutableOutcome::FallbackCopy {
+                    known_code: Some(true),
+                });
             }
         }
-        let variant = match filesystem_store
-            .get_executable_hardlink_source(&digest)
-            .await
-        {
-            Ok(variant) => variant,
+
+        let variant = match filesystem_store.get_executable_source(&digest).await {
+            Ok(ExecutableSource::Shared(variant)) => variant,
+            Ok(ExecutableSource::Private(_)) => {
+                return Ok(SharedExecutableOutcome::NotCode);
+            }
             Err(error) => {
-                trace!(?digest, ?error, "No executable variant, keeping the copy");
-                return Ok(());
+                trace!(
+                    ?digest,
+                    ?error,
+                    "No executable variant, falling back to private copy"
+                );
+                return Ok(SharedExecutableOutcome::FallbackCopy {
+                    known_code: Some(true),
+                });
             }
         };
-        let Some(name) = file_path.file_name() else {
-            return Ok(());
-        };
-        // Link beside the copy, then rename over it; see `materialize`.
-        let mut staged = std::ffi::OsString::from(".nativelink-link.");
-        staged.push(name);
-        let staged = file_path.with_file_name(staged);
-        if let Err(error) = fs::hard_link(&variant, &staged).await {
-            trace!(?digest, ?error, "Variant not linkable, keeping the copy");
-            return Ok(());
+
+        let file_path = parent.join(&file_node.name);
+        if let Err(error) = nl_fs::hard_link(&variant, &file_path).await {
+            trace!(
+                ?digest,
+                ?error,
+                "Variant not linkable, falling back to private copy"
+            );
+            return Ok(SharedExecutableOutcome::FallbackCopy {
+                known_code: Some(true),
+            });
         }
-        fs::rename(&staged, file_path).await.err_tip(|| {
-            format!(
-                "Failed to place the shared inode at {}",
-                file_path.display()
-            )
-        })
+        Ok(SharedExecutableOutcome::Linked(file_path))
     }
 
     async fn create_file_inode(&self, parent: &Path, file_node: &FileNode) -> Result<(), Error> {
@@ -1791,7 +1737,7 @@ impl DirectoryCache {
         dir_node: &DirectoryNode,
         protos: Option<&HashMap<DigestInfo, ProtoDirectory>>,
         lease: Option<&dyn DigestLease>,
-        code_files: &CodeFiles,
+        code_files: &nl_fs::CodeFileCollector,
     ) -> Result<u64, Error> {
         let dir_path = parent.join(&dir_node.name);
         let digest =
@@ -1815,9 +1761,7 @@ impl DirectoryCache {
                 .await?;
             // The subtree's code files are now links to its own entry's
             // inodes; an action reaches them through this entry the same way.
-            for relative in subtree_code_files.iter() {
-                code_files.push(&dir_path.join(relative));
-            }
+            code_files.extend_from_subtree(&dir_path, &subtree_code_files);
             let counter = if hit {
                 &self.subtree_hits
             } else {
@@ -3932,7 +3876,7 @@ mod tests {
             ),
         ];
         for (name, bytes, expected) in cases {
-            let got = is_shareable_code(&mut std::io::Cursor::new(bytes)).unwrap();
+            let got = nl_fs::is_shareable_code(&mut std::io::Cursor::new(bytes)).unwrap();
             assert_eq!(got, expected, "{name}");
         }
     }
@@ -4069,6 +4013,16 @@ mod tests {
                 (true, true) => 8,
             };
             assert_eq!(stats.code_file_hardlinks, expected, "{case}");
+            // With `experimental_hardlink_code_files`, `run.sh` is linked
+            // directly from its executable variant without writing a throwaway
+            // copy first. Without it, `run.sh` is copied into both entries (+2).
+            let expected_copies = match (hardlink_code_files, subtree_caching) {
+                (false, false) => 8, // 2 entries * (data.txt, run.sh, tool, libjvm.dylib)
+                (true, false) => 6,  // 2 entries * (data.txt, tool, libjvm.dylib)
+                (true, true) => 5,   // 2 roots * (data.txt, tool) + 1 lib subtree * (libjvm.dylib)
+                (false, true) => unreachable!(),
+            };
+            assert_eq!(stats.file_copy_hits, expected_copies, "{case}");
             for tree in [&first, &second, &third] {
                 for directory in [tree.clone(), tree.join("lib")] {
                     let mut entries = fs::read_dir(&directory).await?;
@@ -4080,6 +4034,74 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// A code file whose filename exceeds 238 bytes pushes `.nativelink-link.<name>`
+    /// past APFS's 255-byte `NAME_MAX` (`ENAMETOOLONG`). Post-clone hardlinking
+    /// must treat that as best-effort: keep the valid clone in place, leave no
+    /// staging files behind, and never fail materialization.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn test_long_code_file_name_falls_back_to_clone_without_error() -> Result<(), Error> {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let (cas_store, slow_store) = make_fast_slow_store(&temp_dir).await;
+        // 245 bytes: valid on APFS (<= 255), but with the 17-byte staging
+        // prefix `.nativelink-link.` it is 262 bytes (ENAMETOOLONG).
+        let long_name = format!("{}.sh", "a".repeat(242));
+        let script = b"#!/bin/sh\necho ok\n";
+        let script_digest = upload_blob(&slow_store, 41, script).await;
+        let root = ProtoDirectory {
+            files: vec![FileNode {
+                name: long_name.clone(),
+                digest: Some(script_digest.into()),
+                is_executable: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let root_digest = upload_blob(&slow_store, 42, &root.encode_to_vec()).await;
+
+        let cache = DirectoryCache::new(
+            DirectoryCacheConfig {
+                cache_root: temp_dir.path().join("cache"),
+                experimental_hardlink_code_files: true,
+                ..Default::default()
+            },
+            cas_store,
+        )
+        .await?;
+
+        let first = temp_dir.path().join("first");
+        let second = temp_dir.path().join("second");
+        assert!(!cache.get_or_create(root_digest, &first).await?);
+        assert!(cache.get_or_create(root_digest, &second).await?);
+
+        let stats = cache.stats().await;
+        assert_eq!(stats.hardlink_hits, 0, "both trees must be clones");
+        assert_eq!(
+            stats.code_file_hardlinks, 0,
+            "ENAMETOOLONG staging must fall back to keeping the clone"
+        );
+        assert_eq!(fs::read(first.join(&long_name)).await?, script);
+        assert_eq!(fs::read(second.join(&long_name)).await?, script);
+        assert_ne!(
+            fs::metadata(first.join(&long_name)).await?.ino(),
+            fs::metadata(second.join(&long_name)).await?.ino(),
+            "fallback keeps each tree's private cloned inode"
+        );
+        for tree in [&first, &second] {
+            let mut entries = fs::read_dir(tree).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                let name = entry.file_name();
+                assert!(
+                    !name.to_string_lossy().starts_with(".nativelink-link."),
+                    "staging name left behind: {name:?}"
+                );
             }
         }
         Ok(())
