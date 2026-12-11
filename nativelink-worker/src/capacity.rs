@@ -294,12 +294,16 @@ pub fn memory_pressure_source() -> Result<PressureSource, String> {
 
 /// Memory charged to a cgroup that the kernel cannot drop without swap, in
 /// KiB: `memory.current` less the page cache (`file` in `memory.stat`),
-/// with `shmem`, which `file` counts but only swap frees, added back.
+/// with `shmem`, which `file` counts but only swap frees, added back, and
+/// less `slab_reclaimable` (dentries and inodes), which the kernel shrinks
+/// at the limit too.
 pub fn parse_pinned_kb(memory_current: &str, memory_stat: &str) -> Option<u64> {
     let current_kb = parse_memory_current_kb(memory_current)?;
     let file = keyed_value(memory_stat, "file")?;
     let shmem = keyed_value(memory_stat, "shmem").unwrap_or(0);
-    Some(current_kb.saturating_sub(file.saturating_sub(shmem) / 1024))
+    let slab_reclaimable = keyed_value(memory_stat, "slab_reclaimable").unwrap_or(0);
+    let reclaimable = file.saturating_sub(shmem).saturating_add(slab_reclaimable);
+    Some(current_kb.saturating_sub(reclaimable / 1024))
 }
 
 /// The `max` counter of `memory.events` in `dir` and the cgroup's pinned

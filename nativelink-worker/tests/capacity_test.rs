@@ -699,6 +699,24 @@ fn pinned_memory_is_usage_less_droppable_cache() {
     );
 }
 
+/// Dentries and inodes from a file-heavy build sit in `slab_reclaimable`,
+/// which the kernel shrinks at the limit, so they are not pinned either.
+#[test]
+fn reclaimable_slab_is_not_pinned() {
+    use nativelink_worker::capacity::{at_memory_limit, parse_pinned_kb};
+    let mib: u64 = 1024 * 1024;
+    let stat = format!(
+        "anon {}\nfile {}\nshmem 0\nslab_reclaimable {}\nslab_unreclaimable {}\n",
+        1024 * mib,
+        512 * mib,
+        6 * 1024 * mib,
+        512 * mib
+    );
+    let pinned_kb = parse_pinned_kb(&(8 * 1024 * mib).to_string(), &stat).expect("pinned");
+    assert_eq!(pinned_kb, 1536 * 1024, "anon and unreclaimable slab only");
+    assert!(!at_memory_limit(7, 9, pinned_kb, 8 * 1024 * 1024));
+}
+
 /// The fallback counts a sample only when the cgroup reached its limit
 /// since the last one and 90% of the limit could not be reclaimed: a
 /// worker full of page cache reaches its limit all the time.
