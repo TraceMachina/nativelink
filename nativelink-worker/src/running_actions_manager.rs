@@ -3721,10 +3721,12 @@ impl RunningActionImpl {
         // second all see the same 10 GiB, so the disk alone would admit
         // them all. The reservation is held until the action's cleanup.
         //
-        // An action that runs alone is admitted whatever it reserved:
-        // waiting frees nothing here, and the scheduler does not count a
-        // refusal, so it would be offered and refused for ever. Its own
-        // disk kill or the store's limit decides instead.
+        // An action that runs alone and reserved more than this disk holds
+        // even when empty is admitted: no worker like this one could ever
+        // admit it, and the scheduler does not count a refusal, so it would
+        // be offered and refused for ever. Its own disk kill or the store's
+        // limit decides instead. A disk that is only full still refuses, so
+        // a worker with room takes the action.
         let alone = {
             let running = self.running_actions_manager.running_actions.lock();
             running.iter().all(|(operation_id, action)| {
@@ -3745,6 +3747,9 @@ impl RunningActionImpl {
             && reserved_kb > 0
             && let Some(free_kb) = free_disk_kb(&self.running_actions_manager.root_action_directory)
         {
+            let never_fits = alone
+                && disk_capacity_kb(&self.running_actions_manager.root_action_directory)
+                    .is_some_and(|capacity_kb| reserved_kb > capacity_kb);
             // Held across the check and the insert, so two actions
             // preparing at once cannot both pass on the same free space.
             let mut reservations = self.running_actions_manager.disk_reservations_kb.lock();
@@ -3753,7 +3758,7 @@ impl RunningActionImpl {
                 .filter(|(operation_id, _)| **operation_id != self.operation_id)
                 .map(|(_, kb)| *kb)
                 .sum();
-            if !alone && free_kb.saturating_sub(reserved_by_others_kb) < reserved_kb {
+            if !never_fits && free_kb.saturating_sub(reserved_by_others_kb) < reserved_kb {
                 self.metrics().disk_guard_refusals.inc();
                 return Err(make_err!(
                     Code::ResourceExhausted,
@@ -5683,15 +5688,29 @@ impl ResourceEnforcement {
 /// process may use it.
 #[cfg(target_family = "unix")]
 pub fn free_disk_kb(path: &str) -> Option<u64> {
+    let stat = statvfs(path)?;
+    Some(widen(stat.f_bavail).saturating_mul(widen(stat.f_frsize)) / 1024)
+}
+
+/// What `free_disk_kb` would show with nothing on the filesystem: its size
+/// less the blocks kept for root.
+#[cfg(target_family = "unix")]
+pub fn disk_capacity_kb(path: &str) -> Option<u64> {
+    let stat = statvfs(path)?;
+    let blocks = widen(stat.f_blocks)
+        .saturating_sub(widen(stat.f_bfree))
+        .saturating_add(widen(stat.f_bavail));
+    Some(blocks.saturating_mul(widen(stat.f_frsize)) / 1024)
+}
+
+#[cfg(target_family = "unix")]
+fn statvfs(path: &str) -> Option<libc::statvfs> {
     let c_path = std::ffi::CString::new(path).ok()?;
     let mut stat: libc::statvfs = unsafe { core::mem::zeroed() };
     // SAFETY: `c_path` is a valid C string and `stat` is a zeroed out
     // parameter the call fills in.
     let rc = unsafe { libc::statvfs(c_path.as_ptr(), &raw mut stat) };
-    if rc != 0 {
-        return None;
-    }
-    Some(widen(stat.f_bavail).saturating_mul(widen(stat.f_frsize)) / 1024)
+    (rc == 0).then_some(stat)
 }
 
 /// `statvfs` fields are u32 or u64 depending on the platform.
@@ -5702,6 +5721,11 @@ fn widen(value: impl Into<u64>) -> u64 {
 
 #[cfg(not(target_family = "unix"))]
 pub fn free_disk_kb(_path: &str) -> Option<u64> {
+    None
+}
+
+#[cfg(not(target_family = "unix"))]
+pub fn disk_capacity_kb(_path: &str) -> Option<u64> {
     None
 }
 

@@ -98,14 +98,14 @@ mod tests {
     use nativelink_worker::running_actions_manager::MemoryLimit;
     #[cfg(target_family = "unix")]
     use nativelink_worker::running_actions_manager::download_to_directory_bounded;
-    #[cfg(target_family = "unix")]
-    use nativelink_worker::running_actions_manager::free_disk_kb;
     use nativelink_worker::running_actions_manager::{
         Callbacks, ExecutionConfiguration, KillReason, PersistentWorkersSettings,
         ResourceEnforcement, RunningAction, RunningActionImpl, RunningActionsManager,
         RunningActionsManagerArgs, RunningActionsManagerImpl, classify_outcome,
         download_to_directory, log_excerpt, parse_kb_field, with_input_fetch_stats, with_phases,
     };
+    #[cfg(target_family = "unix")]
+    use nativelink_worker::running_actions_manager::{disk_capacity_kb, free_disk_kb};
     use pretty_assertions::assert_eq;
     use prost::Message;
     #[cfg(target_family = "unix")]
@@ -4970,7 +4970,7 @@ exit 0
             },
         )
         .await?;
-        // More than any test machine has free.
+        // More than any test disk holds.
         let too_large =
             || dispatch_with_properties(action_digest, &[("disk_kb", (u64::MAX / 2).to_string())]);
 
@@ -4993,11 +4993,25 @@ exit 0
         );
         other.cleanup().await?;
 
+        // Alone on a disk with less free than an empty one would have: a
+        // full disk, which must still send the action to a worker with room.
+        let capacity_kb = disk_capacity_kb(&root_action_directory).expect("statvfs on unix");
+        let full_disk = running_actions_manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                dispatch_with_properties(action_digest, &[("disk_kb", capacity_kb.to_string())]),
+            )
+            .await?;
+        let err = run_action(full_disk)
+            .await
+            .expect_err("alone on a full disk it must still be refused");
+        assert_eq!(err.code, Code::ResourceExhausted, "{err}");
+
         let alone = running_actions_manager
             .create_and_add_action(WORKER_ID.to_string(), too_large())
             .await?;
         let result = run_action(alone).await?;
-        assert_eq!(result.exit_code, 0, "alone, the action runs");
+        assert_eq!(result.exit_code, 0, "alone, more than the disk holds runs");
         Ok(())
     }
 
