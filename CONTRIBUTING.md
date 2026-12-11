@@ -539,7 +539,9 @@ most automatically generated changelogs provide.
    Buildkite. A hosted Mac builds and tests the macOS binary, then a
    `nativelink-deploy` build named `Release v1.x.y` builds the Linux binaries,
    pushes the four images tagged `v1.x.y` to GHCR, signs every asset and
-   uploads them to a draft release. Forks run nothing, so there is no dry run
+   uploads them to a draft release. Don't create or publish the release in
+   GitHub's Releases page first: a tag that page creates sends Buildkite no
+   push, so nothing builds. Forks run nothing, so there is no dry run
    in your fork: to try the release commit's images first, start a
    `nativelink-core-eng-individual` build of it with `CI_FULL=1`.
 
@@ -630,18 +632,28 @@ changes`. This is a fairly free-form section that doesn't have any explicit
     sha256sum --check --ignore-missing nativelink-1.x.y.sha256
     ```
 
-    Releases up to the move to Buildkite were signed by GitHub Actions: verify
-    those with `--certificate-identity-regexp
-    '^https://github.com/TraceMachina/nativelink/'` and
-    `--certificate-oidc-issuer https://token.actions.githubusercontent.com`,
-    and their provenance with `slsa-verifier`.
+    Releases up to the move to Buildkite were signed by GitHub Actions. Verify
+    those with these flags instead, and their provenance with `slsa-verifier`:
+
+    ```bash
+      --certificate-identity-regexp '^https://github.com/TraceMachina/nativelink/' \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com
+    ```
 
     The provenance is a signed statement of which pipeline built which commit;
     it is not SLSA Build Level 3, which only GitHub's generator provides.
 
-    If a release ever ships without signed assets, start a
-    `nativelink-post-merge` build of its tag: the deploy build it starts
-    rebuilds, re-signs, and attaches the assets to the existing release.
+    If a release ever ships without signed assets, set it back to draft, then
+    delete the tag upstream and push the same tag again:
+
+    ```bash
+    git push upstream :refs/tags/v1.x.y
+    git push upstream v1.x.y
+    ```
+
+    Buildkite builds only tag pushes, not builds started by hand, and never
+    signs over a published release. The deploy build the push starts signs
+    and attaches the assets to the draft; unblock `Publish v1.x.y` as usual.
 
 12. Check that the quickstart snippets still work. The README and docs
     snippets don't hard-code a version: they look up the newest release when
