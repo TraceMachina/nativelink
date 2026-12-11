@@ -5117,6 +5117,7 @@ mod peer_census_trusted_tests {
 /// `worker_affinity.rs`, Business Source License).
 #[cfg(test)]
 mod worker_affinity_tests {
+    use core::ops::Deref;
     use core::time::Duration;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
@@ -5128,6 +5129,7 @@ mod worker_affinity_tests {
     };
     use nativelink_error::Error;
     use nativelink_metric::MetricsComponent;
+    use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::UpdateForWorker;
     use nativelink_util::action_messages::{
         ActionUniqueKey, ActionUniqueQualifier, OperationId, WorkerId,
     };
@@ -5201,8 +5203,23 @@ mod worker_affinity_tests {
             .collect()
     }
 
+    /// Keeps each fake worker's channel receiver alive for the duration of the
+    /// test so senders remain open without leaking the channel allocations.
+    struct TestScheduler {
+        scheduler: Arc<ApiWorkerScheduler>,
+        _receivers: Vec<mpsc::Receiver<UpdateForWorker>>,
+    }
+
+    impl Deref for TestScheduler {
+        type Target = ApiWorkerScheduler;
+
+        fn deref(&self) -> &Self::Target {
+            &self.scheduler
+        }
+    }
+
     /// A scheduler with `ids` connected, each with 4 CPUs.
-    fn scheduler_with(ids: &[WorkerId]) -> Arc<ApiWorkerScheduler> {
+    fn scheduler_with(ids: &[WorkerId]) -> TestScheduler {
         scheduler_of(
             &ids.iter()
                 .map(|id| (id.clone(), props(4)))
@@ -5247,7 +5264,7 @@ mod worker_affinity_tests {
     }
 
     /// A scheduler with each worker connected with its properties.
-    fn scheduler_of(workers: &[(WorkerId, PlatformProperties)]) -> Arc<ApiWorkerScheduler> {
+    fn scheduler_of(workers: &[(WorkerId, PlatformProperties)]) -> TestScheduler {
         let scheduler = ApiWorkerScheduler::new(
             Arc::new(NoopWorkerStateManager {}),
             Arc::new(PlatformPropertyManager::new(HashMap::from([(
@@ -5270,6 +5287,7 @@ mod worker_affinity_tests {
             Duration::from_secs(15),
             "scheduler".into(),
         );
+        let mut receivers = Vec::with_capacity(workers.len());
         {
             let mut inner = scheduler
                 .inner
@@ -5277,7 +5295,7 @@ mod worker_affinity_tests {
                 .expect("nothing else holds the lock yet");
             for (id, properties) in workers {
                 let (tx, rx) = mpsc::channel(8);
-                core::mem::forget(rx);
+                receivers.push(rx);
                 let worker = Worker::new(id.clone(), properties.clone(), tx, 0, 1);
                 inner
                     .capability_index
@@ -5286,7 +5304,10 @@ mod worker_affinity_tests {
             }
             inner.fleet_changed();
         }
-        scheduler
+        TestScheduler {
+            scheduler,
+            _receivers: receivers,
+        }
     }
 
     /// A plan in which `warm` ran the key, last first, with `max_wait_s`.
