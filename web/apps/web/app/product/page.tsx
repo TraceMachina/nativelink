@@ -180,7 +180,7 @@ const faqItems: FAQItem[] = [
   },
   {
     q: "Is NativeLink free?",
-    a: "Most of the monorepo is FSL-1.1-Apache-2.0. Individual cache use does not need a commercial license. Metrics and remote persistent workers are Business Source License modules; Enterprise or a very inexpensive separate license covers shared production use.",
+    a: "Most of the monorepo is FSL-1.1-Apache-2.0. Individual cache use does not need a commercial license. Metrics, remote persistent workers and worker affinity are Business Source License modules; Enterprise or a very inexpensive separate license covers shared production use.",
   },
   {
     q: "Why Rust?",

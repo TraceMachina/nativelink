@@ -245,8 +245,9 @@ for one.
   <Accordion title="Which license header do I put on a new file?" id="which-license-header">
     Copy it from the file next to yours. FSL-1.1-Apache-2.0 is the default;
     `nativelink-util/src/metrics.rs` and everything under
-    `nativelink-worker/src/persistent_worker/` are Business Source License,
-    and a handful of files are Apache-2.0.
+    `nativelink-worker/src/persistent_worker/` and worker affinity
+    (`nativelink-scheduler/src/worker_affinity.rs` and its test) are Business
+    Source License, and a handful of files are Apache-2.0.
   </Accordion>
   <Accordion title="`cargo fmt` keeps fighting with CI. Why?" id="cargo-fmt-fights-ci">
     The formatting config uses nightly-only options. Stable `cargo fmt`
