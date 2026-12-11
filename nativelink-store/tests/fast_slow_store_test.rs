@@ -3472,6 +3472,14 @@ fn cached_digest() -> DigestInfo {
     compute_buf_digest(CACHED, &mut DigestHasherFunc::Sha256.hasher())
 }
 
+/// Writes a blob through `fast_slow`; whether `cache` took it.
+async fn cache_took_a_write(fast_slow: &Store, cache: &Store) -> Result<bool, Error> {
+    const BLOB: &[u8] = b"a blob written to see whether the cache tier is skipped";
+    let digest = compute_buf_digest(BLOB, &mut DigestHasherFunc::Sha256.hasher());
+    fast_slow.update_oneshot(digest, BLOB.into()).await?;
+    Ok(cache.has(digest).await?.is_some())
+}
+
 /// A cache tier that fails is a miss: the read comes from the slow tier,
 /// and the fill the cache cannot take costs the read nothing.
 #[nativelink_test]
@@ -3600,43 +3608,36 @@ async fn an_upload_fails_when_the_slow_tier_fails() -> Result<(), Error> {
     Ok(())
 }
 
-/// A write the cache tier refuses must not leave the older value it held
-/// served: an action result can be replaced. The key is dropped from the
-/// cache, and the next read comes from the slow tier.
+/// A blob write the cache tier refuses must not leave a short copy it held
+/// in place. The key is dropped from the cache, and the next read comes
+/// from the slow tier.
 #[nativelink_test]
 async fn a_write_the_cache_missed_drops_its_older_value() -> Result<(), Error> {
     let stores = cache_over_memory(true, StoreDirection::default(), None);
-    let key = StoreKey::new_str("action-result");
+    let digest = cached_digest();
     stores
         .cache
-        .update_oneshot(key.borrow(), "old".into())
-        .await?;
-    stores
-        .slow
-        .update_oneshot(key.borrow(), "old".into())
+        .update_oneshot(digest, Bytes::from_static(&CACHED[..10]))
         .await?;
     stores.failing_writes.store(true, Ordering::Release);
     stores
         .fast_slow
-        .update_oneshot(key.borrow(), "new".into())
+        .update_oneshot(digest, CACHED.into())
         .await?;
     for _ in 0..100 {
-        if stores.cache.has(key.borrow()).await?.is_none() {
+        if stores.cache.has(digest).await?.is_none() {
             break;
         }
         tokio::task::yield_now().await;
     }
     assert_eq!(
-        stores.cache.has(key.borrow()).await?,
+        stores.cache.has(digest).await?,
         None,
-        "the older value is gone"
+        "the short copy is gone"
     );
     assert_eq!(
-        stores
-            .fast_slow
-            .get_part_unchunked(key.borrow(), 0, None)
-            .await?,
-        "new"
+        stores.fast_slow.get_part_unchunked(digest, 0, None).await?,
+        CACHED
     );
     Ok(())
 }
@@ -3664,6 +3665,45 @@ async fn the_cool_off_never_skips_a_write_only_the_cache_tier_takes() -> Result<
         .update_oneshot(digest, CACHED.into())
         .await?;
     assert_eq!(stores.cache.has(digest).await?, Some(CACHED.len() as u64));
+    Ok(())
+}
+
+/// An action result can be replaced under its key, so its write never
+/// misses the cache tier: it fails while the cache does, and during the
+/// cool-off still replaces the cached result, which is not served after.
+#[nativelink_test(start_paused = true)]
+async fn an_action_result_write_never_misses_the_cache_tier() -> Result<(), Error> {
+    let stores = cache_over_memory(true, StoreDirection::default(), None);
+    // Keyed by the action's digest; the result is not that digest's blob.
+    let action = cached_digest();
+    stores
+        .cache
+        .update_oneshot(action, "old result".into())
+        .await?;
+    stores
+        .slow
+        .update_oneshot(action, "old result".into())
+        .await?;
+    stores.failing.store(true, Ordering::Release);
+    stores.fast_slow.get_part_unchunked(action, 0, None).await?;
+    assert!(
+        stores
+            .fast_slow
+            .update_oneshot(action, "new result".into())
+            .await
+            .is_err(),
+        "the write missed the cache"
+    );
+    stores.failing.store(false, Ordering::Release);
+    stores
+        .fast_slow
+        .update_oneshot(action, "new result".into())
+        .await?;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert_eq!(
+        stores.fast_slow.get_part_unchunked(action, 0, None).await?,
+        "new result"
+    );
     Ok(())
 }
 
@@ -3718,12 +3758,8 @@ async fn an_action_cache_miss_over_an_object_store_leaves_the_cache_tier_on() ->
         .await
         .unwrap_err();
     assert_eq!(err.code, Code::NotFound, "{err:?}");
-    let key = StoreKey::new_str("action");
-    fast_slow
-        .update_oneshot(key.borrow(), "result".into())
-        .await?;
     assert!(
-        cache.has(key).await?.is_some(),
+        cache_took_a_write(&fast_slow, &cache).await?,
         "the cache tier was skipped after a miss"
     );
     Ok(())
@@ -3740,17 +3776,16 @@ async fn an_upload_its_client_breaks_leaves_the_cache_tier_on() -> Result<(), Er
     assert!(
         stores
             .fast_slow
-            .update(cached_digest(), rx, UploadSizeInfo::MaxSize(1024))
+            .update(
+                cached_digest(),
+                rx,
+                UploadSizeInfo::ExactSize(CACHED.len() as u64)
+            )
             .await
             .is_err()
     );
-    let key = StoreKey::new_str("action");
-    stores
-        .fast_slow
-        .update_oneshot(key.borrow(), "result".into())
-        .await?;
     assert!(
-        stores.cache.has(key).await?.is_some(),
+        cache_took_a_write(&stores.fast_slow, &stores.cache).await?,
         "the cache tier was skipped after a broken upload"
     );
     Ok(())
@@ -3889,13 +3924,8 @@ async fn a_busy_cache_tier_is_a_miss_without_a_cool_off() -> Result<(), Error> {
         start.elapsed()
     );
     stores.busy.store(false, Ordering::Release);
-    let key = StoreKey::new_str("action");
-    stores
-        .fast_slow
-        .update_oneshot(key.borrow(), "result".into())
-        .await?;
     assert!(
-        stores.cache.has(key).await?.is_some(),
+        cache_took_a_write(&stores.fast_slow, &stores.cache).await?,
         "the busy cache tier was skipped"
     );
     Ok(())
@@ -3913,14 +3943,8 @@ async fn a_cache_tier_failing_mid_read_starts_the_cool_off() -> Result<(), Error
         stores.fast_slow.get_part_unchunked(digest, 0, None).await?,
         CACHED
     );
-    let key = StoreKey::new_str("action");
-    stores
-        .fast_slow
-        .update_oneshot(key.borrow(), "result".into())
-        .await?;
-    assert_eq!(
-        stores.cache.has(key).await?,
-        None,
+    assert!(
+        !cache_took_a_write(&stores.fast_slow, &stores.cache).await?,
         "the cache tier was not skipped after it failed mid-read"
     );
     Ok(())
@@ -3939,14 +3963,8 @@ async fn a_hung_cache_tier_is_skipped_after_five_slow_waits() -> Result<(), Erro
         stores.fast_slow.get_part_unchunked(digest, 0, None).await?;
     }
     stores.busy.store(false, Ordering::Release);
-    let key = StoreKey::new_str("action");
-    stores
-        .fast_slow
-        .update_oneshot(key.borrow(), "result".into())
-        .await?;
-    assert_eq!(
-        stores.cache.has(key).await?,
-        None,
+    assert!(
+        !cache_took_a_write(&stores.fast_slow, &stores.cache).await?,
         "the hung cache tier was not skipped"
     );
     Ok(())
@@ -3967,13 +3985,8 @@ async fn a_busy_cache_tier_that_answers_some_calls_is_never_skipped() -> Result<
         stores.busy.store(false, Ordering::Release);
         stores.fast_slow.get_part_unchunked(digest, 0, None).await?;
     }
-    let key = StoreKey::new_str("action");
-    stores
-        .fast_slow
-        .update_oneshot(key.borrow(), "result".into())
-        .await?;
     assert!(
-        stores.cache.has(key).await?.is_some(),
+        cache_took_a_write(&stores.fast_slow, &stores.cache).await?,
         "the busy cache tier was skipped"
     );
     Ok(())

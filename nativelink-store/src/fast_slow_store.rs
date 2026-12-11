@@ -1399,6 +1399,12 @@ impl StoreDriver for FastSlowStore {
             .optimized_for(StoreOptimizations::NoopUpdates)
             || self.slow_direction == StoreDirection::ReadOnly
             || self.slow_direction == StoreDirection::Get;
+        // Only a blob, the same bytes under its digest whoever writes it, may
+        // miss the cache tier. A value that can be replaced (an action
+        // result) must reach it or fail, or the cache serves the old one.
+        let cache = self.fast_is_cache(&key)
+            && matches!(size_info, UploadSizeInfo::ExactSize(size)
+                if Self::digest_size_bytes(&key) == Some(size));
         let ignore_fast = self
             .fast_store
             .inner_store(Some(key.borrow()))
@@ -1406,7 +1412,7 @@ impl StoreDriver for FastSlowStore {
             || self.fast_direction == StoreDirection::ReadOnly
             || self.fast_direction == StoreDirection::Get
             // With no slow tier to keep the write, the cache is its only home.
-            || (!ignore_slow && self.fast_is_cache(&key) && self.cache_skipped());
+            || (cache && !ignore_slow && self.cache_skipped());
         if ignore_slow && ignore_fast {
             // We need to drain the reader to avoid the writer complaining that we dropped
             // the connection prematurely.
@@ -1437,7 +1443,6 @@ impl StoreDriver for FastSlowStore {
         );
         let update_start = std::time::Instant::now();
 
-        let cache = self.fast_is_cache(&key);
         // The tee gave up on a slow cache: what its side then fails with is
         // that, not the cache failing.
         let fast_slow = AtomicBool::new(false);
@@ -1569,10 +1574,9 @@ impl StoreDriver for FastSlowStore {
         }
         if cache {
             // The slow tier is the record. A cache that missed this write
-            // may still hold an older value under the key (an action result
-            // can be replaced), so it is asked to drop it, best effort. A
-            // write its client broke ends the cache's side too, which is not
-            // the cache failing.
+            // may still hold a short copy under the key, so it is asked to
+            // drop it, best effort. A write its client broke ends the cache's
+            // side too, which is not the cache failing.
             if let (Ok(_), Err(err)) = (&data_stream_res, &fast_res) {
                 if fast_slow.load(Ordering::Relaxed) {
                     self.cache_failed("write", &cache_slow());
