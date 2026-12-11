@@ -5276,8 +5276,7 @@ mod worker_affinity_tests {
                 .try_lock()
                 .expect("nothing else holds the lock yet");
             for (id, properties) in workers {
-                let (tx, rx) = mpsc::channel(8);
-                core::mem::forget(rx);
+                let (tx, _rx) = mpsc::channel(8);
                 let worker = Worker::new(id.clone(), properties.clone(), tx, 0, 1);
                 inner
                     .capability_index
