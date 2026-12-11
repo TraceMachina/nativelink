@@ -607,21 +607,15 @@ where
         // Upload our parts and complete the multipart upload.
         // If we fail attempt to abort the multipart upload (cleanup).
         upload_parts()
-            .or_else(move |mut e| async move {
-                let abort_res = self
-                    .s3_client
-                    .abort_multipart_upload()
-                    .bucket(&self.bucket)
-                    .key(s3_path)
-                    .upload_id(upload_id)
-                    .send()
-                    .await;
-                if let Err(abort_err) = abort_res {
-                    let err = Error::from_std_err(Code::Aborted, &abort_err)
-                        .append("Failed to abort multipart upload in S3 store");
-                    info!(?err, "Multipart upload error");
-                    e = e.merge(err);
-                }
+            .or_else(move |e| async move {
+                crate::common_s3_utils::abort_multipart_upload(
+                    "S3",
+                    Arc::clone(&self.s3_client),
+                    self.retrier.clone(),
+                    self.bucket.clone(),
+                    s3_path.clone(),
+                    upload_id.clone(),
+                );
                 Err(e)
             })
             .await

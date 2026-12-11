@@ -1181,11 +1181,7 @@ async fn incomplete_multipart_upload_aborts_before_s3_commit() -> Result<(), Err
         )
         .await;
     assert_eq!(result.unwrap_err().code, Code::InvalidArgument);
-    let methods: Vec<_> = mock
-        .actual_requests()
-        .map(|request| request.method().to_string())
-        .collect();
-    assert_eq!(methods, vec!["POST", "DELETE"]);
+    assert_eq!(answered(&mock, 2).await, vec!["POST", "DELETE"]);
     Ok(())
 }
 
@@ -1235,5 +1231,104 @@ async fn update_accepts_its_advertised_max_upload_size() -> Result<(), Error> {
         .map(|request| request.method().to_string())
         .collect();
     assert_eq!(methods, vec!["POST", "PUT", "POST"]);
+    Ok(())
+}
+
+/// The methods `mock` answered, once `n` are in or the other tasks have
+/// had their turns: a failed upload's abort runs on a task of its own.
+async fn answered(mock: &StaticReplayClient, n: usize) -> Vec<String> {
+    for _ in 0..1_000 {
+        if mock.actual_requests().count() >= n {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    mock.actual_requests()
+        .map(|request| request.method().to_string())
+        .collect()
+}
+
+/// A failed multipart upload whose abort fails once, the store retrying
+/// after 10 s, and a second abort that succeeds or finds the upload gone.
+async fn upload_failing_with_abort_answers(
+    first_abort: http::Response<SdkBody>,
+    second_abort: http::Response<SdkBody>,
+) -> Result<(StaticReplayClient, Result<u64, Error>), Error> {
+    use nativelink_config::stores::Retry;
+    let mock = StaticReplayClient::new(vec![
+        ReplayEvent::new(http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder().status(StatusCode::OK).body(SdkBody::from(
+                "<InitiateMultipartUploadResult><UploadId>abort-retried</UploadId></InitiateMultipartUploadResult>"
+            )).unwrap()),
+        ReplayEvent::new(http::Request::builder().body(SdkBody::empty()).unwrap(), first_abort),
+        ReplayEvent::new(http::Request::builder().body(SdkBody::empty()).unwrap(), second_abort),
+    ]);
+    let mut spec = compatible_endpoint_spec(true);
+    spec.common.retry = Retry {
+        max_retries: 2,
+        delay: 10.0,
+        jitter: 0.0,
+        ..Default::default()
+    };
+    let store = store_with(&spec, mock.clone()).await?;
+    let (mut tx, rx) = make_buf_channel_pair();
+    tx.send_eof()?;
+    let result = store
+        .update(
+            DigestInfo::try_new(VALID_HASH1, 8 * 1024 * 1024)?,
+            rx,
+            UploadSizeInfo::ExactSize(8 * 1024 * 1024),
+        )
+        .await;
+    Ok((mock, result))
+}
+
+fn no_content() -> http::Response<SdkBody> {
+    http::Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .body(SdkBody::empty())
+        .unwrap()
+}
+
+/// A failed multipart upload returns its error at once; aborting it is
+/// retried on a task of its own.
+#[nativelink_test(start_paused = true)]
+async fn a_failed_upload_returns_before_its_abort_is_retried() -> Result<(), Error> {
+    let start = tokio::time::Instant::now();
+    let (mock, result) = upload_failing_with_abort_answers(
+        http::Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(SdkBody::empty())
+            .unwrap(),
+        no_content(),
+    )
+    .await?;
+    assert_eq!(result.unwrap_err().code, Code::InvalidArgument);
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "the upload waited {:?} for its abort",
+        start.elapsed()
+    );
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    assert_eq!(answered(&mock, 3).await, vec!["POST", "DELETE", "DELETE"]);
+    Ok(())
+}
+
+/// An abort that finds the upload gone does not ask again.
+#[nativelink_test(start_paused = true)]
+async fn an_abort_that_finds_the_upload_gone_is_not_retried() -> Result<(), Error> {
+    let (mock, result) = upload_failing_with_abort_answers(
+        http::Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(SdkBody::from(
+                "<Error><Code>NoSuchUpload</Code><Message>The specified upload does not exist.</Message></Error>",
+            ))
+            .unwrap(),
+        no_content(),
+    )
+    .await?;
+    assert!(result.is_err());
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    assert_eq!(answered(&mock, 3).await, vec!["POST", "DELETE"]);
     Ok(())
 }

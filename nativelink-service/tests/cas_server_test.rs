@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use core::pin::Pin;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use nativelink_config::cas_server::WithInstanceName;
-use nativelink_config::stores::{MemorySpec, StoreSpec};
+use nativelink_config::stores::{CommonObjectSpec, ExperimentalAwsSpec, MemorySpec, StoreSpec};
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
@@ -37,18 +37,22 @@ use nativelink_proto::google::rpc::Status as GrpcStatus;
 use nativelink_service::cas_server::CasServer;
 use nativelink_service::wire_compression::RemoteCacheCompressionInstances;
 use nativelink_store::ac_utils::serialize_and_upload_message;
+use nativelink_store::common_s3_utils::TlsClient;
 use nativelink_store::default_store_factory::store_factory;
+use nativelink_store::s3_store::S3Store;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
+use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
 use pretty_assertions::assert_eq;
 use prost::Message;
 use prost_types::Timestamp;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tonic::{Code, Request};
 
 const INSTANCE_NAME: &str = "foo_instance_name";
@@ -821,6 +825,7 @@ async fn batch_update_blobs_per_blob_timeout_returns_deadline_exceeded()
         hash: HASH1.to_string(),
         size_bytes: VALUE.len().try_into().unwrap_or(i64::MAX),
     };
+    let start = tokio::time::Instant::now();
     let raw_response = cas_server
         .batch_update_blobs(Request::new(BatchUpdateBlobsRequest {
             instance_name: INSTANCE_NAME.to_string(),
@@ -844,9 +849,152 @@ async fn batch_update_blobs_per_blob_timeout_returns_deadline_exceeded()
         "expected DeadlineExceeded, got status: {status:?}",
     );
     assert!(
-        status.message.contains("BatchUpdateBlobs per-blob timeout"),
+        status
+            .message
+            .contains("BatchUpdateBlobs per-blob timeout (30 s)"),
         "unexpected message: {}",
         status.message,
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(31),
+        "a small blob waited {:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
+
+/// An object store over plain HTTP/1.1 that takes each upload's body and
+/// answers it, all but the first, which it never answers, as an upload lost
+/// inside the object store would be.
+async fn object_store_that_loses_the_first_upload() -> Result<
+    (
+        std::net::SocketAddr,
+        Arc<AtomicUsize>,
+        nativelink_util::task::JoinHandleDropGuard<()>,
+    ),
+    Error,
+> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let puts = Arc::new(AtomicUsize::new(0));
+    let counted = puts.clone();
+    let endpoint = nativelink_util::spawn!("object_store", async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let puts = counted.clone();
+            drop(nativelink_util::background_spawn!(
+                "object_store_connection",
+                async move {
+                    let mut buf = bytes::BytesMut::new();
+                    loop {
+                        let end = loop {
+                            if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break at + 4;
+                            }
+                            if !matches!(socket.read_buf(&mut buf).await, Ok(n) if n > 0) {
+                                return;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                        let length: usize = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse().ok())
+                            .unwrap_or(0);
+                        while buf.len() < end + length {
+                            if !matches!(socket.read_buf(&mut buf).await, Ok(n) if n > 0) {
+                                return;
+                            }
+                        }
+                        drop(buf.split_to(end + length));
+                        if head.starts_with("put ") && puts.fetch_add(1, Ordering::SeqCst) == 0 {
+                            core::future::pending::<()>().await;
+                        }
+                        if socket
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            ));
+        }
+    });
+    Ok((address, puts, endpoint))
+}
+
+/// A 4 MiB blob in `BatchUpdateBlobs` whose first upload to the object store
+/// is never answered: the store gives up on it at its stall bound for that
+/// size (42 s) and retries, and the retry lands inside the blob's deadline.
+/// On the real clock, as the sockets are real.
+#[nativelink_test]
+async fn batch_update_blobs_leaves_a_stalled_large_upload_room_to_retry()
+-> Result<(), Box<dyn core::error::Error>> {
+    const SIZE: usize = 4 * 1024 * 1024;
+    let (address, puts, _endpoint) = object_store_that_loses_the_first_upload().await?;
+    let common = CommonObjectSpec {
+        insecure_allow_http: true,
+        disable_http2: true,
+        retry: nativelink_config::stores::Retry {
+            max_retries: 1,
+            delay: 0.0,
+            jitter: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let client = TlsClient::new(&common)?;
+    let now: fn() -> MockInstantWrapped = MockInstantWrapped::default;
+    let store = S3Store::new_with_http_clients(
+        &ExperimentalAwsSpec {
+            bucket: "bucket".to_string(),
+            region: "test".to_string(),
+            endpoint: Some(format!("http://{address}")),
+            force_path_style: true,
+            access_key_id: Some("id".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            common,
+        },
+        client.clone(),
+        client,
+        now,
+    )
+    .await?;
+    let store_manager = StoreManager::new();
+    store_manager.add_store("main_cas", Store::new(store))?;
+    let cas_server = make_cas_server(&store_manager)?;
+
+    let digest = Digest {
+        hash: HASH1.to_string(),
+        size_bytes: SIZE.try_into()?,
+    };
+    let start = tokio::time::Instant::now();
+    let response = cas_server
+        .batch_update_blobs(Request::new(BatchUpdateBlobsRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            requests: vec![batch_update_blobs_request::Request {
+                digest: Some(digest.clone()),
+                data: vec![7u8; SIZE].into(),
+                compressor: compressor::Value::Identity.into(),
+            }],
+            digest_function: digest_function::Value::Sha256.into(),
+        }))
+        .await?
+        .into_inner();
+
+    assert_eq!(
+        response.responses,
+        vec![batch_update_blobs_response::Response {
+            digest: Some(digest),
+            status: Some(GrpcStatus::default()),
+        }]
+    );
+    assert_eq!(puts.load(Ordering::SeqCst), 2);
+    assert!(
+        start.elapsed() >= Duration::from_secs(42),
+        "{:?}",
+        start.elapsed()
     );
     Ok(())
 }
