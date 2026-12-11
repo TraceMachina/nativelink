@@ -30,7 +30,7 @@ use async_lock::Mutex as AsyncMutex;
 use axum::Router;
 use axum::http::Uri;
 use futures::FutureExt;
-use futures::future::{BoxFuture, Either, OptionFuture, TryFutureExt};
+use futures::future::{BoxFuture, OptionFuture, TryFutureExt};
 use hyper::StatusCode;
 use hyper_util::rt::TokioTimer;
 use hyper_util::rt::tokio::TokioIo;
@@ -68,14 +68,15 @@ use rustls_pki_types::{CertificateRevocationListDer, PrivateKeyDer};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::select;
 use tokio::sync::oneshot::Sender;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{RootCertStore, ServerConfig as TlsServerConfig};
 use tonic::codec::CompressionEncoding;
 use tonic::service::Routes;
-use tracing::{error, error_span, info, trace_span, warn};
+use tracing::{debug, error, error_span, info, trace_span, warn};
 
 // Note: This must be kept in sync with the documentation in
 // `OriginEventsConfig::max_event_queue_size`.
@@ -86,6 +87,29 @@ const DEFAULT_MAX_DECODING_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 
 /// Note: This must be kept in sync with the documentation in `AdminConfig::path`.
 const DEFAULT_ADMIN_API_PATH: &str = "/admin";
+
+/// Note: This must be kept in sync with the documentation in
+/// `HttpListener::shutdown_drain_timeout_s`.
+const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_S: u64 = 40;
+
+/// Serves one connection until it ends, or until `go_away` resolves: then
+/// the client is sent GOAWAY, so that it opens its next streams on another
+/// connection, and the streams already open are served to their end.
+/// Returns what serving it returned, and whether it was told to go away.
+async fn serve_until_told_to_go_away<C: Future>(
+    connection: C,
+    graceful_shutdown: impl FnOnce(Pin<&mut C>),
+    go_away: impl Future<Output = ()>,
+) -> (C::Output, bool) {
+    tokio::pin!(connection);
+    select! {
+        served = connection.as_mut() => (served, false),
+        () = go_away => {
+            graceful_shutdown(connection.as_mut());
+            (connection.await, true)
+        }
+    }
+}
 
 /// Bind a [`TcpListener`] with `IP_FREEBIND` set.
 fn bind_freebind(socket_addr: SocketAddr) -> Result<TcpListener, std::io::Error> {
@@ -422,6 +446,13 @@ async fn construct_server(
 
         // Currently we only support http as our socket type.
         let ListenerConfig::Http(http_config) = server_cfg.listener;
+        // Closed and drained at shutdown, unless it serves workers: they report
+        // their last results here while they drain. Subscribed now so a
+        // shutdown before the first poll counts.
+        let shutdown_rx = services
+            .worker_api
+            .is_none()
+            .then(|| shutdown_tx.subscribe());
 
         let execution_server = services
             .execution
@@ -794,6 +825,10 @@ async fn construct_server(
         http.http2().timer(TokioTimer::new());
 
         let tcp_nodelay = http_config.tcp_nodelay;
+        let drain_timeout = Duration::from_secs(match http_config.shutdown_drain_timeout_s {
+            0 => DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_S,
+            secs => secs,
+        });
         let http_config = &http_config.advanced_http;
         if let Some(value) = http_config.http2_keep_alive_interval {
             http.http2()
@@ -837,9 +872,24 @@ async fn construct_server(
             http.http2().max_header_list_size(value);
         }
         info!("Ready, listening on {socket_addr}",);
+        // Changed to tell every connection to go away; closed once all of
+        // them have ended.
+        let (go_away_tx, go_away_rx) = watch::channel(());
         root_futures.push(Box::pin(async move {
-            loop {
+            let shutdown = async move {
+                let Some(mut shutdown_rx) = shutdown_rx else {
+                    return core::future::pending().await;
+                };
+                match shutdown_rx.recv().await {
+                    Ok(shutdown_guard) => Some(shutdown_guard),
+                    Err(broadcast::error::RecvError::Lagged(_)) => None,
+                    Err(broadcast::error::RecvError::Closed) => core::future::pending().await,
+                }
+            };
+            tokio::pin!(shutdown);
+            let shutdown_guard = loop {
                 select! {
+                    shutdown_guard = &mut shutdown => break shutdown_guard,
                     accept_result = accept_tcp_connection(&tcp_listener, tcp_nodelay) => {
                         match accept_result {
                             Ok((tcp_stream, remote_addr)) => {
@@ -852,6 +902,8 @@ async fn construct_server(
 
                                 let (http, svc, maybe_tls_acceptor) =
                                     (http.clone(), svc.clone(), maybe_tls_acceptor.clone());
+                                // Held until the connection ends: the listener's drain waits on it.
+                                let mut go_away_rx = go_away_rx.clone();
 
                                 background_spawn!(
                                     name: "http_connection",
@@ -861,25 +913,41 @@ async fn construct_server(
                                         socket_addr = %socket_addr,
                                     ).in_scope(|| async move {
                                         let connected_at = std::time::Instant::now();
-                                        let serve_connection = if let Some(tls_acceptor) = maybe_tls_acceptor {
+                                        let go_away = async { drop(go_away_rx.changed().await) };
+                                        let (served, went_away) = if let Some(tls_acceptor) = maybe_tls_acceptor {
                                             match tls_acceptor.accept(tcp_stream).await {
-                                                Ok(tls_stream) => Either::Left(http.serve_connection(
-                                                    TokioIo::new(tls_stream),
-                                                    TowerToHyperService::new(svc),
-                                                )),
+                                                Ok(tls_stream) => serve_until_told_to_go_away(
+                                                    http.serve_connection(TokioIo::new(tls_stream), TowerToHyperService::new(svc)),
+                                                    auto::Connection::graceful_shutdown,
+                                                    go_away,
+                                                ).await,
                                                 Err(err) => {
                                                     error!(?err, "Failed to accept tls stream");
                                                     return;
                                                 }
                                             }
                                         } else {
-                                            Either::Right(http.serve_connection(
-                                                TokioIo::new(tcp_stream),
-                                                TowerToHyperService::new(svc),
-                                            ))
+                                            serve_until_told_to_go_away(
+                                                http.serve_connection(TokioIo::new(tcp_stream), TowerToHyperService::new(svc)),
+                                                auto::Connection::graceful_shutdown,
+                                                go_away,
+                                            ).await
                                         };
 
-                                        if let Err(err) = serve_connection.await {
+                                        if let Err(err) = served {
+                                            // Told to go away before its first bytes, a
+                                            // connection is cancelled; nothing was served on it.
+                                            let interrupted = err
+                                                .downcast_ref::<std::io::Error>()
+                                                .is_some_and(|err| err.kind() == ErrorKind::Interrupted);
+                                            if went_away && interrupted {
+                                                debug!(
+                                                    target: "nativelink::services",
+                                                    ?err,
+                                                    "Connection closed for shutdown before its first request"
+                                                );
+                                                return;
+                                            }
                                             // The HTTP/2 layer closes a connection with
                                             // ENHANCE_YOUR_CALM when one of its internal
                                             // limits trips, taking every multiplexed
@@ -924,8 +992,20 @@ async fn construct_server(
                         }
                     },
                 }
+            };
+            // Closed before the connections are told, so a client told to go
+            // away cannot reconnect here.
+            drop(tcp_listener);
+            go_away_tx.send_replace(());
+            drop(go_away_rx);
+            info!(%socket_addr, "Stopped listening for shutdown, draining connections");
+            if timeout(drain_timeout, go_away_tx.closed()).await.is_err() {
+                warn!(%socket_addr, ?drain_timeout, "Connections still open at the shutdown drain deadline");
             }
-            // Unreachable
+            drop(shutdown_guard);
+            // The exit ends this, not a return: with every root future done,
+            // main returns and drops the runtime under the signal handler.
+            core::future::pending().await
         }));
     }
 
@@ -1047,6 +1127,11 @@ mod tests {
     use futures::future::try_join_all;
     use nativelink_config::cas_server::HttpListener;
     use nativelink_macro::nativelink_test;
+    use nativelink_proto::google::bytestream::byte_stream_client::ByteStreamClient;
+    use nativelink_proto::google::bytestream::{
+        QueryWriteStatusRequest, ReadRequest, WriteRequest, WriteResponse,
+    };
+    use nativelink_util::shutdown_guard::Priority;
 
     use super::*;
 
@@ -1154,6 +1239,233 @@ mod tests {
             },
         });
 
+        Ok(())
+    }
+
+    /// A CAS serving `ByteStream` on `port` in the background, its connections
+    /// drained for at most `drain_s` seconds at shutdown.
+    async fn serve_bytestream(
+        port: u16,
+        drain_s: u64,
+        shutdown_tx: &broadcast::Sender<ShutdownGuard>,
+    ) -> Result<ByteStreamClient<tonic::transport::Channel>, Box<dyn core::error::Error>> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [ {{ name: "CAS", memory: {{}} }} ],
+                servers: [{{
+                    listener: {{ http: {{
+                        socket_address: "127.0.0.1:{port}",
+                        shutdown_drain_timeout_s: {drain_s},
+                    }} }},
+                    services: {{ bytestream: [ {{ instance_name: "", cas_store: "CAS" }} ] }},
+                }}],
+            }}"#
+        ))?;
+        let server = build_server(config, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
+        drop(background_spawn!(
+            "server",
+            try_join_all(server.root_futures)
+        ));
+        let channel = tonic::transport::Endpoint::try_from(format!("http://127.0.0.1:{port}"))?
+            .connect()
+            .await?;
+        Ok(ByteStreamClient::new(channel))
+    }
+
+    /// Waits until a connection to `port` is refused.
+    async fn refused(port: u16) -> Result<(), Box<dyn core::error::Error>> {
+        timeout(Duration::from_secs(10), async {
+            // A connect racing the close can be reset instead; only a refusal counts.
+            while !TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err_and(|err| err.kind() == ErrorKind::ConnectionRefused)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| "the listener still accepts after shutdown")?;
+        Ok(())
+    }
+
+    /// Starts a write of `size` bytes and returns once the server holds its
+    /// first half: the sender for the rest and the write's answer.
+    async fn half_written(
+        client: &ByteStreamClient<tonic::transport::Channel>,
+        resource_name: &str,
+        size: usize,
+    ) -> Result<
+        (
+            mpsc::UnboundedSender<WriteRequest>,
+            tokio::task::JoinHandle<Result<tonic::Response<WriteResponse>, tonic::Status>>,
+        ),
+        Box<dyn core::error::Error>,
+    > {
+        let (chunks_tx, mut chunks_rx) = mpsc::unbounded_channel();
+        let mut writer = client.clone();
+        let write = background_spawn!("write", async move {
+            writer
+                .write(futures::stream::poll_fn(move |cx| chunks_rx.poll_recv(cx)))
+                .await
+        });
+        chunks_tx.send(WriteRequest {
+            resource_name: resource_name.to_string(),
+            write_offset: 0,
+            finish_write: false,
+            data: vec![1u8; size / 2].into(),
+        })?;
+        let half = i64::try_from(size / 2)?;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let status = client
+                    .clone()
+                    .query_write_status(QueryWriteStatusRequest {
+                        resource_name: resource_name.to_string(),
+                    })
+                    .await;
+                if status.is_ok_and(|status| status.into_inner().committed_size == half) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| "the first half of the write never arrived")?;
+        Ok((chunks_tx, write))
+    }
+
+    // A connection open at shutdown has its streams served to their end and
+    // holds the process until then, while the listener takes no new one.
+    #[nativelink_test]
+    async fn shutdown_drains_open_streams_and_refuses_new_connections()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const SIZE: usize = 16 * 1024 * 1024;
+        const WRITE_SIZE: usize = 1024 * 1024;
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port()?;
+        let mut client = serve_bytestream(port, 0, &shutdown_tx).await?;
+
+        let stored = format!("blobs/{}/{SIZE}", "bb".repeat(32));
+        let upload_name = format!("uploads/5c3d4e6f-1389-4ab5-b188-4a59f22ceb4b/{stored}");
+        let chunks = (0..16).map(move |i| WriteRequest {
+            resource_name: upload_name.clone(),
+            write_offset: i * 1024 * 1024,
+            finish_write: i == 15,
+            data: vec![2u8; 1024 * 1024].into(),
+        });
+        client.write(futures::stream::iter(chunks)).await?;
+        // Far bigger than the flow-control windows, so the server is still
+        // sending it when the shutdown comes.
+        let mut read = client
+            .read(ReadRequest {
+                resource_name: stored,
+                read_offset: 0,
+                read_limit: 0,
+            })
+            .await?
+            .into_inner();
+        let mut read_bytes = read.message().await?.ok_or("empty read")?.data.len();
+        let upload = format!(
+            "uploads/4dcec57e-1389-4ab5-b188-4a59f22ceb4b/blobs/{}/{WRITE_SIZE}",
+            "aa".repeat(32)
+        );
+        let (chunks_tx, write) = half_written(&client, &upload, WRITE_SIZE).await?;
+
+        // As the binary does on SIGTERM, up to where it exits.
+        let mut binary_guard = ShutdownGuard::default();
+        shutdown_tx.send(binary_guard.clone())?;
+        let exit = background_spawn!(
+            "exit",
+            async move { binary_guard.wait_for(Priority::P0).await }
+        );
+        refused(port).await?;
+        assert!(
+            !exit.is_finished(),
+            "the process would exit with streams open"
+        );
+
+        while let Some(response) = read.message().await? {
+            read_bytes += response.data.len();
+        }
+        assert_eq!(read_bytes, SIZE);
+        chunks_tx.send(WriteRequest {
+            resource_name: upload,
+            write_offset: i64::try_from(WRITE_SIZE / 2)?,
+            finish_write: true,
+            data: vec![1u8; WRITE_SIZE / 2].into(),
+        })?;
+        assert_eq!(
+            write.await??.into_inner().committed_size,
+            i64::try_from(WRITE_SIZE)?
+        );
+        timeout(Duration::from_secs(10), exit)
+            .await
+            .map_err(|_| "the process still waits with every stream done")??;
+        Ok(())
+    }
+
+    // A stream that outlasts the drain deadline does not hold the process
+    // past it.
+    #[nativelink_test]
+    async fn shutdown_waits_no_longer_than_the_drain_deadline()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port()?;
+        let client = serve_bytestream(port, 1, &shutdown_tx).await?;
+        let upload = format!(
+            "uploads/4dcec57e-1389-4ab5-b188-4a59f22ceb4b/blobs/{}/1024",
+            "aa".repeat(32)
+        );
+        let (_never_finished, _write) = half_written(&client, &upload, 1024).await?;
+
+        let started = std::time::Instant::now();
+        let mut binary_guard = ShutdownGuard::default();
+        shutdown_tx.send(binary_guard.clone())?;
+        timeout(Duration::from_secs(5), binary_guard.wait_for(Priority::P0))
+            .await
+            .map_err(|_| "the process waited past the drain deadline")?;
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(900),
+            "the process did not wait for the open stream: {waited:?}"
+        );
+        Ok(())
+    }
+
+    // A listener that serves workers stays open at shutdown: a draining
+    // worker reports its last results there.
+    #[nativelink_test]
+    async fn a_worker_api_listener_stays_open_at_shutdown()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let (workers, cas) = (get_ephemeral_port()?, get_ephemeral_port()?);
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [ {{ name: "CAS", memory: {{}} }} ],
+                schedulers: [ {{ name: "MAIN", simple: {{}} }} ],
+                servers: [
+                    {{
+                        listener: {{ http: {{ socket_address: "127.0.0.1:{workers}" }} }},
+                        services: {{ worker_api: {{ scheduler: "MAIN" }} }},
+                    }},
+                    {{
+                        listener: {{ http: {{ socket_address: "127.0.0.1:{cas}" }} }},
+                        services: {{ bytestream: [ {{ instance_name: "", cas_store: "CAS" }} ] }},
+                    }},
+                ],
+            }}"#
+        ))?;
+        let server = build_server(config, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
+        drop(background_spawn!(
+            "server",
+            try_join_all(server.root_futures)
+        ));
+
+        shutdown_tx.send(ShutdownGuard::default())?;
+        refused(cas).await?;
+        TcpStream::connect(("127.0.0.1", workers)).await?;
         Ok(())
     }
 

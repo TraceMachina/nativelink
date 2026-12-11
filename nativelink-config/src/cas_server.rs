@@ -1067,6 +1067,17 @@ pub struct HttpListener {
     #[serde(default)]
     pub tcp_nodelay: bool,
 
+    /// Seconds the process waits at shutdown for this listener's open
+    /// connections to finish. On SIGTERM a listener that does not serve the
+    /// worker API stops accepting, closes its socket and sends GOAWAY on each
+    /// connection; streams already open are served until they end or this
+    /// passes. Keep it under the pod's termination grace period minus any
+    /// `preStop` delay. 0 takes the default.
+    ///
+    /// Default: 40
+    #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
+    pub shutdown_drain_timeout_s: u64,
+
     /// Data transport compression configuration to use for this service.
     #[serde(default)]
     pub compression: HttpCompressionConfig,
