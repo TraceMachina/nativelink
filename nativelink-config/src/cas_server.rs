@@ -2206,7 +2206,7 @@ pub struct DirectoryCacheConfig {
     /// Files are recognized by their first bytes, read once per distinct
     /// blob, because Bazel marks every input executable. Everything else
     /// stays a clone, including two kinds of code:
-    /// * Mach-O main executables. dyld resolves `@executable_path` from a
+    /// * Mach-O main executables. `dyld` resolves `@executable_path` from a
     ///   name the kernel recorded for the inode, and an inode with one name
     ///   per action can resolve it into another action's tree. A main
     ///   executable is therefore still assessed once per action.
