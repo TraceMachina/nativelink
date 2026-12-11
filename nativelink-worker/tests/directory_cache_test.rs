@@ -242,7 +242,7 @@ async fn evict_with_directory_entry() -> Result<(), Error> {
     let file_digest = DigestInfo::new([3u8; 32], 5);
     assert_eq!(
         store
-            .update_oneshot(file_digest, Bytes::from_static(b""))
+            .update_oneshot(file_digest, Bytes::from_static(b"12345"))
             .await,
         Ok(())
     );

@@ -914,7 +914,10 @@ impl FastSlowStore {
             .has(key.borrow())
             .await
             .err_tip(|| "While querying in populate_fast_store")?;
-        if maybe_size_info.is_some() {
+        // A copy of another length than its digest names is fetched again.
+        if maybe_size_info
+            .is_some_and(|size| Self::digest_size_bytes(&key).is_none_or(|n| n == size))
+        {
             return Ok(());
         }
 

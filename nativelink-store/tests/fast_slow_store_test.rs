@@ -3952,3 +3952,44 @@ async fn a_busy_cache_tier_that_answers_some_calls_is_never_skipped() -> Result<
     );
     Ok(())
 }
+
+/// A worker fills its fast tier for an input and then links the file. One
+/// left short of its digest on disk before the restart is fetched again.
+#[nativelink_test]
+async fn populating_replaces_a_file_left_short_of_its_digest() -> Result<(), Error> {
+    let filesystem_spec = FilesystemSpec {
+        content_path: make_temp_path("content_path"),
+        temp_path: make_temp_path("temp_path"),
+        block_size: 1,
+        ..Default::default()
+    };
+    let content = Bytes::from(make_random_data(1000));
+    let digest = DigestInfo::try_new(VALID_HASH, content.len())?;
+    let dir = format!("{}/d2", filesystem_spec.content_path);
+    fs::create_dir_all(&dir).await?;
+    std::fs::write(format!("{dir}/{digest}-1"), &content[..500])?;
+    let filesystem = FilesystemStore::<FileEntryImpl>::new(&filesystem_spec).await?;
+    let slow = Store::new(MemoryStore::new(&MemorySpec::default()));
+    slow.update_oneshot(digest, content.clone()).await?;
+    let store = FastSlowStore::new(
+        &FastSlowSpec {
+            fast: StoreSpec::Filesystem(filesystem_spec),
+            slow: StoreSpec::Memory(MemorySpec::default()),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        Store::new(filesystem.clone()),
+        slow,
+    );
+
+    store.populate_fast_store(digest.into()).await?;
+    let entry = filesystem.get_file_entry_for_digest(&digest).await?;
+    let on_disk = entry
+        .get_file_path_locked(|path| async move { Ok(std::fs::read(path)?) })
+        .await?;
+    assert_eq!(on_disk, content);
+    Ok(())
+}
