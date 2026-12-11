@@ -1591,6 +1591,7 @@ async fn chunking_on_grpc_store_forbids_index_store() -> Result<(), Box<dyn core
                 max_concurrent_requests: 0,
                 connections_per_endpoint: 0,
                 rpc_timeout_s: 1,
+                connection_wait_timeout_s: 0,
                 use_legacy_resource_names: false,
                 headers: std::collections::HashMap::new(),
                 forward_headers: vec![],

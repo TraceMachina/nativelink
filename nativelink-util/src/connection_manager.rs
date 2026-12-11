@@ -36,6 +36,8 @@ use crate::retry::{self, Retrier, RetryResult};
 pub struct ConnectionManager {
     // The channel to request connections from the worker.
     worker_tx: mpsc::Sender<(String, oneshot::Sender<Connection>)>,
+    // How long `connection` waits for one, or `None` for no limit.
+    wait_timeout: Option<Duration>,
 }
 
 /// The index into `ConnectionManagerWorker::endpoints`.
@@ -177,20 +179,45 @@ impl ConnectionManager {
                 .service_requests(connections_per_endpoint, worker_rx, connection_rx)
                 .await;
         });
-        Self { worker_tx }
+        Self {
+            worker_tx,
+            wait_timeout: None,
+        }
+    }
+
+    /// Makes `connection` fail with `Unavailable` once it has waited
+    /// `timeout` for a connection. Zero keeps the wait unbounded.
+    #[must_use]
+    pub fn with_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.wait_timeout = (!timeout.is_zero()).then_some(timeout);
+        self
     }
 
     /// Get a Connection that can be used as a `tonic::Channel`, except it
     /// performs some additional counting to reconnect on error and restrict
     /// the number of concurrent connections.
     pub async fn connection(&self, reason: String) -> Result<Connection, Error> {
-        let (tx, rx) = oneshot::channel();
-        self.worker_tx
-            .send((reason, tx))
-            .await
-            .map_err(|err| make_err!(Code::Unavailable, "Requesting a new connection: {err:?}"))?;
-        rx.await
-            .map_err(|err| make_err!(Code::Unavailable, "Waiting for a new connection: {err:?}"))
+        let wait = async {
+            let (tx, rx) = oneshot::channel();
+            self.worker_tx.send((reason, tx)).await.map_err(|err| {
+                make_err!(Code::Unavailable, "Requesting a new connection: {err:?}")
+            })?;
+            rx.await.map_err(|err| {
+                make_err!(Code::Unavailable, "Waiting for a new connection: {err:?}")
+            })
+        };
+        let Some(timeout) = self.wait_timeout else {
+            return wait.await;
+        };
+        // An abandoned request is still handed a connection later; dropping it
+        // unread returns the channel and the permit.
+        tokio::time::timeout(timeout, wait).await.map_err(|_| {
+            make_err!(
+                Code::Unavailable,
+                "No connection to the upstream opened within {}s",
+                timeout.as_secs()
+            )
+        })?
     }
 }
 

@@ -89,6 +89,7 @@ fn test_spec<T: Into<String>>(endpoint: T, use_legacy_resource_names: bool) -> G
         max_concurrent_requests: 0,
         connections_per_endpoint: 0,
         rpc_timeout_s: 1,
+        connection_wait_timeout_s: 0,
         use_legacy_resource_names,
         headers: HashMap::new(),
         forward_headers: vec![],
@@ -112,6 +113,27 @@ async fn fast_find_missing_blobs() -> Result<(), Error> {
     .await??;
     let inner_res = res.into_inner();
     assert_eq!(inner_res.missing_blob_digests.len(), 0);
+    Ok(())
+}
+
+/// `connection_wait_timeout_s` bounds a call made while no connection to
+/// the upstream can open: it fails `Unavailable` instead of waiting.
+#[nativelink_test]
+async fn connection_wait_timeout_fails_unavailable_while_the_upstream_is_unreachable()
+-> Result<(), Error> {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let mut spec = test_spec(format!("http://127.0.0.1:{port}"), false);
+    spec.rpc_timeout_s = 0;
+    spec.connection_wait_timeout_s = 1;
+    let store = Store::new(GrpcStore::new(&spec)?);
+    let digest = DigestInfo::try_new(VALID_HASH, 3)?;
+    let err = timeout(Duration::from_secs(10), store.has(digest))
+        .await
+        .expect("the call waited past connection_wait_timeout_s")
+        .unwrap_err();
+    assert_eq!(err.code, tonic::Code::Unavailable, "{err:?}");
     Ok(())
 }
 
