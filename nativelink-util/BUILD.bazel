@@ -13,6 +13,7 @@ exports_files(["tests/data/SekienAkashita.jpg"])
 rust_library(
     name = "nativelink-util",
     srcs = [
+        "src/abort.rs",
         "src/action_messages.rs",
         "src/adaptive_permits.rs",
         "src/buf_channel.rs",
@@ -111,6 +112,7 @@ rust_test_suite(
     name = "integration",
     timeout = "short",
     srcs = [
+        "tests/abort_test.rs",
         "tests/action_messages_test.rs",
         "tests/adaptive_permits_test.rs",
         "tests/buf_channel_test.rs",
@@ -160,6 +162,7 @@ rust_test_suite(
         "@crates//:hex",
         "@crates//:http-body-util",
         "@crates//:hyper",
+        "@crates//:libc",
         "@crates//:mock_instant",
         "@crates//:opentelemetry",
         "@crates//:opentelemetry-http",
