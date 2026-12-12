@@ -615,9 +615,9 @@ changes`. This is a fairly free-form section that doesn't have any explicit
     nix develop -c vale web/apps/docs/content/docs/reference/nativelink-config/*.mdx
     ```
 
-11. Verify an asset locally. The assets and the images are signed with
-    keyless Sigstore cosign by the `nativelink-deploy` Buildkite pipeline, so
-    that pipeline is the identity to check:
+11. Verify an asset locally. The assets and the single-architecture images
+    are signed with keyless Sigstore cosign by the `nativelink-deploy`
+    Buildkite pipeline, so that pipeline is the identity to check:
 
     ```bash
     # The signature on one asset.
@@ -659,6 +659,9 @@ changes`. This is a fairly free-form section that doesn't have any explicit
     Buildkite builds only tag pushes, not builds started by hand, and never
     signs over a published release. The deploy build the push starts signs
     and attaches the assets to the draft; unblock `Publish v1.x.y` as usual.
+    Publishing marks the release as latest, so when it isn't the newest
+    release, mark the newest one latest again:
+    `gh release edit v1.x.z --repo TraceMachina/nativelink --latest`.
 
 12. Check that the quickstart snippets still work. The README and docs
     snippets don't hard-code a version: they look up the newest release when

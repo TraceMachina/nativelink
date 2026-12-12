@@ -195,9 +195,11 @@ versions do not need regenerating.
     commit, not an interface.
   </Accordion>
   <Accordion title="A release shipped without signed assets. Can it be fixed?" id="backfill-signed-assets">
-    Yes. Start a `nativelink-post-merge` build of the tag in Buildkite; the
-    deploy build it starts rebuilds, re-signs, and attaches the assets to the
-    existing release.
+    Yes. Set the release back to draft, delete the tag upstream and push the
+    same tag again; the deploy build the push starts signs and attaches the
+    assets, and unblocking `Publish v1.x.y` publishes it. Publishing marks it as
+    the latest release, so for an older release, mark the newest one latest
+    again afterwards. `CONTRIBUTING.md` has the commands.
   </Accordion>
   <Accordion title="Which version do the docs describe?" id="which-version-do-docs-describe">
     The configuration reference is generated per release and version-switched

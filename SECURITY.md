@@ -37,21 +37,17 @@ for publicly disclosed vulnerabilities.
 See the published [OCI images](https://github.com/TraceMachina/nativelink/pkgs/container/nativelink)
 for pull commands.
 
-Images are tagged by nix derivation hash. The most recently pushed image
-corresponds to the `main` branch. Images are signed with keyless Sigstore cosign
-by the `nativelink-deploy` Buildkite pipeline that publishes them, a few minutes
-after each push to `main`.
-
-### Get the tag for the latest commit
-
-```sh
-export LATEST=$(nix eval github:TraceMachina/nativelink#image.imageTag --raw)
-```
+The `nativelink-deploy` Buildkite pipeline publishes the images a few minutes
+after each push to `main`, tagged `YYYY-MM-DD-<commit>`, and for a release,
+tagged `vX.Y.Z`. It signs the single-architecture worker images
+(`nativelink-worker-lre-cc`, `nativelink-worker-lre-rs`) with keyless Sigstore
+cosign. The multi-architecture `nativelink` and `nativelink-worker-init` images
+aren't signed: pin those by digest.
 
 ### Verify the signature
 
 ```sh
-cosign verify ghcr.io/tracemachina/nativelink:${LATEST} \
+cosign verify ghcr.io/tracemachina/nativelink-worker-lre-cc:<tag> \
     --certificate-identity=https://buildkite.com/trace-machina/nativelink-deploy \
     --certificate-oidc-issuer=https://agent.buildkite.com
 ```
@@ -61,14 +57,9 @@ verify those with
 `--certificate-identity=https://github.com/TraceMachina/nativelink/.github/workflows/image.yaml@refs/heads/main`
 and `--certificate-oidc-issuer=https://token.actions.githubusercontent.com`.
 
-### Get the Tag for a Specific Commit
+### Pin an image
 
-For use in production pin the image to a specific revision:
-
-```sh
-# Get the tag for a specific commit
-export PINNED_TAG=$(nix eval github:TraceMachina/nativelink/<revision>#image.imageTag --raw)
-```
+For use in production, pin a release tag (`vX.Y.Z`) or the image's digest.
 
 > [!TIP]
 > The images are reproducible on `x86_64-unknown-linux-gnu`. If you're on such a
