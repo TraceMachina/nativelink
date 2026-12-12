@@ -24,6 +24,18 @@ use nativelink_worker::worker_utils::make_connect_worker_request;
 use tonic::Code;
 
 #[nativelink_test]
+async fn query_cmd_inherits_worker_path() -> Result<(), Error> {
+    let properties = HashMap::from([(
+        "path".into(),
+        WorkerProperty::QueryCmd("printenv PATH".into()),
+    )]);
+    let request =
+        make_connect_worker_request("1234".into(), &properties, &HashMap::new(), 1, false).await?;
+    assert_eq!(request.properties[0].value, env::var("PATH").unwrap());
+    Ok(())
+}
+
+#[nativelink_test]
 async fn make_connect_worker_request_with_extra_envs() -> Result<(), Error> {
     let mut worker_properties: HashMap<String, WorkerProperty> = HashMap::new();
     worker_properties.insert(
@@ -32,9 +44,6 @@ async fn make_connect_worker_request_with_extra_envs() -> Result<(), Error> {
     );
     let mut extra_envs = HashMap::new();
     extra_envs.insert("DEMO_ENV".into(), "test_value_for_demo_env".into());
-
-    // So we have bash for nix cases, because the PATH gets reset
-    extra_envs.insert("PATH".into(), env::var("PATH").unwrap());
 
     let res = make_connect_worker_request(
         "1234".to_string(),
@@ -108,14 +117,10 @@ async fn make_connect_worker_request_with_bad_exit_code() -> Result<(), Error> {
         WorkerProperty::QueryCmd("bash -c \"exit 1\"".to_string()),
     );
 
-    let mut extra_envs = HashMap::new();
-    // So we have bash for nix cases, because the PATH gets reset
-    extra_envs.insert("PATH".into(), env::var("PATH").unwrap());
-
     let res = make_connect_worker_request(
         "1234".to_string(),
         &worker_properties,
-        &extra_envs,
+        &HashMap::new(),
         1,
         false,
     )
@@ -139,13 +144,10 @@ async fn make_connect_worker_request_with_signal() -> Result<(), Error> {
         WorkerProperty::QueryCmd("bash -c \"kill -TERM $$\"".to_string()),
     );
 
-    let mut extra_envs = HashMap::new();
-    extra_envs.insert("PATH".into(), env::var("PATH").unwrap());
-
     let res = make_connect_worker_request(
         "1234".to_string(),
         &worker_properties,
-        &extra_envs,
+        &HashMap::new(),
         1,
         false,
     )
@@ -164,14 +166,10 @@ async fn make_connect_worker_request_with_stderr() -> Result<(), Error> {
         WorkerProperty::QueryCmd("bash -c \"echo foo >&2\"".to_string()),
     );
 
-    let mut extra_envs = HashMap::new();
-    // So we have bash for nix cases, because the PATH gets reset
-    extra_envs.insert("PATH".into(), env::var("PATH").unwrap());
-
     let res = make_connect_worker_request(
         "1234".to_string(),
         &worker_properties,
-        &extra_envs,
+        &HashMap::new(),
         1,
         false,
     )
@@ -191,14 +189,10 @@ async fn make_connect_worker_request_with_non_utf8_stderr() -> Result<(), Error>
         WorkerProperty::QueryCmd("bash -c \"echo -e '\\xf0\\x20' >&2\"".to_string()),
     );
 
-    let mut extra_envs = HashMap::new();
-    // So we have bash for nix cases, because the PATH gets reset
-    extra_envs.insert("PATH".into(), env::var("PATH").unwrap());
-
     let res = make_connect_worker_request(
         "1234".to_string(),
         &worker_properties,
-        &extra_envs,
+        &HashMap::new(),
         1,
         false,
     )
@@ -218,14 +212,10 @@ async fn make_connect_worker_request_with_multiline() -> Result<(), Error> {
         WorkerProperty::QueryCmd("bash -c \"echo 'foo\nbar'\"".to_string()),
     );
 
-    let mut extra_envs = HashMap::new();
-    // So we have bash for nix cases, because the PATH gets reset
-    extra_envs.insert("PATH".into(), env::var("PATH").unwrap());
-
     let res = make_connect_worker_request(
         "1234".to_string(),
         &worker_properties,
-        &extra_envs,
+        &HashMap::new(),
         1,
         false,
     )
