@@ -72,7 +72,7 @@ use nativelink_util::common::{DigestInfo, fs};
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use nativelink_util::metrics::{INPUT_MOUNT_METRICS, record_input_relink, record_prepare_retry};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
-use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo};
+use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo, blob_presence};
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn, spawn_blocking};
 use parking_lot::Mutex;
@@ -2447,10 +2447,12 @@ async fn upload_file(
             let cas_store = cas_store.as_store_driver_pin();
             let store_key: nativelink_util::store_trait::StoreKey<'_> = digest.into();
             let has_start = std::time::Instant::now();
+            // A copy of another length is missing too, so this upload
+            // replaces it.
             if cas_store
                 .has(store_key.borrow())
                 .await
-                .is_ok_and(|result| result.is_some())
+                .is_ok_and(|size| blob_presence(&digest, size).is_some())
             {
                 trace!(
                     ?digest,
@@ -2502,7 +2504,7 @@ async fn upload_file(
                         && cas_store
                             .has(store_key.borrow())
                             .await
-                            .is_ok_and(|result| result.is_some())
+                            .is_ok_and(|size| blob_presence(&digest, size).is_some())
                     {
                         Ok(())
                     } else {

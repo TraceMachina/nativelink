@@ -30,7 +30,7 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use nativelink_config::stores::Retry;
-use nativelink_error::Error;
+use nativelink_error::{Code, Error};
 use nativelink_macro::nativelink_test;
 use nativelink_proto::google::bytestream::byte_stream_client::ByteStreamClient;
 use nativelink_proto::google::bytestream::byte_stream_server::{ByteStream, ByteStreamServer};
@@ -198,6 +198,64 @@ async fn extra_request_above_max_blocks_until_a_release() -> Result<(), Error> {
 
     drop(c2);
     drop(c3);
+    Ok(())
+}
+
+/// With a wait timeout, a request made while no connection can open fails
+/// `Unavailable` once the timeout passes; without one it keeps waiting. Once
+/// the upstream is listening, both get a connection.
+#[nativelink_test]
+async fn wait_timeout_bounds_the_wait_while_no_connection_opens() -> Result<(), Error> {
+    const WAIT: Duration = Duration::from_secs(1);
+    // A port nothing listens on, until the server below takes it.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{port}")).unwrap();
+    let manager = |wait_timeout| {
+        Arc::new(
+            ConnectionManager::new(vec![endpoint.clone()], 1, 0, Retry::default(), no_jitter())
+                .with_wait_timeout(wait_timeout),
+        )
+    };
+    let bounded = manager(WAIT);
+    let unbounded = manager(Duration::ZERO);
+
+    let started = std::time::Instant::now();
+    let err = timeout(
+        Duration::from_secs(10),
+        bounded.connection("bounded".into()),
+    )
+    .await
+    .expect("a bounded request waited past its timeout")
+    .unwrap_err();
+    assert_eq!(err.code, Code::Unavailable, "{err:?}");
+    assert!(started.elapsed() >= WAIT, "{:?}", started.elapsed());
+
+    let waiting = {
+        let unbounded = unbounded.clone();
+        background_spawn!("unbounded_request", async move {
+            unbounded.connection("unbounded".into()).await
+        })
+    };
+    tokio::time::sleep(WAIT * 2).await;
+    assert!(!waiting.is_finished(), "an unbounded request gave up");
+
+    let listener = TcpIncoming::bind(format!("127.0.0.1:{port}").parse().unwrap()).unwrap();
+    background_spawn!("returning_server", async move {
+        Server::builder()
+            .add_service(ByteStreamServer::new(FakeByteStream))
+            .serve_with_incoming(listener)
+            .await
+            .unwrap();
+    });
+    timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the waiting request did not get a connection")
+        .unwrap()?;
+    timeout(Duration::from_secs(10), bounded.connection("after".into()))
+        .await
+        .expect("a request after the upstream returned did not get a connection")?;
     Ok(())
 }
 

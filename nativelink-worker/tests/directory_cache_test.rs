@@ -242,7 +242,7 @@ async fn evict_with_directory_entry() -> Result<(), Error> {
     let file_digest = DigestInfo::new([3u8; 32], 5);
     assert_eq!(
         store
-            .update_oneshot(file_digest, Bytes::from_static(b""))
+            .update_oneshot(file_digest, Bytes::from_static(b"12345"))
             .await,
         Ok(())
     );
@@ -1604,6 +1604,7 @@ async fn get_tree_prefetch_follows_server_pagination() -> Result<(), Error> {
         max_concurrent_requests: 0,
         connections_per_endpoint: 0,
         rpc_timeout_s: 1,
+        connection_wait_timeout_s: 0,
         use_legacy_resource_names: false,
         headers: HashMap::new(),
         forward_headers: vec![],

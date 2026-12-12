@@ -1,7 +1,7 @@
 ---
 # nativelink-deploy with DEPLOY=release and NL_TAG=vX.Y.Z: Images / SemVer
 # OCI, Release / Signed artifacts and Docs / Release references. Post-merge's
-# tag build triggers it once the macOS build is done.
+# tag build triggers it.
 agents:
   queue: deploy
 
@@ -33,6 +33,25 @@ steps:
     concurrency: 4
     timeout_in_minutes: 90
 
+  # On the deploy cluster's hosted Mac, which no pull request can reach; the
+  # unsigned tarball is an artifact of this build, for release-assets.
+  - label: ":apple: Release build for macOS"
+    key: release-macos
+    depends_on: release-tag
+    agents:
+      queue: macos
+    command: .buildkite/release-macos.sh
+    artifact_paths: dist/*
+    timeout_in_minutes: 90
+    retry:
+      automatic:
+        - exit_status: -1
+          signal_reason: none
+          limit: 2
+        - exit_status: "*"
+          signal_reason: agent_stop
+          limit: 2
+
   # On the deploy cluster's windows queue, which no pull request can reach;
   # the unsigned zip is an artifact of this build, for release-assets.
   - label: ":windows: Release build for Windows"
@@ -48,7 +67,7 @@ steps:
   # A skipped release-windows counts as done.
   - label: ":lock_with_ink_pen: Sign and upload ${NL_TAG}"
     key: release-assets
-    depends_on: [release-tag, release-windows]
+    depends_on: [release-tag, release-macos, release-windows]
     command: .buildkite/release.sh assets
     artifact_paths: dist/*
     concurrency_group: nativelink-release

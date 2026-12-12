@@ -203,6 +203,58 @@ fn make_resource_name(data_len: impl core::fmt::Display) -> String {
     )
 }
 
+async fn query_write_status(
+    bs_server: &ByteStreamServer,
+    resource_name: &str,
+) -> Result<QueryWriteStatusResponse, tonic::Status> {
+    Ok(bs_server
+        .query_write_status(Request::new(QueryWriteStatusRequest {
+            resource_name: resource_name.to_string(),
+        }))
+        .await?
+        .into_inner())
+}
+
+/// An empty copy under the digest, as a failed upload leaves, is not the
+/// blob: `QueryWriteStatus` does not call the write complete, and a resume
+/// that reaches a pod with no state for its upload is told to restart
+/// instead of being told the blob is stored.
+#[nativelink_test]
+async fn query_write_status_reports_a_copy_of_another_length_incomplete()
+-> Result<(), Box<dyn core::error::Error>> {
+    const DATA: &[u8] = b"0123456789";
+    let resource_name = make_resource_name(DATA.len());
+    let store_manager = make_store_manager().await?;
+    let bs_server = Arc::new(make_bytestream_server(store_manager.as_ref(), None)?);
+    let store = store_manager.get_store("main_cas").unwrap();
+    store
+        .update_oneshot(DigestInfo::try_new(HASH1, DATA.len())?, Bytes::new())
+        .await?;
+
+    assert_eq!(
+        query_write_status(&bs_server, &resource_name).await?,
+        QueryWriteStatusResponse {
+            committed_size: 0,
+            complete: false,
+        }
+    );
+
+    let (tx, join) = make_stream_and_writer_spawn(bs_server, None);
+    tx.send(Frame::data(encode_stream_proto(&WriteRequest {
+        resource_name,
+        write_offset: 5,
+        finish_write: true,
+        data: DATA[5..].into(),
+    })?))
+    .await?;
+    let status = join
+        .await
+        .expect("task panicked")
+        .expect_err("the resume must restart");
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    Ok(())
+}
+
 fn make_compressed_resource_name(
     uuid: &str,
     hash: &str,

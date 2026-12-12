@@ -36,6 +36,8 @@ use crate::retry::{self, Retrier, RetryResult};
 pub struct ConnectionManager {
     // The channel to request connections from the worker.
     worker_tx: mpsc::Sender<(String, oneshot::Sender<Connection>)>,
+    // How long `connection` waits for one, or `None` for no limit.
+    wait_timeout: Option<Duration>,
 }
 
 /// The index into `ConnectionManagerWorker::endpoints`.
@@ -113,6 +115,9 @@ struct ConnectionManagerWorker {
     available_channels: VecDeque<EstablishedChannel>,
     /// Requests for a Channel when available - (reason, request)
     waiting_connections: VecDeque<(String, oneshot::Sender<Connection>)>,
+    /// Queue length at which `handle_worker` next drops requests whose caller
+    /// has given up.
+    prune_waiting_at: usize,
     /// The retry configuration for connecting to an Endpoint, on failure will
     /// restart the retrier after a 1 second delay.
     retrier: Retrier,
@@ -165,6 +170,7 @@ impl ConnectionManager {
             connecting_channels: FuturesUnordered::new(),
             available_channels: VecDeque::new(),
             waiting_connections: VecDeque::new(),
+            prune_waiting_at: 0,
             retrier: Retrier::new(
                 Arc::new(|duration| Box::pin(tokio::time::sleep(duration))),
                 jitter_fn,
@@ -177,20 +183,45 @@ impl ConnectionManager {
                 .service_requests(connections_per_endpoint, worker_rx, connection_rx)
                 .await;
         });
-        Self { worker_tx }
+        Self {
+            worker_tx,
+            wait_timeout: None,
+        }
+    }
+
+    /// Makes `connection` fail with `Unavailable` once it has waited
+    /// `timeout` for a connection. Zero keeps the wait unbounded.
+    #[must_use]
+    pub fn with_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.wait_timeout = (!timeout.is_zero()).then_some(timeout);
+        self
     }
 
     /// Get a Connection that can be used as a `tonic::Channel`, except it
     /// performs some additional counting to reconnect on error and restrict
     /// the number of concurrent connections.
     pub async fn connection(&self, reason: String) -> Result<Connection, Error> {
-        let (tx, rx) = oneshot::channel();
-        self.worker_tx
-            .send((reason, tx))
-            .await
-            .map_err(|err| make_err!(Code::Unavailable, "Requesting a new connection: {err:?}"))?;
-        rx.await
-            .map_err(|err| make_err!(Code::Unavailable, "Waiting for a new connection: {err:?}"))
+        let wait = async {
+            let (tx, rx) = oneshot::channel();
+            self.worker_tx.send((reason, tx)).await.map_err(|err| {
+                make_err!(Code::Unavailable, "Requesting a new connection: {err:?}")
+            })?;
+            rx.await.map_err(|err| {
+                make_err!(Code::Unavailable, "Waiting for a new connection: {err:?}")
+            })
+        };
+        let Some(timeout) = self.wait_timeout else {
+            return wait.await;
+        };
+        // An abandoned request is still handed a connection later; dropping it
+        // unread returns the channel and the permit.
+        tokio::time::timeout(timeout, wait).await.map_err(|_| {
+            make_err!(
+                Code::Unavailable,
+                "No connection to the upstream opened within {}s",
+                timeout.as_secs()
+            )
+        })?
     }
 }
 
@@ -353,6 +384,13 @@ impl ConnectionManagerWorker {
                 "ConnectionManager: no connection available, request queued",
             );
             record_connection_acquired("grpc", self.free_connection_slots(), true);
+            // Callers that timed out or were cancelled leave closed senders
+            // here, and while nothing connects nothing else removes them.
+            // Pruning at twice the surviving length keeps it amortized O(1).
+            if self.waiting_connections.len() >= self.prune_waiting_at {
+                self.waiting_connections.retain(|(_, tx)| !tx.is_closed());
+                self.prune_waiting_at = self.waiting_connections.len().max(1) * 2;
+            }
             self.waiting_connections.push_back((reason, tx));
         }
     }
@@ -536,5 +574,59 @@ impl Future for ResponseFuture {
             );
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    use futures::stream::FuturesUnordered;
+    use nativelink_config::stores::Retry;
+    use nativelink_error::Code;
+    use nativelink_macro::nativelink_test;
+    use tokio::sync::{Semaphore, mpsc};
+
+    use super::{ConnectionManager, ConnectionManagerWorker, WORKER_BACKLOG};
+    use crate::retry::Retrier;
+
+    /// Requests whose callers time out while no connection exists must not
+    /// pile up in the worker's queue.
+    #[nativelink_test("crate")]
+    async fn timed_out_requests_do_not_accumulate_while_no_connection_opens() {
+        let (worker_tx, mut worker_rx) = mpsc::channel(WORKER_BACKLOG);
+        let manager = ConnectionManager {
+            worker_tx,
+            wait_timeout: Some(Duration::from_millis(1)),
+        };
+        let (connection_tx, _connection_rx) = mpsc::unbounded_channel();
+        // No endpoints, so no connection ever opens.
+        let mut worker = ConnectionManagerWorker {
+            endpoints: Vec::new(),
+            connection_tx,
+            available_connections: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
+            bounded_connections: false,
+            connecting_channels: FuturesUnordered::new(),
+            available_channels: VecDeque::new(),
+            waiting_connections: VecDeque::new(),
+            prune_waiting_at: 0,
+            retrier: Retrier::new(
+                Arc::new(|duration| Box::pin(tokio::time::sleep(duration))),
+                Arc::new(|duration| duration),
+                Retry::default(),
+            ),
+        };
+
+        for i in 0..100 {
+            let (result, ()) = tokio::join!(manager.connection(format!("request-{i}")), async {
+                let (reason, tx) = worker_rx.recv().await.unwrap();
+                worker.handle_worker(reason, tx);
+            });
+            assert_eq!(result.unwrap_err().code, Code::Unavailable);
+        }
+        let queued = worker.waiting_connections.len();
+        assert!(queued <= 2, "{queued} requests still queued");
     }
 }

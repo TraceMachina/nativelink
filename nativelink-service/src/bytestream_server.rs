@@ -50,7 +50,9 @@ use nativelink_util::digest_hasher::{
 };
 use nativelink_util::proto_stream_utils::WriteRequestStreamWrapper;
 use nativelink_util::resource_info::ResourceInfo;
-use nativelink_util::store_trait::{Store, StoreLike, StoreOptimizations, UploadSizeInfo};
+use nativelink_util::store_trait::{
+    Store, StoreLike, StoreOptimizations, UploadSizeInfo, blob_presence,
+};
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn};
 use opentelemetry::context::FutureExt;
@@ -1667,7 +1669,8 @@ impl ByteStreamServer {
         }
 
         let has_fut = store_clone.has(digest);
-        let Some(item_size) = has_fut.await.err_tip(|| "Failed to call .has() on store")? else {
+        let held = has_fut.await.err_tip(|| "Failed to call .has() on store")?;
+        let Some(item_size) = blob_presence(&digest, held) else {
             // We lie here and say that the stream needs to start over, even though
             // it was never started. This can happen when the client disconnects
             // before sending the first payload, but the client thinks it did send
@@ -1894,11 +1897,14 @@ impl ByteStream for ByteStreamServer {
                 .lock()
                 .contains_key(&parse_uuid_to_key(resource_uuid))
         {
-            if store
-                .has(digest)
-                .await
-                .err_tip(|| "Checking blob existence for an unknown-UUID resume")?
-                .is_some()
+            if blob_presence(
+                &digest,
+                store
+                    .has(digest)
+                    .await
+                    .err_tip(|| "Checking blob existence for an unknown-UUID resume")?,
+            )
+            .is_some()
             {
                 instance
                     .metrics

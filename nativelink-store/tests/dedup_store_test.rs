@@ -113,6 +113,43 @@ async fn check_missing_last_chunk_test() -> Result<(), Error> {
     Ok(())
 }
 
+/// A chunk the content store holds at another length than its digest names
+/// is not the chunk: an upload of a blob that contains it writes it again,
+/// and the blob reads back whole. Skipped, the short chunk would fail every
+/// read of the blob while every upload of it found the chunk present.
+#[nativelink_test]
+async fn a_short_chunk_is_uploaded_over() -> Result<(), Error> {
+    // The last chunk of the blob below, as in `check_missing_last_chunk_test`.
+    const LAST_CHUNK_HASH: &str =
+        "f6a29384357a77575b0a8cc79f731a4188d0155c00d5fb9a18becd92f6d1f074";
+    const LAST_CHUNK_SIZE: usize = 10669;
+    let content_store = MemoryStore::new(&MemorySpec::default());
+    let store = DedupStore::new(
+        &make_default_config(),
+        Store::new(MemoryStore::new(&MemorySpec::default())),
+        Store::new(content_store.clone()),
+    )?;
+    let last_chunk = DigestInfo::try_new(LAST_CHUNK_HASH, LAST_CHUNK_SIZE)?;
+    content_store
+        .update_oneshot(last_chunk, vec![0u8; LAST_CHUNK_SIZE - 9].into())
+        .await?;
+
+    let original_data = make_random_data(MEGABYTE_SZ);
+    let digest = DigestInfo::try_new(VALID_HASH1, MEGABYTE_SZ).unwrap();
+    store
+        .update_oneshot(digest, original_data.clone().into())
+        .await?;
+    assert_eq!(
+        content_store.has(last_chunk).await?,
+        Some(LAST_CHUNK_SIZE as u64)
+    );
+    assert_eq!(
+        store.get_part_unchunked(digest, 0, None).await?,
+        original_data
+    );
+    Ok(())
+}
+
 /// Test to ensure if we upload a bit of data then request just a slice of it, we get the
 /// proper data out. Internal to `DedupStore` we only download the slices that contain the
 /// requested data; this test covers that use case.
