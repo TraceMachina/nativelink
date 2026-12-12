@@ -48,6 +48,83 @@ pub(crate) const fn requires_private_executable_inode(
     Ok(false)
 }
 
+/// Only macOS classifies libraries and scripts for post-clone hardlinking.
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) const fn is_shareable_code(_file: &mut (impl io::Read + io::Seek)) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// Zero-sized no-op code-file list on Windows.
+#[derive(Clone, Debug)]
+#[allow(
+    missing_copy_implementations,
+    reason = "macOS implementation wraps Arc<Vec<PathBuf>>"
+)]
+pub struct CodeFileList;
+
+impl CodeFileList {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        true
+    }
+}
+
+/// Zero-sized no-op code-file collector on Windows.
+#[derive(Debug)]
+#[allow(
+    missing_copy_implementations,
+    reason = "macOS implementation wraps PathBuf and Mutex"
+)]
+pub struct CodeFileCollector;
+
+impl CodeFileCollector {
+    #[must_use]
+    pub const fn new(_root: &Path) -> Self {
+        Self
+    }
+
+    pub const fn push(&self, _path: &Path) {}
+
+    pub const fn extend_from_subtree(&self, _dir_path: &Path, _subtree: &CodeFileList) {}
+
+    #[must_use]
+    pub const fn finish(self) -> CodeFileList {
+        CodeFileList
+    }
+}
+
+/// Zero-sized no-op code-digest cache on Windows.
+#[derive(Debug, Default)]
+#[allow(
+    missing_copy_implementations,
+    reason = "macOS implementation wraps Mutex<HashMap<..>>"
+)]
+pub struct CodeDigestCache;
+
+impl CodeDigestCache {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    #[must_use]
+    pub const fn get(&self, _digest: &crate::common::DigestInfo) -> Option<bool> {
+        None
+    }
+
+    pub const fn insert(&self, _digest: crate::common::DigestInfo, _is_code: bool) {}
+}
+
+/// No-op on Windows: trees are never materialized via APFS `clonefile(2)`.
+#[must_use]
+pub const fn relink_cloned_code_files(
+    _cache_path: &Path,
+    _dest_path: &Path,
+    _code_files: &CodeFileList,
+) -> u64 {
+    0
+}
+
 /// Makes `dst` a new file with `src`'s bytes and its own inode by copying.
 pub(crate) fn clone_file_blocking(src: &Path, dst: &Path) -> io::Result<()> {
     crate::fs::copy_to_new_file(src, dst)
