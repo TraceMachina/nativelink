@@ -3797,7 +3797,7 @@ async fn an_upload_its_client_breaks_leaves_the_cache_tier_on() -> Result<(), Er
 #[nativelink_test]
 async fn a_hung_redis_cache_tier_holds_a_read_or_write_up_only_briefly() -> Result<(), Error> {
     use nativelink_config::stores::RedisSpec;
-    use nativelink_redis_tester::FakeRedisBackend;
+    use nativelink_redis_tester::{FakeRedisBackend, Fault};
     use nativelink_store::redis_store::{RedisStore, RedisSubscriptionManager};
 
     let fake: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
@@ -3828,6 +3828,11 @@ async fn a_hung_redis_cache_tier_holds_a_read_or_write_up_only_briefly() -> Resu
     let digest = cached_digest();
     slow.update_oneshot(digest, CACHED.into()).await?;
     // Every reply is held, as behind a partition that drops packets.
+    // Intercept commands before the fake's scheduler-only handler so CAS
+    // commands (`SET`, `STRLEN`, `EVAL`) are held rather than panicking the
+    // connection task, closing the socket, and leaving an in-flight
+    // `ConnectionManager::reconnect` cycle pinned at runtime shutdown.
+    fake.fail_commands("*", None, Fault::Error("hung".into()), None);
     fake.set_latency(Some(Duration::from_hours(1)));
     tokio::time::pause();
 
@@ -4030,5 +4035,36 @@ async fn populating_replaces_a_file_left_short_of_its_digest() -> Result<(), Err
         .get_file_path_locked(|path| async move { Ok(std::fs::read(path)?) })
         .await?;
     assert_eq!(on_disk, content);
+    Ok(())
+}
+
+/// An unoptimized build keeps copies of an awaited future in the frames that
+/// await it. With the fill held by value, the read path's futures were 16 KiB
+/// and a worker's input fetch overflowed its 2 MiB stack; with it boxed they
+/// are under 1 KiB. The inner stores sit behind `dyn`, so their kind does not
+/// change these sizes.
+#[nativelink_test]
+async fn read_path_futures_stay_small() -> Result<(), Error> {
+    const MAX_FUTURE_BYTES: usize = 4096;
+    let (store, _fast_store, _slow_store) = make_stores();
+    let digest = DigestInfo::try_new(VALID_HASH, 100)?;
+    let (mut tx, _rx) = make_buf_channel_pair();
+
+    let get_part = store
+        .as_store_driver_pin()
+        .get_part(digest.into(), &mut tx, 0, None);
+    let get_part_bytes = size_of_val(&*get_part);
+    drop(get_part);
+    let fast_slow_store = store.downcast_ref::<FastSlowStore>(None).unwrap();
+    let populate_bytes = size_of_val(&fast_slow_store.populate_fast_store(digest.into()));
+
+    assert!(
+        get_part_bytes < MAX_FUTURE_BYTES,
+        "get_part future is {get_part_bytes} bytes"
+    );
+    assert!(
+        populate_bytes < MAX_FUTURE_BYTES,
+        "populate_fast_store future is {populate_bytes} bytes"
+    );
     Ok(())
 }

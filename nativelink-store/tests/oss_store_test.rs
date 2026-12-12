@@ -236,6 +236,7 @@ async fn cname_multipart_completion_and_abort_keep_bound_host() -> Result<(), Er
         };
         let (written, sent) = tokio::join!(upload, send);
         sent?;
+        answered(&mock, 3).await;
         let final_method = if max_size == 10 {
             assert_eq!(written?, 5);
             "POST"
@@ -520,6 +521,7 @@ async fn multipart_size_error_aborts_without_publishing() -> Result<(), Error> {
     let (written, sent) = tokio::join!(upload, send);
     sent?;
     assert_eq!(written.unwrap_err().code, Code::InvalidArgument);
+    answered(&mock, 3).await;
     let requests: Vec<_> = mock.actual_requests().collect();
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[2].method(), "DELETE");
@@ -764,4 +766,15 @@ async fn configured_credentials_are_isolated_between_stores() -> Result<(), Erro
             .contains("Credential=OSS_SECOND_KEY/")
     );
     Ok(())
+}
+
+/// Waits until `mock` has answered `n` requests or the other tasks have had
+/// their turns: a failed upload's abort runs on a task of its own.
+async fn answered(mock: &StaticReplayClient, n: usize) {
+    for _ in 0..1_000 {
+        if mock.actual_requests().count() >= n {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
 }

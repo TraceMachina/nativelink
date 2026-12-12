@@ -24,6 +24,7 @@ use aws_config::provider_config::ProviderConfig;
 use aws_config::{AppName, BehaviorVersion};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{Credentials, Region};
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::create_multipart_upload::CreateMultipartUploadOutput;
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
@@ -32,7 +33,7 @@ use aws_sdk_s3::types::builders::{CompletedMultipartUploadBuilder, CompletedPart
 use aws_smithy_runtime_api::client::http::HttpClient as SmithyHttpClient;
 use aws_smithy_types::body::SdkBody;
 use futures::future::FusedFuture;
-use futures::stream::{FuturesUnordered, unfold};
+use futures::stream::{self, FuturesUnordered, unfold};
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 use nativelink_config::stores::ExperimentalAwsSpec;
 // Note: S3 store should be very careful about the error codes it returns
@@ -41,6 +42,7 @@ use nativelink_config::stores::ExperimentalAwsSpec;
 // ie: Don't import make_input_err!() to help prevent this.
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::MetricsComponent;
+use nativelink_util::adaptive_permits::AdaptivePermits;
 use nativelink_util::buf_channel::{
     DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair,
 };
@@ -51,9 +53,9 @@ use nativelink_util::store_trait::{
     RemoveCallback, StoreDriver, StoreKey, StoreOptimizations, UploadSizeInfo,
 };
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::sleep;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::cas_utils::is_zero_digest;
 use crate::common_s3_utils::{BodyWrapper, TlsClient};
@@ -83,6 +85,11 @@ const DEFAULT_MAX_RETRY_BUFFER_PER_REQUEST: usize = 5 * 1024 * 1024; // 5MB.
 // Note: If you change this, adjust the docs in the config.
 const DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS: usize = 10;
 
+/// Most existence checks one `has_with_results` call keeps going at once, so
+/// a `FindMissingBlobs` naming 100,000 digests does not hold 100,000 request
+/// futures. `max_concurrent_requests` bounds them across calls.
+const MAX_CONCURRENT_HAS_REQUESTS: usize = 256;
+
 #[derive(Debug, MetricsComponent)]
 pub struct S3Store<NowFn> {
     s3_client: Arc<Client>,
@@ -98,6 +105,12 @@ pub struct S3Store<NowFn> {
     max_retry_buffer_per_request: usize,
     #[metric(help = "The number of concurrent uploads allowed for multipart uploads")]
     multipart_max_concurrent_uploads: usize,
+    /// Bounds downloads in flight; `None` leaves them unbounded. See
+    /// `CommonObjectSpec::max_concurrent_reads`.
+    read_permits: Option<Arc<AdaptivePermits>>,
+    /// Bounds every request in flight, of any kind; `None` leaves them
+    /// unbounded. See `CommonObjectSpec::max_concurrent_requests`.
+    request_permits: Option<Arc<Semaphore>>,
 
     remove_callbacks: Mutex<Vec<RemoveCallback>>,
 }
@@ -187,6 +200,17 @@ where
         jitter_fn: Arc<dyn Fn(Duration) -> Duration + Send + Sync>,
         now_fn: NowFn,
     ) -> Result<Arc<Self>, Error> {
+        let max_concurrent_requests = spec.common.max_concurrent_requests;
+        let max_concurrent_reads = spec.common.max_concurrent_reads;
+        if max_concurrent_requests > 0
+            && (max_concurrent_reads == 0 || max_concurrent_reads >= max_concurrent_requests)
+        {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "max_concurrent_requests ({max_concurrent_requests}) needs max_concurrent_reads between 1 and {}: a download holds its request permit while its body streams, so without that gap downloads can take every permit and stall existence checks and uploads (max_concurrent_reads is {max_concurrent_reads})",
+                max_concurrent_requests - 1
+            ));
+        }
         Ok(Arc::new(Self {
             s3_client: Arc::new(s3_client),
             now_fn,
@@ -212,6 +236,19 @@ where
                 .common
                 .multipart_max_concurrent_uploads
                 .unwrap_or(DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS),
+            // Fixed: this store does not tell throttles apart yet, so
+            // `adaptive_read_concurrency` does not move it.
+            read_permits: (max_concurrent_reads > 0).then(|| {
+                AdaptivePermits::new(
+                    "s3",
+                    max_concurrent_reads,
+                    max_concurrent_reads,
+                    max_concurrent_reads,
+                    0,
+                )
+            }),
+            request_permits: (max_concurrent_requests > 0)
+                .then(|| Arc::new(Semaphore::new(max_concurrent_requests))),
             remove_callbacks: Mutex::new(Vec::new()),
         }))
     }
@@ -220,19 +257,29 @@ where
         format!("{}{}", self.key_prefix, key.as_str())
     }
 
+    /// A permit for one request when requests are bounded, taken after any
+    /// read permit. None is held across a retry's wait, while an upload's
+    /// bytes arrive, or into a nested call, so nothing holding one waits for
+    /// another.
+    async fn request_permit(&self) -> Option<OwnedSemaphorePermit> {
+        crate::common_s3_utils::request_permit(self.request_permits.as_ref()).await
+    }
+
     async fn has(self: Pin<&Self>, digest: StoreKey<'_>) -> Result<Option<u64>, Error> {
         let digest_clone = digest.into_owned();
         self.retrier
             .retry(unfold((), move |state| {
                 let local_digest = digest_clone.clone();
                 async move {
-                    let result = self
-                        .s3_client
-                        .head_object()
-                        .bucket(&self.bucket)
-                        .key(self.make_s3_path(&local_digest))
-                        .send()
-                        .await;
+                    let result = {
+                        let _request_permit = self.request_permit().await;
+                        self.s3_client
+                            .head_object()
+                            .bucket(&self.bucket)
+                            .key(self.make_s3_path(&local_digest))
+                            .send()
+                            .await
+                    };
 
                     match result {
                         Ok(head_object_output) => {
@@ -299,20 +346,22 @@ where
         keys: &[StoreKey<'_>],
         results: &mut [Option<u64>],
     ) -> Result<(), Error> {
-        keys.iter()
-            .zip(results.iter_mut())
-            .map(|(key, result)| async move {
+        // Each check is made only when it can start: one holds the whole
+        // request future, which is large.
+        let mut checks = stream::iter(0..keys.len())
+            .map(|i| async move {
+                let key = keys[i].borrow();
                 // We need to do a special pass to ensure our zero key exist.
                 if is_zero_digest(key.borrow()) {
-                    *result = Some(0);
-                    return Ok::<_, Error>(());
+                    return Ok::<_, Error>((i, Some(0)));
                 }
-                *result = self.has(key.borrow()).await?;
-                Ok::<_, Error>(())
+                Ok((i, self.has(key).await?))
             })
-            .collect::<FuturesUnordered<_>>()
-            .try_collect()
-            .await
+            .buffer_unordered(MAX_CONCURRENT_HAS_REQUESTS);
+        while let Some((i, size)) = checks.try_next().await? {
+            results[i] = size;
+        }
+        Ok(())
     }
 
     fn optimized_for(&self, optimization: StoreOptimizations) -> bool {
@@ -388,6 +437,8 @@ where
                     if let Err(err) = tx.send_eof() {
                         return Some((RetryResult::Err(err), reader));
                     }
+                    // Taken once the bytes are in hand, not while they arrive.
+                    let _request_permit = self.request_permit().await;
                     let result = self.s3_client
                         .put_object()
                         .bucket(&self.bucket)
@@ -429,6 +480,7 @@ where
         let upload_id = &self
             .retrier
             .retry(unfold((), move |()| async move {
+                let _request_permit = self.request_permit().await;
                 let retry_result = self
                     .s3_client
                     .create_multipart_upload()
@@ -503,6 +555,7 @@ where
 
                     tx.send(retrier.retry(unfold(write_buf, move |write_buf| {
                         async move {
+                            let _request_permit = self.request_permit().await;
                             let retry_result = self
                                 .s3_client
                                 .upload_part()
@@ -575,6 +628,7 @@ where
 
             self.retrier
                 .retry(unfold(completed_parts, move |completed_parts| async move {
+                    let _request_permit = self.request_permit().await;
                     Some((
                         self.s3_client
                             .complete_multipart_upload()
@@ -606,21 +660,16 @@ where
         // Upload our parts and complete the multipart upload.
         // If we fail attempt to abort the multipart upload (cleanup).
         upload_parts()
-            .or_else(move |mut e| async move {
-                let abort_res = self
-                    .s3_client
-                    .abort_multipart_upload()
-                    .bucket(&self.bucket)
-                    .key(s3_path)
-                    .upload_id(upload_id)
-                    .send()
-                    .await;
-                if let Err(abort_err) = abort_res {
-                    let err = Error::from_std_err(Code::Aborted, &abort_err)
-                        .append("Failed to abort multipart upload in S3 store");
-                    info!(?err, "Multipart upload error");
-                    e = e.merge(err);
-                }
+            .or_else(move |e| async move {
+                crate::common_s3_utils::abort_multipart_upload(
+                    "S3",
+                    Arc::clone(&self.s3_client),
+                    self.retrier.clone(),
+                    self.request_permits.clone(),
+                    self.bucket.clone(),
+                    s3_path.clone(),
+                    upload_id.clone(),
+                );
                 Err(e)
             })
             .await
@@ -644,21 +693,36 @@ where
         let end_read_byte = length
             .map_or(Some(None), |length| Some(offset.checked_add(length - 1)))
             .err_tip(|| "Integer overflow protection triggered")?;
+        // A store above may have sent the first bytes already; a retry skips
+        // only what this read sent.
+        let sent_before = writer.get_bytes_written();
+        let key = &key;
 
         self.retrier
             .retry(unfold(writer, move |writer| async move {
+                let start = offset + writer.get_bytes_written() - sent_before;
+                let range = format!(
+                    "bytes={start}-{}",
+                    end_read_byte.map_or_else(String::new, |v| v.to_string())
+                );
+                // Both held through the body, so what is in flight is what
+                // the limits say.
+                let read_permit = match &self.read_permits {
+                    Some(reads) => Some(reads.acquire().await),
+                    None => None,
+                };
+                let request_permit = self.request_permit().await;
                 let result = self
                     .s3_client
                     .get_object()
                     .bucket(&self.bucket)
                     .key(s3_path)
-                    .range(format!(
-                        "bytes={}-{}",
-                        offset + writer.get_bytes_written(),
-                        end_read_byte.map_or_else(String::new, |v| v.to_string())
-                    ))
+                    .range(&range)
                     .send()
                     .await;
+                // A failed request gives its permits back here: the existence
+                // check below takes one of its own.
+                let _permits = result.is_ok().then_some((read_permit, request_permit));
 
                 let mut s3_in_stream = match result {
                     Ok(head_object_output) => head_object_output.body,
@@ -668,6 +732,35 @@ where
                                 RetryResult::Err(
                                     Error::from_std_err(Code::NotFound, &e)
                                         .append("No such key in S3"),
+                                ),
+                                writer,
+                            ));
+                        }
+                        // A read that starts where the object ends is empty,
+                        // as in the other stores. A digest names the size.
+                        other
+                            if other.code() == Some("InvalidRange")
+                                && match key {
+                                    StoreKey::Digest(digest) => digest.size_bytes() == start,
+                                    StoreKey::Str(_) => {
+                                        self.has(key.borrow()).await.ok().flatten() == Some(start)
+                                    }
+                                } =>
+                        {
+                            ByteStream::default()
+                        }
+                        // The object ends before the range starts: a copy
+                        // shorter than the read, which no retry lengthens.
+                        other if other.code() == Some("InvalidRange") => {
+                            warn!(
+                                key = %s3_path,
+                                range,
+                                "S3 object is shorter than the range read; treating it as missing"
+                            );
+                            return Some((
+                                RetryResult::Err(
+                                    Error::from_std_err(Code::NotFound, &other)
+                                        .append("S3 object is shorter than the range read"),
                                 ),
                                 writer,
                             ));
