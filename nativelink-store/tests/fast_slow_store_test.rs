@@ -4037,3 +4037,34 @@ async fn populating_replaces_a_file_left_short_of_its_digest() -> Result<(), Err
     assert_eq!(on_disk, content);
     Ok(())
 }
+
+/// An unoptimized build keeps copies of an awaited future in the frames that
+/// await it. With the fill held by value, the read path's futures were 16 KiB
+/// and a worker's input fetch overflowed its 2 MiB stack; with it boxed they
+/// are under 1 KiB. The inner stores sit behind `dyn`, so their kind does not
+/// change these sizes.
+#[nativelink_test]
+async fn read_path_futures_stay_small() -> Result<(), Error> {
+    const MAX_FUTURE_BYTES: usize = 4096;
+    let (store, _fast_store, _slow_store) = make_stores();
+    let digest = DigestInfo::try_new(VALID_HASH, 100)?;
+    let (mut tx, _rx) = make_buf_channel_pair();
+
+    let get_part = store
+        .as_store_driver_pin()
+        .get_part(digest.into(), &mut tx, 0, None);
+    let get_part_bytes = size_of_val(&*get_part);
+    drop(get_part);
+    let fast_slow_store = store.downcast_ref::<FastSlowStore>(None).unwrap();
+    let populate_bytes = size_of_val(&fast_slow_store.populate_fast_store(digest.into()));
+
+    assert!(
+        get_part_bytes < MAX_FUTURE_BYTES,
+        "get_part future is {get_part_bytes} bytes"
+    );
+    assert!(
+        populate_bytes < MAX_FUTURE_BYTES,
+        "populate_fast_store future is {populate_bytes} bytes"
+    );
+    Ok(())
+}
