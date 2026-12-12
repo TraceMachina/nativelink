@@ -1565,6 +1565,26 @@ pub struct LocalWorkerConfig {
     /// Default: True when `use_mount_namespace` is true and `/tmp` exists,
     /// otherwise False.
     pub isolate_tmp: Option<bool>,
+
+    /// The action stub's executable: the small process every action runs
+    /// under on Linux, which reaps what the action leaves behind and
+    /// reports its CPU time. The worker execs it for each action so that
+    /// the stub holds none of the worker's memory. When empty, the stub is
+    /// the worker's own running executable, re-exec'd in stub mode through
+    /// `/proc/self/exe` (as `runc` re-execs itself), so replacing or
+    /// removing the binary on disk after the worker starts neither changes
+    /// nor breaks the stub; each action's stub then shows `exe` as its
+    /// process name. Set it to use another executable that speaks the
+    /// stub's arguments, such as `nativelink-action-stub`. The worker checks
+    /// at startup that the executable exists and is executable (for the
+    /// default, that `/proc/self/exe` can be read), and exits with an error
+    /// if not. If an exec fails at run time, the action still runs, under a
+    /// stub that is a copy of the worker, and the worker logs a warning.
+    /// Ignored on other platforms.
+    ///
+    /// Default: the running worker's own executable, `/proc/self/exe`.
+    #[serde(default, deserialize_with = "convert_string_with_shellexpand")]
+    pub action_stub_path: String,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]

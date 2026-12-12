@@ -71,6 +71,20 @@ use utils::mock_running_actions_manager::MockRunningAction;
 
 const INSTANCE_NAME: &str = "foo";
 
+/// The `nativelink-action-stub` executable built for the tests, which a
+/// worker on Linux checks at startup: a test binary cannot re-exec itself as
+/// the stub, as the `nativelink` binary does by default. Cargo names it in
+/// `CARGO_BIN_EXE_*` when it builds the test, Bazel in
+/// `NATIVELINK_ACTION_STUB` (the test suite's `env`). Empty when neither
+/// does, which leaves the worker's default, the test binary itself: it
+/// passes the startup check, and these tests run no action under it.
+fn action_stub_path() -> String {
+    option_env!("CARGO_BIN_EXE_nativelink-action-stub").map_or_else(
+        || env::var("NATIVELINK_ACTION_STUB").unwrap_or_default(),
+        String::from,
+    )
+}
+
 #[nativelink_test]
 #[cfg_attr(feature = "nix", ignore)]
 async fn platform_properties_smoke_test() -> Result<(), Error> {
@@ -638,6 +652,7 @@ async fn new_local_worker_creates_work_directory_test() -> Result<(), Error> {
     new_local_worker(
         Arc::new(LocalWorkerConfig {
             work_directory: work_directory.clone(),
+            action_stub_path: action_stub_path(),
             ..Default::default()
         }),
         cas_store.clone(),
@@ -651,6 +666,58 @@ async fn new_local_worker_creates_work_directory_test() -> Result<(), Error> {
         "Expected work_directory to be created"
     );
 
+    Ok(())
+}
+
+/// A worker on Linux that cannot run its action stub refuses to start,
+/// whether the stub is missing or not executable: it never falls back unseen
+/// to a stub that is a copy of the worker.
+#[cfg(target_os = "linux")]
+#[nativelink_test]
+async fn new_local_worker_refuses_an_action_stub_it_cannot_run_test() -> Result<(), Error> {
+    let missing = make_temp_path("no-such-action-stub");
+    let not_executable = make_temp_path("action-stub-not-executable");
+    if let Some(directory) = std::path::Path::new(&not_executable).parent() {
+        std::fs::create_dir_all(directory)
+            .map_err(|e| make_input_err!("Making {}: {e}", directory.display()))?;
+    }
+    std::fs::write(&not_executable, b"#!/bin/sh\n")
+        .map_err(|e| make_input_err!("Writing {not_executable}: {e}"))?;
+    for path in [missing, not_executable] {
+        let cas_store = Store::new(FastSlowStore::new(
+            &FastSlowSpec {
+                fast: StoreSpec::Memory(MemorySpec::default()),
+                slow: StoreSpec::Memory(MemorySpec::default()),
+                fast_direction: StoreDirection::default(),
+                slow_direction: StoreDirection::default(),
+                bypass_dedup_threshold_bytes: 0,
+            },
+            Store::new(
+                <FilesystemStore>::new(&FilesystemSpec {
+                    content_path: make_temp_path("content_path"),
+                    temp_path: make_temp_path("temp_path"),
+                    ..Default::default()
+                })
+                .await?,
+            ),
+            Store::new(MemoryStore::new(&MemorySpec::default())),
+        ));
+        let result = new_local_worker(
+            Arc::new(LocalWorkerConfig {
+                work_directory: make_temp_path("work"),
+                action_stub_path: path.clone(),
+                ..Default::default()
+            }),
+            cas_store.clone(),
+            Some(Store::new(MemoryStore::new(&MemorySpec::default()))),
+            cas_store,
+        )
+        .await;
+        let Err(err) = result else {
+            panic!("a worker started with the action stub {path}");
+        };
+        assert_eq!(err.code, Code::FailedPrecondition, "{path}: {err:?}");
+    }
     Ok(())
 }
 
@@ -686,6 +753,7 @@ async fn new_local_worker_removes_work_directory_before_start_test() -> Result<(
     new_local_worker(
         Arc::new(LocalWorkerConfig {
             work_directory: work_directory.clone(),
+            action_stub_path: action_stub_path(),
             ..Default::default()
         }),
         cas_store.clone(),

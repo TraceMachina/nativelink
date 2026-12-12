@@ -6,6 +6,13 @@ edition = "2024"
 name = "nativelink-worker"
 version = "1.7.6"
 
+# The parent every action runs under (`src/action_stub.rs`) as a small
+# executable of its own, for a worker whose `action_stub_path` names it and
+# for the tests; by default the worker re-execs its own executable instead.
+[[bin]]
+name = "nativelink-action-stub"
+path = "src/bin/action_stub.rs"
+
 [features]
 nix = []
 

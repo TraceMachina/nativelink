@@ -43,6 +43,15 @@ use tracing::{debug, warn};
 
 use super::protocol::{WireFormat, WorkRequest, WorkResponse};
 
+/// The action stub's executable (`crate::action_stub::StubExec`), which a
+/// namespaced worker process's stub execs. Only Linux has a stub; elsewhere
+/// there is never one.
+#[cfg(target_os = "linux")]
+pub type ActionStub = crate::action_stub::StubExec;
+/// The action stub's executable, which only Linux has.
+#[cfg(not(target_os = "linux"))]
+pub type ActionStub = core::convert::Infallible;
+
 /// Default time we wait for a single `WorkResponse` after writing a request.
 /// Beyond this we kill the worker and surface a `DeadlineExceeded` error.
 /// Callers may override via `LiveWorker::dispatch_with_timeout`.
@@ -76,7 +85,9 @@ impl LiveWorker {
     /// `executable` is the resolved tool path (absolute, or relative to
     /// `working_dir`). `startup_args` are the flags that the worker is launched
     /// with once — these become part of the `WorkerKey`. The Bazel-conventional
-    /// `--persistent_worker` flag is appended automatically.
+    /// `--persistent_worker` flag is appended automatically. A `namespaced`
+    /// worker runs under the action stub, which execs `action_stub` when
+    /// given (`crate::action_stub::fork_stub`).
     pub fn spawn(
         executable: &Path,
         startup_args: &[String],
@@ -84,6 +95,7 @@ impl LiveWorker {
         working_dir: &Path,
         env: &[(String, String)],
         namespaced: bool,
+        action_stub: Option<&ActionStub>,
     ) -> Result<Self, Error> {
         let mut cmd = Command::new(executable);
         cmd.args(startup_args)
@@ -116,6 +128,8 @@ impl LiveWorker {
             let working_dir_c = std::ffi::CString::new(working_dir.as_os_str().as_bytes())
                 .err_tip(|| "Persistent worker working directory is not a valid C string")?;
             let action_dir_c = working_dir_c.clone();
+            // Cloned before the spawn: nothing may allocate in pre_exec.
+            let action_stub = action_stub.cloned();
             // SAFETY: configure_namespace is async-signal-safe and meant for pre_exec.
             unsafe {
                 cmd.pre_exec(move || {
@@ -127,12 +141,13 @@ impl LiveWorker {
                         // No report: a pooled process outlives every
                         // request, and each is measured from its own pid.
                         -1,
+                        action_stub.as_ref(),
                     )
                 });
             }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = namespaced;
+        let _ = (namespaced, action_stub);
 
         debug!(
             ?executable,
@@ -453,6 +468,7 @@ mod tests {
             dir.path(),
             &path_env(),
             false,
+            None,
         )
         .unwrap();
         let start = Instant::now();
@@ -478,6 +494,7 @@ mod tests {
             dir.path(),
             &path_env(),
             false,
+            None,
         )
         .unwrap();
 
@@ -509,6 +526,7 @@ mod tests {
             dir.path(),
             &path_env(),
             false,
+            None,
         )
         .unwrap();
 
@@ -539,6 +557,7 @@ mod tests {
             dir.path(),
             &path_env(),
             false,
+            None,
         )
         .unwrap();
         let req = WorkRequest {

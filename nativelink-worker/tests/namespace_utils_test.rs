@@ -63,6 +63,7 @@ fn namespaced_sh(script: &str, isolate_tmp: bool, root_path: &Path, action_path:
                 &root_dir_c,
                 &action_dir_c,
                 -1,
+                None,
             )
         });
     }
@@ -289,7 +290,7 @@ async fn test_configure_namespace() -> Result<(), Error> {
     // child, and the original child process will continue to execute the command.
     unsafe {
         command.pre_exec(move || {
-            namespace_utils::configure_namespace(false, None, &root_dir, &action_dir, -1)
+            namespace_utils::configure_namespace(false, None, &root_dir, &action_dir, -1, None)
         });
     }
 
@@ -348,7 +349,7 @@ async fn test_configure_namespace_mount_isolation() -> Result<(), Error> {
 
     unsafe {
         command.pre_exec(move || {
-            namespace_utils::configure_namespace(true, None, &root_dir_c, &action1_dir_c, -1)
+            namespace_utils::configure_namespace(true, None, &root_dir_c, &action1_dir_c, -1, None)
         });
     }
 
@@ -366,7 +367,7 @@ async fn test_configure_namespace_mount_isolation() -> Result<(), Error> {
     let action1_dir_c = CString::new(action1_path.to_str().unwrap()).unwrap();
     unsafe {
         command_access.pre_exec(move || {
-            namespace_utils::configure_namespace(true, None, &root_dir_c, &action1_dir_c, -1)
+            namespace_utils::configure_namespace(true, None, &root_dir_c, &action1_dir_c, -1, None)
         });
     }
     let output_access = command_access.output()?;
@@ -410,7 +411,7 @@ async fn test_namespaced_action_gets_sigterm_not_sigkill() -> Result<(), Error> 
     // SAFETY: configure_namespace is async-signal-safe and intended for pre_exec.
     unsafe {
         command.pre_exec(move || {
-            namespace_utils::configure_namespace(false, None, &root_dir, &action_dir, -1)
+            namespace_utils::configure_namespace(false, None, &root_dir, &action_dir, -1, None)
         });
     }
     let child = command.spawn()?;
@@ -460,7 +461,7 @@ async fn test_maybe_namespaced_child_kill_reaps_orphans() -> Result<(), Error> {
     // SAFETY: configure_namespace is async-signal-safe and intended for pre_exec.
     unsafe {
         command.pre_exec(move || {
-            namespace_utils::configure_namespace(false, None, &root_dir, &action_dir, -1)
+            namespace_utils::configure_namespace(false, None, &root_dir, &action_dir, -1, None)
         });
     }
 
@@ -542,7 +543,7 @@ async fn test_maybe_namespaced_child_namespaced_natural_exit() -> Result<(), Err
     // SAFETY: configure_namespace is async-signal-safe and intended for pre_exec.
     unsafe {
         command.pre_exec(move || {
-            namespace_utils::configure_namespace(false, None, &root_dir, &action_dir, -1)
+            namespace_utils::configure_namespace(false, None, &root_dir, &action_dir, -1, None)
         });
     }
 
@@ -571,7 +572,7 @@ async fn test_maybe_namespaced_child_try_wait() -> Result<(), Error> {
     let action_dir = CString::new("/tmp/action").unwrap();
     unsafe {
         command_running.pre_exec(move || {
-            namespace_utils::configure_namespace(false, None, &root_dir, &action_dir, -1)
+            namespace_utils::configure_namespace(false, None, &root_dir, &action_dir, -1, None)
         });
     }
     let child_running = command_running.spawn()?;
@@ -595,7 +596,7 @@ async fn test_maybe_namespaced_child_try_wait() -> Result<(), Error> {
     command_exited.args(["-c", &format!("exit {expected_exit_code}")]);
     unsafe {
         command_exited.pre_exec(move || {
-            namespace_utils::configure_namespace(false, None, &root_dir, &action_dir, -1)
+            namespace_utils::configure_namespace(false, None, &root_dir, &action_dir, -1, None)
         });
     }
     let child_exited = command_exited.spawn()?;

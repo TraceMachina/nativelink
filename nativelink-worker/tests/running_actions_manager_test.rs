@@ -126,6 +126,21 @@ mod tests {
         }
     }
 
+    /// The `nativelink-action-stub` executable built for these tests, which
+    /// each action's stub execs: Cargo names it in `CARGO_BIN_EXE_*` when it
+    /// builds the test, Bazel in `NATIVELINK_ACTION_STUB` (the test suite's
+    /// `env`). With neither, the stub runs in the fork, a copy of the test.
+    #[cfg(target_os = "linux")]
+    fn action_stub() -> Option<nativelink_worker::action_stub::StubExec> {
+        let path = option_env!("CARGO_BIN_EXE_nativelink-action-stub")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("NATIVELINK_ACTION_STUB").map(PathBuf::from))?;
+        Some(
+            nativelink_worker::action_stub::StubExec::new(&path)
+                .unwrap_or_else(|err| panic!("the action stub at {}: {err}", path.display())),
+        )
+    }
+
     async fn setup_stores() -> Result<
         (
             Arc<FilesystemStore>,
@@ -386,6 +401,8 @@ mod tests {
                 directory_cache: Some(directory_cache),
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
 
         let action = running_actions_manager
@@ -547,6 +564,8 @@ mod tests {
                 directory_cache: Some(directory_cache),
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
 
         let action = running_actions_manager
@@ -1135,6 +1154,8 @@ mod tests {
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -1265,6 +1286,8 @@ mod tests {
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -1397,6 +1420,8 @@ mod tests {
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -1584,6 +1609,8 @@ mod tests {
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -1773,6 +1800,8 @@ mod tests {
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -2031,6 +2060,8 @@ mod tests {
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -2187,6 +2218,8 @@ mod tests {
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -2334,6 +2367,8 @@ mod tests {
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -2476,6 +2511,8 @@ mod tests {
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
 
         #[cfg(target_family = "unix")]
@@ -2703,6 +2740,8 @@ exit 0
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         #[cfg(target_family = "unix")]
         let arguments = vec!["printf".to_string(), EXPECTED_STDOUT.to_string()];
@@ -2892,6 +2931,8 @@ exit 0
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         #[cfg(target_family = "unix")]
         let arguments = vec!["printf".to_string(), EXPECTED_STDOUT.to_string()];
@@ -3069,6 +3110,8 @@ exit 0
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
         )?))
     }
@@ -3319,6 +3362,8 @@ exit 0
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         let command = Command {
             arguments: vec!["true".to_string()],
@@ -3417,6 +3462,7 @@ exit 0
                 // Host pids and a host-visible pid file: the point is what the kill
                 // reaches, not the namespaces.
                 use_namespaces: nativelink_worker::running_actions_manager::UseNamespaces::No,
+                action_stub: action_stub(),
             })?);
         // Two grandchildren that would outlive a kill aimed at the shell
         // alone; their pids land in a file outside the action directory.
@@ -3819,6 +3865,8 @@ exit 0
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         Ok((running_actions_manager, action_digest, slow_store))
     }
@@ -4029,6 +4077,8 @@ exit 0
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         // Every file's content is unique, so none is skipped as a duplicate.
         let command = Command {
@@ -4168,6 +4218,8 @@ exit 0
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         let command = Command {
             arguments: vec![
@@ -4351,6 +4403,8 @@ exit 0
                 // so the grace period is only observable without it.
                 #[cfg(target_os = "linux")]
                 use_namespaces: nativelink_worker::running_actions_manager::UseNamespaces::No,
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         let command = Command {
             arguments: vec![
@@ -4493,6 +4547,8 @@ exit 0
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         // The sleep inherits stdout and would hold it for a minute.
         let command = Command {
@@ -4603,6 +4659,8 @@ exit 0
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         let command = Command {
             arguments: vec![
@@ -4761,6 +4819,8 @@ exit 0
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         let command = Command {
             arguments: vec![
@@ -4883,6 +4943,8 @@ exit 0
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         let operation_id = OperationId::from("mid-cleanup");
         fs::create_dir_all(format!("{root_action_directory}/{operation_id}")).await?;
@@ -4954,6 +5016,8 @@ exit 0
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         Ok((running_actions_manager, slow_store))
     }
@@ -5118,6 +5182,8 @@ exit 0
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         let stray = format!("{root_action_directory}/left-behind-by-a-failed-cleanup");
         fs::create_dir_all(&stray).await?;
@@ -5169,6 +5235,8 @@ exit 0
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         // A settled directory outside the root, reachable through a symlink
         // inside it, next to a real orphan.
@@ -5237,6 +5305,8 @@ exit 0
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         // A shell holding 60 MB in a variable, then a child that would keep
         // the memory if only the shell were killed.
@@ -5423,6 +5493,8 @@ exit 1
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         let arguments = vec!["true".to_string()];
         let command = Command {
@@ -5517,6 +5589,8 @@ exit 1
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
 
         let action_digest = DigestInfo::new([2u8; 32], 32);
@@ -5597,6 +5671,8 @@ exit 1
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
 
         let action_digest = DigestInfo::new([2u8; 32], 32);
@@ -5684,6 +5760,8 @@ exit 1
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
 
         let action_digest = DigestInfo::new([2u8; 32], 32);
@@ -5792,6 +5870,8 @@ exit 1
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
 
         let action_digest = DigestInfo::new([2u8; 32], 32);
@@ -5844,6 +5924,8 @@ exit 1
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
 
         let action_digest = DigestInfo::new([2u8; 32], 32);
@@ -5917,6 +5999,8 @@ exit 1
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
 
         let action_digest = DigestInfo::new([2u8; 32], 32);
@@ -6041,6 +6125,8 @@ exit 1
                     directory_cache: None,
                     #[cfg(target_os = "linux")]
                     use_namespaces: use_namespaces(),
+                    #[cfg(target_os = "linux")]
+                    action_stub: action_stub(),
                 },
                 Callbacks {
                     now_fn: test_monotonic_clock,
@@ -6135,6 +6221,8 @@ exit 1
                     directory_cache: None,
                     #[cfg(target_os = "linux")]
                     use_namespaces: use_namespaces(),
+                    #[cfg(target_os = "linux")]
+                    action_stub: action_stub(),
                 },
                 Callbacks {
                     now_fn: test_monotonic_clock,
@@ -6229,6 +6317,8 @@ exit 1
                     directory_cache: None,
                     #[cfg(target_os = "linux")]
                     use_namespaces: use_namespaces(),
+                    #[cfg(target_os = "linux")]
+                    action_stub: action_stub(),
                 },
                 Callbacks {
                     now_fn: test_monotonic_clock,
@@ -6324,6 +6414,8 @@ exit 1
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -6486,6 +6578,8 @@ exit 1
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -6663,6 +6757,8 @@ exit 1
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -6777,6 +6873,8 @@ exit 1
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -6894,6 +6992,7 @@ exit 1
                 // Pin namespaces off so this exercises the no-pre_exec/posix_spawn
                 // path regardless of what the host kernel supports.
                 use_namespaces: nativelink_worker::running_actions_manager::UseNamespaces::No,
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -6980,6 +7079,127 @@ exit 1
         Ok(())
     }
 
+    /// The action's parent is the stub's own executable, not a fork of the
+    /// worker that stayed: a fork would hold the worker's pages, and an OOM
+    /// kill that took it would free almost nothing and fail the action.
+    /// The shell prints its parent's name, which the kernel cuts to 15
+    /// bytes (`TASK_COMM_LEN`).
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn action_runs_under_the_stub_executable() -> Result<(), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+
+        fn test_monotonic_clock() -> SystemTime {
+            static CLOCK: AtomicU64 = AtomicU64::new(0);
+            monotonic_clock(&CLOCK)
+        }
+
+        let action_stub =
+            action_stub().ok_or("the test was built without the nativelink-action-stub binary")?;
+        let (_, _, cas_store, ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+
+        let running_actions_manager = Arc::new(RunningActionsManagerImpl::new_with_callbacks(
+            RunningActionsManagerArgs {
+                root_action_directory,
+                cas_store: cas_store.clone(),
+                ac_store: Some(Store::new(ac_store.clone())),
+                execution_configuration: ExecutionConfiguration::default(),
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                directory_cache: None,
+                // Namespaces off, so the action's parent (the stub) is in the
+                // action's PID namespace and its /proc entry is readable.
+                use_namespaces: nativelink_worker::running_actions_manager::UseNamespaces::No,
+                action_stub: Some(action_stub),
+            },
+            Callbacks {
+                now_fn: test_monotonic_clock,
+                sleep_fn: |_duration| Box::pin(future::pending()),
+            },
+        )?);
+
+        let command = Command {
+            arguments: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "i=0; while [ $i -lt 100 ]; do read -r comm < /proc/$PPID/comm; [ \"$comm\" = nativelink-acti ] && break; i=$((i + 1)); sleep 0.01; done; printf '%s' \"$comm\"".to_string(),
+            ],
+            output_paths: vec![],
+            working_directory: ".".to_string(),
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".to_string(),
+                value: env::var("PATH").unwrap(),
+            }],
+            ..Default::default()
+        };
+        let command_digest = serialize_and_upload_message(
+            &command,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_root_digest = serialize_and_upload_message(
+            &Directory::default(),
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action = Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(input_root_digest.into()),
+            ..Default::default()
+        };
+        let action_digest = serialize_and_upload_message(
+            &action,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+
+        let execute_request = ExecuteRequest {
+            action_digest: Some(action_digest.into()),
+            digest_function: ProtoDigestFunction::Sha256.into(),
+            ..Default::default()
+        };
+        let operation_id = OperationId::default().to_string();
+        let running_action_impl = running_actions_manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                StartExecute {
+                    request_metadata: None,
+                    execute_request: Some(execute_request),
+                    operation_id,
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        let action_result = run_action(running_action_impl.clone()).await?;
+        assert_eq!(action_result.exit_code, 0, "{action_result:?}");
+        let stdout = cas_store
+            .as_ref()
+            .get_part_unchunked(action_result.stdout_digest, 0, None)
+            .await?;
+        assert_eq!(
+            from_utf8(&stdout)?.trim(),
+            "nativelink-acti",
+            "the action's parent is the nativelink-action-stub executable"
+        );
+        Ok(())
+    }
+
     /// A job-control shell (`set -m`, as Bazel's `test-setup.sh` runs every
     /// test) moves each job to a process group of its own. The job is still
     /// the action's: the CPU it spends is in the action's measurement. When
@@ -7021,6 +7241,7 @@ exit 1
                 // Pin namespaces off so this exercises the no-pre_exec/posix_spawn
                 // path regardless of what the host kernel supports.
                 use_namespaces: nativelink_worker::running_actions_manager::UseNamespaces::No,
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -7138,6 +7359,7 @@ exit 1
                 // Pin namespaces off so this exercises the no-pre_exec/posix_spawn
                 // path regardless of what the host kernel supports.
                 use_namespaces: nativelink_worker::running_actions_manager::UseNamespaces::No,
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -7272,6 +7494,7 @@ exit 1
                 // Pin namespaces off so this exercises the no-pre_exec/posix_spawn
                 // path regardless of what the host kernel supports.
                 use_namespaces: nativelink_worker::running_actions_manager::UseNamespaces::No,
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -7394,6 +7617,7 @@ exit 1
                 // Pin namespaces off so this exercises the no-pre_exec/posix_spawn
                 // path regardless of what the host kernel supports.
                 use_namespaces: nativelink_worker::running_actions_manager::UseNamespaces::No,
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -7509,6 +7733,7 @@ exit 1
                 // Pin namespaces off so this exercises the no-pre_exec/posix_spawn
                 // path regardless of what the host kernel supports.
                 use_namespaces: nativelink_worker::running_actions_manager::UseNamespaces::No,
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -7635,6 +7860,7 @@ exit 1
                     nativelink_worker::running_actions_manager::UseNamespaces::YesAndMount {
                         isolate_tmp: true,
                     },
+                action_stub: action_stub(),
             })?);
 
         // A file in the host's /tmp must be invisible to the action, and the
@@ -7760,6 +7986,8 @@ exit 1
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         let queued_timestamp = make_system_time(1000);
 
@@ -7925,6 +8153,8 @@ while [ ! -f "$0.d/release" ]; do "{sleep}" 0.01; done
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: nativelink_worker::running_actions_manager::UseNamespaces::No,
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
             let exit = match outcome {
                 "cancel" | "timeout" => format!("exec \"{}\" 30", sleep.display()),
@@ -8177,6 +8407,8 @@ while [ ! -f "$0.d/release" ]; do "{sleep}" 0.01; done
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -8278,6 +8510,8 @@ done
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -8465,6 +8699,8 @@ done
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -8598,6 +8834,8 @@ done
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
 
         // Create a simple action
@@ -8752,6 +8990,8 @@ done
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
 
         // Create a simple action
@@ -8868,6 +9108,8 @@ done
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             })?);
         let operation_id = OperationId::default().to_string();
         let file_content_digest = DigestInfo::new([2u8; 32], 32);
@@ -9014,6 +9256,8 @@ done
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -9191,6 +9435,8 @@ done
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
@@ -9372,6 +9618,8 @@ done
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
                 use_namespaces: use_namespaces(),
+                #[cfg(target_os = "linux")]
+                action_stub: action_stub(),
             },
             Callbacks {
                 now_fn: test_monotonic_clock,

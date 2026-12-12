@@ -533,6 +533,9 @@ fn perform_remount(
 /// action's own, already created) is bound over `/tmp`, so the action has
 /// a private `/tmp` that is removed with it.
 ///
+/// The stub execs `action_stub`, prepared before the spawn, when given
+/// (`crate::action_stub::fork_stub`).
+///
 /// This function is async-signal-safe and has no external locks or
 /// memory allocations.
 pub fn configure_namespace(
@@ -541,6 +544,7 @@ pub fn configure_namespace(
     root_action_directory: &core::ffi::CStr,
     action_directory: &core::ffi::CStr,
     report_fd: core::ffi::c_int,
+    action_stub: Option<&crate::action_stub::StubExec>,
 ) -> std::io::Result<()> {
     // SAFETY: It is always safe to call geteuid on Posix.
     let uid = unsafe { libc::geteuid() };
@@ -600,6 +604,7 @@ pub fn configure_namespace(
 
     // Fork to enter the PID namespace: the action is its init, and the
     // stub outside it is the action's parent, as without namespaces.
-    // SAFETY: We are in pre_exec and report_fd is the report pipe's write end.
-    unsafe { crate::action_stub::fork_stub(report_fd) }
+    // SAFETY: We are in pre_exec, report_fd is the report pipe's write end
+    // and the stub's executable was prepared before the spawn.
+    unsafe { crate::action_stub::fork_stub(report_fd, action_stub) }
 }

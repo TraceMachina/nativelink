@@ -887,6 +887,12 @@ fn get_config() -> Result<CasConfig, Error> {
 }
 
 fn main() -> Result<(), Box<dyn core::error::Error>> {
+    // A local worker re-execs this executable as each action's stub
+    // (`nativelink_worker::action_stub`). In stub mode it runs the stub and
+    // never returns, so nothing below (no runtime, no thread) starts.
+    #[cfg(target_os = "linux")]
+    nativelink_worker::action_stub::run_if_stub();
+
     install_default_rustls_crypto_provider();
 
     // Set QoS to USER_INITIATED on the main thread *before* the tokio

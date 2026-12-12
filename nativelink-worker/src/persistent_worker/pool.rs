@@ -32,7 +32,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
-use super::live_worker::LiveWorker;
+use super::live_worker::{ActionStub, LiveWorker};
 use super::protocol::WireFormat;
 
 /// Default per-key bound on live workers. Matches Bazel's `worker_max_instances`
@@ -276,6 +276,8 @@ impl KeyState {
 #[derive(Debug)]
 struct PoolInner {
     config: PoolConfig,
+    /// The action stub's executable, for a namespaced worker's stub.
+    action_stub: Option<ActionStub>,
     state: Mutex<HashMap<WorkerKey, KeyState>>,
     /// Woken whenever a worker is returned or a slot is freed, for an
     /// `acquire` waiting on a key at its cap.
@@ -336,9 +338,17 @@ impl PersistentWorkerPool {
     }
 
     pub fn new(config: PoolConfig) -> Self {
+        Self::new_with_action_stub(config, None)
+    }
+
+    /// A pool whose namespaced workers run under a stub that execs
+    /// `action_stub` (`crate::action_stub`), so that it holds none of the
+    /// worker's memory.
+    pub fn new_with_action_stub(config: PoolConfig, action_stub: Option<ActionStub>) -> Self {
         Self {
             inner: Arc::new(PoolInner {
                 config,
+                action_stub,
                 state: Mutex::new(HashMap::new()),
                 returned: Notify::new(),
             }),
@@ -414,6 +424,7 @@ impl PersistentWorkerPool {
             working_dir,
             &key.env,
             self.inner.config.namespaced,
+            self.inner.action_stub.as_ref(),
         );
         let worker = match spawn_result {
             Ok(w) => w,

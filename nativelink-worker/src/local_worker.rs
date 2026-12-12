@@ -1176,6 +1176,41 @@ pub async fn new_local_worker(
         }
     };
 
+    // Every action runs under a stub that the fork execs, so that the stub
+    // holds none of the worker's memory (`crate::action_stub`): by default
+    // the worker's own running image, re-exec'd in stub mode through
+    // `/proc/self/exe` as runc re-execs itself, so a binary replaced or
+    // removed on disk after start neither changes nor breaks the stub (its
+    // `main` calls `crate::action_stub::run_if_stub` first); or the
+    // executable `action_stub_path` names, which speaks the same arguments.
+    // A worker that cannot run it does not start, rather than fail every
+    // action or fall back to a stub that is a copy of the worker (a fallback
+    // at run time, when an exec fails, is logged per action).
+    #[cfg(target_os = "linux")]
+    let action_stub = if config.action_stub_path.is_empty() {
+        crate::action_stub::StubExec::running_executable().map_err(|err| {
+            make_err!(
+                Code::FailedPrecondition,
+                "Cannot run the action stub /proc/self/exe: {err}. With \
+                 action_stub_path empty the stub is the worker's own running \
+                 executable, named through procfs; mount /proc, or set \
+                 action_stub_path to another executable that speaks the \
+                 stub's arguments, such as nativelink-action-stub"
+            )
+        })?
+    } else {
+        let path = std::path::Path::new(&config.action_stub_path);
+        crate::action_stub::StubExec::new(path).map_err(|err| {
+            make_err!(
+                Code::FailedPrecondition,
+                "Cannot run the action stub {}: {err}. action_stub_path must \
+                 name an executable that speaks the stub's arguments, such as \
+                 nativelink-action-stub; leave it empty to use the worker's own",
+                path.display()
+            )
+        })?
+    };
+
     #[cfg(not(target_os = "linux"))]
     if config.use_namespaces.is_some_and(core::convert::identity) {
         return Err(make_err!(
@@ -1248,6 +1283,8 @@ pub async fn new_local_worker(
             active_input_leases: config.experimental_active_input_leases,
             #[cfg(target_os = "linux")]
             use_namespaces,
+            #[cfg(target_os = "linux")]
+            action_stub: Some(action_stub),
         })?);
     // What actions leave behind is reaped here; see `crate::reaper`.
     if let Err(err) = crate::reaper::become_subreaper() {

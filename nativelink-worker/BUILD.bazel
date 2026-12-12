@@ -1,5 +1,6 @@
 load(
     "@rules_rust//rust:defs.bzl",
+    "rust_binary",
     "rust_doc",
     "rust_doc_test",
     "rust_library",
@@ -69,6 +70,23 @@ rust_library(
     }),
 )
 
+# The parent every action runs under, as a small executable of its own, built
+# from `src/action_stub.rs` alone with nothing but std and libc. A worker
+# re-execs its own executable as the stub by default; it execs this one when
+# `action_stub_path` names it, and the tests do, since a test binary cannot
+# re-exec itself as the stub.
+rust_binary(
+    name = "nativelink-action-stub",
+    srcs = [
+        "src/action_stub.rs",
+        "src/bin/action_stub.rs",
+    ],
+    crate_root = "src/bin/action_stub.rs",
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
+    deps = ["@crates//:libc"],
+)
+
 rust_test_suite(
     name = "integration",
     timeout = "short",
@@ -86,6 +104,16 @@ rust_test_suite(
         "tests/utils/local_worker_test_utils.rs",
         "tests/utils/mock_running_actions_manager.rs",
     ],
+    data = select({
+        "@platforms//os:linux": [":nativelink-action-stub"],
+        "//conditions:default": [],
+    }),
+    env = select({
+        "@platforms//os:linux": {
+            "NATIVELINK_ACTION_STUB": "$(rootpath :nativelink-action-stub)",
+        },
+        "//conditions:default": {},
+    }),
     proc_macro_deps = [
         "//nativelink-macro",
         "@crates//:async-trait",

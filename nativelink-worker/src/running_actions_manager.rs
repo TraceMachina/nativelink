@@ -289,9 +289,9 @@ struct Ceilings {
 const DISK_SAMPLE_EVERY: u32 = 40;
 
 /// The processes a sample reads: every descendant of `root`, and `root`
-/// itself when it is the tool. An action's root is its stub, a fork of the
-/// worker whose pages are the worker's, so it is left out; a pooled worker's
-/// root is the tool.
+/// itself when it is the tool. An action's root is its stub, which is not
+/// the action's work (and, where it runs in the fork, holds the worker's
+/// pages), so it is left out; a pooled worker's root is the tool.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy)]
 struct SampledTree {
@@ -2691,12 +2691,18 @@ impl RunningActionImpl {
             use std::os::fd::AsRawFd;
             let report_fd = report_pipe.write.as_raw_fd();
             let use_namespaces = self.running_actions_manager.use_namespaces;
+            // Cloned here, before the spawn: nothing may allocate in
+            // pre_exec.
+            let action_stub = self.running_actions_manager.action_stub.clone();
 
             if matches!(use_namespaces, UseNamespaces::No) {
                 // SAFETY: fork_stub is async-signal-safe and meant for
-                // pre_exec; report_fd is the pipe's write end.
+                // pre_exec; report_fd is the pipe's write end and the stub's
+                // executable was prepared before the spawn.
                 unsafe {
-                    command_builder.pre_exec(move || crate::action_stub::fork_stub(report_fd));
+                    command_builder.pre_exec(move || {
+                        crate::action_stub::fork_stub(report_fd, action_stub.as_ref())
+                    });
                 }
             } else {
                 let (mount, isolate_tmp) = match use_namespaces {
@@ -2734,6 +2740,7 @@ impl RunningActionImpl {
                             &root_action_directory,
                             &action_directory,
                             report_fd,
+                            action_stub.as_ref(),
                         )
                     });
                 }
@@ -3030,6 +3037,16 @@ impl RunningActionImpl {
                     // is.
                     #[cfg(target_os = "linux")]
                     let stub_report = crate::action_stub::ReportPipe::read_report(&report_read);
+                    // A stub that could not exec its executable ran the
+                    // action anyway, as a copy of the worker holding the
+                    // worker's pages; that is never silent.
+                    #[cfg(target_os = "linux")]
+                    if stub_report.is_some_and(|report| report.in_fork) {
+                        warn!(
+                            operation_id = ?self.operation_id,
+                            "The action stub could not be exec'd and ran as a copy of the worker, holding the worker's memory"
+                        );
+                    }
                     #[cfg(target_os = "linux")]
                     let had_stragglers = stub_report.is_some_and(|report| report.stragglers > 0)
                         | action_sid
@@ -4303,6 +4320,11 @@ pub struct RunningActionsManagerArgs<'a> {
     pub active_input_leases: bool,
     #[cfg(target_os = "linux")]
     pub use_namespaces: UseNamespaces,
+    /// The action stub's executable, which each action's stub execs so that
+    /// it holds none of the worker's memory (`crate::action_stub`). `None`
+    /// runs the stub in the fork, a copy of the worker.
+    #[cfg(target_os = "linux")]
+    pub action_stub: Option<crate::action_stub::StubExec>,
 }
 
 /// The mark that an operation's directory is being cleaned; dropping it
@@ -4342,6 +4364,8 @@ pub struct RunningActionsManagerImpl {
     pod_memory_limit_kb: Option<u64>,
     #[cfg(target_os = "linux")]
     use_namespaces: UseNamespaces,
+    #[cfg(target_os = "linux")]
+    action_stub: Option<crate::action_stub::StubExec>,
     running_actions: Mutex<HashMap<OperationId, Weak<RunningActionImpl>>>,
     // Note: We don't use Notify because we need to support a .wait_for()-like function, which
     // Notify does not support.
@@ -4390,6 +4414,12 @@ impl RunningActionsManagerImpl {
             .get_arc()
             .err_tip(|| "FilesystemStore's internal Arc was lost")?;
         let (action_done_tx, _) = watch::channel(());
+        #[cfg(target_os = "linux")]
+        let persistent_worker_pool = PersistentWorkerPool::new_with_action_stub(
+            args.execution_configuration.persistent_workers.pool,
+            args.action_stub.clone(),
+        );
+        #[cfg(not(target_os = "linux"))]
         let persistent_worker_pool =
             PersistentWorkerPool::new(args.execution_configuration.persistent_workers.pool);
         let persistent_worker_sweeper = persistent_worker_pool.spawn_sweeper();
@@ -4428,6 +4458,8 @@ impl RunningActionsManagerImpl {
             buck2_captures: Mutex::new(HashMap::new()),
             #[cfg(target_os = "linux")]
             use_namespaces: args.use_namespaces,
+            #[cfg(target_os = "linux")]
+            action_stub: args.action_stub,
         })
     }
 
