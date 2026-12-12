@@ -158,11 +158,11 @@ async fn join_fast<R, F>(
     rest: impl Future<Output = R>,
     fast: impl Future<Output = Result<F, Error>>,
 ) -> (R, Result<F, Error>) {
+    // Boxed, as is the cache read: stores nest deeply, and an unoptimized
+    // build keeps copies of each inner future in the frames that await it.
     if !cache {
-        return join!(rest, fast);
+        return Box::pin(async { join!(rest, fast) }).await;
     }
-    // Boxed, as is the cache read: stores nest deeply, and the ones without
-    // a cache tier should not carry this on the stack.
     Box::pin(join_cache(rest, fast)).await
 }
 
@@ -623,6 +623,8 @@ impl FastSlowStore {
         }
     }
 
+    // Callers box this future: it is large, and an unoptimized build keeps
+    // copies of it in each frame that awaits it.
     async fn populate_and_maybe_stream(
         self: Pin<&Self>,
         key: StoreKey<'_>,
@@ -937,7 +939,7 @@ impl FastSlowStore {
 
         self.get_loader(key.borrow())
             .get_or_try_init(|| {
-                Pin::new(self).populate_and_maybe_stream(key.borrow(), None, 0, None)
+                Box::pin(Pin::new(self).populate_and_maybe_stream(key.borrow(), None, 0, None))
             })
             .await
             .err_tip(|| "Failed to populate()")
@@ -1168,13 +1170,18 @@ impl FastSlowStore {
             if is_leader {
                 loader_guard
                     .get_or_try_init(|| {
-                        self.populate_and_maybe_stream(key.borrow(), writer.take(), offset, length)
+                        Box::pin(self.populate_and_maybe_stream(
+                            key.borrow(),
+                            writer.take(),
+                            offset,
+                            length,
+                        ))
                     })
                     .await?;
                 false
             } else {
                 let load_fut = loader_guard.get_or_try_init(|| {
-                    self.populate_and_maybe_stream(key.borrow(), None, offset, length)
+                    Box::pin(self.populate_and_maybe_stream(key.borrow(), None, offset, length))
                 });
                 match tokio::time::timeout(LEADER_WAIT_TIMEOUT, load_fut).await {
                     Ok(result) => {
