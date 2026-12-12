@@ -2404,6 +2404,12 @@ usually a private CA bundle:
 The `aws`, `r2`, and `ontap` providers flatten the same block of common options.
 These are the ones worth setting deliberately:
 
+## Limits on each request
+
+Every request to the bucket has three fixed limits, for all four providers.
+None of them is a setting. A request that hits one fails, and is retried
+like any other failed request, under `retry`.
+
 ## Steps
 
 <li>
@@ -4646,8 +4652,8 @@ flag. The binary is a [clap](https://docs.rs/clap) parser with `version`,
 ## Telemetry variables
 
 These are read once, at startup, by `nativelink-util`'s tracing initialiser.
-Apart from the one
-[runtime variable](#runtime-variables) below, they are the only variables
+Apart from the
+[runtime variables](#runtime-variables) below, they are the only variables
 that change the binary's own behaviour.
 
 ## Variables the configuration file expands
@@ -4666,8 +4672,9 @@ names explicitly.
 
 ## Runtime variables
 
-NativeLink builds its Tokio runtime without setting a thread stack size, so
-the Rust standard library decides it.
+A release build of NativeLink leaves the stack size of its Tokio threads to
+the Rust standard library. Unless `RUST_MIN_STACK` is set, a debug build gives
+them 8 MiB: without optimizations it keeps more of each request on the stack.
 
 ## What NativeLink does not read
 
