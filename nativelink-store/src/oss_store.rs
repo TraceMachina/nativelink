@@ -47,7 +47,7 @@ impl ResolveEndpoint for CnameResolver {
 
 impl OssStore {
     #[allow(clippy::new_ret_no_self)]
-    pub fn new<I, NowFn>(
+    pub async fn new<I, NowFn>(
         spec: &ExperimentalOssSpec,
         now_fn: NowFn,
     ) -> Result<Arc<S3Store<NowFn>>, Error>
@@ -57,12 +57,12 @@ impl OssStore {
     {
         let aws_spec = Self::build_aws_spec(spec)?;
         let http_client = TlsClient::new(&aws_spec.common)?;
-        Self::new_with_http_client(spec, http_client, now_fn)
+        Self::new_with_http_client(spec, http_client, now_fn).await
     }
 
     /// Allows wire tests to supply an HTTP client without contacting OSS.
     #[allow(clippy::new_ret_no_self)]
-    pub fn new_with_http_client<I, NowFn, C>(
+    pub async fn new_with_http_client<I, NowFn, C>(
         spec: &ExperimentalOssSpec,
         http_client: C,
         now_fn: NowFn,
@@ -115,11 +115,13 @@ impl OssStore {
             config = config.endpoint_url(endpoint);
         }
         S3Store::new_with_client_and_jitter(
+            "oss",
             &aws_spec,
             Client::from_conf(config.build()),
             spec.retry.make_jitter_fn(),
             now_fn,
         )
+        .await
     }
 
     pub fn endpoint(spec: &ExperimentalOssSpec) -> Result<String, Error> {

@@ -61,6 +61,7 @@ async fn simple_has_object_found() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -68,7 +69,8 @@ async fn simple_has_object_found() -> Result<(), Error> {
         s3_client,
         Arc::new(move |_delay| Duration::from_secs(0)),
         MockInstantWrapped::default,
-    )?;
+    )
+    .await?;
 
     let digest = DigestInfo::try_new(VALID_HASH1, 100).unwrap();
     let result = store.has(digest).await;
@@ -96,6 +98,7 @@ async fn simple_has_object_not_found() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -103,7 +106,8 @@ async fn simple_has_object_not_found() -> Result<(), Error> {
         s3_client,
         Arc::new(move |_delay| Duration::from_secs(0)),
         MockInstantWrapped::default,
-    )?;
+    )
+    .await?;
     let digest = DigestInfo::try_new(VALID_HASH1, 100).unwrap();
     let result = store.has(digest).await;
     assert_eq!(
@@ -155,6 +159,7 @@ async fn simple_has_retries() -> Result<(), Error> {
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
 
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             common: CommonObjectSpec {
@@ -171,7 +176,8 @@ async fn simple_has_retries() -> Result<(), Error> {
         s3_client,
         Arc::new(move |_delay| Duration::from_secs(0)),
         MockInstantWrapped::default,
-    )?;
+    )
+    .await?;
 
     let digest = DigestInfo::try_new(VALID_HASH1, 100).unwrap();
     let result = store.has(digest).await;
@@ -223,6 +229,7 @@ async fn simple_update_ac() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -230,7 +237,8 @@ async fn simple_update_ac() -> Result<(), Error> {
         s3_client,
         Arc::new(move |_delay| Duration::from_secs(0)),
         MockInstantWrapped::default,
-    )?;
+    )
+    .await?;
     let (mut tx, rx) = make_buf_channel_pair();
     // Make future responsible for processing the datastream
     // and forwarding it to the s3 backend/server.
@@ -296,6 +304,7 @@ async fn simple_get_ac() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -303,7 +312,8 @@ async fn simple_get_ac() -> Result<(), Error> {
         s3_client,
         Arc::new(move |_delay| Duration::from_secs(0)),
         MockInstantWrapped::default,
-    )?;
+    )
+    .await?;
 
     let store_data = store
         .get_part_unchunked(DigestInfo::try_new(VALID_HASH1, AC_ENTRY_SIZE)?, 0, None)
@@ -341,6 +351,7 @@ async fn smoke_test_get_part() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -348,7 +359,8 @@ async fn smoke_test_get_part() -> Result<(), Error> {
         s3_client,
         Arc::new(move |_delay| Duration::from_secs(0)),
         MockInstantWrapped::default,
-    )?;
+    )
+    .await?;
 
     store
         .get_part_unchunked(
@@ -402,6 +414,7 @@ async fn get_part_simple_retries() -> Result<(), Error> {
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
 
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             common: CommonObjectSpec {
@@ -418,7 +431,8 @@ async fn get_part_simple_retries() -> Result<(), Error> {
         s3_client,
         Arc::new(move |_delay| Duration::from_secs(0)),
         MockInstantWrapped::default,
-    )?;
+    )
+    .await?;
 
     let digest = DigestInfo::try_new(VALID_HASH1, 100).unwrap();
     let result = store.get_part_unchunked(digest, 0, None).await;
@@ -536,6 +550,7 @@ async fn multipart_update_large_cas() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -543,7 +558,8 @@ async fn multipart_update_large_cas() -> Result<(), Error> {
         s3_client,
         Arc::new(move |_delay| Duration::from_secs(0)),
         MockInstantWrapped::default,
-    )?;
+    )
+    .await?;
     store
         .update_oneshot(digest, send_data.clone().into())
         .await
@@ -579,6 +595,7 @@ async fn ensure_empty_string_in_stream_works_test() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -586,7 +603,8 @@ async fn ensure_empty_string_in_stream_works_test() -> Result<(), Error> {
         s3_client,
         Arc::new(move |_delay| Duration::from_secs(0)),
         MockInstantWrapped::default,
-    )?;
+    )
+    .await?;
 
     let (send_result, get_part_result) = join!(
         async move {
@@ -632,15 +650,19 @@ async fn get_part_is_zero_digest() -> Result<(), Error> {
         .http_client(mock_client)
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
-    let store = Arc::new(S3Store::new_with_client_and_jitter(
-        &ExperimentalAwsSpec {
-            bucket: BUCKET_NAME.to_string(),
-            ..Default::default()
-        },
-        s3_client,
-        Arc::new(move |_delay| Duration::from_secs(0)),
-        MockInstantWrapped::default,
-    )?);
+    let store = Arc::new(
+        S3Store::new_with_client_and_jitter(
+            "s3",
+            &ExperimentalAwsSpec {
+                bucket: BUCKET_NAME.to_string(),
+                ..Default::default()
+            },
+            s3_client,
+            Arc::new(move |_delay| Duration::from_secs(0)),
+            MockInstantWrapped::default,
+        )
+        .await?,
+    );
     let store_clone = store.clone();
     let (mut writer, mut reader) = make_buf_channel_pair();
 
@@ -675,6 +697,7 @@ async fn has_with_results_on_zero_digests() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -682,7 +705,8 @@ async fn has_with_results_on_zero_digests() -> Result<(), Error> {
         s3_client,
         Arc::new(move |_delay| Duration::from_secs(0)),
         MockInstantWrapped::default,
-    )?;
+    )
+    .await?;
 
     store.has_with_results(&keys, &mut results).await.unwrap();
     assert_eq!(results, vec![Some(0)]);
@@ -718,6 +742,7 @@ async fn has_with_expired_result() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             common: CommonObjectSpec {
@@ -729,7 +754,8 @@ async fn has_with_expired_result() -> Result<(), Error> {
         s3_client,
         Arc::new(move |_delay| Duration::from_secs(0)),
         MockInstantWrapped::default,
-    )?;
+    )
+    .await?;
 
     // Time starts at 1970-01-01 00:00:00.
     let digest = DigestInfo::try_new(VALID_HASH1, CAS_ENTRY_SIZE).unwrap();
@@ -888,6 +914,7 @@ async fn multipart_chunk_size_clamp_min() -> Result<(), Error> {
         .build();
     let s3_client = aws_sdk_s3::Client::from_conf(test_config);
     let store = S3Store::new_with_client_and_jitter(
+        "s3",
         &ExperimentalAwsSpec {
             bucket: BUCKET_NAME.to_string(),
             ..Default::default()
@@ -895,7 +922,8 @@ async fn multipart_chunk_size_clamp_min() -> Result<(), Error> {
         s3_client,
         Arc::new(move |_delay| Duration::from_secs(0)),
         MockInstantWrapped::default,
-    )?;
+    )
+    .await?;
     store
         .update_oneshot(digest, send_data.clone().into())
         .await

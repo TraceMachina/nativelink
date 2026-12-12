@@ -57,6 +57,7 @@ use tracing::{error, info};
 
 use crate::cas_utils::is_zero_digest;
 use crate::common_s3_utils::{BodyWrapper, TlsClient};
+use crate::deletion_service_client::DeletionServiceClient;
 
 // S3 object cannot be larger than this number. See:
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html
@@ -99,7 +100,10 @@ pub struct S3Store<NowFn> {
     #[metric(help = "The number of concurrent uploads allowed for multipart uploads")]
     multipart_max_concurrent_uploads: usize,
 
-    remove_callbacks: Mutex<Vec<RemoveCallback>>,
+    remove_callbacks: Arc<Mutex<Vec<RemoveCallback>>>,
+
+    #[allow(dead_code)] // here to keep it from being dropped
+    deletion_client: Option<DeletionServiceClient>,
 }
 
 impl<I, NowFn> S3Store<NowFn>
@@ -178,15 +182,31 @@ where
 
             Client::from_conf(config_builder.build())
         };
-        Self::new_with_client_and_jitter(spec, s3_client, jitter_fn, now_fn)
+        Self::new_with_client_and_jitter("s3", spec, s3_client, jitter_fn, now_fn).await
     }
 
-    pub fn new_with_client_and_jitter(
+    pub async fn new_with_client_and_jitter(
+        store_kind: &str, // So the S3-compatible stores get the correct named deletion client work
         spec: &ExperimentalAwsSpec,
         s3_client: Client,
         jitter_fn: Arc<dyn Fn(Duration) -> Duration + Send + Sync>,
         now_fn: NowFn,
     ) -> Result<Arc<Self>, Error> {
+        let remove_callbacks = Arc::new(Mutex::new(Vec::new()));
+        let deletion_client = if let Some(deletion_service) = &spec.common.deletion_service {
+            Some(
+                DeletionServiceClient::new(
+                    deletion_service,
+                    store_kind,
+                    &spec.bucket,
+                    Arc::downgrade(&remove_callbacks),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
         Ok(Arc::new(Self {
             s3_client: Arc::new(s3_client),
             now_fn,
@@ -212,7 +232,8 @@ where
                 .common
                 .multipart_max_concurrent_uploads
                 .unwrap_or(DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS),
-            remove_callbacks: Mutex::new(Vec::new()),
+            remove_callbacks,
+            deletion_client,
         }))
     }
 
