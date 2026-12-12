@@ -156,6 +156,18 @@ pub async fn slow_update_store_with_file<S: StoreDriver + ?Sized>(
     }
 }
 
+/// What a `has` answer means for the blob `digest` names. A copy of any
+/// other length is not the blob and counts as missing, which is what makes
+/// a client upload the blob again over it. For callers that ask about
+/// blobs: an action cache's value is not its key's blob.
+#[must_use]
+pub const fn blob_presence(digest: &DigestInfo, size: Option<u64>) -> Option<u64> {
+    match size {
+        Some(size) if size == digest.size_bytes() => Some(size),
+        _ => None,
+    }
+}
+
 /// Optimizations that stores may want to expose to the callers.
 /// This is useful for specific cases when the store can optimize the processing
 /// of the data being processed.
@@ -178,6 +190,11 @@ pub enum StoreOptimizations {
     /// channel overhead for direct Bytes writes. Stores with this optimization can
     /// accept complete data directly without going through the MPSC channel.
     SubscribesToUpdateOneshot,
+
+    /// The store may lose any key at any time (it evicts, it fails over), so
+    /// it is never the only home of data: a store above treats its failures
+    /// as misses and keeps the data in a store of record.
+    CacheTier,
 }
 
 /// A wrapper struct for [`StoreKey`] to work around
