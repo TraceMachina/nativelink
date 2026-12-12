@@ -3202,6 +3202,7 @@ where
     F: Fn(&str) -> bool + Send + Sync,
 {
     let spec = ExistenceCacheSpec {
+        lookup_timeout_seconds: 0,
         backend: StoreSpec::RedisStore(RedisSpec::default()), // Note: Not used.
         eviction_policy: Option::default(), // Not evicting here, we'll evict from Redis
     };

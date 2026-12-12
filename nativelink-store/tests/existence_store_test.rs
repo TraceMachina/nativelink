@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -47,6 +47,7 @@ const VALID_HASH1: &str = "0123456789abcdef0000000000000000000100000000000001234
 async fn simple_exist_cache_test() -> Result<(), Error> {
     const VALUE: &str = "123";
     let spec = ExistenceCacheSpec {
+        lookup_timeout_seconds: 0,
         backend: StoreSpec::Noop(NoopSpec::default()), // Note: Not used.
         eviction_policy: Option::default(),
     };
@@ -85,6 +86,7 @@ async fn simple_exist_cache_test() -> Result<(), Error> {
 async fn update_flags_existence_cache_test() -> Result<(), Error> {
     const VALUE: &str = "123";
     let spec = ExistenceCacheSpec {
+        lookup_timeout_seconds: 0,
         backend: StoreSpec::Noop(NoopSpec::default()),
         eviction_policy: Option::default(),
     };
@@ -108,6 +110,7 @@ async fn update_flags_existence_cache_test() -> Result<(), Error> {
 async fn get_part_caches_if_exact_size_set() -> Result<(), Error> {
     const VALUE: &str = "123";
     let spec = ExistenceCacheSpec {
+        lookup_timeout_seconds: 0,
         backend: StoreSpec::Noop(NoopSpec::default()),
         eviction_policy: Option::default(),
     };
@@ -145,6 +148,7 @@ async fn ensure_has_requests_do_let_evictions_happen() -> Result<(), Error> {
         .err_tip(|| "Failed to update store")?;
     let store = ExistenceCacheStore::new_with_time(
         &ExistenceCacheSpec {
+            lookup_timeout_seconds: 0,
             backend: StoreSpec::Noop(NoopSpec::default()),
             eviction_policy: Some(EvictionPolicy {
                 max_seconds: 0, // Explicitly set this level to "don't timeout"
@@ -172,6 +176,7 @@ async fn ensure_has_requests_do_let_evictions_happen() -> Result<(), Error> {
 async fn copes_with_dropped_items() -> Result<(), Error> {
     const VALUE: &str = "123";
     let spec = ExistenceCacheSpec {
+        lookup_timeout_seconds: 0,
         backend: StoreSpec::Noop(NoopSpec::default()), // Note: Not used.
         eviction_policy: Option::default(),
     };
@@ -302,6 +307,7 @@ async fn an_upload_for_a_blob_the_cache_believes_present_still_lands() -> Result
     let lossy = SilentlyEvictingStore::new();
     let store = ExistenceCacheStore::new(
         &ExistenceCacheSpec {
+            lookup_timeout_seconds: 0,
             backend: StoreSpec::Noop(NoopSpec::default()),
             eviction_policy: Some(EvictionPolicy {
                 max_seconds: 1800,
@@ -349,6 +355,7 @@ async fn an_aged_positive_asks_the_inner_store_again() -> Result<(), Error> {
     let lossy = SilentlyEvictingStore::new();
     let store = ExistenceCacheStore::new_with_time(
         &ExistenceCacheSpec {
+            lookup_timeout_seconds: 0,
             backend: StoreSpec::Noop(NoopSpec::default()),
             eviction_policy: Some(EvictionPolicy {
                 max_seconds: 600,
@@ -379,6 +386,7 @@ async fn an_aged_positive_asks_the_inner_store_again() -> Result<(), Error> {
 #[nativelink_test]
 async fn a_read_that_finds_nothing_stops_the_cache_vouching() -> Result<(), Error> {
     let spec = ExistenceCacheSpec {
+        lookup_timeout_seconds: 0,
         backend: StoreSpec::Noop(NoopSpec::default()),
         eviction_policy: Option::default(),
     };
@@ -408,6 +416,7 @@ async fn a_read_that_finds_nothing_stops_the_cache_vouching() -> Result<(), Erro
 
 fn existence_spec() -> ExistenceCacheSpec {
     ExistenceCacheSpec {
+        lookup_timeout_seconds: 0,
         backend: StoreSpec::Noop(NoopSpec::default()),
         eviction_policy: Option::default(),
     }
@@ -500,6 +509,8 @@ default_health_status_indicator!(FailingRemoveStore);
 struct GatedHasStore {
     inner: Arc<MemoryStore>,
     gate_has: AtomicBool,
+    has_calls: AtomicUsize,
+    aborted_has_calls: AtomicUsize,
     started: Notify,
     release: Notify,
 }
@@ -509,6 +520,8 @@ impl GatedHasStore {
         Arc::new(Self {
             inner: MemoryStore::new(&MemorySpec::default()),
             gate_has: AtomicBool::new(false),
+            has_calls: AtomicUsize::new(0),
+            aborted_has_calls: AtomicUsize::new(0),
             started: Notify::new(),
             release: Notify::new(),
         })
@@ -526,9 +539,20 @@ impl StoreDriver for GatedHasStore {
         keys: &[StoreKey<'_>],
         results: &mut [Option<u64>],
     ) -> Result<(), Error> {
+        self.has_calls.fetch_add(1, Ordering::SeqCst);
         if self.gate_has.load(Ordering::SeqCst) {
+            struct CountIfAborted<'a>(&'a AtomicUsize, bool);
+            impl Drop for CountIfAborted<'_> {
+                fn drop(&mut self) {
+                    if !self.1 {
+                        self.0.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            let mut guard = CountIfAborted(&self.aborted_has_calls, false);
             self.started.notify_one();
             self.release.notified().await;
+            guard.1 = true;
             for (key, result) in keys.iter().zip(results.iter_mut()) {
                 *result = Some(key.borrow().into_digest().size_bytes());
             }
@@ -821,5 +845,346 @@ async fn gated_has_during_remove_does_not_restore_stale_positive() -> Result<(),
     );
     assert_eq!(store.has(digest).await?, None);
     assert_eq!(inner.inner.has(digest).await?, None);
+    Ok(())
+}
+
+/// Concurrent requests for the same digest share a single backend lookup.
+#[nativelink_test]
+async fn concurrent_has_shares_one_backend_lookup() -> Result<(), Error> {
+    let inner = GatedHasStore::new();
+    let store = ExistenceCacheStore::new(&existence_spec(), Store::new(inner.clone()));
+    let digest = DigestInfo::try_new(VALID_HASH1, 3).unwrap();
+
+    inner.gate_has.store(true, Ordering::SeqCst);
+    let tasks: Vec<_> = (0..4)
+        .map(|_| {
+            let store = store.clone();
+            spawn!("concurrent_existence_has", async move {
+                store.has(digest).await
+            })
+        })
+        .collect();
+    inner.started.notified().await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    // A single release: a second backend lookup would hang the test.
+    inner.release.notify_one();
+    for task in tasks {
+        assert_eq!(task.await.expect("has() should finish")?, Some(3));
+    }
+    assert_eq!(inner.has_calls.load(Ordering::SeqCst), 1);
+    assert!(store.exists_in_cache(&digest).await);
+    Ok(())
+}
+
+/// A client that gives up on `has()` (Siso allows 10s) must not leave the
+/// backend lookup running: nobody is waiting for the answer.
+#[nativelink_test]
+async fn cancelled_has_stops_the_backend_lookup() -> Result<(), Error> {
+    let inner = GatedHasStore::new();
+    let store = ExistenceCacheStore::new(&existence_spec(), Store::new(inner.clone()));
+    let digest = DigestInfo::try_new(VALID_HASH1, 3).unwrap();
+
+    inner.gate_has.store(true, Ordering::SeqCst);
+    let has_store = store.clone();
+    let has_task = spawn!("cancelled_existence_has", async move {
+        has_store.has(digest).await
+    });
+    inner.started.notified().await;
+    drop(has_task); // Aborts the request while the backend lookup is running.
+
+    let mut aborted = false;
+    for _ in 0..200 {
+        if inner.aborted_has_calls.load(Ordering::SeqCst) == 1 {
+            aborted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        aborted,
+        "backend lookup must be aborted with its last waiter"
+    );
+    assert!(!store.exists_in_cache(&digest).await);
+
+    // The abandoned lookup must not be joined by a later request.
+    inner.gate_has.store(false, Ordering::SeqCst);
+    assert_eq!(store.has(digest).await?, None, "not stored in the backend");
+    assert_eq!(inner.has_calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+/// When the request running a lookup goes away while another still waits for
+/// it, the backend call is dropped and the waiting request takes over, so it
+/// is still answered.
+#[nativelink_test]
+async fn waiting_request_takes_over_a_cancelled_lookup() -> Result<(), Error> {
+    let inner = GatedHasStore::new();
+    let store = ExistenceCacheStore::new(&existence_spec(), Store::new(inner.clone()));
+    let digest = DigestInfo::try_new(VALID_HASH1, 3).unwrap();
+
+    inner.gate_has.store(true, Ordering::SeqCst);
+    let first_store = store.clone();
+    let first = spawn!("first_existence_has", async move {
+        first_store.has(digest).await
+    });
+    inner.started.notified().await;
+    let second_store = store.clone();
+    let second = spawn!("second_existence_has", async move {
+        second_store.has(digest).await
+    });
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        inner.has_calls.load(Ordering::SeqCst),
+        1,
+        "joined, not repeated"
+    );
+    drop(first);
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(inner.aborted_has_calls.load(Ordering::SeqCst), 1);
+    inner.release.notify_one();
+    assert_eq!(second.await.expect("has() should finish")?, Some(3));
+    assert_eq!(inner.has_calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+/// Requests that overlap in some digests each get the right answer for every
+/// digest, whichever lookup it comes from.
+#[nativelink_test]
+async fn overlapping_requests_get_the_right_answer_per_digest() -> Result<(), Error> {
+    let inner = GatedHasStore::new();
+    let store = ExistenceCacheStore::new(&existence_spec(), Store::new(inner.clone()));
+    let a = DigestInfo::try_new(VALID_HASH1, 3).unwrap();
+    let b = DigestInfo::try_new(&format!("{:064x}", 4), 4).unwrap();
+    let c = DigestInfo::try_new(&format!("{:064x}", 5), 5).unwrap();
+    let x = DigestInfo::try_new(&format!("{:064x}", 6), 6).unwrap();
+
+    inner.gate_has.store(true, Ordering::SeqCst);
+    let first_store = store.clone();
+    let first = spawn!("first_overlap_has", async move {
+        let keys: Vec<StoreKey<'_>> = vec![a.into(), b.into(), c.into()];
+        let mut results = vec![None; keys.len()];
+        first_store
+            .as_store_driver_pin()
+            .has_with_results(&keys, &mut results)
+            .await
+            .map(|()| results)
+    });
+    inner.started.notified().await;
+    let second_store = store.clone();
+    let second = spawn!("second_overlap_has", async move {
+        let keys: Vec<StoreKey<'_>> = vec![c.into(), x.into()];
+        let mut results = vec![None; keys.len()];
+        second_store
+            .as_store_driver_pin()
+            .has_with_results(&keys, &mut results)
+            .await
+            .map(|()| results)
+    });
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    // Two lookups are running: [a, b, c] and [x]. `c` joined the first.
+    inner.release.notify_waiters();
+    assert_eq!(
+        first.await.expect("has() should finish")?,
+        vec![Some(3), Some(4), Some(5)]
+    );
+    assert_eq!(
+        second.await.expect("has() should finish")?,
+        vec![Some(5), Some(6)]
+    );
+    assert_eq!(inner.has_calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+/// A request that arrives after a removal must not join a lookup that started
+/// before it, and that lookup must not leave the removed digest cached.
+#[nativelink_test]
+async fn removal_during_a_lookup_starts_a_new_one_and_is_not_overwritten() -> Result<(), Error> {
+    let inner = GatedHasStore::new();
+    let store = ExistenceCacheStore::new(&existence_spec(), Store::new(inner.clone()));
+    let digest = DigestInfo::try_new(VALID_HASH1, 3).unwrap();
+
+    inner.gate_has.store(true, Ordering::SeqCst);
+    let first_store = store.clone();
+    let first = spawn!(
+        "first_removed_has",
+        async move { first_store.has(digest).await }
+    );
+    inner.started.notified().await;
+    store.remove_from_cache(&digest).await;
+    let second_store = store.clone();
+    let second = spawn!("second_removed_has", async move {
+        second_store.has(digest).await
+    });
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        inner.has_calls.load(Ordering::SeqCst),
+        2,
+        "no join across a removal"
+    );
+    inner.release.notify_waiters();
+    first.await.expect("has() should finish")?;
+    second.await.expect("has() should finish")?;
+
+    // The first lookup answered before the removal took effect, the second
+    // after it, so the digest is cached by the second only.
+    assert!(store.exists_in_cache(&digest).await);
+    Ok(())
+}
+
+/// With `lookup_timeout_seconds` set, a slow backend yields a partial answer
+/// (unchecked blobs reported missing) instead of an error or a long wait, and
+/// the lookup is stopped rather than left running.
+#[nativelink_test]
+async fn lookup_timeout_answers_early_and_stops_the_lookup() -> Result<(), Error> {
+    tokio::time::pause();
+    let inner = GatedHasStore::new();
+    let spec = ExistenceCacheSpec {
+        lookup_timeout_seconds: 9,
+        ..existence_spec()
+    };
+    let store = ExistenceCacheStore::new(&spec, Store::new(inner.clone()));
+    let digest = DigestInfo::try_new(VALID_HASH1, 3).unwrap();
+
+    inner.gate_has.store(true, Ordering::SeqCst);
+    // Virtual time advances by itself while everything waits on the gate.
+    assert_eq!(
+        store.has(digest).await?,
+        None,
+        "partial answer after timeout"
+    );
+    assert!(!store.exists_in_cache(&digest).await);
+
+    let mut aborted = false;
+    for _ in 0..200 {
+        if inner.aborted_has_calls.load(Ordering::SeqCst) == 1 {
+            aborted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(aborted, "timed out lookup must be aborted");
+    Ok(())
+}
+
+/// Inner store whose `has` answers instantly for digests with hash `fast`
+/// and never for the rest, to see what survives a timeout.
+#[derive(Debug, MetricsComponent)]
+struct SplitSpeedStore {
+    inner: Arc<MemoryStore>,
+}
+
+#[async_trait]
+impl StoreDriver for SplitSpeedStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        // A key of size 1 marks a chunk that never answers.
+        if keys
+            .iter()
+            .any(|key| key.borrow().into_digest().size_bytes() == 1)
+        {
+            return core::future::pending().await;
+        }
+        for (key, result) in keys.iter().zip(results.iter_mut()) {
+            *result = Some(key.borrow().into_digest().size_bytes());
+        }
+        Ok(())
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        Pin::new(self.inner.as_ref())
+            .update(key, reader, size_info)
+            .await
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        Pin::new(self.inner.as_ref())
+            .get_part(key, writer, offset, length)
+            .await
+    }
+
+    fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(SplitSpeedStore);
+
+/// A timeout keeps the chunks that already finished and only gives up on the
+/// ones that did not.
+#[nativelink_test]
+async fn lookup_timeout_keeps_finished_chunks() -> Result<(), Error> {
+    tokio::time::pause();
+    let inner = Arc::new(SplitSpeedStore {
+        inner: MemoryStore::new(&MemorySpec::default()),
+    });
+    let spec = ExistenceCacheSpec {
+        lookup_timeout_seconds: 9,
+        ..existence_spec()
+    };
+    let store = ExistenceCacheStore::new(&spec, Store::new(inner));
+
+    // The first 256 digests include one that never answers (size 1) so their
+    // lookup never finishes; the next 256 answer at once. The finished lookup
+    // is collected although it is awaited after the unfinished one.
+    let mut digests: Vec<DigestInfo> = (0..512_u64)
+        .map(|i| DigestInfo::try_new(&format!("{i:064x}"), 3).unwrap())
+        .collect();
+    digests[0] = DigestInfo::try_new(&format!("{:064x}", 999), 1).unwrap();
+    let keys: Vec<StoreKey<'_>> = digests.iter().map(|d| (*d).into()).collect();
+    let mut results = vec![None; keys.len()];
+    store
+        .as_store_driver_pin()
+        .has_with_results(&keys, &mut results)
+        .await?;
+    assert!(
+        results[..256].iter().all(Option::is_none),
+        "unfinished lookup reported missing"
+    );
+    assert!(
+        results[256..].iter().all(|r| *r == Some(3)),
+        "finished lookup kept"
+    );
+    assert!(store.exists_in_cache(&digests[300]).await);
+    assert!(!store.exists_in_cache(&digests[1]).await);
     Ok(())
 }
