@@ -74,9 +74,15 @@ fn an_abort_exits_without_a_core_dump() {
 
 #[test]
 fn a_stack_overflow_exits_without_a_core_dump() {
-    let output = crash_in_a_child("a_stack_overflow_exits_without_a_core_dump", &[], || {
-        core::hint::black_box(deeper(0));
-    });
+    // Under AddressSanitizer its own SIGSEGV handler would report the overflow
+    // and exit 1 before Rust's overflow handler runs; no-op in other builds.
+    let output = crash_in_a_child(
+        "a_stack_overflow_exits_without_a_core_dump",
+        &[("ASAN_OPTIONS", "handle_segv=0")],
+        || {
+            core::hint::black_box(deeper(0));
+        },
+    );
     assert_exited_without_a_core_dump(&output);
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("has overflowed its stack"),
