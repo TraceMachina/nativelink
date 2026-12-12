@@ -283,6 +283,9 @@ enum OverLimit {
     MemoryPressure {
         observed_kb: u64,
         full_avg10_percent: u64,
+        /// Chosen from `memory.events` on a kernel without PSI; the percent
+        /// is then the share of the limit the cgroup could not reclaim.
+        without_psi: bool,
     },
 }
 
@@ -302,6 +305,9 @@ pub struct ActionMemoryWatch {
     /// The memory reservation the action runs under, 0 when it has none.
     reserved_memory_kb: AtomicU64,
     kill_requested_percent: AtomicU64,
+    /// Set with `kill_requested_percent` when the monitor read
+    /// `memory.events` because the kernel has no PSI.
+    kill_without_psi: AtomicBool,
     /// Every process group the sampler last found holding the action's
     /// processes. A test that `set -m` put in a group of its own keeps
     /// nothing linking it to the action once its wrapper exits; this is
@@ -726,6 +732,7 @@ async fn sample_action_resource_usage(
                 .send(OverLimit::MemoryPressure {
                     observed_kb: last_memory_kb,
                     full_avg10_percent,
+                    without_psi: ceilings.watch.kill_without_psi.load(Ordering::Relaxed),
                 })
                 .is_err()
         {
@@ -3440,6 +3447,16 @@ impl RunningActionImpl {
             .store(full_avg10_percent.max(1), Ordering::Relaxed);
     }
 
+    /// [`Self::request_memory_pressure_kill`] on a kernel without PSI,
+    /// naming the share of the worker's memory limit (0 to 100) its cgroup
+    /// could not reclaim.
+    pub fn request_memory_limit_kill(&self, pinned_percent: u64) {
+        self.memory_watch
+            .kill_without_psi
+            .store(true, Ordering::Relaxed);
+        self.request_memory_pressure_kill(pinned_percent);
+    }
+
     pub fn new(
         execution_metadata: ExecutionMetadata,
         operation_id: OperationId,
@@ -4656,7 +4673,7 @@ impl RunningActionImpl {
                         )));
 
                     }
-                    OverLimit::MemoryPressure { observed_kb, full_avg10_percent } => {
+                    OverLimit::MemoryPressure { observed_kb, full_avg10_percent, without_psi } => {
                         self.running_actions_manager.metrics.memory_pressure_kills.inc();
                         kill_reason = Some(KillReason::Memory);
                         // The worker is thrashing; no grace here either.
@@ -4674,6 +4691,7 @@ impl RunningActionImpl {
                             reserved_kb,
                             observed_kb,
                             full_avg10_percent,
+                            without_psi,
                             "Action killed under sustained worker memory pressure"
                         );
                         let why = if observed_kb > reserved_kb {
@@ -4687,14 +4705,22 @@ impl RunningActionImpl {
                                  {observed_kb} KiB, within its reservation of {reserved_kb} KiB."
                             )
                         };
+                        let seen = if without_psi {
+                            format!(
+                                "the worker's cgroup kept reaching its memory limit for {after_s} s with \
+                                 {full_avg10_percent}% of that limit in memory it could not reclaim \
+                                 (this kernel has no memory.pressure)"
+                            )
+                        } else {
+                            format!(
+                                "the worker's cgroup spent {full_avg10_percent}% of the last 10 s with every task \
+                                 stalled on memory for {after_s} s"
+                            )
+                        };
                         let mut state = self.state.lock();
                         state.error = Error::merge_option(state.error.take(), Some(Error::new(
                             Code::FailedPrecondition,
-                            format!(
-                                "Action was killed under worker memory pressure: the worker's cgroup spent \
-                                 {full_avg10_percent}% of the last 10 s with every task stalled on memory for {after_s} s, \
-                                 and {why}"
-                            ),
+                            format!("Action was killed under worker memory pressure: {seen}, and {why}"),
                         )));
                     }
                 },
@@ -6741,7 +6767,7 @@ impl RunningActionsManagerImpl {
 impl RunningActionsManagerImpl {
     /// Starts the memory pressure monitor once, when a pressure kill is
     /// configured. It holds a weak reference, so it ends with the manager.
-    fn ensure_memory_pressure_monitor(self: &Arc<Self>) {
+    pub(crate) fn ensure_memory_pressure_monitor(self: &Arc<Self>) {
         let Some(policy) = self
             .execution_configuration
             .resource_enforcement
@@ -6781,35 +6807,75 @@ impl RunningActionsManagerImpl {
 /// to end (see [`PressureWindow`] and [`pick_pressure_victim`]). The kill
 /// reaches the scheduler as a memory kill, so the action comes back with a
 /// larger reservation instead of thrashing this worker until it is evicted.
-/// Ends when the manager is dropped, or at once when no `memory.pressure`
-/// is readable.
+/// On a kernel without PSI it reads `memory.events` instead, and a sample
+/// counts when [`crate::capacity::at_memory_limit`] says so. Ends when the
+/// manager is dropped, or at once when neither can be read.
 #[cfg(target_os = "linux")]
 async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, policy: PressureKill) {
-    let Some(path) = crate::capacity::memory_pressure_file() else {
-        warn!(
-            "no readable memory.pressure for this worker's cgroup (cgroup v2 only); the memory pressure kill stays off"
-        );
-        return;
+    use crate::capacity::{PressureSource, at_memory_limit, read_file, read_memory_limit_sample};
+    let source = match crate::capacity::memory_pressure_source() {
+        Ok(source) => source,
+        Err(why) => {
+            warn!(
+                %why,
+                "no readable memory.pressure or memory.events for this worker's cgroup (cgroup v2 only); the memory pressure kill stays off"
+            );
+            return;
+        }
     };
-    info!(
-        path = %path.display(),
-        full_avg10_percent = policy.full_avg10_percent,
-        after_s = policy.after.as_secs(),
-        "Memory pressure kill armed"
-    );
+    let mut last_max = 0;
+    match &source {
+        PressureSource::Psi(path) => info!(
+            mode = "psi",
+            path = %path.display(),
+            full_avg10_percent = policy.full_avg10_percent,
+            after_s = policy.after.as_secs(),
+            "Memory pressure kill armed"
+        ),
+        PressureSource::Events {
+            dir,
+            limit_kb,
+            no_psi,
+        } => {
+            last_max = read_memory_limit_sample(dir, read_file).map_or(0, |(max, _)| max);
+            warn!(
+                mode = "memory.events",
+                cgroup = %dir.display(),
+                limit_kb,
+                %no_psi,
+                after_s = policy.after.as_secs(),
+                "Memory pressure kill armed without PSI: it counts the cgroup reaching memory.max with 90% or more of it unreclaimable, and memory_pressure_kill_percent does not apply"
+            );
+        }
+    }
     let mut window = PressureWindow::new(policy.full_avg10_percent, policy.after);
     loop {
         tokio::time::sleep(MEMORY_PRESSURE_SAMPLE_INTERVAL).await;
         let Some(manager) = manager.upgrade() else {
             return;
         };
-        let Some(full_avg10) = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| crate::capacity::parse_pressure_full_avg10(&text))
-        else {
-            continue;
+        // What the window judges, and the percent the kill names.
+        let (reading, percent) = match &source {
+            PressureSource::Psi(path) => {
+                let Some(full_avg10) = std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| crate::capacity::parse_pressure_full_avg10(&text))
+                else {
+                    continue;
+                };
+                (full_avg10, whole_percent(full_avg10))
+            }
+            PressureSource::Events { dir, limit_kb, .. } => {
+                let Some((max, pinned_kb)) = read_memory_limit_sample(dir, read_file) else {
+                    continue;
+                };
+                let at_limit = at_memory_limit(last_max, max, pinned_kb, *limit_kb);
+                last_max = max;
+                let pinned_percent = (pinned_kb.saturating_mul(100) / (*limit_kb).max(1)).min(100);
+                (if at_limit { 100.0 } else { 0.0 }, pinned_percent)
+            }
         };
-        if !window.observe(full_avg10, Instant::now()) {
+        if !window.observe(reading, Instant::now()) {
             continue;
         }
         let running: Vec<Arc<RunningActionImpl>> = manager
@@ -6818,6 +6884,7 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
             .values()
             .filter_map(Weak::upgrade)
             .collect();
+        let without_psi = matches!(source, PressureSource::Events { .. });
         let Some(victim) = pick_pressure_victim(
             running.iter().map(|action| PressureCandidate {
                 item: action,
@@ -6830,7 +6897,8 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
                 .or(manager.pod_memory_limit_kb),
         ) else {
             warn!(
-                full_avg10,
+                percent,
+                without_psi,
                 running = running.len(),
                 "Worker under sustained memory pressure with no sampled action to kill"
             );
@@ -6838,13 +6906,18 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
         };
         warn!(
             operation_id = ?victim.operation_id,
-            full_avg10,
+            percent,
+            without_psi,
             observed_kb = victim.memory_watch.last_memory_kb(),
             reserved_kb = victim.memory_watch.reserved_memory_kb(),
             running = running.len(),
             "Worker under sustained memory pressure; killing the action furthest over its reservation, or holding the most memory"
         );
-        victim.request_memory_pressure_kill(whole_percent(full_avg10));
+        if without_psi {
+            victim.request_memory_limit_kill(percent);
+        } else {
+            victim.request_memory_pressure_kill(percent);
+        }
     }
 }
 

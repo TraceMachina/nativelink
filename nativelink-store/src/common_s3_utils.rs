@@ -46,16 +46,18 @@ use nativelink_config::stores::CommonObjectSpec;
 // ie: Don't import make_input_err!() to help prevent this.
 use nativelink_error::{Code, Error, make_err};
 use nativelink_util::buf_channel::DropCloserReadHalf;
+use nativelink_util::metrics::record_object_store_request_wait;
 use nativelink_util::retry::{Retrier, RetryResult};
 use nativelink_util::{background_spawn, fs};
 use parking_lot::Mutex;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, Sleep, sleep};
 use tracing::{info, warn};
 
 /// Failed multipart uploads the process aborts at once. Past this, an
 /// upload's parts are left to the bucket's lifecycle rule for incomplete
 /// uploads, so an outage that fails many uploads does not pile up aborts.
-static ABORTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+static ABORTS: Semaphore = Semaphore::const_new(16);
 
 /// Failed multipart uploads left to the bucket's lifecycle rule because
 /// [`ABORTS`] was full.
@@ -67,13 +69,32 @@ pub fn multipart_aborts_left_to_lifecycle() -> u64 {
     ABORTS_LEFT.load(Ordering::Relaxed)
 }
 
+/// A permit from the S3 store's request pool when its requests are bounded,
+/// counted on `store.object.request_waits` when none was free. See
+/// `CommonObjectSpec::max_concurrent_requests`.
+pub(crate) async fn request_permit(
+    requests: Option<&Arc<Semaphore>>,
+) -> Option<OwnedSemaphorePermit> {
+    let requests = requests?;
+    if requests.available_permits() == 0 {
+        record_object_store_request_wait("s3");
+    }
+    Some(
+        Arc::clone(requests)
+            .acquire_owned()
+            .await
+            .expect("The request permit pool is never closed"),
+    )
+}
+
 /// Aborts a failed multipart upload on a task of its own, so the upload's
-/// error is not held up by the abort's retries. An upload the endpoint no
-/// longer has is gone already and is not asked about again.
+/// error is not held up by the abort's retries or by `requests`. An upload
+/// the endpoint no longer has is gone already and is not asked about again.
 pub(crate) fn abort_multipart_upload(
     store: &'static str,
     client: Arc<aws_sdk_s3::Client>,
     retrier: Retrier,
+    requests: Option<Arc<Semaphore>>,
     bucket: String,
     key: String,
     upload_id: String,
@@ -90,9 +111,12 @@ pub(crate) fn abort_multipart_upload(
     };
     background_spawn!("abort_multipart_upload", async move {
         let _slot = slot;
-        let (client, bucket, key, upload_id) = (&client, &bucket, &key, &upload_id);
+        let (client, requests, bucket, key, upload_id) =
+            (&client, &requests, &bucket, &key, &upload_id);
         let result = retrier
             .retry(futures::stream::unfold((), move |()| async move {
+                // Each attempt takes its own, so none is held across a retry's wait.
+                let _request_permit = request_permit(requests.as_ref()).await;
                 let result = client
                     .abort_multipart_upload()
                     .bucket(bucket)
