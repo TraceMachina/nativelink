@@ -26,6 +26,7 @@ use aws_config::default_provider::credentials::DefaultCredentialsChain;
 use aws_config::provider_config::ProviderConfig;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::Region;
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::create_multipart_upload::CreateMultipartUploadOutput;
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
@@ -634,7 +635,7 @@ where
         offset: u64,
         length: Option<u64>,
     ) -> Result<(), Error> {
-        if is_zero_digest(key.borrow()) {
+        if is_zero_digest(key.borrow()) || length == Some(0) {
             writer
                 .send_eof()
                 .err_tip(|| "Failed to send zero EOF in ONTAP S3 store get_part")?;
@@ -642,22 +643,28 @@ where
         }
 
         let s3_path = &self.make_s3_path(&key);
+        // The range's end is inclusive.
         let end_read_byte = length
-            .map_or(Some(None), |length| Some(offset.checked_add(length)))
+            .map_or(Some(None), |length| Some(offset.checked_add(length - 1)))
             .err_tip(|| "Integer overflow protection triggered")?;
+        // A store above may have sent the first bytes already; a retry skips
+        // only what this read sent.
+        let sent_before = writer.get_bytes_written();
+        let key = &key;
 
         self.retrier
             .retry(unfold(writer, move |writer| async move {
+                let start = offset + writer.get_bytes_written() - sent_before;
+                let range = format!(
+                    "bytes={start}-{}",
+                    end_read_byte.map_or_else(String::new, |v| v.to_string())
+                );
                 let result = self
                     .s3_client
                     .get_object()
                     .bucket(&self.bucket)
                     .key(s3_path)
-                    .range(format!(
-                        "bytes={}-{}",
-                        offset + writer.get_bytes_written(),
-                        end_read_byte.map_or_else(String::new, |v| v.to_string())
-                    ))
+                    .range(&range)
                     .send()
                     .await;
 
@@ -725,6 +732,45 @@ where
                             ),
                             writer,
                         )),
+                        // A read that starts where the object ends is empty,
+                        // as in the other stores. A digest names the size.
+                        other
+                            if other.code() == Some("InvalidRange")
+                                && match key {
+                                    StoreKey::Digest(digest) => digest.size_bytes() == start,
+                                    StoreKey::Str(_) => {
+                                        self.has(key.borrow()).await.ok().flatten() == Some(start)
+                                    }
+                                } =>
+                        {
+                            let result = writer.send_eof().map_or_else(
+                                |e| {
+                                    RetryResult::Err(
+                                        Error::from_std_err(Code::Aborted, &e)
+                                            .append("Failed to send EOF to consumer in ONTAP S3"),
+                                    )
+                                },
+                                RetryResult::Ok,
+                            );
+                            Some((result, writer))
+                        }
+                        // The object ends before the range starts: a copy
+                        // shorter than the read, which no retry lengthens.
+                        other if other.code() == Some("InvalidRange") => {
+                            event!(
+                                Level::WARN,
+                                key = %s3_path,
+                                range,
+                                "ONTAP S3 object is shorter than the range read; treating it as missing"
+                            );
+                            Some((
+                                RetryResult::Err(
+                                    Error::from_std_err(Code::NotFound, &other)
+                                        .append("ONTAP S3 object is shorter than the range read"),
+                                ),
+                                writer,
+                            ))
+                        }
                         other => Some((
                             RetryResult::Retry(
                                 Error::from_std_err(Code::Unavailable, &other)

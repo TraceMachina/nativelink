@@ -224,21 +224,110 @@ pub fn parse_pressure_full_avg10(text: &str) -> Option<f64> {
     })
 }
 
-/// The `memory.pressure` file that describes this worker: the one in the
+/// What the memory pressure kill watches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PressureSource {
+    /// A `memory.pressure` that reads.
+    Psi(PathBuf),
+    /// The nearest limited cgroup, for a kernel without PSI: its
+    /// `memory.events`, `memory.current` and `memory.stat` (see
+    /// [`at_memory_limit`]). `no_psi` says why `memory.pressure` was not used.
+    Events {
+        dir: PathBuf,
+        limit_kb: u64,
+        no_psi: String,
+    },
+}
+
+/// Picks what the memory pressure kill watches. `memory.pressure` in the
 /// nearest limited cgroup (the limit the kernel enforces, see
-/// [`find_limit`]), else the one in the worker's own cgroup directory.
-/// `None` where neither exists: cgroup v1, a kernel without PSI, or a
-/// cgroup root, which has no `memory.pressure`.
+/// [`find_limit`]), else in `own`, when it reads; a kernel booted without
+/// PSI still lists the file on some versions and fails the read with
+/// `EOPNOTSUPP`. Otherwise the limited cgroup's `memory.events`. `Err` says
+/// why neither is there: cgroup v1, or no memory limit at any level.
+pub fn pressure_source(
+    own: &Path,
+    mount_root: &Path,
+    read: impl Fn(&Path) -> std::io::Result<String>,
+) -> Result<PressureSource, String> {
+    let limited = find_limit(own, mount_root, "memory.max", |path| read(path).ok());
+    let mut no_psi = Vec::new();
+    for dir in limited.iter().map(|(dir, _)| dir.as_path()).chain([own]) {
+        let path = dir.join("memory.pressure");
+        match read(&path) {
+            Ok(text) if parse_pressure_full_avg10(&text).is_some() => {
+                return Ok(PressureSource::Psi(path));
+            }
+            Ok(_) => no_psi.push(format!("{}: no full avg10 line", path.display())),
+            Err(err) => no_psi.push(format!("{}: {err}", path.display())),
+        }
+    }
+    no_psi.dedup();
+    let no_psi = no_psi.join("; ");
+    let Some((dir, max)) = limited else {
+        return Err(format!(
+            "{no_psi}; and no memory.max limit to watch instead"
+        ));
+    };
+    let limit_kb = parse_memory_current_kb(max.trim())
+        .ok_or_else(|| format!("{no_psi}; and {}/memory.max is {max:?}", dir.display()))?;
+    if read_memory_limit_sample(&dir, |path| read(path).ok()).is_none() {
+        return Err(format!(
+            "{no_psi}; and {} has no readable memory.events, memory.current and memory.stat",
+            dir.display()
+        ));
+    }
+    Ok(PressureSource::Events {
+        dir,
+        limit_kb,
+        no_psi,
+    })
+}
+
+/// [`pressure_source`] for this process on the live system.
 #[cfg(target_os = "linux")]
-pub fn memory_pressure_file() -> Option<PathBuf> {
-    let mount_root = Path::new("/sys/fs/cgroup");
-    let own = cgroup_dir();
-    let limited = find_limit(&own, mount_root, "memory.max", read_file).map(|(dir, _)| dir);
-    [limited, Some(own)]
-        .into_iter()
-        .flatten()
-        .map(|dir| dir.join("memory.pressure"))
-        .find(|path| path.is_file())
+pub fn memory_pressure_source() -> Result<PressureSource, String> {
+    pressure_source(&cgroup_dir(), Path::new("/sys/fs/cgroup"), |path| {
+        std::fs::read_to_string(path)
+    })
+}
+
+/// Memory charged to a cgroup that the kernel cannot drop without swap, in
+/// KiB: `memory.current` less the page cache (`file` in `memory.stat`),
+/// with `shmem`, which `file` counts but only swap frees, added back, and
+/// less `slab_reclaimable` (dentries and inodes), which the kernel shrinks
+/// at the limit too.
+pub fn parse_pinned_kb(memory_current: &str, memory_stat: &str) -> Option<u64> {
+    let current_kb = parse_memory_current_kb(memory_current)?;
+    let file = keyed_value(memory_stat, "file")?;
+    let shmem = keyed_value(memory_stat, "shmem").unwrap_or(0);
+    let slab_reclaimable = keyed_value(memory_stat, "slab_reclaimable").unwrap_or(0);
+    let reclaimable = file.saturating_sub(shmem).saturating_add(slab_reclaimable);
+    Some(current_kb.saturating_sub(reclaimable / 1024))
+}
+
+/// The `max` counter of `memory.events` in `dir` and the cgroup's pinned
+/// memory (see [`parse_pinned_kb`]). `None` when any of the three files
+/// does not read.
+pub fn read_memory_limit_sample(
+    dir: &Path,
+    read: impl Fn(&Path) -> Option<String>,
+) -> Option<(u64, u64)> {
+    let max = keyed_value(&read(&dir.join("memory.events"))?, "max")?;
+    let pinned_kb = parse_pinned_kb(
+        &read(&dir.join("memory.current"))?,
+        &read(&dir.join("memory.stat"))?,
+    )?;
+    Some((max, pinned_kb))
+}
+
+/// The fallback's reading of memory pressure: the cgroup reached its
+/// `memory.max` since the last sample (`max` in `memory.events` rose) with
+/// memory it cannot reclaim filling 90% or more of it. Reaching the limit
+/// alone is not enough: page cache from a busy worker's I/O fills the
+/// cgroup to its limit all the time, and the kernel drops it cheaply.
+pub const fn at_memory_limit(last_max: u64, max: u64, pinned_kb: u64, limit_kb: u64) -> bool {
+    max > last_max && limit_kb > 0 && pinned_kb.saturating_mul(10) >= limit_kb.saturating_mul(9)
 }
 
 /// Whether a `cpu.max` or `memory.max` value is "no limit": `max`, or for
@@ -273,7 +362,7 @@ pub fn find_limit(
     }
 }
 
-fn read_file(path: &Path) -> Option<String> {
+pub(crate) fn read_file(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
