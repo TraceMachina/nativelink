@@ -98,14 +98,14 @@ mod tests {
     use nativelink_worker::running_actions_manager::MemoryLimit;
     #[cfg(target_family = "unix")]
     use nativelink_worker::running_actions_manager::download_to_directory_bounded;
-    #[cfg(target_family = "unix")]
-    use nativelink_worker::running_actions_manager::free_disk_kb;
     use nativelink_worker::running_actions_manager::{
         Callbacks, ExecutionConfiguration, KillReason, PersistentWorkersSettings,
         ResourceEnforcement, RunningAction, RunningActionImpl, RunningActionsManager,
         RunningActionsManagerArgs, RunningActionsManagerImpl, classify_outcome,
         download_to_directory, log_excerpt, parse_kb_field, with_input_fetch_stats, with_phases,
     };
+    #[cfg(target_family = "unix")]
+    use nativelink_worker::running_actions_manager::{disk_capacity_kb, free_disk_kb};
     use pretty_assertions::assert_eq;
     use prost::Message;
     #[cfg(target_family = "unix")]
@@ -5066,102 +5066,73 @@ exit 0
         let root_action_directory = make_temp_path("root_action_directory");
         fs::create_dir_all(&root_action_directory).await?;
 
-        let running_actions_manager =
-            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
-                root_action_directory: root_action_directory.clone(),
-                execution_configuration: ExecutionConfiguration {
-                    persistent_workers: PersistentWorkersSettings::default(),
-                    // The guard alone: the memory axis is off.
-                    resource_enforcement: Some(ResourceEnforcement {
-                        memory: None,
-                        disk_property_name: Some("disk_kb".to_string()),
-                        disk_soft: false,
-                        disk_headroom_percent: 20,
-                        pressure_kill: None,
-                    }),
-                    ..Default::default()
-                },
-                cas_store: cas_store.clone(),
-                ac_store: None,
-                historical_store: Store::new(cas_store.clone()),
-                upload_action_result_config: &UploadActionResultConfig {
-                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
-                    ..Default::default()
-                },
-                max_action_timeout: Duration::MAX,
-                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
-                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
-                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
-                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
-                timeout_handled_externally: false,
-                active_input_leases: false,
-                #[cfg(target_os = "linux")]
-                readonly_input_mounts: Vec::new(),
-                directory_cache: None,
-                #[cfg(target_os = "linux")]
-                use_namespaces: use_namespaces(),
-            })?);
-        let command = Command {
-            arguments: vec!["true".to_string()],
-            working_directory: ".".to_string(),
-            ..Default::default()
-        };
-        let command_digest = serialize_and_upload_message(
-            &command,
-            cas_store.as_pin(),
-            &mut DigestHasherFunc::Sha256.hasher(),
+        // The guard alone: the memory axis is off.
+        let running_actions_manager = enforcing_manager(
+            &root_action_directory,
+            &cas_store,
+            ExecutionConfiguration {
+                resource_enforcement: Some(ResourceEnforcement {
+                    memory: None,
+                    disk_property_name: Some("disk_kb".to_string()),
+                    disk_soft: false,
+                    disk_headroom_percent: 20,
+                    pressure_kill: None,
+                }),
+                ..Default::default()
+            },
         )
         .await?;
-        let input_root_digest = serialize_and_upload_message(
-            &Directory::default(),
-            cas_store.as_pin(),
-            &mut DigestHasherFunc::Sha256.hasher(),
+        let action_digest = upload_action(
+            &cas_store,
+            &Command {
+                arguments: vec!["true".to_string()],
+                working_directory: ".".to_string(),
+                ..Default::default()
+            },
         )
         .await?;
-        let action = Action {
-            command_digest: Some(command_digest.into()),
-            input_root_digest: Some(input_root_digest.into()),
-            ..Default::default()
-        };
-        let action_digest = serialize_and_upload_message(
-            &action,
-            cas_store.as_pin(),
-            &mut DigestHasherFunc::Sha256.hasher(),
-        )
-        .await?;
+        // More than any test disk holds.
+        let too_large =
+            || dispatch_with_properties(action_digest, &[("disk_kb", (u64::MAX / 2).to_string())]);
 
-        let running_action_impl = running_actions_manager
+        let other = running_actions_manager
             .create_and_add_action(
                 WORKER_ID.to_string(),
-                StartExecute {
-                    request_metadata: None,
-                    execute_request: Some(ExecuteRequest {
-                        action_digest: Some(action_digest.into()),
-                        digest_function: ProtoDigestFunction::Sha256.into(),
-                        ..Default::default()
-                    }),
-                    operation_id: OperationId::default().to_string(),
-                    queued_timestamp: None,
-                    // More than any test machine has free.
-                    platform: Some(Platform {
-                        properties: vec![Property {
-                            name: "disk_kb".into(),
-                            value: (u64::MAX / 2).to_string(),
-                        }],
-                    }),
-                    worker_id: WORKER_ID.to_string(),
-                },
+                dispatch_with_properties(action_digest, &[]),
             )
             .await?;
-
-        let err = run_action(running_action_impl)
+        let refused = running_actions_manager
+            .create_and_add_action(WORKER_ID.to_string(), too_large())
+            .await?;
+        let err = run_action(refused)
             .await
-            .expect_err("an action reserving more disk than is free must be refused");
+            .expect_err("with another action running it must wait");
         assert_eq!(err.code, Code::ResourceExhausted, "{err}");
         assert!(
             err.to_string().contains("Not enough free disk"),
             "the refusal should name the disk: {err}"
         );
+        other.cleanup().await?;
+
+        // Alone on a disk with less free than an empty one would have: a
+        // full disk, which must still send the action to a worker with room.
+        let capacity_kb = disk_capacity_kb(&root_action_directory).expect("statvfs on unix");
+        let full_disk = running_actions_manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                dispatch_with_properties(action_digest, &[("disk_kb", capacity_kb.to_string())]),
+            )
+            .await?;
+        let err = run_action(full_disk)
+            .await
+            .expect_err("alone on a full disk it must still be refused");
+        assert_eq!(err.code, Code::ResourceExhausted, "{err}");
+
+        let alone = running_actions_manager
+            .create_and_add_action(WORKER_ID.to_string(), too_large())
+            .await?;
+        let result = run_action(alone).await?;
+        assert_eq!(result.exit_code, 0, "alone, more than the disk holds runs");
         Ok(())
     }
 
@@ -5885,6 +5856,10 @@ exit 0
         failures: u64,
         code: Code,
         reads: AtomicU64,
+        /// Uploads of the flaky digest still to refuse, with `code`. A
+        /// refused upload takes the first chunk and gives up, so what it
+        /// read is gone.
+        refused_updates: AtomicU64,
     }
 
     #[cfg(target_family = "unix")]
@@ -5901,6 +5876,7 @@ exit 0
                 failures,
                 code,
                 reads: AtomicU64::new(0),
+                refused_updates: AtomicU64::new(0),
             })
         }
 
@@ -5913,6 +5889,15 @@ exit 0
         /// digest the setup only knows once it has uploaded it.
         fn retarget(&self, digest: DigestInfo) {
             *self.fail_on.lock().unwrap() = digest;
+        }
+
+        /// Refuses the next `times` uploads of the flaky digest.
+        fn refuse_updates(&self, times: u64) {
+            self.refused_updates.store(times, Ordering::SeqCst);
+        }
+
+        fn refusals_left(&self) -> u64 {
+            self.refused_updates.load(Ordering::SeqCst)
         }
     }
 
@@ -5946,9 +5931,20 @@ exit 0
         async fn update(
             self: Pin<&Self>,
             key: StoreKey<'_>,
-            reader: DropCloserReadHalf,
+            mut reader: DropCloserReadHalf,
             size_info: UploadSizeInfo,
         ) -> Result<u64, Error> {
+            if key == StoreKey::Digest(*self.fail_on.lock().unwrap())
+                && self
+                    .refused_updates
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                drop(reader.recv().await);
+                return Err(make_err!(self.code, "flaky store refused an upload"));
+            }
             self.inner
                 .as_store_driver_pin()
                 .update(key, reader, size_info)
@@ -5991,6 +5987,274 @@ exit 0
 
     #[cfg(target_family = "unix")]
     default_health_status_indicator!(FlakyStore);
+
+    /// A manager whose CAS has a filesystem fast store over `slow`, with
+    /// that CAS.
+    #[cfg(target_family = "unix")]
+    async fn manager_over(
+        slow: Store,
+        max_upload_timeout: Duration,
+    ) -> Result<(Arc<RunningActionsManagerImpl>, Arc<FastSlowStore>), Error> {
+        let fast_config = FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: make_temp_path("temp_path"),
+            eviction_policy: None,
+            ..Default::default()
+        };
+        let fast_store: Arc<FilesystemStore> = FilesystemStore::new(&fast_config).await?;
+        let cas_store = FastSlowStore::new(
+            &FastSlowSpec {
+                fast: StoreSpec::Filesystem(fast_config),
+                slow: StoreSpec::Memory(MemorySpec::default()),
+                fast_direction: StoreDirection::default(),
+                slow_direction: StoreDirection::default(),
+                bypass_dedup_threshold_bytes: 0,
+                has_slow_write_wait_timeout_s: 0,
+                leader_inactivity_timeout_s: 0,
+            },
+            Store::new(fast_store),
+            slow,
+        );
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory: root_action_directory.clone(),
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store: cas_store.clone(),
+                ac_store: None,
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout,
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            })?);
+        Ok((running_actions_manager, cas_store))
+    }
+
+    /// Runs `script` under `sh` as an action declaring `outputs`, through
+    /// `execute`, leaving its upload to the caller.
+    #[cfg(target_family = "unix")]
+    async fn executed_action(
+        running_actions_manager: &Arc<RunningActionsManagerImpl>,
+        cas_store: &Arc<FastSlowStore>,
+        script: String,
+        outputs: &[&str],
+    ) -> Result<Arc<RunningActionImpl>, Error> {
+        const WORKER_ID: &str = "foo_worker_id";
+        let command = Command {
+            arguments: vec!["sh".to_string(), "-c".to_string(), script],
+            working_directory: ".".to_string(),
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".to_string(),
+                value: env::var("PATH").unwrap(),
+            }],
+            output_paths: outputs.iter().map(ToString::to_string).collect(),
+            ..Default::default()
+        };
+        let command_digest = serialize_and_upload_message(
+            &command,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_root_digest = serialize_and_upload_message(
+            &Directory::default(),
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action = Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(input_root_digest.into()),
+            ..Default::default()
+        };
+        let action_digest = serialize_and_upload_message(
+            &action,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        running_actions_manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                StartExecute {
+                    request_metadata: None,
+                    execute_request: Some(ExecuteRequest {
+                        action_digest: Some(action_digest.into()),
+                        digest_function: ProtoDigestFunction::Sha256.into(),
+                        ..Default::default()
+                    }),
+                    operation_id: OperationId::default().to_string(),
+                    queued_timestamp: None,
+                    platform: None,
+                    worker_id: WORKER_ID.to_string(),
+                },
+            )
+            .await?
+            .prepare_action()
+            .and_then(RunningAction::execute)
+            .await
+    }
+
+    /// Runs `script` declaring `outputs` on a manager whose slow store
+    /// refuses the first `refusals` uploads of `digest` with `code`, then
+    /// uploads its results. Returns the result and the store.
+    #[cfg(target_family = "unix")]
+    async fn upload_against_refusals(
+        script: &str,
+        outputs: &[&str],
+        digest: DigestInfo,
+        refusals: u64,
+        code: Code,
+        max_upload_timeout: Duration,
+    ) -> Result<(Result<ActionResult, Error>, Arc<FlakyStore>), Error> {
+        let flaky = FlakyStore::new(MemoryStore::new(&MemorySpec::default()), digest, 0, code);
+        let (running_actions_manager, cas_store) =
+            manager_over(Store::new(flaky.clone()), max_upload_timeout).await?;
+        let action = executed_action(
+            &running_actions_manager,
+            &cas_store,
+            script.to_string(),
+            outputs,
+        )
+        .await?;
+        flaky.refuse_updates(refusals);
+        let result = match action.clone().upload_results().await {
+            Ok(action) => action.get_finished_result().await,
+            Err(err) => Err(err),
+        };
+        action.cleanup().await?;
+        Ok((result, flaky))
+    }
+
+    /// One MiB of zeros: many chunks, so a refusal leaves most of it unread.
+    #[cfg(target_family = "unix")]
+    const REFUSED_FILE_SIZE: usize = 1 << 20;
+
+    #[cfg(target_family = "unix")]
+    fn refused_file_digest() -> DigestInfo {
+        compute_buf_digest(
+            &vec![0u8; REFUSED_FILE_SIZE],
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+    }
+
+    /// An output the CAS took part of and then refused with `Unavailable`
+    /// is sent again whole from the file, and the action completes once
+    /// instead of failing to the scheduler to be run again.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn an_output_the_cas_refused_is_uploaded_again_from_the_file()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let digest = refused_file_digest();
+        let (result, flaky) = upload_against_refusals(
+            &format!("head -c {REFUSED_FILE_SIZE} /dev/zero > out.bin"),
+            &["out.bin"],
+            digest,
+            2,
+            Code::Unavailable,
+            Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+        )
+        .await?;
+        let result = result?;
+        assert_eq!(flaky.refusals_left(), 0, "both refusals were met");
+        assert_eq!(result.output_files.len(), 1, "{result:?}");
+        assert_eq!(result.output_files[0].digest, digest);
+        let stored = flaky.inner.get_part_unchunked(digest, 0, None).await?;
+        assert!(
+            stored.len() == REFUSED_FILE_SIZE && stored.iter().all(|byte| *byte == 0),
+            "the retry sent the whole file"
+        );
+        Ok(())
+    }
+
+    /// Captured output is sent again the same way.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn captured_output_the_cas_refused_is_uploaded_again()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const STDOUT: &[u8] = b"refused once\n";
+        let digest = compute_buf_digest(STDOUT, &mut DigestHasherFunc::Sha256.hasher());
+        let (result, flaky) = upload_against_refusals(
+            "echo refused once",
+            &[],
+            digest,
+            1,
+            Code::Unavailable,
+            Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+        )
+        .await?;
+        let result = result?;
+        assert_eq!(flaky.refusals_left(), 0, "the refusal was met");
+        assert_eq!(result.stdout_digest, digest);
+        assert_eq!(
+            flaky.inner.get_part_unchunked(digest, 0, None).await?,
+            Bytes::from_static(STDOUT)
+        );
+        Ok(())
+    }
+
+    /// An upload the CAS refuses for good is not sent again, and fails with
+    /// the store's code, not that of the pipe the refusal broke.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn an_upload_refused_for_good_fails_with_the_stores_code()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (result, flaky) = upload_against_refusals(
+            &format!("head -c {REFUSED_FILE_SIZE} /dev/zero > out.bin"),
+            &["out.bin"],
+            refused_file_digest(),
+            1,
+            Code::InvalidArgument,
+            Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+        )
+        .await?;
+        let err = result.expect_err("a second attempt would have been taken");
+        assert_eq!(err.code, Code::InvalidArgument, "{err:?}");
+        assert_eq!(flaky.refusals_left(), 0);
+        Ok(())
+    }
+
+    /// A CAS that keeps refusing is tried again only while
+    /// `max_upload_timeout` leaves room for another attempt. The upload then
+    /// fails with the store's code, before the timeout would, saying the
+    /// worker could not reach its store.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn an_upload_refused_until_the_upload_timeout_fails_short_of_it()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (result, flaky) = upload_against_refusals(
+            &format!("head -c {REFUSED_FILE_SIZE} /dev/zero > out.bin"),
+            &["out.bin"],
+            refused_file_digest(),
+            u64::MAX,
+            Code::Unavailable,
+            Duration::from_secs(3),
+        )
+        .await?;
+        let err = result.expect_err("every attempt is refused");
+        assert_eq!(err.code, Code::Unavailable, "{err:?}");
+        assert!(err.to_string().contains("max_upload_timeout"), "{err:?}");
+        assert!(
+            err.to_string().contains(STORE_UNREACHABLE_ERROR_TIP),
+            "{err:?}"
+        );
+        assert!(u64::MAX - flaky.refusals_left() >= 2, "it was retried");
+        Ok(())
+    }
 
     /// The one input file of the actions `fetch_setup` builds.
     #[cfg(target_family = "unix")]
