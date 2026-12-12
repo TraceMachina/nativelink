@@ -121,7 +121,14 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     let _ = nativelink_worker::qos::set_user_initiated();
 
     #[expect(clippy::disallowed_methods, reason = "starting main runtime")]
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    // An unoptimized build keeps copies of each awaited future on the stack,
+    // and a worker's deepest store reads come close to the 2 MiB default.
+    // `RUST_MIN_STACK` still decides when it is set.
+    if cfg!(debug_assertions) && std::env::var_os("RUST_MIN_STACK").is_none() {
+        builder.thread_stack_size(8 * 1024 * 1024);
+    }
+    let runtime = builder
         .on_thread_start(|| {
             let _ = nativelink_worker::qos::set_user_initiated();
         })
