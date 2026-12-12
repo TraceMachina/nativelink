@@ -427,6 +427,25 @@ pub async fn ensure_dir_writable_mode(dir: impl AsRef<Path>) -> Result<(), Error
     sys::ensure_dir_writable_mode(dir.as_ref()).await
 }
 
+/// Makes `dir` read-only (`0o555` on Unix, no-op on Windows) so a sealed cache
+/// entry cannot gain or lose names.
+pub async fn set_dir_readonly(dir: impl AsRef<Path>) -> Result<(), Error> {
+    sys::set_dir_readonly(dir.as_ref()).await
+}
+
+/// Marks `path` user-immutable (`UF_IMMUTABLE` via `chflags(2)` on macOS,
+/// no-op elsewhere) so `touch`, `utimensat`, `chmod`, rename and writes fail
+/// without moving `ctime`.
+pub async fn set_immutable(path: impl AsRef<Path>) -> Result<(), Error> {
+    sys::set_immutable(path.as_ref()).await
+}
+
+/// Clears the user-immutable flag (`UF_IMMUTABLE` on macOS, no-op elsewhere)
+/// when set, leaving entries without the flag untouched.
+pub async fn clear_immutable(path: impl AsRef<Path>) -> Result<(), Error> {
+    sys::clear_immutable(path.as_ref()).await
+}
+
 /// Whether `file`'s executable variant must be a private inode.
 ///
 /// macOS returns true for a Mach-O main executable. Every other file, and

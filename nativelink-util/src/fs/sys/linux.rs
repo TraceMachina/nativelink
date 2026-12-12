@@ -95,3 +95,21 @@ pub(crate) const fn requires_private_executable_inode(
 pub(crate) fn clone_file_blocking(src: &Path, dst: &Path) -> io::Result<()> {
     crate::fs::copy_to_new_file(src, dst)
 }
+
+/// No user-settable BSD `UF_IMMUTABLE` flag on Linux; no-op.
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) async fn set_immutable(_path: &Path) -> Result<(), Error> {
+    Ok(())
+}
+
+/// No user-settable BSD `UF_IMMUTABLE` flag on Linux; no-op.
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) async fn clear_immutable(_path: &Path) -> Result<(), Error> {
+    Ok(())
+}
+
+/// Blocking counterpart to [`clear_immutable`].
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) const fn clear_immutable_sync(_path: &Path) -> io::Result<()> {
+    Ok(())
+}

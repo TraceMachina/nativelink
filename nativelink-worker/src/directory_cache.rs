@@ -37,9 +37,7 @@ use nativelink_store::filesystem_store::{FileEntry, FilesystemStore, make_temp_k
 use nativelink_store::grpc_store::GrpcStore;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, default_digest_hasher_func};
-use nativelink_util::fs_util::{
-    CloneMethod, clone_file_pristine, hardlink_directory_tree, set_dir_writable_recursive,
-};
+use nativelink_util::fs_util::{CloneMethod, clone_file_pristine, hardlink_directory_tree};
 use nativelink_util::store_trait::{StoreKey, StoreLike};
 use nativelink_util::{background_spawn, fs as nl_fs};
 use prost::Message;
@@ -240,6 +238,8 @@ impl Drop for ScratchGuard {
 pub struct DirectoryCache {
     /// Configuration
     config: DirectoryCacheConfig,
+    /// Whether entries are sealed; see [`Self::new_sealed`].
+    sealed: bool,
     /// Cache mapping digest -> metadata
     cache: Arc<RwLock<HashMap<DigestInfo, CachedDirectoryMetadata>>>,
     /// Lock for cache construction to prevent stampedes
@@ -316,11 +316,42 @@ impl DirectoryCache {
         config: DirectoryCacheConfig,
         cas_store: Arc<FastSlowStore>,
     ) -> Result<Self, Error> {
+        Self::new_inner(config, cas_store, false).await
+    }
+
+    /// Creates a `DirectoryCache` whose entries are used in place, through
+    /// [`Self::prepare_for_mount`], and never copied into an action: every
+    /// file gets a private inode, shared with neither the CAS nor any action,
+    /// every directory is read-only once populated, and on macOS every file
+    /// and directory is marked `UF_IMMUTABLE` so `touch` or `utimensat` cannot
+    /// move a file's change time. Nothing an action or another materialization
+    /// does by accident can then change a file's metadata, and an action cannot
+    /// add to a tree by accident. Files are cloned from the CAS where the
+    /// filesystem allows it, whatever `experimental_clone_executables` says,
+    /// and copied otherwise. Incompatible with `experimental_subtree_caching`.
+    pub async fn new_sealed(
+        config: DirectoryCacheConfig,
+        cas_store: Arc<FastSlowStore>,
+    ) -> Result<Self, Error> {
+        Self::new_inner(config, cas_store, true).await
+    }
+
+    async fn new_inner(
+        config: DirectoryCacheConfig,
+        cas_store: Arc<FastSlowStore>,
+        sealed: bool,
+    ) -> Result<Self, Error> {
         // A zero-permit semaphore would deadlock every construction.
         if config.max_concurrent_fetches == 0 {
             return Err(make_err!(
                 Code::InvalidArgument,
                 "directory_cache max_concurrent_fetches must be greater than 0"
+            ));
+        }
+        if sealed && config.experimental_subtree_caching {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "A sealed directory cache cannot use experimental_subtree_caching"
             ));
         }
         let max_concurrent_fetches = config.max_concurrent_fetches;
@@ -347,26 +378,30 @@ impl DirectoryCache {
             );
         }
 
-        let clone_executables = if !config.experimental_clone_executables {
+        let wants_clones = config.experimental_clone_executables || sealed;
+        let clone_executables = if !wants_clones {
             false
         } else if !nl_fs::SUPPORTS_CLONEFILE {
-            warn!(
-                "experimental_clone_executables only has an effect on macOS; \
-                 executable files will be copied"
-            );
+            if config.experimental_clone_executables {
+                warn!(
+                    "experimental_clone_executables only has an effect on macOS; \
+                     executable files will be copied"
+                );
+            }
             false
         } else if let Some(filesystem_store) = &filesystem_store {
             Self::probe_clone_executables(filesystem_store, &config.cache_root).await
         } else {
             warn!(
-                "experimental_clone_executables needs a FilesystemStore fast store; \
-                 executable files will be copied"
+                "Cloning CAS blobs needs a FilesystemStore fast store; \
+                 files will be copied"
             );
             false
         };
 
         let cache = Self {
             config,
+            sealed,
             cache: Arc::new(RwLock::new(HashMap::new())),
             construction_locks: Arc::new(Mutex::new(HashMap::new())),
             cas_store,
@@ -620,6 +655,12 @@ impl DirectoryCache {
         prefetch_on_miss: bool,
         lease: Option<&dyn DigestLease>,
     ) -> Result<(bool, u64), Error> {
+        if self.sealed {
+            return Err(make_err!(
+                Code::Internal,
+                "Sealed directory cache entries are used in place, not copied"
+            ));
+        }
         self.maybe_log_summary();
         acquire_digest(lease, &digest);
 
@@ -810,6 +851,14 @@ impl DirectoryCache {
             return Err(e)
                 .err_tip(|| format!("Failed to publish cache entry: {}", cache_path.display()));
         }
+        // Seal the published entry root after the rename: `UF_IMMUTABLE`
+        // blocks `rename(2)` on macOS.
+        if self.sealed
+            && let Err(e) = nl_fs::set_immutable(&cache_path).await
+        {
+            Self::remove_tree_best_effort(&cache_path).await;
+            return Err(e);
+        }
 
         // Insert into the cache. The in-memory map mutation and the
         // metadata-cheap tombstone renames of evicted victims run under the
@@ -899,11 +948,21 @@ impl DirectoryCache {
     /// destinations before a retry, partially built temp trees after a
     /// failed construction, and stale crash leftovers before publishing.
     async fn remove_tree_best_effort(path: &Path) {
-        if let Err(e) = fs::remove_dir_all(path).await
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            warn!(?path, error = ?e, "Failed to remove partial directory tree");
+        let Err(e) = fs::remove_dir_all(path).await else {
+            return;
+        };
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return;
         }
+        // A sealed tree's directories are read-only. The util remover repairs
+        // those directory modes and leaves file modes alone, so a shared inode
+        // is never chmod'd.
+        if e.kind() == std::io::ErrorKind::PermissionDenied
+            && nl_fs::remove_dir_all(path).await.is_ok()
+        {
+            return;
+        }
+        warn!(?path, error = ?e, "Failed to remove partial directory tree");
     }
 
     /// Allocates a process-unique scratch path under `cache_root` (temp
@@ -931,10 +990,33 @@ impl DirectoryCache {
         let mut tombstones = Vec::with_capacity(victims.len());
         for path in victims {
             let tombstone = self.allocate_scratch_path(TOMBSTONE_PREFIX);
+            // A sealed entry root carries `UF_IMMUTABLE` on macOS, which blocks
+            // `rename(2)` until cleared.
+            if self.sealed {
+                drop(nl_fs::clear_immutable(&path).await);
+            }
             match fs::rename(&path, &tombstone).await {
                 Ok(()) => tombstones.push(tombstone),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     // Already gone from disk; nothing to delete.
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    // Crash leftovers from a sealed cache may still carry
+                    // `UF_IMMUTABLE` on their root even if this cache isn't
+                    // sealed; clear it and retry once.
+                    drop(nl_fs::clear_immutable(&path).await);
+                    match fs::rename(&path, &tombstone).await {
+                        Ok(()) => tombstones.push(tombstone),
+                        Err(retry_err) if retry_err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(retry_err) => {
+                            warn!(
+                                ?path,
+                                error = ?retry_err,
+                                "Failed to tombstone evicted directory, deleting in place"
+                            );
+                            tombstones.push(path);
+                        }
+                    }
                 }
                 Err(e) => {
                     warn!(
@@ -1157,6 +1239,12 @@ impl DirectoryCache {
                 .try_fold(0u64, |acc, size| async move { Ok(acc + size) })
                 .await?;
 
+            // Sealed bottom-up: every child is in place before its parent
+            // stops accepting entries.
+            if self.sealed {
+                nl_fs::set_dir_readonly(dest_path).await?;
+            }
+
             Ok(total_size)
         })
     }
@@ -1193,6 +1281,14 @@ impl DirectoryCache {
     ///    fall back to fetch+write for that file rather than failing.
     async fn create_file(&self, parent: &Path, file_node: &FileNode) -> Result<(), Error> {
         let file_path = parent.join(&file_node.name);
+        self.create_file_at(&file_path, file_node).await?;
+        if self.sealed {
+            nl_fs::set_immutable(&file_path).await?;
+        }
+        Ok(())
+    }
+
+    async fn create_file_at(&self, file_path: &Path, file_node: &FileNode) -> Result<(), Error> {
         let digest = DigestInfo::try_from(
             file_node
                 .digest
@@ -1210,14 +1306,14 @@ impl DirectoryCache {
         // and a single failure aborts the whole DirectoryCache construction.
         // Short-circuit and write the empty file directly.
         if is_zero_digest(digest) {
-            fs::write(&file_path, b"")
+            fs::write(file_path, b"")
                 .await
                 .err_tip(|| format!("Failed to write empty file: {}", file_path.display()))?;
             // macOS locks every empty input read-only (and keeps +x when
             // asked). Other Unix hosts leave non-executable empty files at
             // the mode from `fs::write` and set only executable ones to
             // 0o755 so an empty wrapper script can exec.
-            nl_fs::set_empty_input_file_mode(&file_path, file_node.is_executable).await?;
+            nl_fs::set_empty_input_file_mode(file_path, file_node.is_executable).await?;
             return Ok(());
         }
 
@@ -1228,7 +1324,7 @@ impl DirectoryCache {
                 && let Some(filesystem_store) = &self.filesystem_store
             {
                 match self
-                    .clone_cas_blob_executable(filesystem_store, &digest, &file_path)
+                    .clone_cas_blob(filesystem_store, &digest, file_path, 0o555)
                     .await
                 {
                     Ok(()) => {
@@ -1249,7 +1345,7 @@ impl DirectoryCache {
                         // (AlreadyExists) is not ours, and the copy
                         // overwrites it as it always has.
                         if e.code != Code::AlreadyExists
-                            && fs::symlink_metadata(&file_path).await.is_ok()
+                            && fs::symlink_metadata(file_path).await.is_ok()
                         {
                             return Err(e.append(format!(
                                 "{} is left behind, so the file cannot be copied there instead",
@@ -1265,13 +1361,35 @@ impl DirectoryCache {
                     }
                 }
             }
-            return self.copy_file_to(&digest, &file_path, true).await;
+            return self.copy_file_to(&digest, file_path, true).await;
+        }
+
+        // A sealed entry shares no inode with the CAS: a link made or removed
+        // elsewhere would move this file's change time. Clone or copy.
+        if self.sealed {
+            if self.clone_executables
+                && let Some(filesystem_store) = &self.filesystem_store
+                && self
+                    .clone_cas_blob(filesystem_store, &digest, file_path, 0o444)
+                    .await
+                    .is_ok()
+            {
+                return Ok(());
+            }
+            if fs::symlink_metadata(file_path).await.is_ok() {
+                return Err(make_err!(
+                    Code::Internal,
+                    "A rejected clone is left at {}",
+                    file_path.display()
+                ));
+            }
+            return self.copy_file_to(&digest, file_path, false).await;
         }
 
         // Non-executable file: try to hardlink the CAS blob directly.
         if let Some(filesystem_store) = &self.filesystem_store {
             match self
-                .hardlink_cas_blob(filesystem_store, &digest, &file_path)
+                .hardlink_cas_blob(filesystem_store, &digest, file_path)
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -1292,7 +1410,7 @@ impl DirectoryCache {
         // Fallback: fetch the blob and write a private copy. Non-executable,
         // but still made read-only (0o444) by copy_file_to so the materialized
         // input is immutable like the hardlink path.
-        self.copy_file_to(&digest, &file_path, false).await
+        self.copy_file_to(&digest, file_path, false).await
     }
 
     /// Hardlinks the `FilesystemStore` CAS blob for `digest` into `file_path`.
@@ -1328,7 +1446,7 @@ impl DirectoryCache {
 
     /// Runs `materialize` on the on-disk path of the `FilesystemStore` CAS
     /// blob for `digest`, for `hardlink_cas_blob` and
-    /// `clone_cas_blob_executable` alike, so the eviction-race discipline
+    /// `clone_cas_blob` alike, so the eviction-race discipline
     /// lives in one place: the blob is first populated into the fast tier
     /// (which may fetch from the slow store, so it holds a fetch permit),
     /// then its path is resolved and used under the entry lock, so an
@@ -1363,8 +1481,7 @@ impl DirectoryCache {
             .await
     }
 
-    /// Gives the executable `digest` its private `0o555` inode at `file_path`
-    /// by cloning the `FilesystemStore` CAS blob with APFS `clonefile(2)`
+    /// Gives `digest` a private inode with `mode` at `file_path` by cloning the `FilesystemStore` CAS blob with APFS `clonefile(2)`
     /// instead of fetching it into memory and writing it back out.
     ///
     /// A clone is a new inode that shares the blob's data blocks
@@ -1383,15 +1500,16 @@ impl DirectoryCache {
     /// `file_path`, and callers fall back to `copy_file_to`; a rejected
     /// clone that could not be removed is the exception, which `create_file`
     /// checks for.
-    async fn clone_cas_blob_executable(
+    async fn clone_cas_blob(
         &self,
         filesystem_store: &FilesystemStore,
         digest: &DigestInfo,
         file_path: &Path,
+        mode: u32,
     ) -> Result<(), Error> {
         let dst = file_path.to_path_buf();
         self.with_cas_blob_path_locked(filesystem_store, digest, "clone", move |src| async move {
-            clone_file_pristine(Path::new(&src), &dst, 0o555)
+            clone_file_pristine(Path::new(&src), &dst, mode)
                 .await
                 .err_tip(|| {
                     format!(
@@ -1491,8 +1609,13 @@ impl DirectoryCache {
         }
 
         // Recursively construct subdirectory
-        self.construct_directory(digest, &dir_path, protos, lease)
-            .await
+        let size = self
+            .construct_directory(digest, &dir_path, protos, lease)
+            .await?;
+        if self.sealed {
+            nl_fs::set_immutable(&dir_path).await?;
+        }
+        Ok(size)
     }
 
     /// Creates a symlink from a `SymlinkNode`
@@ -1595,19 +1718,17 @@ impl DirectoryCache {
     /// Dispatches filesystem deletion of evicted cache-entry trees onto a
     /// background task, so eviction I/O never runs under the cache write lock.
     ///
-    /// Each tree's directories are chmod'd writable first
-    /// (`set_dir_writable_recursive`) — never its files: a cache-entry file
-    /// shares an inode with the `FilesystemStore` CAS blob and every action
-    /// that hardlinked it, so chmoding it would corrupt that shared inode (the
-    /// PR #2347 bug). Directory write permission alone is sufficient to unlink
-    /// files on unix.
+    /// Removal goes through `nl_fs::remove_dir_all`, which clears
+    /// `UF_IMMUTABLE` where set and repairs read-only directory modes without
+    /// touching non-immutable files (so CAS-hardlinked inodes are never
+    /// chmod'd — the PR #2347 bug).
     fn dispatch_evictions(paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
         background_spawn!("directory_cache_evict", async move {
             for path in paths {
-                match fs::metadata(&path).await {
+                match fs::symlink_metadata(&path).await {
                     Err(_) => {
                         // Already gone (e.g. a prior cleanup, or the cache
                         // root was torn down). Nothing to do, not an error.
@@ -1617,20 +1738,24 @@ impl DirectoryCache {
                         // Stray file (only plausible from an orphan sweep of
                         // a polluted cache root).
                         if let Err(e) = fs::remove_file(&path).await {
-                            warn!(?path, error = ?e, "Failed to remove evicted file from disk");
+                            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                                drop(nl_fs::clear_immutable(&path).await);
+                                if let Err(retry_err) = fs::remove_file(&path).await {
+                                    warn!(
+                                        ?path,
+                                        error = ?retry_err,
+                                        "Failed to remove evicted file from disk"
+                                    );
+                                }
+                            } else {
+                                warn!(?path, error = ?e, "Failed to remove evicted file from disk");
+                            }
                         }
                         continue;
                     }
                     Ok(_) => {}
                 }
-                if let Err(e) = set_dir_writable_recursive(&path).await {
-                    warn!(
-                        ?path,
-                        error = ?e,
-                        "Unable to mark evicted directory writable, removal may fail"
-                    );
-                }
-                if let Err(e) = fs::remove_dir_all(&path).await {
+                if let Err(e) = nl_fs::remove_dir_all(&path).await {
                     warn!(
                         ?path,
                         error = ?e,

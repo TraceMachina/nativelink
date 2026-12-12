@@ -32,6 +32,14 @@ pub(crate) async fn ensure_dir_writable_mode(dir: &Path) -> Result<(), Error> {
         .err_tip(|| format!("Failed to set directory mode: {}", dir.display()))
 }
 
+/// Makes `dir` read-only (`0o555`) so a sealed cache entry cannot gain or lose
+/// names. File modes are left alone.
+pub(crate) async fn set_dir_readonly(dir: &Path) -> Result<(), Error> {
+    tokio::fs::set_permissions(dir, Permissions::from_mode(0o555))
+        .await
+        .err_tip(|| format!("Failed to seal directory: {}", dir.display()))
+}
+
 /// Makes `path` (which must be a directory) writable (`0o755`).
 pub(crate) async fn set_dir_writable(path: &Path, metadata: &Metadata) -> Result<(), Error> {
     let mut perms = metadata.permissions();
@@ -69,16 +77,30 @@ pub(crate) fn set_file_mode_readonly_sync(path: &Path, executable: bool) -> std:
     std::fs::set_permissions(path, Permissions::from_mode(mode))
 }
 
-/// Removes `path` recursively, repairing read-only directory modes (`0o700`)
-/// without touching file permissions so shared CAS-hardlinked inodes are never
-/// mutated.
+/// Removes `path` recursively, clearing `UF_IMMUTABLE` where set and repairing
+/// read-only directory modes (`0o700`) without touching non-immutable file
+/// permissions so shared CAS-hardlinked inodes are never mutated.
 pub(crate) fn remove_dir_all(path: &Path) -> Result<(), Error> {
     for entry in WalkDir::new(path) {
         let Ok(entry) = &entry else {
             debug!(?entry, "Can't get entry, assuming already deleted");
             continue;
         };
-        let metadata = entry.metadata()?;
+        if !entry.file_type().is_symlink() {
+            super::clear_immutable_sync(entry.path())
+                .err_tip(|| format!("Clearing immutable flag for {}", entry.path().display()))?;
+        }
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(err)
+                if err
+                    .io_error()
+                    .is_some_and(|io_err| io_err.kind() == ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
         if metadata.is_dir() {
             match std::fs::remove_dir_all(entry.path()) {
                 Ok(()) => {}
