@@ -1121,15 +1121,18 @@ where
             StoreKey::Str(_) => None,
         };
         let max_bytes = length;
+        // A store above may have sent the first bytes already; only what this
+        // read sent counts toward its range and its length.
+        let sent_before = writer.get_bytes_written();
 
         self.retrier
             .retry(unfold(writer, move |writer| {
-                // Resumes where the writer stopped, so a retry continues the
+                // Resumes where this read stopped, so a retry continues the
                 // read instead of starting it again and appending a second
                 // copy of what the consumer already has. The S3 store does
                 // the same; this one did not, and with a throttling account
                 // every retry doubled up.
-                let sent = writer.get_bytes_written();
+                let sent = writer.get_bytes_written() - sent_before;
                 let remaining = max_bytes.map(|max| max.saturating_sub(sent));
                 let range = match remaining {
                     Some(0) => None,
@@ -1163,14 +1166,56 @@ where
                             range,
                             ..Default::default()
                         };
-                        let response = client
-                            .blob_client(&blob_path)
-                            .download(Some(options))
-                            .await
+                        let response = client.blob_client(&blob_path).download(Some(options)).await;
+                        // A read that starts where the blob ends is empty, as
+                        // in the other stores. A digest names the size; any
+                        // other key asks, on the permits this attempt holds.
+                        if response.as_ref().err().and_then(azure_core::Error::http_status)
+                            == Some(StatusCode::RequestedRangeNotSatisfiable)
+                            && match size_from_key {
+                                Some(size) => size == offset + sent,
+                                None => {
+                                    client
+                                        .blob_client(&blob_path)
+                                        .get_properties(None)
+                                        .await
+                                        .ok()
+                                        .and_then(|props| props.content_length().ok().flatten())
+                                        == Some(offset + sent)
+                                }
+                            }
+                        {
+                            return writer.send_eof().map_err(|e| {
+                                (
+                                    make_err!(Code::Aborted, "Failed to send EOF to writer: {e:?}"),
+                                    None,
+                                )
+                            });
+                        }
+                        let response = response
                             .map_err(|e| {
                                 if e.http_status() == Some(StatusCode::NotFound) {
                                     (
                                         make_err!(Code::NotFound, "Blob not found in Azure: {e:?}"),
+                                        None,
+                                    )
+                                } else if e.http_status()
+                                    == Some(StatusCode::RequestedRangeNotSatisfiable)
+                                {
+                                    // The blob ends before the range starts: a
+                                    // copy shorter than the read, which no retry
+                                    // lengthens.
+                                    event!(
+                                        Level::WARN,
+                                        blob_path,
+                                        start = offset + sent,
+                                        "Azure blob is shorter than the range read; treating it as missing"
+                                    );
+                                    (
+                                        make_err!(
+                                            Code::NotFound,
+                                            "Azure blob is shorter than the range read: {e:?}"
+                                        ),
                                         None,
                                     )
                                 } else {
@@ -1200,7 +1245,7 @@ where
                             // length is not a multiple of the block size.
                             let chunk = match max_bytes {
                                 Some(max) => {
-                                    let sent = writer.get_bytes_written();
+                                    let sent = writer.get_bytes_written() - sent_before;
                                     if sent >= max {
                                         break;
                                     }
@@ -1222,7 +1267,9 @@ where
                                     None,
                                 )
                             })?;
-                            if max_bytes.is_some_and(|max| writer.get_bytes_written() >= max) {
+                            if max_bytes
+                                .is_some_and(|max| writer.get_bytes_written() - sent_before >= max)
+                            {
                                 break;
                             }
                         }
@@ -1231,7 +1278,7 @@ where
                         // the empty object a failed upload left behind, not
                         // the blob: NotFound sends the client back to upload
                         // it, where EOF would hand on an empty input.
-                        if writer.get_bytes_written() == 0
+                        if writer.get_bytes_written() == sent_before
                             && size_from_key.is_some_and(|size| size > offset)
                             && max_bytes.is_none_or(|max| max > 0)
                         {

@@ -140,8 +140,8 @@ Free to run, built to scale with your company. Three tiers.
 with no limit on cores or machines: the distributed scheduler, remote
 cache and remote execution, every supported build system (Bazel, Buck2, Siso, Pants, Goma, Soong, CMake via recc, BuildStream, GN, Cargo),
 on AWS, GCP, Azure or your own hardware, with community support on Slack. Most
-of the repository is FSL-1.1-Apache-2.0; metrics and remote persistent workers
-are Business Source Licensed, so sharing one deployment across a team in
+of the repository is FSL-1.1-Apache-2.0; metrics, remote persistent workers and
+worker affinity are Business Source Licensed, so sharing one deployment across a team in
 production needs an Enterprise licence (https://nativelink.com/license). Start at https://docs.nativelink.com.
 
 **Enterprise: unlimited cores and machines.** It runs entirely in your
@@ -2494,8 +2494,9 @@ get most overall.
     For permitted use, yes. Most of the repository is `FSL-1.1-Apache-2.0`,
     which allows internal use, modification, and redistribution for
     non-competing purposes, and converts to Apache 2.0 two years after each
-    version ships. Two modules, metrics and persistent workers, carry a
-    Business Source License instead, and using those in shared, production or
+    version ships. Three modules, metrics, persistent workers and worker
+    affinity, carry a Business Source License instead, and using those in
+    shared, production or
     commercial settings needs a separate agreement. Nothing in the binary
     enforces any of that, which is exactly why
     [Open source and Enterprise](/reference/oss-and-enterprise) exists.
@@ -2659,9 +2660,9 @@ want instead of choosing from a menu.
 builds is code you can audit. On licensing, use the precise words rather than
 the loose ones: most of the repository is under the Functional Source License
 (`FSL-1.1-Apache-2.0`), which is source-available and converts to Apache 2.0
-over time, and two modules, metrics and persistent workers, are under the
-Business Source License and require an enterprise agreement for production
-use.
+over time, and three modules, metrics, persistent workers and worker
+affinity, are under the Business Source License and require an enterprise
+agreement for production use.
 
 ## Is this for you? [#is-this-for-you]
 
@@ -2755,8 +2756,9 @@ one: it depends on how much waiting there actually is.
 "Source-available" is the accurate phrase. Most of the repository is under the
 Functional Source License, which lets you read, modify and use the code with a
 restriction on offering it as a competing service, and converts to Apache 2.0
-on a schedule. Two modules, metrics and persistent workers, are
-Business Source Licensed and need an enterprise agreement for production use.
+on a schedule. Three modules, metrics, persistent workers and worker
+affinity, are Business Source Licensed and need an enterprise agreement for
+production use.
 Everything in these docs is runnable without one unless the page says otherwise.
 
 </Accordion>
@@ -5340,8 +5342,8 @@ everything until it warms back up.
   <Accordion title="Is self-hosting free?" id="is-self-hosting-free">
     Yes, for permitted use. Most of the monorepo is
     `FSL-1.1-Apache-2.0`: internal use, modification, and redistribution
-    for non-competing purposes are allowed. Metrics and remote persistent
-    workers are Business Source License modules: fine for an individual
+    for non-competing purposes are allowed. Metrics, remote persistent
+    workers and worker affinity are Business Source License modules: fine for an individual
     developer's cache, but shared, production, or commercial use of those
     modules needs NativeLink Enterprise or an intentionally
     inexpensive commercial license. Meaningful contributors may be
@@ -16387,7 +16389,7 @@ each one decides where you have to point the collector:
 | Cache | `nativelink_cache_*` | Any process with a store wrapped in `cache_metrics` | Hit rate, operation latency, bytes in and out, per cache type |
 | Execution | `nativelink_execution_*` | The scheduler | Queue time, stage durations, active and completed counts, retries, and per-action CPU time and peak memory as reported by the worker that ran it |
 | Worker fleet | `nativelink_worker_*` | The scheduler | Workers connected, joins and departures by reason, keepalives, and how many are paused or draining |
-| Scheduler | `nativelink_scheduler_matching_*` | The scheduler | How long each matching pass takes, whether it succeeded, and how many waiting actions took room that opened mid-pass ahead of newer ones |
+| Scheduler | `nativelink_scheduler_matching_*` | The scheduler | How long each matching pass takes, whether it succeeded, and how many waiting actions took room that opened mid-pass ahead of newer ones. With `worker_affinity` configured, `nativelink_scheduler_matching_worker_affinity_total` counts placements by `outcome`: `warm` and `filled` (on a preferred worker), `deferred` (waited for one), `fell_back` (ran elsewhere after the wait) |
 | Sizing | `nativelink_scheduler_hints_*` | The scheduler, with `historical_resource` configured | Actions sized, by source (`target`, `command_digest`, `mnemonic`, `seed`, `file`, `cold_start`, `none`; the `cold_start` share falls as the sketch learns), the sketch's keys and capacity by family, its evictions and samples, and the snapshot's size, age and failed writes |
 | gRPC server | `nativelink_rpc_server_duration_*` | Every process, for every gRPC service it serves | Request latency by service, method and status code |
 | Store tier | `nativelink_store_tier_*` | Any process with a `fast_slow` store | Fast and slow tier hits, misses and stale reads, and bytes read from each tier |
@@ -20786,6 +20788,22 @@ used entries. Monitor capacity and evictions as the number of distinct keys grow
 The writer encodes one shard at a time without cloning the entire sketch;
 lock contention and snapshot latency still need workload measurements.
 
+With `learn_from_workers`, the same usage reports can also drive **worker
+affinity** (`worker_affinity`, Business Source License; see
+[Open source and Enterprise](/reference/oss-and-enterprise#worker-affinity-activates-from-your-config)).
+A key (target and mnemonic, else command, never a mnemonic alone) whose cold
+runs fetched at least `min_input_bytes` from the CAS is offered first to at
+most `candidates` workers (default 3) that could take it: those that ran it
+most recently, then workers its key ranks highest by rendezvous hashing. When
+none of them is free, the action waits only if one of them holds its inputs,
+but no longer than `max_wait_s` or the key's cold fetch time, and the pass
+that leaves it waiting arms its own wake-up for that moment. The wait does not
+mark the action's shape as full, so other actions still take the free worker.
+Until capacity changes, later actions of the same key wait without the
+workers being scanned again. Affinity is held in
+memory only and is not part of the snapshot: after a restart, keys converge
+again by rendezvous hash as they run.
+
 Each replica writes `historical_resource_sketch/<replica_id>` in `snapshot_store`
 every `snapshot_interval_s`. Set `replica_id` to a stable identity unique among
 concurrent writers, or leave it empty to use the pod's hostname. On startup the
@@ -21861,7 +21879,7 @@ plain Apache 2.0 on the second anniversary of its publication; the grant is
 irrevocable and written into the license itself, not a promise made
 elsewhere.
 
-Five files are **Business Source License** instead, and they are worth
+Seven files are **Business Source License** instead, and they are worth
 knowing by name because they are the ones an internal license review will
 flag:
 
@@ -21869,11 +21887,14 @@ flag:
 | --- | --- |
 | `nativelink-util/src/metrics.rs` | The metrics collection layer |
 | `nativelink-worker/src/persistent_worker/`: `mod.rs`, `pool.rs`, `live_worker.rs`, `protocol.rs` | Remote persistent workers |
+| `nativelink-scheduler/src/worker_affinity.rs`, `nativelink-scheduler/tests/worker_affinity_test.rs` | Worker affinity for actions with large inputs, developed in conjunction with one of Trace Machina's customers |
 
 <Callout type="info" title="Copy the header, don't recall it">
   When you add a file, copy the license header from the file next to it
   rather than from memory. A new file under `persistent_worker/` needs the
-  BUSL header; a new file in the same crate's `src/` does not.
+  BUSL header; a new file in the same crate's `src/` does not. The same goes
+  for worker affinity: copy from `worker_affinity.rs` only for code that is
+  part of it.
 </Callout>
 
 Nothing in the repository requires a contributor license agreement or a
@@ -22639,7 +22660,7 @@ If anything here disagrees with the binary, the source wins:
 
 # https://docs.nativelink.com/reference/oss-and-enterprise
 
-**Open source and Enterprise**: What the open-source distribution actually contains, which two modules are licensed differently, why nothing in the binary enforces that, and what the paid tiers are for.
+**Open source and Enterprise**: What the open-source distribution actually contains, which three modules are licensed differently, why nothing in the binary enforces that, and what the paid tiers are for.
 
 **Who this is for:** anyone who has to answer "are we allowed to run this?",
 and anyone deciding between self-hosting and NativeLink Enterprise. **What you'll
@@ -22663,14 +22684,14 @@ The whole of NativeLink is in the public repository. No separate
 feature flag that divides them. What differs between the free and paid product
 is the *licence you hold*, not the *code you run*.
 
-Two modules inside that one codebase carry a different licence from the rest.
-Both are compiled into every binary, both are active by default, and nothing
-checks whether you are entitled to them.
+Three modules inside that one codebase carry a different licence from the rest.
+All three are compiled into every binary, two of them are active by default,
+and nothing checks whether you are entitled to any of them.
 
 | Question | Answer |
 | --- | --- |
 | What licence covers most of the code? | `FSL-1.1-Apache-2.0`, the Functional Source License, converting to Apache 2.0 two years after each version ships |
-| What covers the rest? | Business Source License 1.1, on two modules: metrics and persistent workers |
+| What covers the rest? | Business Source License 1.1, on three modules: metrics, persistent workers and worker affinity |
 | Does the binary enforce the split? | No. No licence key, no check, no gate, no feature flag |
 | Is the free build limited in size, workers, or team? | No |
 | Does it contact Trace Machina? | No |
@@ -22706,13 +22727,14 @@ service is what the licence is written to prevent.
 
 ## The Business Source Licensed modules [#the-business-source-licensed-modules]
 
-Five files in the tree carry a Business Source License 1.1 header instead of
-the repository licence. They form two modules:
+Seven files in the tree carry a Business Source License 1.1 header instead of
+the repository licence. They form three modules:
 
 | Module | Files | What it is |
 | --- | --- | --- |
 | Metrics | `nativelink-util/src/metrics.rs` | Every OpenTelemetry instrument NativeLink declares: the cache counters and histograms, the execution stage and result metrics, and the attribute sets attached to them |
 | Persistent workers | `nativelink-worker/src/persistent_worker/{mod,pool,live_worker,protocol}.rs` | Bazel's persistent-worker protocol: keeping a compiler process warm across actions instead of starting one per action |
+| Worker affinity | `nativelink-scheduler/src/worker_affinity.rs`, `nativelink-scheduler/tests/worker_affinity_test.rs` | Scheduling an action with large inputs back onto the few workers that already hold them, instead of downloading the inputs again elsewhere |
 
 Their headers say the same thing, verbatim:
 
@@ -22728,17 +22750,18 @@ route to either agreement.)
 
 The wording matters. It is a licence obligation attached to *use of the
 module*, which is a different question from whether you may run the binary at
-all. You may run the binary; whether you may exercise those two modules in a
+all. You may run the binary; whether you may exercise those modules in a
 shared, production or commercial setting depends on a separate agreement.
 
 ## Nothing in the binary enforces any of this [#nothing-in-the-binary-enforces-any-of-this]
 
 <Callout type="warn" title="No licence check exists anywhere in the codebase">
   No licence key field exists in the configuration schema. No startup
-  validation reads one. No runtime gate wraps either module. Searching the
-  whole tree for enforcement turns up exactly five hits: the five header
-  comments listed above, and nothing else. Both modules are compiled
-  unconditionally and both run by default. **You can be out of compliance
+  validation reads one. No runtime gate wraps any of the modules. Searching
+  the whole tree for enforcement turns up exactly seven hits: the seven header
+  comments listed above, and nothing else. All three modules are compiled
+  unconditionally; metrics and persistent workers run by default, and worker
+  affinity runs as soon as it is configured. **You can be out of compliance
   without ever seeing an error, a warning, or a log line.** The boundary here
   is legal, not technical, and the software will not help you find it.
 </Callout>
@@ -22803,6 +22826,43 @@ resolved executable, same startup-flag prefix (the arguments before the first
 isolation you give up, is on
 [Persistent workers](/remote-execution/persistent-workers).
 
+### Worker affinity activates from your config [#worker-affinity-activates-from-your-config]
+
+Unlike the other two, worker affinity has a configuration surface, and it is
+off unless you set it: `worker_affinity` on a `historical_resource`
+scheduler, which also needs `learn_from_workers: true`. Setting that block is
+the use the licence is about. Worker affinity was developed in conjunction
+with one of Trace Machina's customers, whose critical path was dominated by
+actions that download many gigabytes of inputs. Not all of its test code is
+included prior to acquiring a license.
+
+```json5
+historical_resource: {
+  learn_from_workers: true,
+  worker_affinity: {
+    candidates: 3,             // workers an action is preferred on, 1 to 16
+    min_input_bytes: "1GiB",   // only keys that fetched this much get affinity
+    max_wait_s: "60s",         // longest wait for a preferred worker
+  },
+  scheduler: { simple: { /* ... */ } },
+}
+```
+
+An action's key is its target and mnemonic, or its command when the client
+sends no target; never a mnemonic alone. A key whose runs on workers that had
+not run it fetched at least `min_input_bytes` from the CAS (bytes already in
+the worker's local store do not count) is offered first to at most
+`candidates` workers that could take it: not draining, paused or too small,
+and, for a retry, not on the node it failed on. Those that ran it most recently
+lead, then workers its key ranks highest by rendezvous hashing, so cold runs
+converge on the same few workers. When none of those is free, it waits only if
+one of them holds its inputs and no worker is held for it, at most
+`max_wait_s` and never longer than the key's cold fetch time, and then any
+worker that can run it takes it. Each new cold measurement weighs half, so one
+slow fetch fades. Smaller actions are matched exactly as without the block. The `scheduler.matching.worker_affinity`
+counter, labelled by `outcome` (`warm`, `filled`, `deferred`, `fell_back`),
+shows what it is doing.
+
 ## What the open-source build does not limit [#what-the-open-source-build-does-not-limit]
 
 Nothing in the code artificially constrains scale. Specifically, there is no
@@ -22830,7 +22890,7 @@ The honest answer, from inside this repository, is that the paid tier is not
 a different codebase, so this documentation cannot enumerate its feature list
 by reading the source. What can be said accurately:
 
-It carries the licence for the two Business Source modules in shared,
+It carries the licence for the three Business Source modules in shared,
 production and commercial settings, which for most teams running metrics-driven
 operations is the substantive difference, since as shown above there is no way
 to run without touching that module.
@@ -22876,9 +22936,10 @@ status to print.
   <Accordion title="Can I run NativeLink commercially for free?" id="can-i-run-nativelink-commercially-for-free">
     Running it as your own build infrastructure is internal use, which the
     Functional Source License permits regardless of whether your company is
-    commercial. The separate question is the two Business Source modules:
+    commercial. The separate question is the three Business Source modules:
     metrics in a shared or production setting needs a licence, and metrics
-    cannot be switched off. Read the
+    cannot be switched off. Worker affinity needs one as soon as you
+    configure it. Read the
     [licence page](https://nativelink.com/license) against your actual
     situation rather than inferring from this summary.
   </Accordion>
@@ -22906,7 +22967,7 @@ status to print.
   <Accordion title="Is there a feature I can only get by paying?" id="is-there-a-feature-i-can-only-get-by-paying">
     Not in the binary. Every code path in the open-source distribution runs in
     the open-source distribution; that is the point of the section above about
-    enforcement. What you buy is the entitlement to two of those paths in
+    enforcement. What you buy is the entitlement to three of those paths in
     settings the Business Source License restricts, plus the managed service
     and support that sit outside the repository entirely.
   </Accordion>
@@ -22915,6 +22976,7 @@ status to print.
 <SourceLink file="LICENSE" symbol="Grant of Future License" />
 <SourceLink file="nativelink-util/src/metrics.rs" symbol="CACHE_METRICS" />
 <SourceLink file="nativelink-worker/src/running_actions_manager.rs" symbol="action_supports_persistent_workers" />
+<SourceLink file="nativelink-scheduler/src/worker_affinity.rs" symbol="WorkerAffinity" />
 
 <NextStep href="/getting-started/shared-cache" title="Shared cache">
   The self-host-or-Enterprise decision worked through as an operational question
@@ -23361,10 +23423,13 @@ gets you past those in one read.
 
 Your contribution is licensed under the license that applies to the file or
 module you change. Most of the repository is `FSL-1.1-Apache-2.0`; a handful
-of files are Apache-2.0; and two areas,
-`nativelink-util/src/metrics.rs` and everything under
-`nativelink-worker/src/persistent_worker/`, are **Business Source
-License**. Copy the header from the file next to the one you are creating
+of files are Apache-2.0; and three areas,
+`nativelink-util/src/metrics.rs`, everything under
+`nativelink-worker/src/persistent_worker/`, and worker affinity
+(`nativelink-scheduler/src/worker_affinity.rs` and its test), are
+**Business Source License**. The hooks worker affinity adds to the
+FSL-licensed scheduler files stay FSL; keep the logic itself in
+`worker_affinity.rs`. Copy the header from the file next to the one you are creating
 rather than from memory.
 
 Meaningful contributors may be eligible for license waivers on the Business
@@ -23991,10 +24056,12 @@ configuration of its own; all of it is centralised in the root
 `[workspace.lints]`.
 
 Three license headers are in use. FSL-1.1-Apache-2.0 is the default and
-covers the overwhelming majority of files; a handful are Apache-2.0; and two
+covers the overwhelming majority of files; a handful are Apache-2.0; and three
 areas are **Business Source License**:
-`nativelink-util/src/metrics.rs` and all of
-`nativelink-worker/src/persistent_worker/`. Copy the header from the file
+`nativelink-util/src/metrics.rs`, all of
+`nativelink-worker/src/persistent_worker/`, and worker affinity
+(`nativelink-scheduler/src/worker_affinity.rs` and its test,
+`nativelink-scheduler/tests/worker_affinity_test.rs`). Copy the header from the file
 next to the one you are creating rather than from memory.
 
 ## Common questions [#common-questions]
@@ -24273,8 +24340,9 @@ for one.
   <Accordion title="Which license header do I put on a new file?" id="which-license-header">
     Copy it from the file next to yours. FSL-1.1-Apache-2.0 is the default;
     `nativelink-util/src/metrics.rs` and everything under
-    `nativelink-worker/src/persistent_worker/` are Business Source License,
-    and a handful of files are Apache-2.0.
+    `nativelink-worker/src/persistent_worker/` and worker affinity
+    (`nativelink-scheduler/src/worker_affinity.rs` and its test) are Business
+    Source License, and a handful of files are Apache-2.0.
   </Accordion>
   <Accordion title="`cargo fmt` keeps fighting with CI. Why?" id="cargo-fmt-fights-ci">
     The formatting config uses nightly-only options. Stable `cargo fmt`

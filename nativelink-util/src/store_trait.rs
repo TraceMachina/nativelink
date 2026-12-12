@@ -126,25 +126,46 @@ pub async fn slow_update_store_with_file<S: StoreDriver + ?Sized>(
         .update(digest.into(), rx, upload_size)
         .map(|r| r.err_tip(|| "Could not upload data to store in upload_file_to_store"));
     let read_data_fut = async move {
-        loop {
-            let mut buf = BytesMut::with_capacity(fs::DEFAULT_READ_BUFF_SIZE);
-            let read = file
-                .read_buf(&mut buf)
-                .await
-                .err_tip(|| "Failed to read in upload_file_to_store")?;
-            if read == 0 {
-                break;
+        let result = async {
+            loop {
+                let mut buf = BytesMut::with_capacity(fs::DEFAULT_READ_BUFF_SIZE);
+                let read = file
+                    .read_buf(&mut buf)
+                    .await
+                    .err_tip(|| "Failed to read in upload_file_to_store")?;
+                if read == 0 {
+                    break;
+                }
+                tx.send(buf.freeze())
+                    .await
+                    .err_tip(|| "Failed to send in upload_file_to_store")?;
             }
-            tx.send(buf.freeze())
-                .await
-                .err_tip(|| "Failed to send in upload_file_to_store")?;
+            tx.send_eof()
+                .err_tip(|| "Could not send EOF to store in upload_file_to_store")
         }
-        tx.send_eof()
-            .err_tip(|| "Could not send EOF to store in upload_file_to_store")
+        .await;
+        (result, tx.is_pipe_broken())
     };
     tokio::pin!(read_data_fut);
-    let (update_res, read_res) = tokio::join!(update_fut, read_data_fut);
-    read_res.merge(update_res)
+    let (update_res, (read_res, forwarding_failed)) = tokio::join!(update_fut, read_data_fut);
+    match (update_res, read_res) {
+        // A failed send follows from the store giving up, so its code (one
+        // that may say to retry) is what the caller sees.
+        (Err(update_err), Err(read_err)) if forwarding_failed => Err(update_err.merge(read_err)),
+        (update_res, read_res) => read_res.merge(update_res),
+    }
+}
+
+/// What a `has` answer means for the blob `digest` names. A copy of any
+/// other length is not the blob and counts as missing, which is what makes
+/// a client upload the blob again over it. For callers that ask about
+/// blobs: an action cache's value is not its key's blob.
+#[must_use]
+pub const fn blob_presence(digest: &DigestInfo, size: Option<u64>) -> Option<u64> {
+    match size {
+        Some(size) if size == digest.size_bytes() => Some(size),
+        _ => None,
+    }
 }
 
 /// Optimizations that stores may want to expose to the callers.
@@ -169,6 +190,11 @@ pub enum StoreOptimizations {
     /// channel overhead for direct Bytes writes. Stores with this optimization can
     /// accept complete data directly without going through the MPSC channel.
     SubscribesToUpdateOneshot,
+
+    /// The store may lose any key at any time (it evicts, it fails over), so
+    /// it is never the only home of data: a store above treats its failures
+    /// as misses and keeps the data in a store of record.
+    CacheTier,
 }
 
 /// A wrapper struct for [`StoreKey`] to work around
