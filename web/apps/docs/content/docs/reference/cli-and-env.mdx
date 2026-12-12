@@ -204,12 +204,13 @@ names explicitly.
 
 <SourceLink file="src/bin/nativelink.rs" symbol="main" />
 
-NativeLink builds its Tokio runtime without setting a thread stack size, so
-the Rust standard library decides it.
+A release build of NativeLink leaves the stack size of its Tokio threads to
+the Rust standard library. Unless `RUST_MIN_STACK` is set, a debug build gives
+them 8 MiB: without optimizations it keeps more of each request on the stack.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `RUST_MIN_STACK` | `2097152` (2 MiB) | Stack size, in bytes, of every thread spawned without an explicit size. That includes the Tokio worker threads that poll every request and the blocking-pool threads. Read once, when the first such thread starts. |
+| `RUST_MIN_STACK` | `2097152` (2 MiB); `8388608` (8 MiB) for the Tokio threads of a debug build | Stack size, in bytes, of every thread spawned without an explicit size. That includes the Tokio worker threads that poll every request and the blocking-pool threads, in a debug build too. Read once, when the first such thread starts. |
 | `NL_CORE_DUMP_ON_ABORT` | not set | Linux only. Set to `1` or `true` to keep the default abort, which dumps core, for a debugging session. Unset, an abort (a stack overflow, a failed allocation, a panic while panicking) prints `Aborted; exiting without a core dump` and exits at once with status `134`. Read once, at startup. |
 
 A request is polled through every store in its chain, so a deep chain of
