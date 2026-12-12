@@ -25,7 +25,7 @@ use nativelink_redis_tester::{
 };
 use nativelink_store::cache_metrics_store::CacheMetricsStore;
 use nativelink_store::default_store_factory::store_factory;
-use nativelink_store::redis_store::LUA_VERSION_SET_SCRIPT;
+use nativelink_store::redis_store::{LUA_DELETE_IF_NOT_LENGTH_SCRIPT, LUA_VERSION_SET_SCRIPT};
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::store_trait::{StoreKey, StoreLike};
@@ -140,7 +140,7 @@ async fn repair_truncated_cache(corrupt_tier: &str, truncated: &'static str) -> 
     let payload = "v".repeat(78);
     let digest = DigestInfo::try_new(VALID_HASH, payload.len())?;
     // Use the real RedisStore with a local protocol fixture for the durable
-    // copy. Its default remove() must retain that copy during cache repair.
+    // copy. Its remove() must retain that whole copy during cache repair.
     let mut responses = fake_redis_stream();
     add_lua_script(
         &mut responses,
@@ -157,6 +157,15 @@ async fn repair_truncated_cache(corrupt_tier: &str, truncated: &'static str) -> 
         &mut responses,
         redis::cmd("EXISTS").arg(digest.to_string()),
         vec![redis::Value::Int(1)],
+    );
+    add_to_response(
+        &mut responses,
+        redis::cmd("EVAL")
+            .arg(LUA_DELETE_IF_NOT_LENGTH_SCRIPT)
+            .arg(1)
+            .arg(digest.to_string())
+            .arg(78),
+        vec![redis::Value::Int(0)],
     );
     for end in [77, 65535] {
         add_to_response(
