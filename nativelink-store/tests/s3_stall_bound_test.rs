@@ -308,6 +308,91 @@ async fn a_request_with_no_answer_fails_after_a_minute() -> Result<(), Error> {
     Ok(())
 }
 
+/// The same endpoint over plain HTTP/1.1, as AWS speaks it, with a first
+/// request made on the real clock.
+async fn store_and_endpoint_over_http1(
+    max_retries: usize,
+) -> Result<
+    (
+        Arc<S3Store<fn() -> MockInstantWrapped>>,
+        Endpoint,
+        JoinHandleDropGuard<()>,
+    ),
+    Error,
+> {
+    let endpoint = Endpoint {
+        mode: Arc::new(Mutex::new(Mode::Answer)),
+        heads: Arc::new(AtomicUsize::new(0)),
+        puts: Arc::new(AtomicUsize::new(0)),
+        all_http2: Arc::new(AtomicBool::new(true)),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tonic::transport::Server::builder()
+        .accept_http1(true)
+        .add_service(endpoint.clone())
+        .serve_with_incoming(
+            tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true)),
+        );
+    let server = spawn!("s3_endpoint_http1", async move {
+        drop(server.await);
+    });
+    let common = CommonObjectSpec {
+        insecure_allow_http: true,
+        disable_http2: true,
+        retry: Retry {
+            max_retries,
+            delay: 0.0,
+            jitter: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let client = TlsClient::new(&common)?;
+    let now: fn() -> MockInstantWrapped = MockInstantWrapped::default;
+    let store = S3Store::new_with_http_clients(
+        &ExperimentalAwsSpec {
+            bucket: "bucket".to_string(),
+            region: "test".to_string(),
+            endpoint: Some(format!("http://{address}")),
+            force_path_style: true,
+            access_key_id: Some("id".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            common,
+        },
+        client.clone(),
+        client,
+        now,
+    )
+    .await?;
+    assert_eq!(store.has(digest()).await?, Some(BLOB as u64));
+    assert!(!endpoint.all_http2.load(Ordering::SeqCst));
+    Ok((store, endpoint, server))
+}
+
+/// HTTP/1.1 never asks a request with no body for one, so the clock starts
+/// with the connection: each of the SDK's three attempts at a `HEAD` with no
+/// answer gives up after a minute, not at the three minute bound.
+#[nativelink_test]
+async fn a_request_with_no_answer_over_http1_fails_after_a_minute() -> Result<(), Error> {
+    let (store, endpoint, _server) = store_and_endpoint_over_http1(0).await?;
+    *endpoint.mode.lock() = Mode::NoAnswer;
+    endpoint.heads.store(0, Ordering::SeqCst);
+    tokio::time::pause();
+    let start = Instant::now();
+    let err = within(Duration::from_secs(1_000), store.has(digest()))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("60 s"), "{err}");
+    let waited = start.elapsed();
+    assert!(
+        waited >= Duration::from_mins(3) && waited < Duration::from_mins(4),
+        "waited {waited:?}"
+    );
+    assert_eq!(endpoint.heads.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
 #[nativelink_test]
 async fn a_download_that_stops_fails_after_a_minute() -> Result<(), Error> {
     let (store, endpoint, _server) = store_and_endpoint(0).await?;

@@ -480,7 +480,8 @@ mod execution {
                 (STALL_TIMEOUT, UNPOLLED_TIMEOUT)
             };
         let progress = Progress::default();
-        // Until the connection first polls the body there is no stall clock:
+        // Until the connection first polls the body (on HTTP/1.1, until there
+        // is a connection) there is no stall clock:
         // the request gets the connect timeout, at most `connect_limit`, to
         // get a connection (a TLS handshake that never ends) and
         // `UNPOLLED_TIMEOUT` in all (a stream slot that never frees).
@@ -496,8 +497,8 @@ mod execution {
                 progress: progress.clone(),
             })
         });
-        let connection = hyper_util::client::legacy::connect::capture_connection(&mut request);
-        let is_connected = || connection.connection_metadata().is_some();
+        let mut connection = hyper_util::client::legacy::connect::capture_connection(&mut request);
+        let mut watching_connection = true;
         let waiting_deadline = |connected: bool| {
             if connected {
                 unpolled_deadline
@@ -508,13 +509,29 @@ mod execution {
         let response = client.request(request);
         tokio::pin!(response);
         let result = loop {
+            let wake = progress.deadline(stall).unwrap_or_else(|| {
+                waiting_deadline(connection.connection_metadata().is_some())
+                    .min(tokio::time::Instant::now() + stall)
+            });
             tokio::select! {
                 result = &mut response => break result,
-                () = tokio::time::sleep_until(progress.deadline(stall).unwrap_or_else(|| {
-                    waiting_deadline(is_connected()).min(tokio::time::Instant::now() + stall)
-                })) => {
+                // HTTP/1.1 sends the request as soon as it has a connection,
+                // and never polls an empty body, so the clock starts here.
+                h2 = async {
+                    connection
+                        .wait_for_connection_metadata()
+                        .await
+                        .as_ref()
+                        .map(hyper_util::client::legacy::connect::Connected::is_negotiated_h2)
+                }, if watching_connection => {
+                    watching_connection = false;
+                    if h2 == Some(false) {
+                        progress.touch();
+                    }
+                }
+                () = tokio::time::sleep_until(wake) => {
                     let deadline = progress.deadline(stall);
-                    let connected = is_connected();
+                    let connected = connection.connection_metadata().is_some();
                     if deadline.unwrap_or_else(|| waiting_deadline(connected)) <= tokio::time::Instant::now() {
                         return RetryResult::Err(if deadline.is_some() {
                             make_err!(
