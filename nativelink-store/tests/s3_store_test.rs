@@ -729,17 +729,6 @@ async fn get_part_range_starts_at_offset_with_bytes_already_sent() -> Result<(),
 /// copy, answered once and not retried.
 #[nativelink_test]
 async fn get_part_invalid_range_is_not_found_and_not_retried() -> Result<(), Error> {
-    let invalid_range = || {
-        ReplayEvent::new(
-            http::Request::builder().body(SdkBody::empty()).unwrap(),
-            http::Response::builder()
-                .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                .body(SdkBody::from(
-                    "<Error><Code>InvalidRange</Code><Message>The requested range is not satisfiable</Message></Error>",
-                ))
-                .unwrap(),
-        )
-    };
     let mock_client = StaticReplayClient::new((0..7).map(|_| invalid_range()).collect());
     let store = get_part_store(&mock_client)?;
     let digest = DigestInfo::try_new(VALID_HASH1, 32)?;
@@ -749,6 +738,62 @@ async fn get_part_invalid_range_is_not_found_and_not_retried() -> Result<(), Err
         .expect_err("S3 refused the range");
     assert_eq!(err.code, Code::NotFound, "{err:?}");
     assert_eq!(mock_client.actual_requests().count(), 1);
+    Ok(())
+}
+
+fn invalid_range() -> ReplayEvent {
+    ReplayEvent::new(
+        http::Request::builder().body(SdkBody::empty()).unwrap(),
+        http::Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .body(SdkBody::from(
+                "<Error><Code>InvalidRange</Code><Message>The requested range is not satisfiable</Message></Error>",
+            ))
+            .unwrap(),
+    )
+}
+
+/// A read that starts where the blob ends is empty, as in the memory and
+/// filesystem stores: a cache tier above sent every byte, or a client asked
+/// from the end. The digest names the size, so S3 is asked once. A read
+/// past the end is still missing.
+#[nativelink_test]
+async fn get_part_at_the_end_is_empty_and_past_it_is_not_found() -> Result<(), Error> {
+    let mock_client = StaticReplayClient::new(vec![invalid_range(), invalid_range()]);
+    let store = get_part_store(&mock_client)?;
+    let digest = DigestInfo::try_new(VALID_HASH1, 32)?;
+    assert_eq!(store.get_part_unchunked(digest, 32, None).await?, "");
+    assert_eq!(mock_client.actual_requests().count(), 1);
+    let err = store
+        .get_part_unchunked(digest, 33, None)
+        .await
+        .expect_err("read past the end");
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
+    Ok(())
+}
+
+/// A key that is not a digest does not name its size, so a refused range
+/// asks S3 for it.
+#[nativelink_test]
+async fn get_part_at_the_end_of_a_named_object_asks_its_size() -> Result<(), Error> {
+    let mock_client = StaticReplayClient::new(vec![
+        invalid_range(),
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-length", "32")
+                .body(SdkBody::empty())
+                .unwrap(),
+        ),
+    ]);
+    let store = get_part_store(&mock_client)?;
+    assert_eq!(store.get_part_unchunked("named", 32, None).await?, "");
+    let methods: Vec<_> = mock_client
+        .actual_requests()
+        .map(|request| request.method().to_string())
+        .collect();
+    assert_eq!(methods, vec!["GET", "HEAD"]);
     Ok(())
 }
 

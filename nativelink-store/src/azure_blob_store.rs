@@ -1166,10 +1166,33 @@ where
                             range,
                             ..Default::default()
                         };
-                        let response = client
-                            .blob_client(&blob_path)
-                            .download(Some(options))
-                            .await
+                        let response = client.blob_client(&blob_path).download(Some(options)).await;
+                        // A read that starts where the blob ends is empty, as
+                        // in the other stores. A digest names the size; any
+                        // other key asks, on the permits this attempt holds.
+                        if response.as_ref().err().and_then(azure_core::Error::http_status)
+                            == Some(StatusCode::RequestedRangeNotSatisfiable)
+                            && match size_from_key {
+                                Some(size) => size == offset + sent,
+                                None => {
+                                    client
+                                        .blob_client(&blob_path)
+                                        .get_properties(None)
+                                        .await
+                                        .ok()
+                                        .and_then(|props| props.content_length().ok().flatten())
+                                        == Some(offset + sent)
+                                }
+                            }
+                        {
+                            return writer.send_eof().map_err(|e| {
+                                (
+                                    make_err!(Code::Aborted, "Failed to send EOF to writer: {e:?}"),
+                                    None,
+                                )
+                            });
+                        }
+                        let response = response
                             .map_err(|e| {
                                 if e.http_status() == Some(StatusCode::NotFound) {
                                     (

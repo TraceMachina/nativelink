@@ -1254,6 +1254,33 @@ async fn a_range_azure_cannot_satisfy_is_not_found_and_not_retried() -> Result<(
     Ok(())
 }
 
+/// A read that starts where the blob ends is empty, as in the memory and
+/// filesystem stores. The digest names the size, so Azure is asked once; a
+/// key that does not costs a `HEAD`. A read past the end is still missing.
+#[nativelink_test]
+async fn a_read_at_the_end_is_empty_and_past_it_is_not_found() -> Result<(), Error> {
+    let mock = MockTransport::new();
+    for _ in 0..3 {
+        mock.push_download(error_response(StatusCode::RequestedRangeNotSatisfiable));
+    }
+    mock.push_properties(properties_ok(TEST_SIZE));
+    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let digest = create_test_digest()?;
+    assert_eq!(store.get_part_unchunked(digest, TEST_SIZE, None).await?, "");
+    assert_eq!(mock.request_count(), 1);
+    assert_eq!(
+        store.get_part_unchunked("named", TEST_SIZE, None).await?,
+        ""
+    );
+    assert_eq!(mock.request_count(), 3);
+    let err = store
+        .get_part_unchunked(digest, TEST_SIZE + 1, None)
+        .await
+        .expect_err("read past the end");
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
+    Ok(())
+}
+
 /// With adaptive read concurrency on, each throttled response halves the
 /// read limit (the two here are a retry wait apart, so they are two
 /// events), and a run of answered reads grows it back one at a time.

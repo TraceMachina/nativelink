@@ -592,6 +592,23 @@ async fn a_resumed_read_gets_exactly_the_bytes_asked_for() -> Result<(), Error> 
     Ok(())
 }
 
+/// A read that starts where the blob ends is empty, as in the memory and
+/// filesystem stores, whether the key names the size or not. A read past
+/// the end is still missing.
+#[nativelink_test]
+async fn get_part_at_the_end_is_empty_and_past_it_is_not_found() -> Result<(), Error> {
+    let store = get_part_store(serving_ranges())?;
+    let digest = DigestInfo::try_new(VALID_HASH1, RANGED_BLOB.len() as u64)?;
+    assert_eq!(store.get_part_unchunked(digest, 32, None).await?, "");
+    assert_eq!(store.get_part_unchunked("named", 32, None).await?, "");
+    let err = store
+        .get_part_unchunked(digest, 33, None)
+        .await
+        .expect_err("read past the end");
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
+    Ok(())
+}
+
 #[nativelink_test]
 async fn get_part_is_zero_digest() -> Result<(), Error> {
     let digest = DigestInfo::new(Sha256::new().finalize().into(), 0);

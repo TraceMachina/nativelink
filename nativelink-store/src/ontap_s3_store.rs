@@ -650,12 +650,13 @@ where
         // A store above may have sent the first bytes already; a retry skips
         // only what this read sent.
         let sent_before = writer.get_bytes_written();
+        let key = &key;
 
         self.retrier
             .retry(unfold(writer, move |writer| async move {
+                let start = offset + writer.get_bytes_written() - sent_before;
                 let range = format!(
-                    "bytes={}-{}",
-                    offset + writer.get_bytes_written() - sent_before,
+                    "bytes={start}-{}",
                     end_read_byte.map_or_else(String::new, |v| v.to_string())
                 );
                 let result = self
@@ -731,6 +732,28 @@ where
                             ),
                             writer,
                         )),
+                        // A read that starts where the object ends is empty,
+                        // as in the other stores. A digest names the size.
+                        other
+                            if other.code() == Some("InvalidRange")
+                                && match key {
+                                    StoreKey::Digest(digest) => digest.size_bytes() == start,
+                                    StoreKey::Str(_) => {
+                                        self.has(key.borrow()).await.ok().flatten() == Some(start)
+                                    }
+                                } =>
+                        {
+                            let result = writer.send_eof().map_or_else(
+                                |e| {
+                                    RetryResult::Err(
+                                        Error::from_std_err(Code::Aborted, &e)
+                                            .append("Failed to send EOF to consumer in ONTAP S3"),
+                                    )
+                                },
+                                RetryResult::Ok,
+                            );
+                            Some((result, writer))
+                        }
                         // The object ends before the range starts: a copy
                         // shorter than the read, which no retry lengthens.
                         other if other.code() == Some("InvalidRange") => {
