@@ -28,9 +28,7 @@ use nativelink_util::action_messages::{
 };
 use nativelink_util::evicting_map::{EvictingMap, LenEntry};
 use nativelink_util::instant_wrapper::InstantWrapper;
-use nativelink_util::metrics::{
-    EXECUTION_METRICS, ExecutionResult, ExecutionStage, make_execution_attributes,
-};
+use nativelink_util::metrics::{EXECUTION_METRICS, ExecutionStage, make_execution_attributes};
 use nativelink_util::spawn;
 use nativelink_util::task::JoinHandleDropGuard;
 use tokio::sync::{Notify, mpsc, watch};
@@ -730,29 +728,9 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
                 )];
                 metrics.execution_active_count.add(1, &new_stage_attrs);
 
-                // Record completion metrics. Attributes here must stay bounded:
-                // a per-action value such as the digest takes one of the
-                // OpenTelemetry SDK's attribute-set slots per distinct action
-                // and pushes every later set, including the bounded per-worker
-                // ones, into the single overflow series. Per-action detail
-                // belongs in logs and traces.
-                if let ActionStage::Completed(action_result) = new_stage {
-                    let result_attrs = vec![opentelemetry::KeyValue::new(
-                        nativelink_util::metrics::EXECUTION_RESULT,
-                        if action_result.exit_code == 0 {
-                            ExecutionResult::Success
-                        } else {
-                            ExecutionResult::Failure
-                        },
-                    )];
-                    metrics.execution_completed_count.add(1, &result_attrs);
-                } else if let ActionStage::CompletedFromCache(_) = new_stage {
-                    let result_attrs = vec![opentelemetry::KeyValue::new(
-                        nativelink_util::metrics::EXECUTION_RESULT,
-                        ExecutionResult::CacheHit,
-                    )];
-                    metrics.execution_completed_count.add(1, &result_attrs);
-                }
+                // Completions are counted once, by the state manager, which
+                // stores every completion on either awaited action db and
+                // counts it with the worker that ran it.
 
                 self.sorted_action_info_hash_keys
                     .process_state_changes(&old_awaited_action, &new_awaited_action)?;
