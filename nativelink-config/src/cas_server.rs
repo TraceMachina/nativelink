@@ -2045,10 +2045,12 @@ pub struct LocalWorkerConfig {
     /// depends only on the worker's configuration and the directory's digest.
     ///
     /// Entries are sealed: every file has an inode of its own, shared with
-    /// neither the CAS nor any action, and every directory is read-only. An
-    /// action that tries to add a file to a selected directory fails to. This
-    /// is not a security boundary: an action runs as the worker's user and
-    /// can change the modes back. Use it with trusted workloads.
+    /// neither the CAS nor any action, every file and directory is read-only,
+    /// and on macOS every file and directory is marked user-immutable
+    /// (`UF_IMMUTABLE`). An action that tries to touch an existing file or add
+    /// a file to a selected directory fails to. This is not a security
+    /// boundary: an action runs as the worker's user and can clear the flag
+    /// and change the modes back. Use it with trusted workloads.
     ///
     /// The cache is stored next to `directory_cache`'s `cache_root` (or where
     /// that would default to), with `_readonly_inputs` appended, and takes

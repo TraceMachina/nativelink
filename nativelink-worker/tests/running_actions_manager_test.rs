@@ -618,12 +618,15 @@ mod tests {
             let command_digest = serialize_and_upload_message(
                 &Command {
                     arguments: match i {
-                        // The sealed directory refuses a new file, and both
-                        // copies of the tool still run.
+                        // The sealed directory refuses both new files and
+                        // touching existing read-only files (UF_IMMUTABLE),
+                        // and both copies of the tool still run.
                         0 => vec![
                             "/bin/sh".into(),
                             "-c".into(),
-                            format!("! touch {a}/forbidden && ./{a}/tool > /dev/null && ./{b}/tool > result"),
+                            format!(
+                                "! touch {a}/forbidden && ! touch {a}/data && ./{a}/tool > /dev/null && ./{b}/tool > result"
+                            ),
                         ],
                         2 => vec![
                             "/bin/sh".into(),
@@ -737,8 +740,305 @@ mod tests {
         // Every later action saw the first one's inodes, so no cleanup
         // followed a symlink into the cache entry.
         assert!(identities.is_some());
-        // The directories are read-only, so unlock them the way eviction does.
-        nativelink_util::fs_util::set_dir_writable_recursive(&cache_root).await?;
+        fs::remove_dir_all(root).await?;
+        Ok(())
+    }
+
+    /// When every pattern match is excluded by the command, input setup stays on
+    /// the ordinary `directory_cache` path. And when an action copies a symlinked
+    /// input directory verbatim into an output directory (`cp -R`), upload
+    /// dereferences that nested external symlink into a `DirectoryNode` instead
+    /// of leaking the worker-local cache path as a `SymlinkNode`.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn readonly_input_symlinks_excluded_fallback_and_copied_symlink_upload()
+    -> Result<(), Error> {
+        let (_fast, _slow, cas, _ac) = setup_stores().await?;
+        let root = make_temp_path("symlinked_actions_edge_cases");
+        fs::create_dir_all(&root).await?;
+        let sealed_cache_root = PathBuf::from(&root).join("readonly_inputs");
+        let sealed_cache = Arc::new(
+            DirectoryCache::new_sealed(
+                DirectoryCacheConfig {
+                    cache_root: sealed_cache_root,
+                    ..Default::default()
+                },
+                cas.clone(),
+            )
+            .await?,
+        );
+        let dir_cache_root = PathBuf::from(&root).join("dir_cache");
+        let dir_cache = Arc::new(
+            DirectoryCache::new(
+                DirectoryCacheConfig {
+                    cache_root: dir_cache_root,
+                    ..Default::default()
+                },
+                cas.clone(),
+            )
+            .await?,
+        );
+        let manager = Arc::new(
+            RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory: root.clone(),
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store: cas.clone(),
+                ac_store: None,
+                historical_store: Store::new(cas.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::from_secs(30),
+                max_upload_timeout: Duration::from_secs(30),
+                max_download_timeout: Duration::from_secs(30),
+                max_cleanup_wait: Duration::from_secs(30),
+                max_cleanup_backoff: Duration::from_millis(10),
+                timeout_handled_externally: false,
+                active_input_leases: true,
+                directory_cache: Some(dir_cache.clone()),
+            })?
+            .with_readonly_input_symlinks(&["**/*.runfiles/sdk".into()], sealed_cache.clone())?,
+        );
+
+        let tool = Bytes::from_static(b"#!/bin/sh\nprintf sdk-content");
+        let tool_digest = compute_buf_digest(&tool, &mut DigestHasherFunc::Sha256.hasher());
+        cas.as_ref().update_oneshot(tool_digest, tool).await?;
+        let data = Bytes::from_static(b"sdk-data");
+        let data_digest = compute_buf_digest(&data, &mut DigestHasherFunc::Sha256.hasher());
+        cas.as_ref().update_oneshot(data_digest, data).await?;
+        let sdk_digest = serialize_and_upload_message(
+            &Directory {
+                files: vec![
+                    FileNode {
+                        name: "data".into(),
+                        digest: Some(data_digest.into()),
+                        ..Default::default()
+                    },
+                    FileNode {
+                        name: "tool".into(),
+                        digest: Some(tool_digest.into()),
+                        is_executable: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            cas.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let runfiles_digest = serialize_and_upload_message(
+            &Directory {
+                directories: vec![DirectoryNode {
+                    name: "sdk".into(),
+                    digest: Some(sdk_digest.into()),
+                }],
+                ..Default::default()
+            },
+            cas.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let bin_digest = serialize_and_upload_message(
+            &Directory {
+                directories: vec![DirectoryNode {
+                    name: "only.runfiles".into(),
+                    digest: Some(runfiles_digest.into()),
+                }],
+                ..Default::default()
+            },
+            cas.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_digest = serialize_and_upload_message(
+            &Directory {
+                directories: vec![DirectoryNode {
+                    name: "bin".into(),
+                    digest: Some(bin_digest.into()),
+                }],
+                ..Default::default()
+            },
+            cas.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+
+        // Case 1: Only match is the command's working_directory, so every match
+        // is excluded and the action must stay on the ordinary directory_cache.
+        let excluded_cmd_digest = serialize_and_upload_message(
+            &Command {
+                arguments: vec!["/bin/sh".into(), "-c".into(), "./tool > result".into()],
+                working_directory: "bin/only.runfiles/sdk".into(),
+                environment_variables: vec![EnvironmentVariable {
+                    name: "PATH".into(),
+                    value: env::var("PATH").unwrap(),
+                }],
+                output_paths: vec!["result".into()],
+                ..Default::default()
+            },
+            cas.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let excluded_action_digest = serialize_and_upload_message(
+            &Action {
+                command_digest: Some(excluded_cmd_digest.into()),
+                input_root_digest: Some(input_digest.into()),
+                ..Default::default()
+            },
+            cas.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let excluded_action = manager
+            .create_and_add_action(
+                "test-worker".into(),
+                StartExecute {
+                    execute_request: Some(ExecuteRequest {
+                        action_digest: Some(excluded_action_digest.into()),
+                        digest_function: ProtoDigestFunction::Sha256.into(),
+                        ..Default::default()
+                    }),
+                    operation_id: OperationId::default().to_string(),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .prepare_action()
+            .await?;
+        let excluded_work_dir = PathBuf::from(excluded_action.get_work_directory());
+        assert!(
+            !fs::symlink_metadata(excluded_work_dir.join("bin/only.runfiles/sdk"))
+                .await?
+                .file_type()
+                .is_symlink(),
+            "excluded match must be materialized privately"
+        );
+        assert_eq!(
+            sealed_cache.stats().await.entries,
+            0,
+            "excluded action must not populate sealed cache"
+        );
+        assert_eq!(
+            dir_cache.stats().await.entries,
+            1,
+            "excluded action must stay on the ordinary directory_cache path"
+        );
+        let excluded_result = excluded_action
+            .clone()
+            .execute()
+            .await?
+            .upload_results()
+            .await?
+            .get_finished_result()
+            .await?;
+        assert_eq!(excluded_result.exit_code, 0);
+        excluded_action.cleanup().await?;
+
+        // Case 2: Action runs `cp -R` on the symlinked input directory into an
+        // output directory. Upload must dereference the nested external symlink
+        // into a DirectoryNode rather than recording a worker-local SymlinkNode,
+        // while keeping relative symlinks intact.
+        let copy_cmd_digest = serialize_and_upload_message(
+            &Command {
+                arguments: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "mkdir -p out && cp -R ./bin/only.runfiles/sdk out/copied_sdk && ln -s copied_sdk/data out/rel_link".into(),
+                ],
+                environment_variables: vec![EnvironmentVariable {
+                    name: "PATH".into(),
+                    value: env::var("PATH").unwrap(),
+                }],
+                output_paths: vec!["out".into()],
+                ..Default::default()
+            },
+            cas.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let copy_action_digest = serialize_and_upload_message(
+            &Action {
+                command_digest: Some(copy_cmd_digest.into()),
+                input_root_digest: Some(input_digest.into()),
+                ..Default::default()
+            },
+            cas.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let copy_action = manager
+            .create_and_add_action(
+                "test-worker".into(),
+                StartExecute {
+                    execute_request: Some(ExecuteRequest {
+                        action_digest: Some(copy_action_digest.into()),
+                        digest_function: ProtoDigestFunction::Sha256.into(),
+                        ..Default::default()
+                    }),
+                    operation_id: OperationId::default().to_string(),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .prepare_action()
+            .await?;
+        let copy_work_dir = PathBuf::from(copy_action.get_work_directory());
+        assert!(
+            fs::symlink_metadata(copy_work_dir.join("bin/only.runfiles/sdk"))
+                .await?
+                .file_type()
+                .is_symlink(),
+            "input directory must be symlinked into sealed cache"
+        );
+        let copy_result = copy_action
+            .clone()
+            .execute()
+            .await?
+            .upload_results()
+            .await?
+            .get_finished_result()
+            .await?;
+        assert_eq!(copy_result.exit_code, 0);
+        assert_eq!(copy_result.output_folders.len(), 1);
+        let tree = get_and_decode_digest::<Tree>(
+            cas.as_ref(),
+            copy_result.output_folders[0].tree_digest.into(),
+        )
+        .await?;
+        let out_root = tree.root.expect("uploaded output tree must have a root");
+        assert_eq!(
+            out_root.symlinks,
+            vec![SymlinkNode {
+                name: "rel_link".into(),
+                target: "copied_sdk/data".into(),
+                node_properties: None,
+            }],
+            "external symlink must be uploaded as a directory, leaving only the relative symlink"
+        );
+        assert_eq!(out_root.directories.len(), 1);
+        assert_eq!(out_root.directories[0].name, "copied_sdk");
+        let copied_sdk_digest: DigestInfo = out_root.directories[0]
+            .digest
+            .clone()
+            .expect("copied_sdk directory node must carry a digest")
+            .try_into()?;
+        let copied_sdk_dir =
+            get_and_decode_digest::<Directory>(cas.as_ref(), copied_sdk_digest.into()).await?;
+        let copied_files: Vec<&str> = copied_sdk_dir
+            .files
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(copied_files, vec!["data", "tool"]);
+        assert!(
+            tree.children.contains(&copied_sdk_dir),
+            "Tree.children must include the dereferenced copied_sdk directory"
+        );
+        copy_action.cleanup().await?;
+
         fs::remove_dir_all(root).await?;
         Ok(())
     }

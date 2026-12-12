@@ -223,33 +223,44 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
     pattern[p..].iter().all(|&c| c == b'*')
 }
 
-/// Finds out whether any input directory matches a pattern, reading only the
-/// `Directory` protos on paths that still can. Actions without a match keep
-/// their ordinary input setup. Stops at the first match.
+/// Finds out whether any input directory matches a pattern and is not excluded
+/// by `command`'s working directory or declared outputs, reading only the
+/// `Directory` protos on paths that still can. Actions without a selectable
+/// match keep their ordinary input setup. Stops at the first selectable match.
 pub async fn has_matching_inputs(
     cas_store: &FastSlowStore,
     root_digest: DigestInfo,
     patterns: &PathPatterns,
+    command: &Command,
     lease: Option<&dyn DigestLease>,
 ) -> Result<bool, Error> {
-    let mut pending = vec![(root_digest, patterns.start())];
-    while let Some((digest, states)) = pending.pop() {
+    let Some((working_directory, outputs)) = command_exclusions(command) else {
+        return Ok(false);
+    };
+    let mut pending = vec![(root_digest, PathBuf::new(), patterns.start())];
+    while let Some((digest, path, states)) = pending.pop() {
         if let Some(lease) = lease {
             lease.acquire(&digest);
         }
         let directory = get_and_decode_digest::<Directory>(cas_store, digest.into()).await?;
         for child in directory.directories {
             let states = states.descend(&child.name);
-            if states.is_match() {
+            let child_path = path.join(&child.name);
+            if states.is_match()
+                && !is_excluded_by_command(&child_path, &working_directory, &outputs)
+            {
                 return Ok(true);
             }
-            if !states.is_dead() {
+            // Any directory inside a declared output has all descendants
+            // inside that output too, so none of them can be selected.
+            let covered_by_output = outputs.iter().any(|output| child_path.starts_with(output));
+            if !states.is_dead() && !covered_by_output {
                 let digest = child
                     .digest
                     .as_ref()
                     .err_tip(|| "Missing input directory digest")?
                     .try_into()?;
-                pending.push((digest, states));
+                pending.push((digest, child_path, states));
             }
         }
     }
@@ -343,6 +354,26 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+fn command_exclusions(command: &Command) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let cwd = &command.working_directory;
+    if !cwd.is_empty() && !is_canonical_relative(cwd) {
+        return None;
+    }
+    let outputs = command
+        .output_paths
+        .iter()
+        .chain(&command.output_files)
+        .chain(&command.output_directories)
+        .map(|output| resolve_output(cwd, output))
+        .collect::<Option<Vec<_>>>()?;
+    Some((PathBuf::from(cwd), outputs))
+}
+
+fn is_excluded_by_command(relative: &Path, working_directory: &Path, outputs: &[PathBuf]) -> bool {
+    working_directory.starts_with(relative)
+        || outputs.iter().any(|output| paths_overlap(output, relative))
+}
+
 impl InputMounts {
     /// Creates mount state for a compatible command, or returns `None` to use
     /// ordinary materialization. Declared outputs must not overlap a selected
@@ -396,23 +427,13 @@ impl InputMounts {
         root: &Path,
         command: &Command,
     ) -> Option<Arc<Self>> {
-        let cwd = &command.working_directory;
-        if !cwd.is_empty() && !is_canonical_relative(cwd) {
-            return None;
-        }
-        let outputs = command
-            .output_paths
-            .iter()
-            .chain(&command.output_files)
-            .chain(&command.output_directories)
-            .map(|output| resolve_output(cwd, output))
-            .collect::<Option<Vec<_>>>()?;
+        let (working_directory, outputs) = command_exclusions(command)?;
         Some(Arc::new(Self {
             cache,
             selection: Selection::Patterns {
                 patterns,
                 root: root.to_owned(),
-                working_directory: PathBuf::from(cwd),
+                working_directory,
                 outputs,
             },
             #[cfg(target_os = "linux")]
@@ -432,8 +453,7 @@ impl InputMounts {
             } => path.strip_prefix(root).is_ok_and(|relative| {
                 relative.components().next().is_some()
                     && patterns.matches(relative)
-                    && !working_directory.starts_with(relative)
-                    && !outputs.iter().any(|output| paths_overlap(output, relative))
+                    && !is_excluded_by_command(relative, working_directory, outputs)
             }),
         }
     }

@@ -77,16 +77,30 @@ pub(crate) fn set_file_mode_readonly_sync(path: &Path, executable: bool) -> std:
     std::fs::set_permissions(path, Permissions::from_mode(mode))
 }
 
-/// Removes `path` recursively, repairing read-only directory modes (`0o700`)
-/// without touching file permissions so shared CAS-hardlinked inodes are never
-/// mutated.
+/// Removes `path` recursively, clearing `UF_IMMUTABLE` where set and repairing
+/// read-only directory modes (`0o700`) without touching non-immutable file
+/// permissions so shared CAS-hardlinked inodes are never mutated.
 pub(crate) fn remove_dir_all(path: &Path) -> Result<(), Error> {
     for entry in WalkDir::new(path) {
         let Ok(entry) = &entry else {
             debug!(?entry, "Can't get entry, assuming already deleted");
             continue;
         };
-        let metadata = entry.metadata()?;
+        if !entry.file_type().is_symlink() {
+            super::clear_immutable_sync(entry.path())
+                .err_tip(|| format!("Clearing immutable flag for {}", entry.path().display()))?;
+        }
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(err)
+                if err
+                    .io_error()
+                    .is_some_and(|io_err| io_err.kind() == ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
         if metadata.is_dir() {
             match std::fs::remove_dir_all(entry.path()) {
                 Ok(()) => {}

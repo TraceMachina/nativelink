@@ -95,6 +95,71 @@ pub(crate) async fn set_empty_input_file_mode(path: &Path, executable: bool) -> 
     super::unix::set_file_mode_readonly(path, executable).await
 }
 
+/// Sets `UF_IMMUTABLE` on `path` (regular file or directory, never following
+/// symlinks) so `touch`, `utimensat`, `chmod`, rename and writes fail with
+/// `EPERM` without moving `ctime`.
+pub(crate) async fn set_immutable(path: &Path) -> Result<(), Error> {
+    let path = path.to_path_buf();
+    let display = path.display().to_string();
+    crate::spawn_blocking!("set_immutable", move || set_immutable_sync(&path))
+        .await
+        .err_tip(|| format!("Joining set_immutable for {display}"))?
+        .err_tip(|| format!("Setting UF_IMMUTABLE on {display}"))
+}
+
+/// Clears `UF_IMMUTABLE` on `path` when set (never following symlinks, and
+/// leaving entries without `UF_IMMUTABLE` untouched).
+pub(crate) async fn clear_immutable(path: &Path) -> Result<(), Error> {
+    let path = path.to_path_buf();
+    let display = path.display().to_string();
+    crate::spawn_blocking!("clear_immutable", move || clear_immutable_sync(&path))
+        .await
+        .err_tip(|| format!("Joining clear_immutable for {display}"))?
+        .err_tip(|| format!("Clearing UF_IMMUTABLE on {display}"))
+}
+
+fn set_immutable_sync(path: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    let flags = metadata.st_flags();
+    if flags & libc::UF_IMMUTABLE != 0 {
+        return Ok(());
+    }
+    let path_c = path_to_cstring(path)?;
+    // SAFETY: `path_c` is a NUL-terminated C string that outlives the call.
+    let res = unsafe { libc::chflags(path_c.as_ptr(), flags | libc::UF_IMMUTABLE) };
+    if res == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+pub(crate) fn clear_immutable_sync(path: &Path) -> std::io::Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    let flags = metadata.st_flags();
+    if flags & libc::UF_IMMUTABLE == 0 {
+        return Ok(());
+    }
+    let path_c = path_to_cstring(path)?;
+    // SAFETY: `path_c` is a NUL-terminated C string that outlives the call.
+    let res = unsafe { libc::chflags(path_c.as_ptr(), flags & !libc::UF_IMMUTABLE) };
+    if res == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// No `posix_fadvise`; the page cache is left alone.
 pub(crate) const fn advise_dontneed(_file: &fs::File) {}
 
