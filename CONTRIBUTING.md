@@ -529,57 +529,35 @@ most automatically generated changelogs provide.
    # tag message should be: v1.x.y
    ```
 
-6. Push the signed tag to the origin repository:
-
-   ```bash
-   git push origin v1.x.y
-   ```
-
-7. Pushing the tag triggers an additional GHA workflow which should create the
-   container images in your own fork. Check that this workflow is functional. If
-   the CI job in your fork passes, push the tag to upstream:
+6. Push the signed tag upstream:
 
    ```bash
    git push upstream v1.x.y
    ```
 
-8. Regenerate the latest config reference docs now that the upstream tag exists.
-   Pushing the tag upstream triggers the
-   [`Regenerate config reference`](.github/workflows/config-reference.yaml)
-   workflow, which regenerates the docs and opens a PR against `main` with
-   auto-merge enabled. Check that the PR appeared and merged; if the workflow
-   failed, either re-run it from `Actions → Regenerate config reference → Run
-workflow` (entering the tag) or fall back to the manual procedure below.
+   The tag push starts a `nativelink-post-merge` build of the tag on
+   Buildkite, which starts a `nativelink-deploy` build named `Release v1.x.y`.
+   That build builds the Linux, macOS and Windows binaries, pushes the four
+   images tagged `v1.x.y` to GHCR, signs every asset and uploads them to a
+   draft release. It takes about an hour; when CI is busy the Windows build
+   can wait a while for a machine. Don't create or publish the release in
+   GitHub's Releases page first: a tag that page creates sends Buildkite no
+   push, so nothing builds. Forks run nothing, so there is no dry run
+   in your fork: to try the images of the release commit first, start a
+   `nativelink-core-eng-individual` build of it with `CI_FULL=1`.
 
-   Passing the new tag updates `web/apps/docs/lib/config-versions.ts`, which
-   determines the latest version shown in the docs UI, rewrites
-   `web/apps/docs/content/docs/reference/nativelink-config/index.mdx` from that
-   tag, and creates a versioned page for the previous latest release. You do not
-   need to regenerate every historical version.
+7. Wait for the `Sign and upload v1.x.y` step, then check that the draft
+   release lists 29 files: for each of the four targets, a `*.tar.gz` (Unix)
+   or `*.zip` (Windows) plus its `*.sig` and `*.pem`, and an `*.spdx.json`
+   SBOM with its own `*.sig` and `*.pem`; then the release-wide
+   `nativelink-1.x.y.sha256` checksums with their `*.sig` and `*.pem`, and the
+   `nativelink-1.x.y.intoto.jsonl` provenance over them with its `*.pem`. Go to the
+   [Tags](https://github.com/TraceMachina/nativelink/tags) tab and
+   double-check that the tag has a green `Verified` marker next to it.
 
-   ```bash
-   git fetch --tags upstream
-   cd web
-   pnpm run --filter @nativelink/docs gen:config-reference v1.x.y
-   cd ..
-   ```
-
-   Confirm that `web/apps/docs/lib/config-versions.ts` marks `v1.x.y` as the
-   latest release and that
-   `web/apps/docs/content/docs/reference/nativelink-config/index.mdx` says it was
-   sourced from `nativelink-config @ v1.x.y`. Then run the docs lint and commit
-   the generated docs update:
-
-   ```bash
-   nix develop -c vale web/apps/docs/content/docs/reference/nativelink-config/*.mdx
-   ```
-
-9. The images for the release are now being created. Go to the
-   [Tags](https://github.com/TraceMachina/nativelink/tags) tab in GitHub and
-   double-check that the tag has a green `Verified` marker next to it. If it
-   does, select `Create a release from tag` and create release notes. You can
-   use previous release notes as template by clicking on the "Edit" button on a
-   previous release and copy-pasting the contents into the new release notes.
+8. Write the release notes on the draft. You can use previous release notes
+   as a template by clicking on the "Edit" button on a previous release and
+   copy-pasting the contents.
 
    Attribute every entry to its author. Keep the same category headings as the
    changelog and write each line as `<summary> by @author in (#PR) - (short-sha)`,
@@ -600,54 +578,97 @@ workflow` (entering the tag) or fall back to the manual procedure below.
 changes`. This is a fairly free-form section that doesn't have any explicit
    requirements other than being a best-effort summary of notable changes.
 
-10. Once all notes are in line, and the `Images / SemVer OCI` run for the tag
-    is green, click `Publish Release`. Publishing moves `/releases/latest`,
-    which is what the README and docs quickstart snippets pull, so
-    publishing before the images exist breaks every quickstart until they
-    land.
+9. Once all notes are in line and the deploy build's `Publish` image steps
+   are green, unblock its `Publish v1.x.y` step. That publishes the draft.
+   Don't unblock it earlier: Buildkite lets you open it while the build is
+   still running, and the release then publishes as soon as signing ends,
+   before anyone has checked the draft or written the notes.
+   Publishing moves `/releases/latest`, which is what the README and docs
+   quickstart snippets pull, so the block step waits for the images.
 
-11. Publishing the release triggers the
-    [`Signed release artifacts`](.github/workflows/release.yaml) workflow. It
-    builds the `nativelink` binary for every supported target, signs each asset
-    with keyless Sigstore cosign, generates an SBOM, and produces SLSA Build
-    Level 3 provenance, attaching all of it to the GitHub Release. These signed
-    assets are what the OpenSSF Scorecard `Signed-Releases` check inspects — the
-    cosign signatures on the GHCR container images are not visible to that check.
+10. Regenerate the latest config reference docs. After publishing, the same
+    deploy build opens a pull request against `main` with the regenerated
+    reference (`Config reference for v1.x.y`). Review and merge it. If that
+    step failed, retry it in Buildkite or fall back to the manual procedure
+    below.
 
-    Wait for the workflow to finish, then confirm the release page lists, for
-    each target, a `*.tar.gz` (Unix) or `*.zip` (Windows) plus its `*.sig`/`*.pem`,
-    an `*.spdx.json` SBOM, and a `*.intoto.jsonl` provenance file. You can verify
-    any asset locally:
+    Passing the new tag updates `web/apps/docs/lib/config-versions.ts`, which
+    determines the latest version shown in the docs UI, rewrites
+    `web/apps/docs/content/docs/reference/nativelink-config/index.mdx` from that
+    tag, and creates a versioned page for the previous latest release. You do not
+    need to regenerate every historical version.
 
     ```bash
-    # Verify the SLSA provenance covers the artifact.
-    slsa-verifier verify-artifact nativelink-1.x.y-x86_64-unknown-linux-musl.tar.gz \
-      --provenance-path nativelink-1.x.y.intoto.jsonl \
-      --source-uri github.com/TraceMachina/nativelink \
-      --source-tag v1.x.y
+    git fetch --tags upstream
+    cd web
+    pnpm run --filter @nativelink/docs gen:config-reference v1.x.y
+    cd ..
+    ```
 
-    # Verify the cosign signature.
+    Confirm that `web/apps/docs/lib/config-versions.ts` marks `v1.x.y` as the
+    latest release and that
+    `web/apps/docs/content/docs/reference/nativelink-config/index.mdx` says it was
+    sourced from `nativelink-config @ v1.x.y`. Then run the docs lint and commit
+    the generated docs update:
+
+    ```bash
+    nix develop -c vale web/apps/docs/content/docs/reference/nativelink-config/*.mdx
+    ```
+
+11. Verify an asset locally. The assets and the single-architecture images
+    are signed with keyless Sigstore cosign by the `nativelink-deploy`
+    Buildkite pipeline, so that pipeline is the identity to check:
+
+    ```bash
+    # The signature on one asset.
     cosign verify-blob nativelink-1.x.y-x86_64-unknown-linux-musl.tar.gz \
       --signature nativelink-1.x.y-x86_64-unknown-linux-musl.tar.gz.sig \
       --certificate nativelink-1.x.y-x86_64-unknown-linux-musl.tar.gz.pem \
+      --certificate-identity https://buildkite.com/trace-machina/nativelink-deploy \
+      --certificate-oidc-issuer https://agent.buildkite.com
+
+    # The provenance over the checksums, then the asset against them.
+    cosign verify-blob-attestation nativelink-1.x.y.sha256 \
+      --signature nativelink-1.x.y.intoto.jsonl \
+      --certificate nativelink-1.x.y.intoto.jsonl.pem \
+      --type slsaprovenance1 \
+      --certificate-identity https://buildkite.com/trace-machina/nativelink-deploy \
+      --certificate-oidc-issuer https://agent.buildkite.com
+    sha256sum --check --ignore-missing nativelink-1.x.y.sha256
+    ```
+
+    Releases up to the move to Buildkite were signed by GitHub Actions. Verify
+    those with these flags instead, and their provenance with `slsa-verifier`:
+
+    ```bash
       --certificate-identity-regexp '^https://github.com/TraceMachina/nativelink/' \
       --certificate-oidc-issuer https://token.actions.githubusercontent.com
     ```
 
-    If a release ever ships without signed assets (for example a release created
-    before this workflow existed), re-run the workflow manually against the tag:
-    `Actions → Signed release artifacts → Run workflow`, entering the tag (e.g.
-    `v1.x.y`). It will rebuild, re-sign, and attach the assets to that existing
-    release.
+    The provenance is a signed statement of which pipeline built which commit;
+    it is not SLSA Build Level 3, which only GitHub's generator provides.
+
+    If a release ever ships without signed assets, set it back to draft, then
+    delete the tag upstream and push the same tag again:
+
+    ```bash
+    git push upstream :refs/tags/v1.x.y
+    git push upstream v1.x.y
+    ```
+
+    Buildkite builds only tag pushes, not builds started by hand, and never
+    signs over a published release. The deploy build the push starts signs
+    and attaches the assets to the draft; unblock `Publish v1.x.y` as usual.
+    Publishing marks the release as latest, so when it isn't the newest
+    release, mark the newest one latest again:
+    `gh release edit v1.x.z --repo TraceMachina/nativelink --latest`.
 
 12. Check that the quickstart snippets still work. The README and docs
     snippets don't hard-code a version: they look up the newest release when
     a reader runs them, so publishing the release is what updates them.
-    Publishing also triggers the
-    [`Release references`](.github/workflows/release-refs.yaml) workflow,
-    which fetches every config URL, image tag and nix flake ref those
-    snippets use with the new tag. Confirm that run passed, or run the same
-    check locally:
+    After publishing, the deploy build's `Release references` step fetches
+    every config URL, image tag and nix flake ref those snippets use with the
+    new tag. Confirm that step passed, or run the same check locally:
 
     ```bash
     node web/apps/docs/scripts/check-release-refs.mjs --resolve
