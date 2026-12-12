@@ -124,6 +124,24 @@ rust_test_suite(
 )
 
 rust_test(
+    name = "input_stack_test",
+    timeout = "moderate",
+    srcs = ["tests/input_stack_test.rs"],
+    crate_root = "tests/input_stack_test.rs",
+    deps = [
+        ":nativelink-worker",
+        "//nativelink-config",
+        "//nativelink-error",
+        "//nativelink-proto",
+        "//nativelink-store",
+        "//nativelink-util",
+        "@crates//:bytes",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+    ],
+)
+
+rust_test(
     name = "unit_test",
     timeout = "short",
     crate = ":nativelink-worker",
