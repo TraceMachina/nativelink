@@ -1189,12 +1189,14 @@ impl HttpClient for InFlightCounter {
     }
 }
 
-// Every key of a FindMissingBlobs reaches the bucket as a HEAD, and each one
-// in flight holds a request (and over HTTP/1.1 a connection). A request
-// naming 100,000 inputs must not send them all at once.
-#[nativelink_test]
-async fn has_with_results_bounds_requests_in_flight() -> Result<(), Error> {
-    const KEYS: usize = 2_000;
+/// Runs `calls` existence checks of `keys` keys each against one store at
+/// once, lets their requests arrive until no more do, then answers them all.
+/// Returns how many were held then, and the most ever held at once.
+async fn existence_checks_in_flight(
+    common: CommonObjectSpec,
+    calls: usize,
+    keys: usize,
+) -> Result<(usize, usize), Error> {
     let (release, released) = tokio::sync::watch::channel(false);
     let client = InFlightCounter {
         in_flight: Arc::default(),
@@ -1207,6 +1209,7 @@ async fn has_with_results_bounds_requests_in_flight() -> Result<(), Error> {
             bucket: BUCKET_NAME.to_string(),
             access_key_id: Some("AKIDTEST".to_string()),
             secret_access_key: Some("SECRETTEST".to_string()),
+            common,
             ..Default::default()
         },
         client.clone(),
@@ -1214,35 +1217,97 @@ async fn has_with_results_bounds_requests_in_flight() -> Result<(), Error> {
         NOW_FN,
     )
     .await?;
-    let keys: Vec<StoreKey<'static>> = (0..KEYS)
-        .map(|i| DigestInfo::try_new(&format!("{i:064x}"), 1).map(Into::into))
-        .collect::<Result<_, _>>()?;
-    let checks = spawn!("has_with_results_bounds_requests_in_flight", async move {
-        let mut results = vec![Some(1); KEYS];
-        store
-            .has_with_results(&keys, &mut results)
-            .await
-            .map(|()| results)
-    });
+    let checks: Vec<_> = (0..calls)
+        .map(|call| {
+            let store = Arc::clone(&store);
+            spawn!("existence_checks_in_flight", async move {
+                let keys: Vec<StoreKey<'static>> = (0..keys)
+                    .map(|i| {
+                        DigestInfo::try_new(&format!("{call:032x}{i:032x}"), 1).map(Into::into)
+                    })
+                    .collect::<Result<_, _>>()?;
+                let mut results = vec![Some(1); keys.len()];
+                store.has_with_results(&keys, &mut results).await?;
+                assert!(results.iter().all(Option::is_none));
+                Ok::<_, Error>(())
+            })
+        })
+        .collect();
 
-    // Let the requests arrive until no more do, then answer them all.
     let mut held = 0;
     loop {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let now = client.in_flight.load(Ordering::SeqCst);
-        if now == held {
+        if now > 0 && now == held {
             break;
         }
         held = now;
     }
     release.send(true).unwrap();
-    let results = checks.await.unwrap()?;
+    for check in checks {
+        check.await.unwrap()?;
+    }
+    Ok((held, client.peak.load(Ordering::SeqCst)))
+}
 
-    assert!(results.iter().all(Option::is_none));
-    let peak = client.peak.load(Ordering::SeqCst);
+// Every key of a FindMissingBlobs reaches the bucket as a HEAD, and each one
+// in flight holds a request (and over HTTP/1.1 a connection). A request
+// naming 100,000 inputs must not send them all at once.
+#[nativelink_test]
+async fn has_with_results_bounds_requests_in_flight() -> Result<(), Error> {
+    let (held, peak) = existence_checks_in_flight(CommonObjectSpec::default(), 1, 2_000).await?;
     assert!(
         held > 1 && peak <= 256,
         "{peak} existence checks were in flight at once"
     );
+    Ok(())
+}
+
+// The bound above is per call. `max_concurrent_requests` holds for the
+// store, however many FindMissingBlobs arrive together.
+#[nativelink_test]
+async fn max_concurrent_requests_bounds_existence_checks_across_calls() -> Result<(), Error> {
+    const LIMIT: usize = 8;
+    let (held, peak) = existence_checks_in_flight(
+        CommonObjectSpec {
+            max_concurrent_requests: LIMIT,
+            max_concurrent_reads: 1,
+            ..Default::default()
+        },
+        4,
+        100,
+    )
+    .await?;
+    assert_eq!(
+        (held, peak),
+        (LIMIT, LIMIT),
+        "existence checks in flight with max_concurrent_requests {LIMIT}"
+    );
+    Ok(())
+}
+
+// A download holds its request permit while its body streams, so without a
+// smaller read limit downloads could take every permit.
+#[nativelink_test]
+async fn max_concurrent_requests_needs_a_smaller_read_limit() -> Result<(), Error> {
+    let spec = |max_concurrent_reads| ExperimentalAwsSpec {
+        common: CommonObjectSpec {
+            max_concurrent_reads,
+            max_concurrent_requests: 4,
+            ..Default::default()
+        },
+        ..compatible_endpoint_spec(false)
+    };
+    for reads in [0, 4, 5] {
+        let err = store_with(&spec(reads), ok_replay_client())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Code::InvalidArgument, "reads {reads}: {err:?}");
+        assert!(
+            format!("{err:?}").contains("needs max_concurrent_reads between 1 and 3"),
+            "reads {reads}: {err:?}"
+        );
+    }
+    store_with(&spec(3), ok_replay_client()).await?;
     Ok(())
 }

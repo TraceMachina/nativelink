@@ -41,17 +41,19 @@ use nativelink_config::stores::ExperimentalAwsSpec;
 // ie: Don't import make_input_err!() to help prevent this.
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::MetricsComponent;
+use nativelink_util::adaptive_permits::AdaptivePermits;
 use nativelink_util::buf_channel::{
     DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair,
 };
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
 use nativelink_util::instant_wrapper::InstantWrapper;
+use nativelink_util::metrics::record_object_store_request_wait;
 use nativelink_util::retry::{Retrier, RetryResult};
 use nativelink_util::store_trait::{
     RemoveCallback, StoreDriver, StoreKey, StoreOptimizations, UploadSizeInfo,
 };
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tokio::time::sleep;
 use tracing::{error, info};
 
@@ -83,9 +85,9 @@ const DEFAULT_MAX_RETRY_BUFFER_PER_REQUEST: usize = 5 * 1024 * 1024; // 5MB.
 // Note: If you change this, adjust the docs in the config.
 const DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS: usize = 10;
 
-/// Most existence checks one `has_with_results` call keeps in flight. Each
-/// holds a request, and over HTTP/1.1 a connection, so a `FindMissingBlobs`
-/// naming 100,000 digests would otherwise open 100,000 at once.
+/// Most existence checks one `has_with_results` call keeps going at once, so
+/// a `FindMissingBlobs` naming 100,000 digests does not hold 100,000 request
+/// futures. `max_concurrent_requests` bounds them across calls.
 const MAX_CONCURRENT_HAS_REQUESTS: usize = 256;
 
 #[derive(Debug, MetricsComponent)]
@@ -103,6 +105,12 @@ pub struct S3Store<NowFn> {
     max_retry_buffer_per_request: usize,
     #[metric(help = "The number of concurrent uploads allowed for multipart uploads")]
     multipart_max_concurrent_uploads: usize,
+    /// Bounds downloads in flight; `None` leaves them unbounded. See
+    /// `CommonObjectSpec::max_concurrent_reads`.
+    read_permits: Option<Arc<AdaptivePermits>>,
+    /// Bounds every request in flight, of any kind; `None` leaves them
+    /// unbounded. See `CommonObjectSpec::max_concurrent_requests`.
+    request_permits: Option<Semaphore>,
 
     remove_callbacks: Mutex<Vec<RemoveCallback>>,
 }
@@ -192,6 +200,17 @@ where
         jitter_fn: Arc<dyn Fn(Duration) -> Duration + Send + Sync>,
         now_fn: NowFn,
     ) -> Result<Arc<Self>, Error> {
+        let max_concurrent_requests = spec.common.max_concurrent_requests;
+        let max_concurrent_reads = spec.common.max_concurrent_reads;
+        if max_concurrent_requests > 0
+            && (max_concurrent_reads == 0 || max_concurrent_reads >= max_concurrent_requests)
+        {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "max_concurrent_requests ({max_concurrent_requests}) needs max_concurrent_reads between 1 and {}: a download holds its request permit while its body streams, so without that gap downloads can take every permit and stall existence checks and uploads (max_concurrent_reads is {max_concurrent_reads})",
+                max_concurrent_requests - 1
+            ));
+        }
         Ok(Arc::new(Self {
             s3_client: Arc::new(s3_client),
             now_fn,
@@ -217,6 +236,19 @@ where
                 .common
                 .multipart_max_concurrent_uploads
                 .unwrap_or(DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS),
+            // Fixed: this store does not tell throttles apart yet, so
+            // `adaptive_read_concurrency` does not move it.
+            read_permits: (max_concurrent_reads > 0).then(|| {
+                AdaptivePermits::new(
+                    "s3",
+                    max_concurrent_reads,
+                    max_concurrent_reads,
+                    max_concurrent_reads,
+                    0,
+                )
+            }),
+            request_permits: (max_concurrent_requests > 0)
+                .then(|| Semaphore::new(max_concurrent_requests)),
             remove_callbacks: Mutex::new(Vec::new()),
         }))
     }
@@ -225,19 +257,38 @@ where
         format!("{}{}", self.key_prefix, key.as_str())
     }
 
+    /// A permit for one request when requests are bounded, taken after any
+    /// read permit. None is held across a retry's wait or while an upload's
+    /// bytes arrive, so a call holding one never waits on a nested call for
+    /// another.
+    async fn request_permit(&self) -> Option<SemaphorePermit<'_>> {
+        let requests = self.request_permits.as_ref()?;
+        if requests.available_permits() == 0 {
+            record_object_store_request_wait("s3");
+        }
+        Some(
+            requests
+                .acquire()
+                .await
+                .expect("The request permit pool is never closed"),
+        )
+    }
+
     async fn has(self: Pin<&Self>, digest: StoreKey<'_>) -> Result<Option<u64>, Error> {
         let digest_clone = digest.into_owned();
         self.retrier
             .retry(unfold((), move |state| {
                 let local_digest = digest_clone.clone();
                 async move {
-                    let result = self
-                        .s3_client
-                        .head_object()
-                        .bucket(&self.bucket)
-                        .key(self.make_s3_path(&local_digest))
-                        .send()
-                        .await;
+                    let result = {
+                        let _request_permit = self.request_permit().await;
+                        self.s3_client
+                            .head_object()
+                            .bucket(&self.bucket)
+                            .key(self.make_s3_path(&local_digest))
+                            .send()
+                            .await
+                    };
 
                     match result {
                         Ok(head_object_output) => {
@@ -395,6 +446,8 @@ where
                     if let Err(err) = tx.send_eof() {
                         return Some((RetryResult::Err(err), reader));
                     }
+                    // Taken once the bytes are in hand, not while they arrive.
+                    let _request_permit = self.request_permit().await;
                     let result = self.s3_client
                         .put_object()
                         .bucket(&self.bucket)
@@ -436,6 +489,7 @@ where
         let upload_id = &self
             .retrier
             .retry(unfold((), move |()| async move {
+                let _request_permit = self.request_permit().await;
                 let retry_result = self
                     .s3_client
                     .create_multipart_upload()
@@ -510,6 +564,7 @@ where
 
                     tx.send(retrier.retry(unfold(write_buf, move |write_buf| {
                         async move {
+                            let _request_permit = self.request_permit().await;
                             let retry_result = self
                                 .s3_client
                                 .upload_part()
@@ -582,6 +637,7 @@ where
 
             self.retrier
                 .retry(unfold(completed_parts, move |completed_parts| async move {
+                    let _request_permit = self.request_permit().await;
                     Some((
                         self.s3_client
                             .complete_multipart_upload()
@@ -614,6 +670,7 @@ where
         // If we fail attempt to abort the multipart upload (cleanup).
         upload_parts()
             .or_else(move |mut e| async move {
+                let _request_permit = self.request_permit().await;
                 let abort_res = self
                     .s3_client
                     .abort_multipart_upload()
@@ -654,6 +711,13 @@ where
 
         self.retrier
             .retry(unfold(writer, move |writer| async move {
+                // Both held through the body, so what is in flight is what
+                // the limits say.
+                let _read_permit = match &self.read_permits {
+                    Some(reads) => Some(reads.acquire().await),
+                    None => None,
+                };
+                let _request_permit = self.request_permit().await;
                 let result = self
                     .s3_client
                     .get_object()
