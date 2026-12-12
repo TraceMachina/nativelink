@@ -429,8 +429,8 @@ const fn whole_percent(value: f64) -> u64 {
     value.clamp(0.0, 100.0).round() as u64
 }
 
-/// The ceilings the sampler enforces. Memory: two consecutive samples over
-/// `memory_limit_kb`, or one at twice it. Disk: one sample of the action's
+/// The ceilings the sampler enforces. Memory: see
+/// [`memory_ceiling_breached`]. Disk: one sample of the action's
 /// own files over `disk_limit_kb`. The first breach is sent on
 /// `over_limit_tx` and the caller kills the action; nothing is sent when no
 /// ceiling is set, and the caller keeps the sender alive so the receiver
@@ -441,12 +441,50 @@ struct Ceilings {
     over_limit_tx: Option<oneshot::Sender<OverLimit>>,
     /// Where each sample is published and where a pressure kill arrives.
     watch: Arc<ActionMemoryWatch>,
+    /// Whether the worker's cgroup is near its memory limit, from
+    /// [`pod_memory_guard`]; it wakes the sampler at once while it is.
+    pod_near_limit: Option<watch::Receiver<bool>>,
 }
 
-/// One disk sample every this many memory samples: a walk of the action
-/// directory is a stat per file, so it runs every ten seconds, not four
-/// times a second.
-const DISK_SAMPLE_EVERY: u32 = 40;
+/// Whether a memory sample ends the action: two consecutive samples over
+/// the ceiling, so one spike between reads is not a kill; one at twice it,
+/// because an allocation that fast reaches the pod's limit before the next
+/// read (observed: twelve 20 GiB allocators filled a 52 GiB pod in under a
+/// second); or one over it while the worker's cgroup is near its limit,
+/// where the next allocation can get the whole worker OOM-killed.
+pub const fn memory_ceiling_breached(
+    observed_kb: u64,
+    limit_kb: u64,
+    samples_over_limit: u32,
+    pod_near_limit: bool,
+) -> bool {
+    samples_over_limit >= 2
+        || observed_kb >= limit_kb.saturating_mul(2)
+        || (pod_near_limit && observed_kb > limit_kb)
+}
+
+/// The share of its memory limit, in percent, past which the worker's
+/// cgroup is near it: an action then gets no second sample over its
+/// ceiling. A worker packed to its advertisement with the default 20%
+/// headroom holds reservations of 83% of its limit, so it sits below it.
+pub const POD_MEMORY_NEAR_LIMIT_PERCENT: u64 = 90;
+
+/// Whether a cgroup with `free_kb` of `limit_kb` left is near its limit.
+pub const fn pod_near_memory_limit(free_kb: u64, limit_kb: u64) -> bool {
+    free_kb.saturating_mul(100) < limit_kb.saturating_mul(100 - POD_MEMORY_NEAR_LIMIT_PERCENT)
+}
+
+/// How often the worker reads its cgroup's memory while an action with a
+/// memory ceiling runs: a few file reads, so it can run far more often than
+/// the per-action sampler and catch an allocation that fills the pod
+/// between two of its samples.
+#[cfg(target_os = "linux")]
+const POD_MEMORY_GUARD_INTERVAL: Duration = Duration::from_millis(10);
+
+/// How often the action directory is walked: a stat per file, so on its own
+/// clock rather than per memory sample, which runs every 10 ms near the
+/// pod's limit.
+const DISK_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// `oom_limit_kb` is what a SIGKILL nobody here sent is judged against (see
 /// [`classify_outcome`]): the enforced ceiling, or the pod's limit without
@@ -609,7 +647,7 @@ async fn sample_action_resource_usage(
     let mut last_memory_kb = 0;
     let mut peak_disk_kb = 0;
     let mut samples_over_limit = 0u32;
-    let mut samples_since_disk = DISK_SAMPLE_EVERY;
+    let mut last_disk_sample: Option<Instant> = None;
     // The walk in flight, if one is; polled, never awaited, from the loop.
     let mut disk_sample: Option<JoinHandleDropGuard<u64>> = None;
     // CPU time is cumulative per process and a process that exits stops
@@ -658,19 +696,17 @@ async fn sample_action_resource_usage(
             // so the action is finished.
             break;
         }
-        // Two consecutive samples over the ceiling, so one spike between
-        // reads is not a kill; one sample at twice the ceiling is, because
-        // an allocation that fast reaches the pod's limit before the next
-        // read (observed: twelve 20 GiB allocators filled a 52 GiB pod in
-        // under a second).
         if let (Some(observed_kb), Some(limit_kb)) = (observed, ceilings.memory_limit_kb) {
             if observed_kb > limit_kb {
                 samples_over_limit += 1;
             } else {
                 samples_over_limit = 0;
             }
-            let gross = observed_kb >= limit_kb.saturating_mul(2);
-            if (samples_over_limit >= 2 || gross)
+            let pod_near_limit = ceilings
+                .pod_near_limit
+                .as_ref()
+                .is_some_and(|near| *near.borrow());
+            if memory_ceiling_breached(observed_kb, limit_kb, samples_over_limit, pod_near_limit)
                 && let Some(over_limit_tx) = ceilings.over_limit_tx.take()
                 && over_limit_tx.send(OverLimit::Memory(observed_kb)).is_err()
             {
@@ -718,12 +754,11 @@ async fn sample_action_resource_usage(
         }
         // The periodic walk belongs to the soft limit; the guard alone
         // measures once, at the end, and pays no walk while running.
-        samples_since_disk += 1;
         if ceilings.disk_limit_kb.is_some()
-            && samples_since_disk >= DISK_SAMPLE_EVERY
             && disk_sample.is_none()
+            && last_disk_sample.is_none_or(|at| at.elapsed() >= DISK_SAMPLE_INTERVAL)
         {
-            samples_since_disk = 0;
+            last_disk_sample = Some(Instant::now());
             disk_sample = start_disk_sample(disk_directory.as_ref());
         }
 
@@ -731,6 +766,15 @@ async fn sample_action_resource_usage(
             break;
         }
 
+        let pod_near_limit = async {
+            let woken = match ceilings.pod_near_limit.as_mut() {
+                Some(near) => near.changed().await.is_ok(),
+                None => false,
+            };
+            if !woken {
+                core::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
             changed = stop_rx.changed() => {
                 if changed.is_ok() && *stop_rx.borrow() {
@@ -738,6 +782,7 @@ async fn sample_action_resource_usage(
                 }
             }
             () = tokio::time::sleep(RESOURCE_USAGE_SAMPLE_INTERVAL) => {}
+            () = pod_near_limit => {}
         }
     }
     // The final figure settles the peak and how the action ended, so every
@@ -4100,6 +4145,7 @@ impl RunningActionImpl {
                                         // others, so it is never a pressure
                                         // kill's victim.
                                         watch: Arc::new(ActionMemoryWatch::default()),
+                                        pod_near_limit: None,
                                     },
                                     // Its outcome is classified against no limit.
                                     None,
@@ -4427,6 +4473,11 @@ impl RunningActionImpl {
                     disk_limit_kb,
                     over_limit_tx,
                     watch: self.memory_watch.clone(),
+                    pod_near_limit: memory_limit_kb.map(|_| {
+                        self.running_actions_manager
+                            .pod_memory_near_limit
+                            .subscribe()
+                    }),
                 },
                 oom_limit_kb,
                 disk_directory,
@@ -6114,6 +6165,10 @@ pub struct RunningActionsManagerImpl {
     /// with the first action, so a manager that never runs one never
     /// reads the cgroup.
     pressure_monitor_started: AtomicBool,
+    /// Whether the worker's cgroup is near its memory limit, kept by
+    /// [`pod_memory_guard`], which starts with the first action.
+    pod_memory_near_limit: watch::Sender<bool>,
+    pod_memory_guard_started: AtomicBool,
     // Note: We don't use Notify because we need to support a .wait_for()-like function, which
     // Notify does not support.
     action_done_tx: watch::Sender<()>,
@@ -6245,6 +6300,8 @@ impl RunningActionsManagerImpl {
             timeout_handled_externally: args.timeout_handled_externally,
             running_actions: Mutex::new(HashMap::new()),
             pressure_monitor_started: AtomicBool::new(false),
+            pod_memory_near_limit: watch::Sender::new(false),
+            pod_memory_guard_started: AtomicBool::new(false),
             action_done_tx,
             callbacks,
             metrics: Arc::new(Metrics {
@@ -6791,6 +6848,54 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
     }
 }
 
+impl RunningActionsManagerImpl {
+    /// Starts the pod memory guard once, when a memory ceiling is enforced
+    /// and the worker's memory limit is known.
+    fn ensure_pod_memory_guard(self: &Arc<Self>) {
+        let enforced = self
+            .execution_configuration
+            .resource_enforcement
+            .as_ref()
+            .is_some_and(|enforcement| enforcement.memory.is_some());
+        let start = enforced
+            && self.pod_memory_limit_kb.is_some()
+            && !self.pod_memory_guard_started.swap(true, Ordering::AcqRel);
+        #[cfg(target_os = "linux")]
+        if start {
+            background_spawn!("pod_memory_guard", pod_memory_guard(Arc::downgrade(self)));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = start;
+    }
+}
+
+/// Keeps `pod_memory_near_limit` while an action with a memory ceiling
+/// runs, waking its sampler on every read that finds the worker's cgroup
+/// near its limit. The per-action sampler alone reads every 250 ms and
+/// needs two samples over a ceiling; two actions allocating at full speed
+/// filled an 8 GiB pod in about a second, faster than that, and the kernel
+/// then killed the worker with every action on it. Ends with the manager.
+#[cfg(target_os = "linux")]
+async fn pod_memory_guard(manager: Weak<RunningActionsManagerImpl>) {
+    loop {
+        tokio::time::sleep(POD_MEMORY_GUARD_INTERVAL).await;
+        let Some(manager) = manager.upgrade() else {
+            return;
+        };
+        let near_limit = &manager.pod_memory_near_limit;
+        if near_limit.receiver_count() == 0 {
+            continue;
+        }
+        let near = manager.pod_memory_limit_kb.is_some_and(|limit_kb| {
+            crate::capacity::free_memory_kb()
+                .is_some_and(|free_kb| pod_near_memory_limit(free_kb, limit_kb))
+        });
+        if near || *near_limit.borrow() {
+            near_limit.send_replace(near);
+        }
+    }
+}
+
 impl RunningActionsManager for RunningActionsManagerImpl {
     type RunningAction = RunningActionImpl;
 
@@ -6800,6 +6905,7 @@ impl RunningActionsManager for RunningActionsManagerImpl {
         start_execute: StartExecute,
     ) -> Result<Arc<RunningActionImpl>, Error> {
         self.ensure_memory_pressure_monitor();
+        self.ensure_pod_memory_guard();
         self.metrics
             .create_and_add_action
             .wrap(async move {
@@ -7333,5 +7439,66 @@ mod tests {
             retries.retried();
         }
         assert_eq!(*recorded.borrow(), vec!["retried", "abandoned"]);
+    }
+
+    /// Near the pod's limit the guard wakes the sampler every 10 ms; memory
+    /// is read that often, but the directory walk stays on its own clock.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn near_limit_wakes_sample_memory_fast_but_not_the_disk()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir()?;
+        let since = directory_stamp(dir.path())?;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()?;
+        let (over_limit_tx, mut over_limit_rx) = oneshot::channel();
+        let (near_tx, near_rx) = watch::channel(false);
+        let memory = Arc::new(ActionMemoryWatch::default());
+        let sampler = start_action_resource_usage_sampler(
+            child.id(),
+            Ceilings {
+                memory_limit_kb: None,
+                disk_limit_kb: Some(1),
+                over_limit_tx: Some(over_limit_tx),
+                watch: memory.clone(),
+                pod_near_limit: Some(near_rx),
+            },
+            None,
+            Some((dir.path().to_path_buf(), since)),
+            Arc::new(ProcessTableCache::new(RESOURCE_USAGE_SAMPLE_INTERVAL)),
+        );
+        // The first pass walks the empty directory; the file comes after it.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while memory.last_memory_kb() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::write(dir.path().join("out"), vec![1u8; 64 * 1024])?;
+
+        let mut samples = 0;
+        for _ in 0..150 {
+            if memory.last_memory_kb.swap(0, Ordering::Relaxed) != 0 {
+                samples += 1;
+            }
+            near_tx.send_replace(true);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let breach = over_limit_rx.try_recv().ok();
+        let usage = finish_action_resource_usage_sampler(sampler).await;
+        drop(child.kill());
+        drop(child.wait());
+
+        // 1.5 s at the sampler's own 250 ms is six samples.
+        assert!(samples > 20, "{samples} memory samples in 1.5 s");
+        assert!(breach.is_none(), "walked again within 1.5 s: {breach:?}");
+        // The final walk sees the file, so only the cadence kept it unseen.
+        assert!(usage.is_some_and(|usage| usage.peak_disk_kb >= 64));
+        Ok(())
     }
 }
