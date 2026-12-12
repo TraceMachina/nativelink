@@ -530,7 +530,7 @@ pub struct GrpcSpec {
     /// stream of an Execute or `WaitExecution`, before giving it up. A
     /// `WaitExecution` or capabilities call given up is tried again. An
     /// Execute is not, since the upstream may have queued it already and
-    /// an uncacheable action would run twice; the client gets
+    /// an action with `do_not_cache` set would run twice; the client gets
     /// `DeadlineExceeded` instead.
     /// Default: 30 seconds
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
