@@ -285,7 +285,8 @@ fn to_full_path_from_key(
         (StoreKey::Digest(digest_info), Version::Flat) => format!("{folder}/{digest_info}"),
         (StoreKey::Str(str), Version::Flat) => format!("{folder}/{str}"),
         (StoreKey::Str(str), Version::V2) => {
-            format!("{folder}/{STR_FOLDER_V2}/{str}-{generation}")
+            let file_name = encode_str_key(str);
+            format!("{folder}/{STR_FOLDER_V2}/{file_name}-{generation}")
         }
         (StoreKey::Str(str), Version::V1) => format!("{folder}/{STR_FOLDER_V1}/{str}"),
         (StoreKey::Digest(digest_info), Version::V2) => {
@@ -296,6 +297,50 @@ fn to_full_path_from_key(
         }
     }
     .into()
+}
+
+/// Escapes the characters of a string key that cannot stand in a file name
+/// as themselves: the path separators, and `%`, the escape itself. A string
+/// key is then always one file directly in [`STR_FOLDER_V2`], whatever it
+/// holds, and start-up reads the key back with [`decode_str_key`].
+fn encode_str_key(key: &str) -> Cow<'_, str> {
+    if !key.contains(['%', '/', '\\']) {
+        return Cow::Borrowed(key);
+    }
+    let mut file_name = String::with_capacity(key.len() + 8);
+    for c in key.chars() {
+        match c {
+            '%' => file_name.push_str("%25"),
+            '/' => file_name.push_str("%2F"),
+            '\\' => file_name.push_str("%5C"),
+            c => file_name.push(c),
+        }
+    }
+    Cow::Owned(file_name)
+}
+
+/// The inverse of [`encode_str_key`]. A `%` that starts no escape is kept as
+/// it is, so a file written before keys were escaped still loads.
+fn decode_str_key(file_name: &str) -> Cow<'_, str> {
+    if !file_name.contains('%') {
+        return Cow::Borrowed(file_name);
+    }
+    let mut key = String::with_capacity(file_name.len());
+    let mut rest = file_name;
+    while let Some(index) = rest.find('%') {
+        key.push_str(&rest[..index]);
+        rest = &rest[index..];
+        let (c, escape_len) = match rest.get(..3) {
+            Some("%25") => ('%', 3),
+            Some("%2F") => ('/', 3),
+            Some("%5C") => ('\\', 3),
+            _ => ('%', 1),
+        };
+        key.push(c);
+        rest = &rest[escape_len..];
+    }
+    key.push_str(rest);
+    Cow::Owned(key)
 }
 
 pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
@@ -663,7 +708,7 @@ pub fn key_and_generation_from_file_v2(
     let generation = Generation::new(generation.parse::<u64>()?);
 
     let key = match file_type {
-        FileType::String => StoreKey::new_str(key),
+        FileType::String => StoreKey::Str(decode_str_key(key)),
         FileType::Digest => digest_from_filename(key).map(StoreKey::Digest)?,
     };
 
