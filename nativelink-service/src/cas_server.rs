@@ -39,6 +39,7 @@ use nativelink_proto::build::bazel::remote::execution::v2::{
 };
 use nativelink_proto::google::rpc::Status as GrpcStatus;
 use nativelink_store::ac_utils::get_and_decode_digest;
+use nativelink_store::common_s3_utils::single_put_stall_bound;
 use nativelink_store::grpc_store::GrpcStore;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::buf_channel::make_buf_channel_pair;
@@ -180,8 +181,21 @@ pub struct CasServer {
 
 type GetTreeStream = Pin<Box<dyn Stream<Item = Result<GetTreeResponse, Status>> + Send + 'static>>;
 
-/// Per-blob deadline applied inside `BatchReadBlobs` / `BatchUpdateBlobs`.
+/// Per-blob deadline applied inside `BatchReadBlobs`, and the least one
+/// inside `BatchUpdateBlobs`.
 const BATCH_PER_BLOB_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A blob's deadline inside `BatchUpdateBlobs`. An object store waits up to
+/// its stall bound for one upload's answer before it retries, and that bound
+/// grows with the blob, so the deadline holds two of them (the stalled attempt
+/// and a retry at the same pace) and 5 s for the backoff between: 89 s at
+/// 4 MiB, at most 125 s. Blobs up to 320 KiB keep 30 s.
+fn batch_update_per_blob_timeout(size: u64) -> Duration {
+    single_put_stall_bound(size)
+        .saturating_mul(2)
+        .saturating_add(Duration::from_secs(5))
+        .max(BATCH_PER_BLOB_TIMEOUT)
+}
 
 /// Maximum size of a single chunk accepted in a `SpliceBlob` request.
 /// Deliberately looser than the largest chunk the server ever advertises
@@ -368,8 +382,9 @@ impl CasServer {
                     .await?;
                     // Apply a per-blob deadline so one slow upload does not
                     // make the whole batch hit the client's overall deadline.
+                    let timeout = batch_update_per_blob_timeout(digest_info.size_bytes());
                     let result = match tokio::time::timeout(
-                        BATCH_PER_BLOB_TIMEOUT,
+                        timeout,
                         store_ref.update_oneshot(digest_info, store_data),
                     )
                     .await
@@ -378,7 +393,7 @@ impl CasServer {
                         Err(_elapsed) => Err(make_err!(
                             Code::DeadlineExceeded,
                             "BatchUpdateBlobs per-blob timeout ({} s) elapsed for digest {}",
-                            BATCH_PER_BLOB_TIMEOUT.as_secs(),
+                            timeout.as_secs(),
                             digest_info,
                         )),
                     };
