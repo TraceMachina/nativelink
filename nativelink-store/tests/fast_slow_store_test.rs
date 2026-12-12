@@ -3797,7 +3797,7 @@ async fn an_upload_its_client_breaks_leaves_the_cache_tier_on() -> Result<(), Er
 #[nativelink_test]
 async fn a_hung_redis_cache_tier_holds_a_read_or_write_up_only_briefly() -> Result<(), Error> {
     use nativelink_config::stores::RedisSpec;
-    use nativelink_redis_tester::FakeRedisBackend;
+    use nativelink_redis_tester::{FakeRedisBackend, Fault};
     use nativelink_store::redis_store::{RedisStore, RedisSubscriptionManager};
 
     let fake: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
@@ -3828,6 +3828,11 @@ async fn a_hung_redis_cache_tier_holds_a_read_or_write_up_only_briefly() -> Resu
     let digest = cached_digest();
     slow.update_oneshot(digest, CACHED.into()).await?;
     // Every reply is held, as behind a partition that drops packets.
+    // Intercept commands before the fake's scheduler-only handler so CAS
+    // commands (`SET`, `STRLEN`, `EVAL`) are held rather than panicking the
+    // connection task, closing the socket, and leaving an in-flight
+    // `ConnectionManager::reconnect` cycle pinned at runtime shutdown.
+    fake.fail_commands("*", None, Fault::Error("hung".into()), None);
     fake.set_latency(Some(Duration::from_hours(1)));
     tokio::time::pause();
 
