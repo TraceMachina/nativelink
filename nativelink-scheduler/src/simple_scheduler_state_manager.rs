@@ -1071,10 +1071,13 @@ where
             // for the next pass rather than fighting for it.
             match self
                 .action_db
-                .update_awaited_action(new_awaited_action)
+                .update_awaited_action(new_awaited_action.clone())
                 .await
             {
-                Ok(()) => retired += 1,
+                Ok(()) => {
+                    record_execution_metrics(&new_awaited_action, false);
+                    retired += 1;
+                }
                 Err(err) if err.code == Code::Aborted => {}
                 Err(err) => {
                     return Err(err).err_tip(|| "In sweep_abandoned_queued_actions");
@@ -1383,10 +1386,13 @@ where
                         new_awaited_action.worker_set_state(state.clone(), (self.now_fn)().now());
                         let err = match self
                             .action_db
-                            .update_awaited_action(new_awaited_action)
+                            .update_awaited_action(new_awaited_action.clone())
                             .await
                         {
-                            Ok(()) => break,
+                            Ok(()) => {
+                                record_execution_metrics(&new_awaited_action, false);
+                                break;
+                            }
                             Err(err) => err,
                         };
                         // Reload fresh from the database if the action was outdated.
