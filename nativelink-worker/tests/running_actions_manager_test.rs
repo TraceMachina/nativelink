@@ -946,7 +946,7 @@ mod tests {
                 arguments: vec![
                     "/bin/sh".into(),
                     "-c".into(),
-                    "mkdir -p out && cp -R ./bin/only.runfiles/sdk out/copied_sdk && ln -s copied_sdk/data out/rel_link".into(),
+                    "mkdir -p out && cp -R ./bin/only.runfiles/sdk out/copied_sdk && ln -s copied_sdk/data out/rel_link && ln -s /bin out/host_link".into(),
                 ],
                 environment_variables: vec![EnvironmentVariable {
                     name: "PATH".into(),
@@ -1011,12 +1011,19 @@ mod tests {
         let out_root = tree.root.expect("uploaded output tree must have a root");
         assert_eq!(
             out_root.symlinks,
-            vec![SymlinkNode {
-                name: "rel_link".into(),
-                target: "copied_sdk/data".into(),
-                node_properties: None,
-            }],
-            "external symlink must be uploaded as a directory, leaving only the relative symlink"
+            vec![
+                SymlinkNode {
+                    name: "host_link".into(),
+                    target: "/bin".into(),
+                    node_properties: None,
+                },
+                SymlinkNode {
+                    name: "rel_link".into(),
+                    target: "copied_sdk/data".into(),
+                    node_properties: None,
+                },
+            ],
+            "only sealed-cache symlinks must be uploaded as directories; other symlinks stay symlinks"
         );
         assert_eq!(out_root.directories.len(), 1);
         assert_eq!(out_root.directories[0].name, "copied_sdk");

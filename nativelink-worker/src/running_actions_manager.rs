@@ -2535,24 +2535,17 @@ async fn upload_file(
     })
 }
 
-async fn upload_symlink(
-    full_path: impl AsRef<Path> + Debug + Send + Sync,
-    full_work_directory_path: impl AsRef<Path> + Send + Sync,
+fn symlink_info_from_target(
+    full_path: &Path,
+    full_target_path: &Path,
+    full_work_directory_path: &Path,
 ) -> Result<SymlinkInfo, Error> {
-    let full_target_path = with_open_directories(
-        full_path.as_ref(),
-        full_work_directory_path.as_ref(),
-        || fs::read_link(full_path.as_ref()),
-    )
-    .await
-    .err_tip(|| format!("Could not get read_link path of {full_path:?}"))?;
-
     // Detect if our symlink is inside our work directory, if it is find the
     // relative path otherwise use the absolute path.
-    let target = if full_target_path.starts_with(full_work_directory_path.as_ref()) {
-        let full_target_path = RelativePath::from_path(&full_target_path)
+    let target = if full_target_path.starts_with(full_work_directory_path) {
+        let full_target_path = RelativePath::from_path(full_target_path)
             .map_err(|v| make_err!(Code::Internal, "Could not convert {} to RelativePath", v))?;
-        RelativePath::from_path(full_work_directory_path.as_ref())
+        RelativePath::from_path(full_work_directory_path)
             .map_err(|v| make_err!(Code::Internal, "Could not convert {} to RelativePath", v))?
             .relative(full_target_path)
             .normalize()
@@ -2571,9 +2564,8 @@ async fn upload_symlink(
     };
 
     let name = full_path
-        .as_ref()
         .file_name()
-        .err_tip(|| format!("Expected file_name to exist on {full_path:?}"))?
+        .err_tip(|| format!("Expected file_name to exist on {}", full_path.display()))?
         .to_str()
         .err_tip(|| {
             make_err!(
@@ -2588,6 +2580,25 @@ async fn upload_symlink(
         name_or_path: NameOrPath::Name(name),
         target,
     })
+}
+
+async fn upload_symlink(
+    full_path: impl AsRef<Path> + Debug + Send + Sync,
+    full_work_directory_path: impl AsRef<Path> + Send + Sync,
+) -> Result<SymlinkInfo, Error> {
+    let full_target_path = with_open_directories(
+        full_path.as_ref(),
+        full_work_directory_path.as_ref(),
+        || fs::read_link(full_path.as_ref()),
+    )
+    .await
+    .err_tip(|| format!("Could not get read_link path of {full_path:?}"))?;
+
+    symlink_info_from_target(
+        full_path.as_ref(),
+        &full_target_path,
+        full_work_directory_path.as_ref(),
+    )
 }
 
 #[cfg(target_family = "unix")]
@@ -2747,46 +2758,9 @@ where
     access().await
 }
 
-/// Returns `true` when `link_path` is an absolute symlink pointing to a
-/// directory outside `work_directory` (for example, a copied
-/// `experimental_readonly_input_symlinks` cache symlink inside an output
-/// directory). Uploading such a link verbatim would record a worker-local
-/// cache path in the `ActionCache`; uploading the directory it points at keeps
-/// the output portable across workers.
-///
-/// Ancestor targets (such as `/` or a parent of `parent_dir`) return `false`
-/// so a symlink loop cannot cause unbounded recursion.
-async fn is_external_dir_symlink(
-    link_path: &Path,
-    parent_dir: &Path,
-    work_directory: &Path,
-) -> Result<bool, Error> {
-    let target = with_open_directories(link_path, work_directory, || fs::read_link(link_path))
-        .await
-        .err_tip(|| format!("Could not get read_link path of {}", link_path.display()))?;
-    if !target.is_absolute() || target.starts_with(work_directory) {
-        return Ok(false);
-    }
-    let Ok(resolved_meta) = fs::metadata(link_path).await else {
-        return Ok(false);
-    };
-    if !resolved_meta.is_dir() {
-        return Ok(false);
-    }
-    let Ok(canonical_target) = fs::canonicalize(link_path).await else {
-        return Ok(false);
-    };
-    if let Ok(canonical_work) = fs::canonicalize(work_directory).await
-        && canonical_target.starts_with(&canonical_work)
-    {
-        return Ok(false);
-    }
-    if let Ok(canonical_parent) = fs::canonicalize(parent_dir).await
-        && canonical_parent.starts_with(&canonical_target)
-    {
-        return Ok(false);
-    }
-    Ok(true)
+enum SymlinkUpload {
+    Symlink(SymlinkNode),
+    Directory(DirectoryNode, VecDeque<ProtoDirectory>),
 }
 
 fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
@@ -2796,11 +2770,12 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
     hasher: DigestHasherFunc,
     digest_uploaders: Arc<Mutex<HashMap<DigestInfo, DigestUploader>>>,
     uploads: Arc<Semaphore>,
+    readonly_inputs_root: Option<&'a Path>,
 ) -> BoxFuture<'a, Result<(Directory, VecDeque<ProtoDirectory>), Error>> {
     Box::pin(async move {
         let mut file_futures = Vec::new();
-        let mut dir_paths = Vec::new();
-        let mut symlink_paths = Vec::new();
+        let mut dir_futures = Vec::new();
+        let mut symlink_futures = Vec::new();
         {
             let (_permit, dir_handle) = with_open_directories(
                 full_dir_path.as_ref(),
@@ -2825,7 +2800,48 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                     .await
                     .err_tip(|| format!("Error running file_type() on {entry:?}"))?;
                 if file_type.is_dir() {
-                    dir_paths.push(full_path);
+                    let full_dir_path = full_dir_path.clone();
+                    dir_futures.push(
+                        upload_directory(
+                            cas_store,
+                            full_path.clone(),
+                            full_work_directory,
+                            hasher,
+                            digest_uploaders.clone(),
+                            uploads.clone(),
+                            readonly_inputs_root,
+                        )
+                        .and_then(|(dir, all_dirs)| async move {
+                            let directory_name = full_path
+                                .file_name()
+                                .err_tip(|| {
+                                    format!("Expected file_name to exist on {full_dir_path:?}")
+                                })?
+                                .to_str()
+                                .err_tip(|| {
+                                    make_err!(
+                                        Code::Internal,
+                                        "Could not convert {:?} to string",
+                                        full_dir_path
+                                    )
+                                })?
+                                .to_string();
+
+                            let digest =
+                                serialize_and_upload_message(&dir, cas_store, &mut hasher.hasher())
+                                    .await
+                                    .err_tip(|| format!("for {}", full_path.display()))?;
+
+                            Result::<(DirectoryNode, VecDeque<Directory>), Error>::Ok((
+                                DirectoryNode {
+                                    name: directory_name,
+                                    digest: Some(digest.into()),
+                                },
+                                all_dirs,
+                            ))
+                        })
+                        .boxed(),
+                    );
                 } else if file_type.is_file() {
                     let digest_uploaders = digest_uploaders.clone();
                     let uploads = uploads.clone();
@@ -2849,71 +2865,79 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                         .await?
                     });
                 } else if file_type.is_symlink() {
-                    symlink_paths.push(full_path);
+                    let full_dir_path = full_dir_path.clone();
+                    let digest_uploaders = digest_uploaders.clone();
+                    let uploads = uploads.clone();
+                    symlink_futures.push(async move {
+                        let full_target_path = with_open_directories(
+                            &full_path,
+                            Path::new(full_work_directory),
+                            || fs::read_link(&full_path),
+                        )
+                        .await
+                        .err_tip(|| {
+                            format!("Could not get read_link path of {}", full_path.display())
+                        })?;
+
+                        // If an action copied a macOS `experimental_readonly_input_symlinks`
+                        // directory link into an output directory (e.g. `cp -R`), upload the
+                        // sealed directory contents instead of leaking the worker-local cache
+                        // path as a `SymlinkNode`. `readonly_inputs_root` is always `None` on
+                        // non-macOS hosts and on actions that did not link sealed inputs.
+                        if let Some(cache_root) = readonly_inputs_root
+                            && full_target_path.starts_with(cache_root)
+                            && fs::metadata(&full_path)
+                                .await
+                                .is_ok_and(|meta| meta.is_dir())
+                        {
+                            let (dir, all_dirs) = upload_directory(
+                                cas_store,
+                                full_path.clone(),
+                                full_work_directory,
+                                hasher,
+                                digest_uploaders,
+                                uploads,
+                                None,
+                            )
+                            .await?;
+                            let directory_name = full_path
+                                .file_name()
+                                .err_tip(|| {
+                                    format!("Expected file_name to exist on {full_dir_path:?}")
+                                })?
+                                .to_str()
+                                .err_tip(|| {
+                                    make_err!(
+                                        Code::Internal,
+                                        "Could not convert {:?} to string",
+                                        full_dir_path
+                                    )
+                                })?
+                                .to_string();
+                            let digest =
+                                serialize_and_upload_message(&dir, cas_store, &mut hasher.hasher())
+                                    .await
+                                    .err_tip(|| format!("for {}", full_path.display()))?;
+                            return Ok(SymlinkUpload::Directory(
+                                DirectoryNode {
+                                    name: directory_name,
+                                    digest: Some(digest.into()),
+                                },
+                                all_dirs,
+                            ));
+                        }
+
+                        let symlink: SymlinkNode = symlink_info_from_target(
+                            &full_path,
+                            &full_target_path,
+                            Path::new(full_work_directory),
+                        )?
+                        .try_into()?;
+                        Ok(SymlinkUpload::Symlink(symlink))
+                    });
                 }
             }
         }
-
-        let mut symlink_futures = Vec::new();
-        for full_path in symlink_paths {
-            if is_external_dir_symlink(
-                &full_path,
-                full_dir_path.as_ref(),
-                Path::new(full_work_directory),
-            )
-            .await?
-            {
-                dir_paths.push(full_path);
-            } else {
-                symlink_futures.push(
-                    upload_symlink(full_path, &full_work_directory)
-                        .map(|symlink| symlink?.try_into()),
-                );
-            }
-        }
-
-        let dir_futures: Vec<_> = dir_paths
-            .into_iter()
-            .map(|full_path| {
-                let full_dir_path = full_dir_path.clone();
-                upload_directory(
-                    cas_store,
-                    full_path.clone(),
-                    full_work_directory,
-                    hasher,
-                    digest_uploaders.clone(),
-                    uploads.clone(),
-                )
-                .and_then(|(dir, all_dirs)| async move {
-                    let directory_name = full_path
-                        .file_name()
-                        .err_tip(|| format!("Expected file_name to exist on {full_dir_path:?}"))?
-                        .to_str()
-                        .err_tip(|| {
-                            make_err!(
-                                Code::Internal,
-                                "Could not convert {:?} to string",
-                                full_dir_path
-                            )
-                        })?
-                        .to_string();
-
-                    let digest =
-                        serialize_and_upload_message(&dir, cas_store, &mut hasher.hasher())
-                            .await
-                            .err_tip(|| format!("for {}", full_path.display()))?;
-
-                    Result::<(DirectoryNode, VecDeque<Directory>), Error>::Ok((
-                        DirectoryNode {
-                            name: directory_name,
-                            digest: Some(digest.into()),
-                        },
-                        all_dirs,
-                    ))
-                })
-                .boxed()
-            })
-            .collect();
 
         // The stream bound keeps the fan-out in check at each level; the
         // files open at once are bounded by `uploads`, which every level
@@ -2922,13 +2946,13 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
             .buffer_unordered(UPLOAD_CONCURRENCY)
             .try_collect::<Vec<(DirectoryNode, VecDeque<Directory>)>>()
             .await?;
-        let (mut file_nodes, mut symlinks) = try_join(
+        let (mut file_nodes, symlink_uploads) = try_join(
             futures::stream::iter(file_futures)
                 .buffer_unordered(UPLOAD_CONCURRENCY)
                 .try_collect::<Vec<FileNode>>(),
             futures::stream::iter(symlink_futures)
                 .buffer_unordered(UPLOAD_CONCURRENCY)
-                .try_collect::<Vec<SymlinkNode>>(),
+                .try_collect::<Vec<SymlinkUpload>>(),
         )
         .await?;
 
@@ -2942,6 +2966,16 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
         for (directory_node, mut recursive_child_directories) in dir_entries {
             directory_nodes.push(directory_node);
             all_child_directories.append(&mut recursive_child_directories);
+        }
+        let mut symlinks = Vec::with_capacity(symlink_uploads.len());
+        for upload in symlink_uploads {
+            match upload {
+                SymlinkUpload::Symlink(node) => symlinks.push(node),
+                SymlinkUpload::Directory(directory_node, mut recursive_child_directories) => {
+                    directory_nodes.push(directory_node);
+                    all_child_directories.append(&mut recursive_child_directories);
+                }
+            }
         }
 
         file_nodes.sort_unstable_by(|a, b| a.name.cmp(&b.name));
@@ -4893,6 +4927,16 @@ impl RunningActionImpl {
         let cas_store = self.running_actions_manager.cas_store.as_ref();
         let hasher = self.action_info.unique_qualifier.digest_function();
 
+        #[cfg(target_os = "macos")]
+        let readonly_inputs_root: Option<PathBuf> = self
+            .state
+            .lock()
+            .input_mounts
+            .as_ref()
+            .and_then(|mounts| mounts.linked_cache_root());
+        #[cfg(not(target_os = "macos"))]
+        let readonly_inputs_root: Option<PathBuf> = None;
+
         let mut output_path_futures: Vec<BoxFuture<'_, Result<OutputType, Error>>> = Vec::new();
         let mut output_paths = command_proto.output_paths;
         if output_paths.is_empty() {
@@ -4915,6 +4959,7 @@ impl RunningActionImpl {
             let work_directory = &self.work_directory;
             let digest_uploaders = digest_uploaders.clone();
             let uploads = uploads.clone();
+            let readonly_inputs_root = readonly_inputs_root.as_deref();
             output_path_futures.push(
                 async move {
                     let metadata = {
@@ -4967,6 +5012,7 @@ impl RunningActionImpl {
                                 hasher,
                                 digest_uploaders,
                                 uploads,
+                                readonly_inputs_root,
                             )
                             .and_then(|(root_dir, children)| async move {
                                 let tree = ProtoTree {
@@ -5014,6 +5060,7 @@ impl RunningActionImpl {
                                                 hasher,
                                                 digest_uploaders,
                                                 uploads,
+                                                readonly_inputs_root,
                                             )
                                             .and_then(|(root_dir, children)| async move {
                                                 let tree = ProtoTree {

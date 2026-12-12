@@ -34,6 +34,8 @@ pub struct InputMounts {
     #[cfg(target_os = "linux")]
     root: PathBuf,
     prepared: Mutex<Vec<(PathBuf, PreparedDirectory)>>,
+    #[cfg(target_os = "macos")]
+    linked_cache_root: Mutex<Option<PathBuf>>,
 }
 
 /// How an action's input directories are chosen for reuse.
@@ -412,6 +414,8 @@ impl InputMounts {
             #[cfg(target_os = "linux")]
             root: root.to_owned(),
             prepared: Mutex::new(Vec::new()),
+            #[cfg(target_os = "macos")]
+            linked_cache_root: Mutex::new(None),
         }))
     }
 
@@ -439,6 +443,8 @@ impl InputMounts {
             #[cfg(target_os = "linux")]
             root: root.to_owned(),
             prepared: Mutex::new(Vec::new()),
+            #[cfg(target_os = "macos")]
+            linked_cache_root: Mutex::new(None),
         }))
     }
 
@@ -528,11 +534,17 @@ impl InputMounts {
             .iter()
             .map(|(target, directory)| (target.clone(), directory.path().to_owned()))
             .collect();
+        let mut cache_root = None;
         for (target, source) in links {
             // The link outlives the worker's current directory only if absolute.
             let source = fs::canonicalize(&source)
                 .await
                 .err_tip(|| format!("Resolving read-only input directory {}", source.display()))?;
+            if cache_root.is_none()
+                && let Some(parent) = source.parent()
+            {
+                cache_root = Some(parent.to_path_buf());
+            }
             fs::remove_dir(&target)
                 .await
                 .err_tip(|| format!("Removing mount point {}", target.display()))?;
@@ -544,7 +556,15 @@ impl InputMounts {
                 )
             })?;
         }
+        *self.linked_cache_root.lock() = cache_root;
         Ok(())
+    }
+
+    /// Returns the canonical root of the sealed cache when this action linked
+    /// at least one read-only input directory, or `None` otherwise.
+    #[cfg(target_os = "macos")]
+    pub fn linked_cache_root(&self) -> Option<PathBuf> {
+        self.linked_cache_root.lock().clone()
     }
 
     /// Allocates mount paths and reads mount flags before entering pre-exec.
