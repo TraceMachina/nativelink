@@ -667,6 +667,142 @@ async fn get_part_is_zero_digest() -> Result<(), Error> {
     Ok(())
 }
 
+type MockS3Store = S3Store<fn() -> MockInstantWrapped>;
+
+fn get_part_store(mock_client: &StaticReplayClient) -> Result<Arc<MockS3Store>, Error> {
+    let test_config = Builder::new()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::from_static(REGION))
+        .http_client(mock_client.clone())
+        .build();
+    S3Store::new_with_client_and_jitter(
+        &ExperimentalAwsSpec {
+            bucket: BUCKET_NAME.to_string(),
+            common: CommonObjectSpec {
+                retry: nativelink_config::stores::Retry {
+                    max_retries: 6,
+                    delay: 0.,
+                    jitter: 0.,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        aws_sdk_s3::Client::from_conf(test_config),
+        Arc::new(move |_delay| Duration::from_secs(0)),
+        NOW_FN,
+    )
+}
+
+/// A store above that already sent the first bytes (a cache tier that ended
+/// short) resumes at `offset`; the range starts there, not past it.
+#[nativelink_test]
+async fn get_part_range_starts_at_offset_with_bytes_already_sent() -> Result<(), Error> {
+    const BLOB: &[u8] = b"0123456789abcdef0123456789abcdef";
+    const SENT: usize = 16;
+    let mock_client = StaticReplayClient::new(vec![ReplayEvent::new(
+        http::Request::builder()
+            .uri(format!(
+                "https://{BUCKET_NAME}.s3.{REGION}.amazonaws.com/{VALID_HASH1}-{}?x-id=GetObject",
+                BLOB.len()
+            ))
+            .header("range", format!("bytes={SENT}-"))
+            .body(SdkBody::empty())
+            .unwrap(),
+        http::Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .body(SdkBody::from(&BLOB[SENT..]))
+            .unwrap(),
+    )]);
+    let store = get_part_store(&mock_client)?;
+    let digest = DigestInfo::try_new(VALID_HASH1, BLOB.len() as u64)?;
+    let (mut writer, mut reader) = make_buf_channel_pair();
+    writer.send(Bytes::from_static(&BLOB[..SENT])).await?;
+    let (read, data) = join!(
+        store
+            .as_store_driver_pin()
+            .get_part(digest.into(), &mut writer, SENT as u64, None),
+        reader.consume(None)
+    );
+    read?;
+    assert_eq!(data?, BLOB);
+    mock_client.assert_requests_match(&[]);
+    Ok(())
+}
+
+/// S3 refusing the range means its copy is shorter than the read: a missing
+/// copy, answered once and not retried.
+#[nativelink_test]
+async fn get_part_invalid_range_is_not_found_and_not_retried() -> Result<(), Error> {
+    let mock_client = StaticReplayClient::new((0..7).map(|_| invalid_range()).collect());
+    let store = get_part_store(&mock_client)?;
+    let digest = DigestInfo::try_new(VALID_HASH1, 32)?;
+    let err = store
+        .get_part_unchunked(digest, 16, None)
+        .await
+        .expect_err("S3 refused the range");
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
+    assert_eq!(mock_client.actual_requests().count(), 1);
+    Ok(())
+}
+
+fn invalid_range() -> ReplayEvent {
+    ReplayEvent::new(
+        http::Request::builder().body(SdkBody::empty()).unwrap(),
+        http::Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .body(SdkBody::from(
+                "<Error><Code>InvalidRange</Code><Message>The requested range is not satisfiable</Message></Error>",
+            ))
+            .unwrap(),
+    )
+}
+
+/// A read that starts where the blob ends is empty, as in the memory and
+/// filesystem stores: a cache tier above sent every byte, or a client asked
+/// from the end. The digest names the size, so S3 is asked once. A read
+/// past the end is still missing.
+#[nativelink_test]
+async fn get_part_at_the_end_is_empty_and_past_it_is_not_found() -> Result<(), Error> {
+    let mock_client = StaticReplayClient::new(vec![invalid_range(), invalid_range()]);
+    let store = get_part_store(&mock_client)?;
+    let digest = DigestInfo::try_new(VALID_HASH1, 32)?;
+    assert_eq!(store.get_part_unchunked(digest, 32, None).await?, "");
+    assert_eq!(mock_client.actual_requests().count(), 1);
+    let err = store
+        .get_part_unchunked(digest, 33, None)
+        .await
+        .expect_err("read past the end");
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
+    Ok(())
+}
+
+/// A key that is not a digest does not name its size, so a refused range
+/// asks S3 for it.
+#[nativelink_test]
+async fn get_part_at_the_end_of_a_named_object_asks_its_size() -> Result<(), Error> {
+    let mock_client = StaticReplayClient::new(vec![
+        invalid_range(),
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-length", "32")
+                .body(SdkBody::empty())
+                .unwrap(),
+        ),
+    ]);
+    let store = get_part_store(&mock_client)?;
+    assert_eq!(store.get_part_unchunked("named", 32, None).await?, "");
+    let methods: Vec<_> = mock_client
+        .actual_requests()
+        .map(|request| request.method().to_string())
+        .collect();
+    assert_eq!(methods, vec!["GET", "HEAD"]);
+    Ok(())
+}
+
 #[nativelink_test]
 async fn has_with_results_on_zero_digests() -> Result<(), Error> {
     let digest = DigestInfo::new(Sha256::new().finalize().into(), 0);
@@ -1096,11 +1232,7 @@ async fn incomplete_multipart_upload_aborts_before_s3_commit() -> Result<(), Err
         )
         .await;
     assert_eq!(result.unwrap_err().code, Code::InvalidArgument);
-    let methods: Vec<_> = mock
-        .actual_requests()
-        .map(|request| request.method().to_string())
-        .collect();
-    assert_eq!(methods, vec!["POST", "DELETE"]);
+    assert_eq!(answered(&mock, 2).await, vec!["POST", "DELETE"]);
     Ok(())
 }
 
@@ -1309,5 +1441,104 @@ async fn max_concurrent_requests_needs_a_smaller_read_limit() -> Result<(), Erro
         );
     }
     store_with(&spec(3), ok_replay_client()).await?;
+    Ok(())
+}
+
+/// The methods `mock` answered, once `n` are in or the other tasks have
+/// had their turns: a failed upload's abort runs on a task of its own.
+async fn answered(mock: &StaticReplayClient, n: usize) -> Vec<String> {
+    for _ in 0..1_000 {
+        if mock.actual_requests().count() >= n {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    mock.actual_requests()
+        .map(|request| request.method().to_string())
+        .collect()
+}
+
+/// A failed multipart upload whose abort fails once, the store retrying
+/// after 10 s, and a second abort that succeeds or finds the upload gone.
+async fn upload_failing_with_abort_answers(
+    first_abort: http::Response<SdkBody>,
+    second_abort: http::Response<SdkBody>,
+) -> Result<(StaticReplayClient, Result<u64, Error>), Error> {
+    use nativelink_config::stores::Retry;
+    let mock = StaticReplayClient::new(vec![
+        ReplayEvent::new(http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder().status(StatusCode::OK).body(SdkBody::from(
+                "<InitiateMultipartUploadResult><UploadId>abort-retried</UploadId></InitiateMultipartUploadResult>"
+            )).unwrap()),
+        ReplayEvent::new(http::Request::builder().body(SdkBody::empty()).unwrap(), first_abort),
+        ReplayEvent::new(http::Request::builder().body(SdkBody::empty()).unwrap(), second_abort),
+    ]);
+    let mut spec = compatible_endpoint_spec(true);
+    spec.common.retry = Retry {
+        max_retries: 2,
+        delay: 10.0,
+        jitter: 0.0,
+        ..Default::default()
+    };
+    let store = store_with(&spec, mock.clone()).await?;
+    let (mut tx, rx) = make_buf_channel_pair();
+    tx.send_eof()?;
+    let result = store
+        .update(
+            DigestInfo::try_new(VALID_HASH1, 8 * 1024 * 1024)?,
+            rx,
+            UploadSizeInfo::ExactSize(8 * 1024 * 1024),
+        )
+        .await;
+    Ok((mock, result))
+}
+
+fn no_content() -> http::Response<SdkBody> {
+    http::Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .body(SdkBody::empty())
+        .unwrap()
+}
+
+/// A failed multipart upload returns its error at once; aborting it is
+/// retried on a task of its own.
+#[nativelink_test(start_paused = true)]
+async fn a_failed_upload_returns_before_its_abort_is_retried() -> Result<(), Error> {
+    let start = tokio::time::Instant::now();
+    let (mock, result) = upload_failing_with_abort_answers(
+        http::Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(SdkBody::empty())
+            .unwrap(),
+        no_content(),
+    )
+    .await?;
+    assert_eq!(result.unwrap_err().code, Code::InvalidArgument);
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "the upload waited {:?} for its abort",
+        start.elapsed()
+    );
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    assert_eq!(answered(&mock, 3).await, vec!["POST", "DELETE", "DELETE"]);
+    Ok(())
+}
+
+/// An abort that finds the upload gone does not ask again.
+#[nativelink_test(start_paused = true)]
+async fn an_abort_that_finds_the_upload_gone_is_not_retried() -> Result<(), Error> {
+    let (mock, result) = upload_failing_with_abort_answers(
+        http::Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(SdkBody::from(
+                "<Error><Code>NoSuchUpload</Code><Message>The specified upload does not exist.</Message></Error>",
+            ))
+            .unwrap(),
+        no_content(),
+    )
+    .await?;
+    assert!(result.is_err());
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    assert_eq!(answered(&mock, 3).await, vec!["POST", "DELETE"]);
     Ok(())
 }

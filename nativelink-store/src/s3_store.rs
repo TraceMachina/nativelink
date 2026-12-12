@@ -24,6 +24,7 @@ use aws_config::provider_config::ProviderConfig;
 use aws_config::{AppName, BehaviorVersion};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{Credentials, Region};
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::create_multipart_upload::CreateMultipartUploadOutput;
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
@@ -47,15 +48,14 @@ use nativelink_util::buf_channel::{
 };
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
 use nativelink_util::instant_wrapper::InstantWrapper;
-use nativelink_util::metrics::record_object_store_request_wait;
 use nativelink_util::retry::{Retrier, RetryResult};
 use nativelink_util::store_trait::{
     RemoveCallback, StoreDriver, StoreKey, StoreOptimizations, UploadSizeInfo,
 };
 use parking_lot::Mutex;
-use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::sleep;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::cas_utils::is_zero_digest;
 use crate::common_s3_utils::{BodyWrapper, TlsClient};
@@ -110,7 +110,7 @@ pub struct S3Store<NowFn> {
     read_permits: Option<Arc<AdaptivePermits>>,
     /// Bounds every request in flight, of any kind; `None` leaves them
     /// unbounded. See `CommonObjectSpec::max_concurrent_requests`.
-    request_permits: Option<Semaphore>,
+    request_permits: Option<Arc<Semaphore>>,
 
     remove_callbacks: Mutex<Vec<RemoveCallback>>,
 }
@@ -248,7 +248,7 @@ where
                 )
             }),
             request_permits: (max_concurrent_requests > 0)
-                .then(|| Semaphore::new(max_concurrent_requests)),
+                .then(|| Arc::new(Semaphore::new(max_concurrent_requests))),
             remove_callbacks: Mutex::new(Vec::new()),
         }))
     }
@@ -258,20 +258,11 @@ where
     }
 
     /// A permit for one request when requests are bounded, taken after any
-    /// read permit. None is held across a retry's wait or while an upload's
-    /// bytes arrive, so a call holding one never waits on a nested call for
+    /// read permit. None is held across a retry's wait, while an upload's
+    /// bytes arrive, or into a nested call, so nothing holding one waits for
     /// another.
-    async fn request_permit(&self) -> Option<SemaphorePermit<'_>> {
-        let requests = self.request_permits.as_ref()?;
-        if requests.available_permits() == 0 {
-            record_object_store_request_wait("s3");
-        }
-        Some(
-            requests
-                .acquire()
-                .await
-                .expect("The request permit pool is never closed"),
-        )
+    async fn request_permit(&self) -> Option<OwnedSemaphorePermit> {
+        crate::common_s3_utils::request_permit(self.request_permits.as_ref()).await
     }
 
     async fn has(self: Pin<&Self>, digest: StoreKey<'_>) -> Result<Option<u64>, Error> {
@@ -669,22 +660,16 @@ where
         // Upload our parts and complete the multipart upload.
         // If we fail attempt to abort the multipart upload (cleanup).
         upload_parts()
-            .or_else(move |mut e| async move {
-                let _request_permit = self.request_permit().await;
-                let abort_res = self
-                    .s3_client
-                    .abort_multipart_upload()
-                    .bucket(&self.bucket)
-                    .key(s3_path)
-                    .upload_id(upload_id)
-                    .send()
-                    .await;
-                if let Err(abort_err) = abort_res {
-                    let err = Error::from_std_err(Code::Aborted, &abort_err)
-                        .append("Failed to abort multipart upload in S3 store");
-                    info!(?err, "Multipart upload error");
-                    e = e.merge(err);
-                }
+            .or_else(move |e| async move {
+                crate::common_s3_utils::abort_multipart_upload(
+                    "S3",
+                    Arc::clone(&self.s3_client),
+                    self.retrier.clone(),
+                    self.request_permits.clone(),
+                    self.bucket.clone(),
+                    s3_path.clone(),
+                    upload_id.clone(),
+                );
                 Err(e)
             })
             .await
@@ -708,28 +693,36 @@ where
         let end_read_byte = length
             .map_or(Some(None), |length| Some(offset.checked_add(length - 1)))
             .err_tip(|| "Integer overflow protection triggered")?;
+        // A store above may have sent the first bytes already; a retry skips
+        // only what this read sent.
+        let sent_before = writer.get_bytes_written();
+        let key = &key;
 
         self.retrier
             .retry(unfold(writer, move |writer| async move {
+                let start = offset + writer.get_bytes_written() - sent_before;
+                let range = format!(
+                    "bytes={start}-{}",
+                    end_read_byte.map_or_else(String::new, |v| v.to_string())
+                );
                 // Both held through the body, so what is in flight is what
                 // the limits say.
-                let _read_permit = match &self.read_permits {
+                let read_permit = match &self.read_permits {
                     Some(reads) => Some(reads.acquire().await),
                     None => None,
                 };
-                let _request_permit = self.request_permit().await;
+                let request_permit = self.request_permit().await;
                 let result = self
                     .s3_client
                     .get_object()
                     .bucket(&self.bucket)
                     .key(s3_path)
-                    .range(format!(
-                        "bytes={}-{}",
-                        offset + writer.get_bytes_written(),
-                        end_read_byte.map_or_else(String::new, |v| v.to_string())
-                    ))
+                    .range(&range)
                     .send()
                     .await;
+                // A failed request gives its permits back here: the existence
+                // check below takes one of its own.
+                let _permits = result.is_ok().then_some((read_permit, request_permit));
 
                 let mut s3_in_stream = match result {
                     Ok(head_object_output) => head_object_output.body,
@@ -739,6 +732,35 @@ where
                                 RetryResult::Err(
                                     Error::from_std_err(Code::NotFound, &e)
                                         .append("No such key in S3"),
+                                ),
+                                writer,
+                            ));
+                        }
+                        // A read that starts where the object ends is empty,
+                        // as in the other stores. A digest names the size.
+                        other
+                            if other.code() == Some("InvalidRange")
+                                && match key {
+                                    StoreKey::Digest(digest) => digest.size_bytes() == start,
+                                    StoreKey::Str(_) => {
+                                        self.has(key.borrow()).await.ok().flatten() == Some(start)
+                                    }
+                                } =>
+                        {
+                            ByteStream::default()
+                        }
+                        // The object ends before the range starts: a copy
+                        // shorter than the read, which no retry lengthens.
+                        other if other.code() == Some("InvalidRange") => {
+                            warn!(
+                                key = %s3_path,
+                                range,
+                                "S3 object is shorter than the range read; treating it as missing"
+                            );
+                            return Some((
+                                RetryResult::Err(
+                                    Error::from_std_err(Code::NotFound, &other)
+                                        .append("S3 object is shorter than the range read"),
                                 ),
                                 writer,
                             ));
