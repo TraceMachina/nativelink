@@ -23,6 +23,7 @@ use aws_config::default_provider::credentials;
 use aws_config::provider_config::ProviderConfig;
 use aws_config::{AppName, BehaviorVersion};
 use aws_sdk_s3::Client;
+use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{Credentials, Region};
 use aws_sdk_s3::operation::create_multipart_upload::CreateMultipartUploadOutput;
 use aws_sdk_s3::operation::get_object::GetObjectError;
@@ -143,6 +144,14 @@ where
                 )
                 .region(region.clone())
                 .http_client(http_client);
+
+            // With `common.retry` set the store retries; SDK retries would
+            // multiply every attempt underneath it.
+            let loader = if spec.common.retry.max_retries > 0 {
+                loader.retry_config(RetryConfig::standard().with_max_attempts(1))
+            } else {
+                loader
+            };
 
             let loader = if let Some(key_id) = &spec.access_key_id
                 && let Some(secret) = &spec.secret_access_key

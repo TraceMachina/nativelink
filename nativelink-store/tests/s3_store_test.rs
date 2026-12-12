@@ -1146,3 +1146,68 @@ async fn update_accepts_its_advertised_max_upload_size() -> Result<(), Error> {
     assert_eq!(methods, vec!["POST", "PUT", "POST"]);
     Ok(())
 }
+
+fn slow_down() -> ReplayEvent {
+    ReplayEvent::new(
+        http::Request::builder().body(SdkBody::empty()).unwrap(),
+        http::Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(SdkBody::from(
+                "<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>",
+            ))
+            .unwrap(),
+    )
+}
+
+fn head_ok() -> ReplayEvent {
+    ReplayEvent::new(
+        http::Request::builder().body(SdkBody::empty()).unwrap(),
+        http::Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_LENGTH, "512")
+            .body(SdkBody::empty())
+            .unwrap(),
+    )
+}
+
+// With `retry` configured the store owns retries: one request per store
+// attempt, so two throttled responses exhaust `max_retries: 1`.
+#[nativelink_test]
+async fn sdk_does_not_retry_under_the_store_retrier() -> Result<(), Error> {
+    let mock = StaticReplayClient::new(vec![slow_down(), slow_down(), head_ok()]);
+    let spec = ExperimentalAwsSpec {
+        common: CommonObjectSpec {
+            retry: nativelink_config::stores::Retry {
+                max_retries: 1,
+                delay: 0.,
+                jitter: 0.,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..compatible_endpoint_spec(true)
+    };
+    let store = store_with(&spec, mock.clone()).await?;
+
+    let result = store.has(DigestInfo::try_new(VALID_HASH1, 512)?).await;
+
+    assert_eq!(mock.actual_requests().count(), 2, "result: {result:?}");
+    assert!(
+        result.is_err(),
+        "expected the throttled HEAD to fail, got {result:?}"
+    );
+    Ok(())
+}
+
+// Without `retry` the SDK's own retries stay in place.
+#[nativelink_test]
+async fn sdk_retries_when_store_retry_is_unset() -> Result<(), Error> {
+    let mock = StaticReplayClient::new(vec![slow_down(), head_ok()]);
+    let store = store_with(&compatible_endpoint_spec(true), mock.clone()).await?;
+
+    let result = store.has(DigestInfo::try_new(VALID_HASH1, 512)?).await;
+
+    assert_eq!(mock.actual_requests().count(), 2, "result: {result:?}");
+    assert_eq!(result, Ok(Some(512)));
+    Ok(())
+}
