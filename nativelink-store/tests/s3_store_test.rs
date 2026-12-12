@@ -12,12 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
 use aws_sdk_s3::config::{BehaviorVersion, Builder, Region};
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
+use aws_smithy_runtime_api::client::http::{
+    HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpConnector,
+};
+use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
+use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use aws_smithy_types::body::SdkBody;
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::join;
@@ -35,7 +41,7 @@ use nativelink_util::channel_body_for_tests::ChannelBody;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::spawn;
-use nativelink_util::store_trait::{StoreDriver, StoreLike, UploadSizeInfo};
+use nativelink_util::store_trait::{StoreDriver, StoreKey, StoreLike, UploadSizeInfo};
 use pretty_assertions::assert_eq;
 use sha2::{Digest, Sha256};
 
@@ -1276,6 +1282,165 @@ async fn update_accepts_its_advertised_max_upload_size() -> Result<(), Error> {
         .map(|request| request.method().to_string())
         .collect();
     assert_eq!(methods, vec!["POST", "PUT", "POST"]);
+    Ok(())
+}
+
+/// Holds every request until released, then answers it with a 404, and
+/// records the most requests it ever held at once.
+#[derive(Clone, Debug)]
+struct InFlightCounter {
+    in_flight: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+    released: tokio::sync::watch::Receiver<bool>,
+}
+
+impl HttpConnector for InFlightCounter {
+    fn call(&self, _request: HttpRequest) -> HttpConnectorFuture {
+        let this = self.clone();
+        HttpConnectorFuture::new(async move {
+            let now = this.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            this.peak.fetch_max(now, Ordering::SeqCst);
+            let mut released = this.released.clone();
+            released.wait_for(|released| *released).await.unwrap();
+            this.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(HttpResponse::new(
+                aws_smithy_runtime_api::http::StatusCode::try_from(404).unwrap(),
+                SdkBody::empty(),
+            ))
+        })
+    }
+}
+
+impl HttpClient for InFlightCounter {
+    fn http_connector(
+        &self,
+        _settings: &HttpConnectorSettings,
+        _components: &RuntimeComponents,
+    ) -> SharedHttpConnector {
+        SharedHttpConnector::new(self.clone())
+    }
+}
+
+/// Runs `calls` existence checks of `keys` keys each against one store at
+/// once, lets their requests arrive until no more do, then answers them all.
+/// Returns how many were held then, and the most ever held at once.
+async fn existence_checks_in_flight(
+    common: CommonObjectSpec,
+    calls: usize,
+    keys: usize,
+) -> Result<(usize, usize), Error> {
+    let (release, released) = tokio::sync::watch::channel(false);
+    let client = InFlightCounter {
+        in_flight: Arc::default(),
+        peak: Arc::default(),
+        released,
+    };
+    let store = S3Store::new_with_http_clients(
+        &ExperimentalAwsSpec {
+            region: REGION.to_string(),
+            bucket: BUCKET_NAME.to_string(),
+            access_key_id: Some("AKIDTEST".to_string()),
+            secret_access_key: Some("SECRETTEST".to_string()),
+            common,
+            ..Default::default()
+        },
+        client.clone(),
+        client.clone(),
+        NOW_FN,
+    )
+    .await?;
+    let checks: Vec<_> = (0..calls)
+        .map(|call| {
+            let store = Arc::clone(&store);
+            spawn!("existence_checks_in_flight", async move {
+                let keys: Vec<StoreKey<'static>> = (0..keys)
+                    .map(|i| {
+                        DigestInfo::try_new(&format!("{call:032x}{i:032x}"), 1).map(Into::into)
+                    })
+                    .collect::<Result<_, _>>()?;
+                let mut results = vec![Some(1); keys.len()];
+                store.has_with_results(&keys, &mut results).await?;
+                assert!(results.iter().all(Option::is_none));
+                Ok::<_, Error>(())
+            })
+        })
+        .collect();
+
+    let mut held = 0;
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = client.in_flight.load(Ordering::SeqCst);
+        if now > 0 && now == held {
+            break;
+        }
+        held = now;
+    }
+    release.send(true).unwrap();
+    for check in checks {
+        check.await.unwrap()?;
+    }
+    Ok((held, client.peak.load(Ordering::SeqCst)))
+}
+
+// Every key of a FindMissingBlobs reaches the bucket as a HEAD, and each one
+// in flight holds a request (and over HTTP/1.1 a connection). A request
+// naming 100,000 inputs must not send them all at once.
+#[nativelink_test]
+async fn has_with_results_bounds_requests_in_flight() -> Result<(), Error> {
+    let (held, peak) = existence_checks_in_flight(CommonObjectSpec::default(), 1, 2_000).await?;
+    assert!(
+        held > 1 && peak <= 256,
+        "{peak} existence checks were in flight at once"
+    );
+    Ok(())
+}
+
+// The bound above is per call. `max_concurrent_requests` holds for the
+// store, however many FindMissingBlobs arrive together.
+#[nativelink_test]
+async fn max_concurrent_requests_bounds_existence_checks_across_calls() -> Result<(), Error> {
+    const LIMIT: usize = 8;
+    let (held, peak) = existence_checks_in_flight(
+        CommonObjectSpec {
+            max_concurrent_requests: LIMIT,
+            max_concurrent_reads: 1,
+            ..Default::default()
+        },
+        4,
+        100,
+    )
+    .await?;
+    assert_eq!(
+        (held, peak),
+        (LIMIT, LIMIT),
+        "existence checks in flight with max_concurrent_requests {LIMIT}"
+    );
+    Ok(())
+}
+
+// A download holds its request permit while its body streams, so without a
+// smaller read limit downloads could take every permit.
+#[nativelink_test]
+async fn max_concurrent_requests_needs_a_smaller_read_limit() -> Result<(), Error> {
+    let spec = |max_concurrent_reads| ExperimentalAwsSpec {
+        common: CommonObjectSpec {
+            max_concurrent_reads,
+            max_concurrent_requests: 4,
+            ..Default::default()
+        },
+        ..compatible_endpoint_spec(false)
+    };
+    for reads in [0, 4, 5] {
+        let err = store_with(&spec(reads), ok_replay_client())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Code::InvalidArgument, "reads {reads}: {err:?}");
+        assert!(
+            format!("{err:?}").contains("needs max_concurrent_reads between 1 and 3"),
+            "reads {reads}: {err:?}"
+        );
+    }
+    store_with(&spec(3), ok_replay_client()).await?;
     Ok(())
 }
 

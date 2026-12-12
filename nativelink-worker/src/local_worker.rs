@@ -1424,6 +1424,8 @@ pub async fn new_local_worker(
             #[cfg(target_os = "linux")]
             use_namespaces,
         })?);
+    // Started now, not at the first action, so its mode is logged at startup.
+    running_actions_manager.ensure_memory_pressure_monitor();
     // What actions leave behind is reaped here; see `crate::reaper`.
     if let Err(err) = crate::reaper::become_subreaper() {
         warn!(
