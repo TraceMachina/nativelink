@@ -356,6 +356,166 @@ async fn scheduler_start_execute_origin_event_includes_resource_hints() -> Resul
     Ok(())
 }
 
+// A full origin event queue that nothing drains (the event store is slow or
+// gone) must not hold a dispatch or a worker's usage report.
+#[nativelink_test(start_paused = true)]
+async fn origin_events_never_wait_on_a_full_queue() -> Result<(), Error> {
+    const WAIT: Duration = Duration::from_secs(5);
+    let worker_id = WorkerId("worker_id".to_string());
+    let task_change_notify = Arc::new(Notify::new());
+    let (origin_event_tx, origin_event_rx) = mpsc::channel(1);
+    origin_event_tx.try_send(OriginEvent::default()).unwrap();
+    let (scheduler, worker_scheduler) = SimpleScheduler::new_with_callback(
+        &SimpleSpec::default(),
+        memory_awaited_action_db_factory(
+            0,
+            &task_change_notify.clone(),
+            MockInstantWrapped::default,
+        ),
+        || async move {},
+        task_change_notify,
+        MockInstantWrapped::default,
+        Some(origin_event_tx),
+    );
+    let mut rx_from_worker =
+        setup_new_worker(&scheduler, worker_id.clone(), PlatformProperties::default()).await?;
+
+    // Two dispatches: a first one left waiting on the queue would hold the
+    // matching pass, and the second action would never reach the worker.
+    let mut operation_ids = Vec::new();
+    let mut listeners = Vec::new();
+    for digest_byte in [44u8, 45u8] {
+        let action_info =
+            make_base_action_info(make_system_time(2), DigestInfo::new([digest_byte; 32], 512));
+        listeners.push(
+            scheduler
+                .add_action(
+                    OperationId::from(format!("client-op-{digest_byte}")),
+                    action_info,
+                )
+                .await?,
+        );
+        tokio::task::yield_now().await;
+        tokio::time::timeout(WAIT, scheduler.do_try_match_for_test())
+            .await
+            .expect("the matching pass waited on the origin event queue")?;
+        let update = tokio::time::timeout(WAIT, rx_from_worker.recv())
+            .await
+            .expect("the dispatch waited on the origin event queue");
+        match update.unwrap().update.unwrap() {
+            update_for_worker::Update::StartAction(start) => {
+                operation_ids.push(OperationId::from(start.operation_id.as_str()));
+            }
+            update => panic!("Unexpected worker update: {update:?}"),
+        }
+    }
+
+    tokio::time::timeout(
+        WAIT,
+        worker_scheduler.record_action_resource_usage(
+            &worker_id,
+            &operation_ids[0],
+            ActionResourceUsage {
+                peak_memory_kb: 12_345,
+                sampled: true,
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("the usage report waited on the origin event queue")?;
+
+    // Every event was dropped: the queue still holds only what filled it.
+    assert_eq!(origin_event_rx.len(), 1);
+    // Held to here so neither client operation looked abandoned.
+    drop(listeners);
+    Ok(())
+}
+
+// A start event that found no room is not published, so its id must not be
+// handed to the attempt: the usage event that follows would name a parent
+// no reader ever received.
+#[nativelink_test(start_paused = true)]
+async fn a_dropped_start_event_is_not_named_as_a_parent() -> Result<(), Error> {
+    let worker_id = WorkerId("worker_id".to_string());
+    let task_change_notify = Arc::new(Notify::new());
+    let (origin_event_tx, mut origin_event_rx) = mpsc::channel(1);
+    // The queue is full when the first action is dispatched.
+    origin_event_tx
+        .try_send(OriginEvent {
+            event_id: "filler".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let (scheduler, worker_scheduler) = SimpleScheduler::new_with_callback(
+        &SimpleSpec::default(),
+        memory_awaited_action_db_factory(
+            0,
+            &task_change_notify.clone(),
+            MockInstantWrapped::default,
+        ),
+        || async move {},
+        task_change_notify,
+        MockInstantWrapped::default,
+        Some(origin_event_tx),
+    );
+    let mut rx_from_worker =
+        setup_new_worker(&scheduler, worker_id.clone(), PlatformProperties::default()).await?;
+
+    let mut listeners = Vec::new();
+    let mut dispatch = async |digest_byte: u8| -> Result<OperationId, Error> {
+        let action_info =
+            make_base_action_info(make_system_time(2), DigestInfo::new([digest_byte; 32], 512));
+        listeners.push(
+            scheduler
+                .add_action(
+                    OperationId::from(format!("client-op-{digest_byte}")),
+                    action_info,
+                )
+                .await?,
+        );
+        tokio::task::yield_now().await;
+        scheduler.do_try_match_for_test().await?;
+        match rx_from_worker.recv().await.unwrap().update.unwrap() {
+            update_for_worker::Update::StartAction(start) => {
+                Ok(OperationId::from(start.operation_id.as_str()))
+            }
+            update => panic!("Unexpected worker update: {update:?}"),
+        }
+    };
+    let usage = ActionResourceUsage {
+        peak_memory_kb: 12_345,
+        sampled: true,
+        ..Default::default()
+    };
+
+    // Dispatched with no room: the start event is dropped.
+    let dropped_start = dispatch(46).await?;
+    assert_eq!(origin_event_rx.recv().await.unwrap().event_id, "filler");
+    assert!(
+        origin_event_rx.try_recv().is_err(),
+        "the start event was queued"
+    );
+    // Its usage event has room, and names no parent.
+    worker_scheduler
+        .record_action_resource_usage(&worker_id, &dropped_start, usage.clone())
+        .await?;
+    let orphan = origin_event_rx.recv().await.unwrap();
+    assert_eq!(orphan.parent_event_id, "");
+
+    // Dispatched with room: the start event is queued and is the parent.
+    let queued_start = dispatch(47).await?;
+    let start_event = origin_event_rx.recv().await.unwrap();
+    assert!(!start_event.event_id.is_empty());
+    worker_scheduler
+        .record_action_resource_usage(&worker_id, &queued_start, usage)
+        .await?;
+    let child = origin_event_rx.recv().await.unwrap();
+    assert_eq!(child.parent_event_id, start_event.event_id);
+    drop(listeners);
+    Ok(())
+}
+
 /// Starts one action on a fresh worker with origin events on, and returns
 /// the worker scheduler, the operation the worker was told to run, the
 /// start event's id, and the event receiver.

@@ -1688,10 +1688,27 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                  Callers must materialise empty files directly rather than going through get_file_entry_for_digest."
             ));
         }
-        self.evicting_map
-            .get(&digest.into())
+        let key = digest.into();
+        let entry = self
+            .evicting_map
+            .get(&key)
             .await
-            .ok_or_else(|| make_err!(Code::NotFound, "{digest} not found in filesystem store. This may indicate the file was evicted due to cache pressure. Consider increasing 'max_bytes' in your filesystem store's eviction_policy configuration."))
+            .ok_or_else(|| make_err!(Code::NotFound, "{digest} not found in filesystem store. This may indicate the file was evicted due to cache pressure. Consider increasing 'max_bytes' in your filesystem store's eviction_policy configuration."))?;
+        // Writes check their length, so an entry indexed short came from the
+        // startup scan. Dropped here, not by the scan: an action cache keys
+        // values of any length by digest.
+        if entry.data_size() != digest.size_bytes() {
+            warn!(%digest, data_size = entry.data_size(), "Dropping a file that is not its digest's length");
+            self.evicting_map
+                .remove_if(&key, |map_entry| Arc::ptr_eq(map_entry, &entry))
+                .await;
+            return Err(make_err!(
+                Code::NotFound,
+                "{digest} was {} bytes in filesystem store and was dropped",
+                entry.data_size()
+            ));
+        }
+        Ok(entry)
     }
 
     async fn update_file(

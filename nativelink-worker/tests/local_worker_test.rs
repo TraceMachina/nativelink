@@ -2348,3 +2348,208 @@ async fn startup_scheduler_connect_failure_logs_a_warning() -> Result<(), Error>
     });
     Ok(())
 }
+
+/// A slow Action Cache save is waited for at most the bound, and carries on
+/// in the background past it; a quick one is waited for whole.
+#[nativelink_test(start_paused = true)]
+async fn an_action_cache_save_is_waited_for_at_most_the_bound() -> Result<(), Error> {
+    use core::sync::atomic::AtomicBool;
+
+    use nativelink_util::background_spawn;
+    use nativelink_worker::local_worker::wait_at_most;
+
+    let saved = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&saved);
+    let slow = background_spawn!("slow_save", async move {
+        sleep(Duration::from_mins(1)).await;
+        flag.store(true, Ordering::Release);
+    });
+    let start = tokio::time::Instant::now();
+    assert!(wait_at_most(Duration::from_secs(15), slow).await.is_none());
+    assert_eq!(start.elapsed(), Duration::from_secs(15));
+    sleep(Duration::from_mins(1)).await;
+    assert!(saved.load(Ordering::Acquire), "the save carried on");
+
+    let quick = background_spawn!("quick_save", async { 7 });
+    assert_eq!(
+        wait_at_most(Duration::from_secs(15), quick)
+            .await
+            .map(Result::ok),
+        Some(Some(7))
+    );
+    Ok(())
+}
+
+fn saving_manager(
+    delay: Duration,
+    failure: Option<&str>,
+) -> Arc<utils::mock_running_actions_manager::MockRunningActionsManager> {
+    let manager = Arc::new(utils::mock_running_actions_manager::MockRunningActionsManager::new());
+    *manager.cache_save.lock().unwrap() = (delay, failure.map(str::to_string));
+    manager
+}
+
+/// A save the Action Cache refuses still hands back the message it set on
+/// the result, as when the worker saved inline.
+#[nativelink_test]
+async fn a_refused_action_cache_save_keeps_its_message() -> Result<(), Error> {
+    use nativelink_worker::local_worker::save_action_result;
+    let slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let saved = save_action_result(
+        Arc::clone(&slots),
+        saving_manager(Duration::ZERO, Some("see the results page")),
+        DigestInfo::new([1u8; 32], 10),
+        ActionResult::default(),
+        DigestHasherFunc::Sha256,
+        false,
+    )
+    .await;
+    assert_eq!(saved.message, "see the results page");
+    Ok(())
+}
+
+/// A save that fails after the completion stopped waiting for it is still
+/// logged, by its own task.
+#[nativelink_test(start_paused = true)]
+async fn an_action_cache_save_failing_after_the_wait_is_logged() -> Result<(), Error> {
+    use nativelink_worker::local_worker::save_action_result;
+    let slots = Arc::new(tokio::sync::Semaphore::new(4));
+    save_action_result(
+        Arc::clone(&slots),
+        saving_manager(Duration::from_mins(1), Some("late")),
+        DigestInfo::new([1u8; 32], 10),
+        ActionResult::default(),
+        DigestHasherFunc::Sha256,
+        false,
+    )
+    .await;
+    assert!(!logs_contain("Error saving action in store"));
+    sleep(Duration::from_mins(1)).await;
+    assert!(logs_contain("Error saving action in store"));
+    Ok(())
+}
+
+/// Saves still going hold their slots; with every slot taken, the next
+/// completion waits for one before starting its save.
+#[nativelink_test(start_paused = true)]
+async fn an_action_cache_save_waits_for_a_free_slot() -> Result<(), Error> {
+    use nativelink_worker::local_worker::save_action_result;
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let manager = saving_manager(Duration::from_secs(20), None);
+    let save = || {
+        save_action_result(
+            Arc::clone(&slots),
+            Arc::clone(&manager),
+            DigestInfo::new([1u8; 32], 10),
+            ActionResult::default(),
+            DigestHasherFunc::Sha256,
+            false,
+        )
+    };
+    let start = tokio::time::Instant::now();
+    save().await;
+    assert_eq!(start.elapsed(), Duration::from_secs(15));
+    save().await;
+    assert_eq!(
+        start.elapsed(),
+        Duration::from_secs(35),
+        "the second save started before the first gave its slot back"
+    );
+    Ok(())
+}
+
+/// With every slot still taken once the wait is up, the completion is
+/// reported without saving the result.
+#[nativelink_test(start_paused = true)]
+async fn an_action_cache_save_with_no_free_slot_is_skipped() -> Result<(), Error> {
+    use nativelink_worker::local_worker::save_action_result;
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let manager = saving_manager(Duration::from_mins(1), None);
+    let save = || {
+        save_action_result(
+            Arc::clone(&slots),
+            Arc::clone(&manager),
+            DigestInfo::new([1u8; 32], 10),
+            ActionResult::default(),
+            DigestHasherFunc::Sha256,
+            false,
+        )
+    };
+    let start = tokio::time::Instant::now();
+    save().await;
+    save().await;
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
+    assert!(logs_contain("Every Action Cache save slot is taken"));
+    Ok(())
+}
+
+/// A completion whose Action Cache save hangs is reported to the scheduler
+/// once the save bound is up, not when the save ends.
+#[nativelink_test(start_paused = true)]
+async fn a_hung_action_cache_save_does_not_hold_the_completion() -> Result<(), Error> {
+    let mut test_context = setup_local_worker_with_config(LocalWorkerConfig {
+        worker_api_endpoint: EndpointConfig {
+            timeout: Some(10000.),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    *test_context.actions_manager.cache_save.lock().unwrap() = (Duration::from_mins(10), None);
+    let tx_stream = connected_worker(&mut test_context).await?;
+    let action_info = ActionInfo {
+        command_digest: DigestInfo::new([1u8; 32], 10),
+        input_root_digest: DigestInfo::new([2u8; 32], 10),
+        timeout: Duration::from_secs(1),
+        platform_properties: HashMap::new(),
+        priority: 0,
+        load_timestamp: SystemTime::UNIX_EPOCH,
+        insert_timestamp: SystemTime::UNIX_EPOCH,
+        unique_qualifier: ActionUniqueQualifier::Uncacheable(ActionUniqueKey {
+            execution_scope: None,
+            instance_name: INSTANCE_NAME.to_string(),
+            digest_function: DigestHasherFunc::Sha256,
+            digest: DigestInfo::new([3u8; 32], 10),
+        }),
+    };
+    tx_stream
+        .send(Frame::data(
+            encode_stream_proto(&UpdateForWorker {
+                update: Some(Update::StartAction(StartExecute {
+                    execute_request: Some((&action_info).into()),
+                    worker_id: "foobar".to_string(),
+                    ..Default::default()
+                })),
+            })
+            .unwrap(),
+        ))
+        .await
+        .map_err(|e| make_input_err!("Could not send : {:?}", e))?;
+    let running_action = Arc::new(MockRunningAction::new());
+    test_context
+        .actions_manager
+        .expect_create_and_add_action(Ok(running_action.clone()))
+        .await;
+    running_action
+        .simple_expect_get_finished_result(Ok(ActionResult::default()))
+        .await?;
+    test_context
+        .actions_manager
+        .expect_cache_action_result()
+        .await;
+    let start = tokio::time::Instant::now();
+    let response = test_context.client.expect_execution_response(Ok(())).await;
+    assert!(
+        start.elapsed() <= Duration::from_secs(15),
+        "reported after {:?}",
+        start.elapsed()
+    );
+    assert!(
+        matches!(
+            response.result,
+            Some(execute_result::Result::ExecuteResponse(_))
+        ),
+        "{response:?}"
+    );
+    Ok(())
+}

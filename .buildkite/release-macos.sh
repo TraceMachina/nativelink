@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Release / Signed artifacts' macOS build, on a Buildkite-hosted Mac: builds
-# nativelink-aarch64-darwin with Nix, packages and tests it as GitHub did, and
-# leaves the unsigned tarball as an artifact. nativelink-deploy signs it.
+# Release / Signed artifacts' macOS build, in nativelink-deploy's release
+# build on the deploy cluster's hosted Mac: builds nativelink-aarch64-darwin
+# with Nix, packages and tests it as GitHub did, and leaves the unsigned
+# tarball as an artifact for release-assets to sign.
 set -euo pipefail
 
-tag=${BUILDKITE_TAG:?a release tag build}
+tag=${NL_TAG:?a release build}
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
     echo "Not a release tag: $tag" >&2
     exit 1
@@ -53,6 +54,3 @@ grep -q 'Usage: nativelink' <<< "$output" || {
     echo "The packaged binary didn't start." >&2
     exit 1
 }
-
-# For nativelink-deploy to check; HEAD, as BUILDKITE_COMMIT may be an annotated tag's object.
-printf '%s %s\n' "$tag" "$(git rev-parse HEAD)" > release-tag

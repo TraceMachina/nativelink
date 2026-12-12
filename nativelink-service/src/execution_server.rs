@@ -53,7 +53,7 @@ use nativelink_util::metrics::{record_execute_stream_drop, record_execute_stream
 use nativelink_util::operation_state_manager::{ActionStateResult, OperationFilter};
 use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_from_baggage};
 use nativelink_util::spawn;
-use nativelink_util::store_trait::{Store, StoreLike};
+use nativelink_util::store_trait::{Store, StoreLike, blob_presence};
 use nativelink_util::task::JoinHandleDropGuard;
 use opentelemetry::Context;
 use opentelemetry::baggage::BaggageExt;
@@ -718,7 +718,7 @@ impl ExecutionServer {
                 .zip(sizes.iter())
                 .zip(["Action.command_digest", "Action.input_root_digest"].iter())
             {
-                if present.is_none() {
+                if blob_presence(digest, *present).is_none() {
                     missing.push((*digest, label));
                 }
             }
