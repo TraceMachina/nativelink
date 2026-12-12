@@ -24,6 +24,7 @@ use aws_config::provider_config::ProviderConfig;
 use aws_config::{AppName, BehaviorVersion};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{Credentials, Region};
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::create_multipart_upload::CreateMultipartUploadOutput;
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
@@ -53,7 +54,7 @@ use nativelink_util::store_trait::{
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::cas_utils::is_zero_digest;
 use crate::common_s3_utils::{BodyWrapper, TlsClient};
@@ -606,21 +607,15 @@ where
         // Upload our parts and complete the multipart upload.
         // If we fail attempt to abort the multipart upload (cleanup).
         upload_parts()
-            .or_else(move |mut e| async move {
-                let abort_res = self
-                    .s3_client
-                    .abort_multipart_upload()
-                    .bucket(&self.bucket)
-                    .key(s3_path)
-                    .upload_id(upload_id)
-                    .send()
-                    .await;
-                if let Err(abort_err) = abort_res {
-                    let err = Error::from_std_err(Code::Aborted, &abort_err)
-                        .append("Failed to abort multipart upload in S3 store");
-                    info!(?err, "Multipart upload error");
-                    e = e.merge(err);
-                }
+            .or_else(move |e| async move {
+                crate::common_s3_utils::abort_multipart_upload(
+                    "S3",
+                    Arc::clone(&self.s3_client),
+                    self.retrier.clone(),
+                    self.bucket.clone(),
+                    s3_path.clone(),
+                    upload_id.clone(),
+                );
                 Err(e)
             })
             .await
@@ -644,19 +639,24 @@ where
         let end_read_byte = length
             .map_or(Some(None), |length| Some(offset.checked_add(length - 1)))
             .err_tip(|| "Integer overflow protection triggered")?;
+        // A store above may have sent the first bytes already; a retry skips
+        // only what this read sent.
+        let sent_before = writer.get_bytes_written();
+        let key = &key;
 
         self.retrier
             .retry(unfold(writer, move |writer| async move {
+                let start = offset + writer.get_bytes_written() - sent_before;
+                let range = format!(
+                    "bytes={start}-{}",
+                    end_read_byte.map_or_else(String::new, |v| v.to_string())
+                );
                 let result = self
                     .s3_client
                     .get_object()
                     .bucket(&self.bucket)
                     .key(s3_path)
-                    .range(format!(
-                        "bytes={}-{}",
-                        offset + writer.get_bytes_written(),
-                        end_read_byte.map_or_else(String::new, |v| v.to_string())
-                    ))
+                    .range(&range)
                     .send()
                     .await;
 
@@ -668,6 +668,35 @@ where
                                 RetryResult::Err(
                                     Error::from_std_err(Code::NotFound, &e)
                                         .append("No such key in S3"),
+                                ),
+                                writer,
+                            ));
+                        }
+                        // A read that starts where the object ends is empty,
+                        // as in the other stores. A digest names the size.
+                        other
+                            if other.code() == Some("InvalidRange")
+                                && match key {
+                                    StoreKey::Digest(digest) => digest.size_bytes() == start,
+                                    StoreKey::Str(_) => {
+                                        self.has(key.borrow()).await.ok().flatten() == Some(start)
+                                    }
+                                } =>
+                        {
+                            ByteStream::default()
+                        }
+                        // The object ends before the range starts: a copy
+                        // shorter than the read, which no retry lengthens.
+                        other if other.code() == Some("InvalidRange") => {
+                            warn!(
+                                key = %s3_path,
+                                range,
+                                "S3 object is shorter than the range read; treating it as missing"
+                            );
+                            return Some((
+                                RetryResult::Err(
+                                    Error::from_std_err(Code::NotFound, &other)
+                                        .append("S3 object is shorter than the range read"),
                                 ),
                                 writer,
                             ));
