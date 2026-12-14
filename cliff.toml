@@ -78,6 +78,36 @@ commit_parsers = [
 
   # Custom rules for specific commits.
 
+  # v1.9.6: pinned by subject, since their bodies trip the generic word rules.
+  { message = "Add a default platform property modification that keeps the action's value", group = "<!-- 1 -->⛰️  Features" },
+  { message = "Add an optional limit on how long a gRPC store call waits for a connection", group = "<!-- 1 -->⛰️  Features" },
+  { message = "Bound in-flight existence checks in the S3 store", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Bound the gRPC scheduler, origin events and idle ByteStream transfers", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Build the LRE examples on the LRE platform", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Copy an input instead of failing when its source is at the filesystem's hard link limit", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Drain client connections on shutdown", group = "<!-- 1 -->⛰️  Features" },
+  { message = "Give Tokio threads an 8 MiB stack in debug builds", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Hardlink libraries and scripts into cloned directory cache trees on macOS", group = "<!-- 1 -->⛰️  Features" },
+  { message = "Isolate OS filesystem and durability primitives behind sys/ modules", group = "<!-- 6 -->⚙️ Miscellaneous" },
+  { message = "Load single-arch test images through DOCKER_HOST", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "Present the client certificate when TLS uses native roots", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "Spread GCS requests over several HTTP/2 connections", group = "<!-- 1 -->⛰️  Features" },
+  { message = "Test a CAS whose slow tier is a gRPC store to another CAS", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "avoid LeakSanitizer cycle in hung Redis cache tier test", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "bound each request, abort failed uploads in the background, and fix resumed ranges", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "box the fill future so an unoptimized worker stays within its thread stack", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "build the release's macOS binary in nativelink-deploy", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "count each completed action once in execution.completed.count", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "drop mpsc receivers in worker affinity unit tests", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "fall back to memory.events for the memory pressure kill on kernels without PSI", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "images, releases, Windows and coverage", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "kill an action on its first sample over its memory ceiling", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "leave the stack overflow to Rust's handler under AddressSanitizer", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "publish images and tagged images, and release once Windows agents exist", group = "<!-- 4 -->🧪 Testing & CI" },
+  { message = "retry output uploads, save the action result off the completion path", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "treat a copy of the wrong length as missing, and a Redis fast tier as a cache", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "worker affinity for actions with large inputs", group = "<!-- 1 -->⛰️  Features" },
+
   # v1.9.5: pinned by subject, since their bodies trip the generic word rules.
   { message = "Add external store provider hooks", group = "<!-- 1 -->⛰️  Features" },
   { message = "Fix GrpcStore AC existence sizing and FastSlowStore cache fills", group = "<!-- 2 -->🐛 Bug Fixes" },
