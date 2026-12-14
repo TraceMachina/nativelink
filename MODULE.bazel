@@ -64,61 +64,26 @@ use_repo(rules_rust_bindgen, "rules_rust_bindgen")
 
 register_toolchains("@rules_rust_bindgen//:all")
 
-# Pin rules_rust to the hermeticbuild fork
-# (see https://github.com/hermeticbuild/rules_rs/blob/v0.2.5/rs/rules_rust.bzl)
-# so all `@rules_rust//...` references resolve to the patched ruleset. The
-# bazel_dep + archive_override is the form that keeps `@rules_rust` visible to
-# subsequent `use_extension(...)` calls in this MODULE.bazel — the alternative
-# (relying solely on use_repo from the rules_rs extension) doesn't expose the
-# repo at the module level.
-#
-# The local musl-platforms patch is still applied because the hermeticbuild
-# fork does not list x86_64/aarch64-unknown-linux-musl as supported triples in
-# rust/platform/triple_mappings.bzl.
-bazel_dep(name = "rules_rust", version = "0.75.0")
-archive_override(
-    module_name = "rules_rust",
-    integrity = "sha256-VW5jsLPUumvxI8uDmDzavHYsQ2BFXTAUHaQBGcZ0eGE=",
-    patch_strip = 1,
-    patches = ["//tools:rules_rust-musl-platforms.diff"],
-    strip_prefix = "rules_rust-758147dd86789502a35148530b6e80edb713bc3c",
-    urls = [
-        "https://github.com/hermeticbuild/rules_rust/releases/download/source-758147dd86789502a35148530b6e80edb713bc3c/rules_rust-758147dd86789502a35148530b6e80edb713bc3c.tar.gz",
-    ],
-)
-
-# Route any rules_rs internal `@rules_rust` references through the same
-# top-level bazel_dep so the entire build sees one rules_rust.
-rules_rust_ext = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
-
-override_repo(
-    rules_rust_ext,
-    rules_rust = "rules_rust",
-)
+rules_rust = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
+use_repo(rules_rust, "rules_rust")
 
 crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
 crate.from_cargo(
     name = "crates",
     cargo_lock = "//:Cargo.lock",
     cargo_toml = "//:Cargo.toml",
-    # In legacy-platform-label mode rules_rs collapses every *-musl triple
-    # onto its *-gnu sibling (same label). Listing both produces duplicate
-    # select() keys in the generated BUILD files, so musl is intentionally
-    # omitted here — the underlying linux-gnu deps cover both libc variants
-    # for our crate set, and the LRE musl toolchains still build correctly.
     platform_triples = [
         "aarch64-apple-darwin",
+        "aarch64-pc-windows-msvc",
         "aarch64-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl",
         "arm-unknown-linux-gnueabi",
         "armv7-unknown-linux-gnueabi",
         "x86_64-apple-darwin",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
     ],
-    # The LRE Rust toolchains in //local-remote-execution/rust still register
-    # against @rules_rust//rust:toolchain_type, so crate_universe must render
-    # selects against legacy @rules_rust//rust/platform:* labels.
-    use_legacy_rules_rust_platforms = True,
 )
 crate.annotation(
     crate = "zstd-sys",
@@ -148,52 +113,34 @@ use_repo(crate, "crates")
 
 inject_repo(crate, "aws-lc")
 
-# NativeLink uses Local Remote Execution for Rust by default which automatically
-# handles Rust toolchain configuration via Nix.
-#
-# If you build outside of Nix you'll have to register these toolchains
-# explicitly by passing `--extra_toolchains=@rust_toolchains//:all` to your
-# Bazel invocation.
-#
-# WARNING: This configuration exists entirely as a convenience option and
-#          migration and is not a supported way of building production
-#          grade nativelink executables. It may be removed at any point in time.
-rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+RUST_NIGHTLY = "nightly/2026-08-26"
+
+RUST_LINUX_FLAGS = {
+    "x86_64-unknown-linux-gnu": ["-Clink-self-contained=-linker"],
+}
+
+rust = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains")
 rust.toolchain(
     edition = "2024",
-
-    # These should always follow the versions from LRE.
-    rust_analyzer_version = "nightly/2026-08-26",
-    rustfmt_version = "nightly/2026-08-26",
-    sha256s = {
-        # Update the shas with update-module-hashes
-        # BEGIN SHAS
-        "2026-08-26/cargo-nightly-x86_64-unknown-linux-gnu.tar.xz": "2e4205600ef051b515e5af045d5e9daeb63abd8ad0feda719a15a00ba51835af",
-        "2026-08-26/clippy-nightly-x86_64-unknown-linux-gnu.tar.xz": "9f2fda00812ca4a7f229f6c163de410bb9281e6749468fae4a60c7a8f5c0f593",
-        "2026-08-26/llvm-tools-nightly-x86_64-unknown-linux-gnu.tar.xz": "70bb016b04d046c3c9e4ef4a44a6dce3c93f13ebc84df43250559bc389bfd4e6",
-        "2026-08-26/rust-std-nightly-x86_64-unknown-linux-gnu.tar.xz": "356096b4058463e151b94bcf39ad5acfeb5afc4c3553dc71b7eafc868d415808",
-        "2026-08-26/rustc-nightly-aarch64-apple-darwin.tar.xz": "36350952bd979f04b99dbd23d30e7f273ebf3013ff9e39149f3956ea7ef8fc8a",
-        "2026-08-26/rustc-nightly-x86_64-unknown-linux-gnu.tar.xz": "7e878ee96083cead25fb1f5755e8c4bad0f8c3acf8b7bc6fd07532cc672c952e",
-        "2026-08-26/rustfmt-nightly-aarch64-apple-darwin.tar.xz": "07eb90895af653ad857d081954d95cd7ef44cff911228370e4d35962796963e6",
-        "2026-08-26/rustfmt-nightly-x86_64-unknown-linux-gnu.tar.xz": "e0c21e33071676ce246099fa07ecf54ba27538a019ddb0074f8a2c7bef3f2bbf",
-        "cargo-1.97.1-aarch64-apple-darwin.tar.xz": "2d84a74e9558192a7de674aca6aa3ab7464bed2df97e0377156ddb7e09a0fd7a",
-        "cargo-1.97.1-x86_64-unknown-linux-gnu.tar.xz": "e1be5f5ff7f7f80ca506fb65770b759edbdc6d303781ed71c5de8ec8a8394779",
-        "clippy-1.97.1-aarch64-apple-darwin.tar.xz": "5e44c0ac5ca9b6f14a3c9031a61f583348b902f908f46e95717aef1dbd2807db",
-        "clippy-1.97.1-x86_64-unknown-linux-gnu.tar.xz": "3441df8fb54db985f8c8a3e8356b8874a3f92cc8cca8565cfe36f1dc15935e72",
-        "llvm-tools-1.97.1-aarch64-apple-darwin.tar.xz": "2160fccee889a092a281bd6d90c09519ca75ab9ed34d9d86301f4fb9602382f8",
-        "llvm-tools-1.97.1-x86_64-unknown-linux-gnu.tar.xz": "3e7a1c596a42dea6bf625ec6f006ce2fbcf5d1ff892f082828eb182a5d483b95",
-        "rust-std-1.97.1-aarch64-apple-darwin.tar.xz": "a4895f5c6995e83cab8687e46b14324592398049def71ce75ca308c981cf200d",
-        "rust-std-1.97.1-x86_64-unknown-linux-gnu.tar.xz": "1c1e704ae80126b7de34f72ea2825f7fd01736dec20732faed47374b95282fba",
-        "rustc-1.97.1-aarch64-apple-darwin.tar.xz": "6076cad38ccabaa24325f26a74080a363a2633a9cd34c473a8977255d8a593cb",
-        "rustc-1.97.1-x86_64-unknown-linux-gnu.tar.xz": "9819d0a32d56bd339585319c80260e332779f5541fd66838ab7e016d6c814819",
-        # END SHAS
-    },
-    versions = [
-        "1.97.1",
-        "nightly/2026-08-26",
-    ],
+    extra_exec_rustc_flags = RUST_LINUX_FLAGS,
+    extra_rustc_flags = RUST_LINUX_FLAGS,
+    rust_analyzer_version = RUST_NIGHTLY,
+    rustfmt_version = RUST_NIGHTLY,
+    version = "1.97.1",
 )
-use_repo(rust, "rust_toolchains")
+rust.toolchain(
+    name = "nightly_rust_toolchains",
+    edition = "2024",
+    extra_exec_rustc_flags = RUST_LINUX_FLAGS,
+    extra_rustc_flags = RUST_LINUX_FLAGS,
+    version = RUST_NIGHTLY,
+)
+use_repo(rust, "default_rust_toolchains", "nightly_rust_toolchains")
+
+register_toolchains(
+    "@default_rust_toolchains//...",
+    "@nightly_rust_toolchains//...",
+)
 
 bazel_dep(name = "toolchains_protoc", version = "0.4.3")
 
