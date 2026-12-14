@@ -2009,3 +2009,40 @@ pub fn record_retry_outcome(client: &'static str, outcome: &'static str) {
         ],
     );
 }
+
+// Metric attribute keys for build telemetry delivery.
+pub const TELEMETRY_DROP_REASON: &str = "telemetry.drop.reason";
+pub const TELEMETRY_EVENT_KIND: &str = "telemetry.event.kind";
+
+/// Global metrics for the delivery of scheduler origin events.
+pub static TELEMETRY_METRICS: LazyLock<TelemetryMetrics> = LazyLock::new(|| {
+    let meter = global::meter_with_scope(InstrumentationScope::builder("nativelink").build());
+
+    TelemetryMetrics {
+        origin_events_dropped: meter
+            .u64_counter("telemetry.origin_events.dropped")
+            .with_description(
+                "Origin events that were not published, by kind (scheduler_start_execute, action_resource_usage, action_attempt_ended, other) and reason: the queue was full (full) or the publisher had stopped (closed)",
+            )
+            .with_unit("{event}")
+            .build(),
+    }
+});
+
+/// Metrics for the delivery of scheduler origin events.
+#[derive(Debug)]
+pub struct TelemetryMetrics {
+    /// Origin events that were not published, by reason and kind.
+    pub origin_events_dropped: metrics::Counter<u64>,
+}
+
+/// Counts origin events that were not published.
+pub fn record_origin_events_dropped(reason: &'static str, kind: &'static str, events: u64) {
+    TELEMETRY_METRICS.origin_events_dropped.add(
+        events,
+        &[
+            KeyValue::new(TELEMETRY_DROP_REASON, reason),
+            KeyValue::new(TELEMETRY_EVENT_KIND, kind),
+        ],
+    );
+}

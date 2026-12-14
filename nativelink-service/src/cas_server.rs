@@ -39,13 +39,14 @@ use nativelink_proto::build::bazel::remote::execution::v2::{
 };
 use nativelink_proto::google::rpc::Status as GrpcStatus;
 use nativelink_store::ac_utils::get_and_decode_digest;
+use nativelink_store::common_s3_utils::single_put_stall_bound;
 use nativelink_store::grpc_store::GrpcStore;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, make_ctx_for_hash_func};
 use nativelink_util::spawn_blocking;
-use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo};
+use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo, blob_presence};
 use opentelemetry::context::FutureExt;
 use prost::Message;
 use tokio_util::io::StreamReader;
@@ -180,8 +181,21 @@ pub struct CasServer {
 
 type GetTreeStream = Pin<Box<dyn Stream<Item = Result<GetTreeResponse, Status>> + Send + 'static>>;
 
-/// Per-blob deadline applied inside `BatchReadBlobs` / `BatchUpdateBlobs`.
+/// Per-blob deadline applied inside `BatchReadBlobs`, and the least one
+/// inside `BatchUpdateBlobs`.
 const BATCH_PER_BLOB_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A blob's deadline inside `BatchUpdateBlobs`. An object store waits up to
+/// its stall bound for one upload's answer before it retries, and that bound
+/// grows with the blob, so the deadline holds two of them (the stalled attempt
+/// and a retry at the same pace) and 5 s for the backoff between: 89 s at
+/// 4 MiB, at most 125 s. Blobs up to 320 KiB keep 30 s.
+fn batch_update_per_blob_timeout(size: u64) -> Duration {
+    single_put_stall_bound(size)
+        .saturating_mul(2)
+        .saturating_add(Duration::from_secs(5))
+        .max(BATCH_PER_BLOB_TIMEOUT)
+}
 
 /// Maximum size of a single chunk accepted in a `SpliceBlob` request.
 /// Deliberately looser than the largest chunk the server ever advertises
@@ -309,8 +323,13 @@ impl CasServer {
             .err_tip(|| "In find_missing_blobs")?;
         let missing_blob_digests = sizes
             .into_iter()
+            .zip(&requested_blobs)
             .zip(request.blob_digests)
-            .filter_map(|(maybe_size, digest)| maybe_size.map_or_else(|| Some(digest), |_| None))
+            .filter_map(|((maybe_size, key), digest)| {
+                blob_presence(&key.borrow().into_digest(), maybe_size)
+                    .is_none()
+                    .then_some(digest)
+            })
             .collect();
 
         Ok(Response::new(FindMissingBlobsResponse {
@@ -363,8 +382,9 @@ impl CasServer {
                     .await?;
                     // Apply a per-blob deadline so one slow upload does not
                     // make the whole batch hit the client's overall deadline.
+                    let timeout = batch_update_per_blob_timeout(digest_info.size_bytes());
                     let result = match tokio::time::timeout(
-                        BATCH_PER_BLOB_TIMEOUT,
+                        timeout,
                         store_ref.update_oneshot(digest_info, store_data),
                     )
                     .await
@@ -373,7 +393,7 @@ impl CasServer {
                         Err(_elapsed) => Err(make_err!(
                             Code::DeadlineExceeded,
                             "BatchUpdateBlobs per-blob timeout ({} s) elapsed for digest {}",
-                            BATCH_PER_BLOB_TIMEOUT.as_secs(),
+                            timeout.as_secs(),
                             digest_info,
                         )),
                     };
@@ -696,7 +716,7 @@ impl CasServer {
         Ok(sizes
             .iter()
             .zip(&digest_infos)
-            .filter(|(maybe_size, _)| maybe_size.is_none())
+            .filter(|(maybe_size, digest)| blob_presence(digest, **maybe_size).is_none())
             .map(|(_, digest)| digest.to_string())
             .collect())
     }
@@ -763,7 +783,7 @@ impl CasServer {
             store.has(blob_digest),
             Self::read_chunk_layout(&chunking_instance, blob_digest),
         );
-        if blob_exists.err_tip(|| "In split_blob")?.is_none() {
+        if blob_presence(&blob_digest, blob_exists.err_tip(|| "In split_blob")?).is_none() {
             self.chunking_metrics
                 .split_misses
                 .fetch_add(1, Ordering::Relaxed);
@@ -870,12 +890,11 @@ impl CasServer {
                     // extending their lifetimes (best effort). FastCDC is
                     // deterministic, so repeated splits of similar blobs
                     // mostly find their chunks present.
-                    if store
+                    let held = store
                         .has(chunk_digest)
                         .await
-                        .err_tip(|| "In chunk_blob_on_demand")?
-                        .is_none()
-                    {
+                        .err_tip(|| "In chunk_blob_on_demand")?;
+                    if blob_presence(&chunk_digest, held).is_none() {
                         store
                             .update_oneshot(chunk_digest, chunk.data.into())
                             .await
@@ -988,7 +1007,7 @@ impl CasServer {
         }
         // Fast path: if the blob and its chunk layout are already registered
         // this request is a no-op.
-        if blob_exists.err_tip(|| "In splice_blob")?.is_some()
+        if blob_presence(&blob_digest, blob_exists.err_tip(|| "In splice_blob")?).is_some()
             && layout_exists.err_tip(|| "In splice_blob")?.is_some()
         {
             self.chunking_metrics

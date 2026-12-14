@@ -525,6 +525,16 @@ pub struct GrpcSpec {
     /// build metadata) are always forwarded.
     #[serde(default)]
     pub forward_headers: Vec<String>,
+
+    /// Seconds to wait for the upstream to answer a call, or to start the
+    /// stream of an Execute or `WaitExecution`, before giving it up. A
+    /// `WaitExecution` or capabilities call given up is tried again. An
+    /// Execute is not, since the upstream may have queued it already and
+    /// an action with `do_not_cache` set would run twice; the client gets
+    /// `DeadlineExceeded` instead.
+    /// Default: 30 seconds
+    #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
+    pub answer_timeout_s: u64,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -572,6 +582,9 @@ pub struct PlatformPropertyReplacement {
 pub enum PropertyModification {
     /// Add a property to the action properties.
     Add(PlatformPropertyAddition),
+    /// Add a property only when the action does not set it, keeping the
+    /// action's own value when it does.
+    Default(PlatformPropertyAddition),
     /// Remove a named property from the action.
     Remove(String),
     /// If a property is found, then replace it with another one.
