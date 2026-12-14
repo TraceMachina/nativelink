@@ -23,7 +23,7 @@ use std::io::Write;
 #[cfg(target_family = "unix")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 mod utils {
@@ -2559,7 +2559,6 @@ async fn a_hung_action_cache_save_does_not_hold_the_completion() -> Result<(), E
 #[derive(Clone, Debug)]
 struct RecordedSpan {
     name: &'static str,
-    metadata: &'static tracing::Metadata<'static>,
     parent_id: Option<u64>,
     fields: HashMap<String, String>,
     ref_count: usize,
@@ -2591,14 +2590,14 @@ thread_local! {
 
 struct SpanRecorder {
     next_id: AtomicU64,
-    spans: Mutex<HashMap<u64, RecordedSpan>>,
+    spans: std::sync::Mutex<HashMap<u64, RecordedSpan>>,
 }
 
 impl SpanRecorder {
     fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            spans: Mutex::new(HashMap::new()),
+            spans: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -2636,7 +2635,6 @@ impl Subscriber for SpanRecorder {
             raw_id,
             RecordedSpan {
                 name: attrs.metadata().name(),
-                metadata: attrs.metadata(),
                 parent_id,
                 fields: collector.0,
                 ref_count: 1,
@@ -2688,17 +2686,6 @@ impl Subscriber for SpanRecorder {
             }
         }
         false
-    }
-
-    fn current_span(&self) -> tracing::span::Current {
-        let Some(id) = SPAN_STACK.with(|stack| stack.borrow().last().cloned()) else {
-            return tracing::span::Current::none();
-        };
-        let spans = self.spans.lock().unwrap();
-        match spans.get(&id.into_u64()) {
-            Some(span) => tracing::span::Current::new(id, span.metadata),
-            None => tracing::span::Current::none(),
-        }
     }
 }
 

@@ -819,6 +819,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             let make_publish_future = {
                                 let mut grpc_client = self.grpc_client.clone();
                                 let publish_span = action_span.clone();
+                                let record_span = action_span.clone();
 
                                 let running_actions_manager = self.running_actions_manager.clone();
                                 let ac_saves = Arc::clone(&self.ac_saves);
@@ -828,7 +829,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                         .err_tip(|| "`instance_name` could not be resolved; this is likely an internal error in local_worker.")?;
                                     match res {
                                         Ok(FinishedActionResult { mut action_result, resource_usage, do_not_cache }) => {
-                                            tracing::Span::current().record("exit_code", action_result.exit_code);
+                                            record_span.record("exit_code", action_result.exit_code);
                                             // Save in the action cache before notifying the scheduler that we've completed.
                                             if let Some(digest_info) = action_digest.clone().and_then(|action_digest| action_digest.try_into().ok()) {
                                                 action_result = save_action_result(Arc::clone(&ac_saves), Arc::clone(&running_actions_manager), digest_info, action_result, digest_hasher, do_not_cache)
