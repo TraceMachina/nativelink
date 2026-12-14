@@ -60,7 +60,7 @@
 
           # If the `nativelink.prefix` is set to a nonempty string,
           # prefix the Bazel build commands with that string. This will disable
-          # connecting to the nativelink-cloud by default and require adding
+          # connecting to the cache by default and require adding
           # `--config=<prefix>` to Bazel invocations.
           maybePrefixedConfig =
             if (cfg.prefix == "")
