@@ -1297,8 +1297,7 @@ mod tests {
         fn export(
             &self,
             batch: Vec<opentelemetry_sdk::trace::SpanData>,
-        ) -> impl core::future::Future<Output = opentelemetry_sdk::error::OTelSdkResult> + Send
-        {
+        ) -> impl Future<Output = opentelemetry_sdk::error::OTelSdkResult> + Send {
             self.spans.lock().extend(batch);
             core::future::ready(Ok(()))
         }
@@ -1375,12 +1374,12 @@ mod tests {
         });
 
         let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
-        let parent_span_id = "00f067aa0ba902b7";
+        let parent_span_id = "1122334455667788";
         let request = hyper::http::Request::builder()
             .method("GET")
             .uri("/demo")
             .header("traceparent", format!("00-{trace_id}-{parent_span_id}-01"))
-            .header("tracestate", "rojo=00f067aa0ba902b7")
+            .header("tracestate", "rojo=1122334455667788")
             .header("baggage", "enduser.id=alice")
             .body(())
             .unwrap();
@@ -1432,7 +1431,7 @@ mod tests {
         );
         assert_eq!(
             captured.tracestate.as_deref(),
-            Some("rojo=00f067aa0ba902b7")
+            Some("rojo=1122334455667788")
         );
         assert!(
             captured
@@ -1452,7 +1451,7 @@ mod tests {
 
         init_propagator();
         let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
-        let parent_span_id = "00f067aa0ba902b7";
+        let parent_span_id = "1122334455667788";
 
         // 1. Without an active tracing-opentelemetry layer, current_otel_context
         // preserves the attached unsampled SpanContext and baggage.
