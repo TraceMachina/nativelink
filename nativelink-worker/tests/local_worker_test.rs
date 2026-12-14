@@ -2813,7 +2813,10 @@ async fn worker_start_action_records_lifecycle_spans() -> Result<(), Error> {
 
     let expected_digest = format!("{}/10", action_digest.packed_hash());
     assert_eq!(
-        run_action_span.fields.get("operation_id").map(String::as_str),
+        run_action_span
+            .fields
+            .get("operation_id")
+            .map(String::as_str),
         Some(expected_operation_id)
     );
     assert_eq!(
