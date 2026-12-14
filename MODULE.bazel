@@ -106,7 +106,7 @@ crate.annotation(
     deps = [
         "@crates//:aws_lc_sys_build_info",
         # glibc-named libc symbols AWS-LC references when linked against musl.
-        "@nativelink//nativelink-store:aws_lc_musl_shims",
+        "@nativelink//nativelink-error:aws_lc_musl_shims",
     ],
 )
 use_repo(crate, "crates")

@@ -102,7 +102,7 @@
         src = pkgs.lib.cleanSourceWith {
           src = (craneLibFor pkgs).path ./.;
           filter = path: type:
-            (builtins.match "^.*(tests/.+\.json5|examples/.+\.json5|data/.+|nativelink-config/README\.md|nativelink-store/aws_lc_musl_shims\.c)" path != null)
+            (builtins.match "^.*(tests/.+\.json5|examples/.+\.json5|data/.+|nativelink-config/README\.md|nativelink-error/aws_lc_musl_shims\.c)" path != null)
             || ((craneLibFor pkgs).filterCargoSources path type);
         };
 
@@ -390,6 +390,9 @@
               #                    Our regular builds also have this issue, but we
               #                    should investigate further.
               hardeningDisable = ["fortify"];
+              # Coverage builds every test binary under the release profile;
+              # full LTO across them OOM-kills CI runners.
+              CARGO_PROFILE_RELEASE_LTO = "false";
             };
           cargoExtraArgs = builtins.concatStringsSep " " [
             "--workspace"

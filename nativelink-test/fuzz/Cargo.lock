@@ -1091,6 +1091,7 @@ version = "1.9.5"
 dependencies = [
  "base64",
  "caps",
+ "cc",
  "jiff",
  "mongodb",
  "nativelink-metric",
