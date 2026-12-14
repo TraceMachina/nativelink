@@ -876,7 +876,10 @@ impl DirectoryCache {
             return Ok(None);
         };
         debug!(?digest, ?cache_path, "Directory cache HIT");
-        match self.materialize(&cache_path, &code_files, dest_path, scope).await {
+        match self
+            .materialize(&cache_path, &code_files, dest_path, scope)
+            .await
+        {
             Ok(()) => {
                 drop(pin);
                 Ok(Some((size, code_files)))
@@ -930,9 +933,14 @@ impl DirectoryCache {
         let prepared = self
             .construct_entry(digest, protos, prefetch_on_miss, lease, work)
             .await?;
-        self.materialize(prepared.path(), &prepared.code_files, dest_path, scope.as_ref())
-            .await
-            .err_tip(|| "Failed to hardlink newly cached directory")?;
+        self.materialize(
+            prepared.path(),
+            &prepared.code_files,
+            dest_path,
+            scope.as_ref(),
+        )
+        .await
+        .err_tip(|| "Failed to hardlink newly cached directory")?;
         Ok((false, prepared.size, prepared.code_files.clone()))
     }
 
@@ -1415,25 +1423,28 @@ impl DirectoryCache {
                     let (mut response, result) = oneshot::channel();
                     let child_work = work.clone();
                     let guard = scope.register();
-                    work.sender.send(Box::pin(async move {
-                        let _guard = guard;
-                        tokio::select! {
-                            biased;
-                            () = response.closed() => {},
-                            value = self.create_subdirectory(
-                                &parent,
-                                &dir_node,
-                                protos,
-                                lease,
-                                child_work,
-                                code_files,
-                            ) => {
-                                drop(response.send(value));
-                            },
-                        }
-                    }))
-                    .map_err(|_| make_err!(Code::Internal, "directory work queue closed"))?;
-                    result.await.map_err(|_| make_err!(Code::Internal, "directory work cancelled"))?
+                    work.sender
+                        .send(Box::pin(async move {
+                            let _guard = guard;
+                            tokio::select! {
+                                biased;
+                                () = response.closed() => {},
+                                value = self.create_subdirectory(
+                                    &parent,
+                                    &dir_node,
+                                    protos,
+                                    lease,
+                                    child_work,
+                                    code_files,
+                                ) => {
+                                    drop(response.send(value));
+                                },
+                            }
+                        }))
+                        .map_err(|_| make_err!(Code::Internal, "directory work queue closed"))?;
+                    result
+                        .await
+                        .map_err(|_| make_err!(Code::Internal, "directory work cancelled"))?
                 }));
             }
             for symlink in &directory.symlinks {
