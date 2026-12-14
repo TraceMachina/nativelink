@@ -67,7 +67,6 @@ docker build \
     --progress=plain \
     --file deployment-examples/docker-compose/Dockerfile \
     --build-arg OPT_LEVEL=fastbuild \
-    --build-arg ADDITIONAL_BAZEL_FLAGS=--extra_toolchains=@rust_toolchains//:all \
     --secret id=nativelink-bazelrc,src="$work/user.bazelrc" \
     --secret id=ci-metadata,src="$work/ci-metadata.bazelrc" \
     --secret id=nativelink-api-key,src="$work/api-key" \

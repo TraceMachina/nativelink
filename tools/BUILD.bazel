@@ -12,4 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-exports_files(["tsan.sh"])
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+
+sh_binary(
+    name = "tsan",
+    srcs = ["tsan.sh"],
+    data = select({
+        "@platforms//os:macos": ["@rules_rust//rust/toolchain:current_rust_stdlib_files"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+)
