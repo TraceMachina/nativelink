@@ -59,6 +59,7 @@ fn capabilities_config(
                 scheduler: SCHEDULER_NAME.to_string(),
             }),
             remote_cache_compression,
+            max_batch_total_size_bytes: 0,
         },
     )
 }
@@ -236,6 +237,69 @@ async fn read_only_action_cache_reports_update_enabled_false()
     assert!(
         !update_enabled(&response),
         "a read-only action cache must advertise update_enabled=false"
+    );
+    Ok(())
+}
+
+const fn max_batch_total_size_bytes(response: &ServerCapabilities) -> i64 {
+    response
+        .cache_capabilities
+        .as_ref()
+        .expect("cache capabilities should be set")
+        .max_batch_total_size_bytes
+}
+
+#[nativelink_test]
+async fn max_batch_total_size_defaults_to_64_kib() -> Result<(), Box<dyn core::error::Error>> {
+    let configs = [capabilities_config(AC_INSTANCE, false, false)];
+    let remote_cache_compression_instances =
+        RemoteCacheCompressionInstances::from_capabilities_configs(&configs);
+    let server = CapabilitiesServer::new(
+        &configs,
+        &HashMap::new(),
+        &remote_cache_compression_instances,
+        &[],
+        &HashMap::new(),
+    )
+    .await?;
+
+    let response = get_capabilities(&server, AC_INSTANCE).await?;
+
+    assert_eq!(max_batch_total_size_bytes(&response), 64 * 1024);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn configured_max_batch_total_size_applies_only_to_its_instance()
+-> Result<(), Box<dyn core::error::Error>> {
+    const OTHER_INSTANCE: &str = "other";
+    let big = WithInstanceName::new(
+        AC_INSTANCE.to_string(),
+        CapabilitiesConfig {
+            remote_execution: None,
+            remote_cache_compression: false,
+            max_batch_total_size_bytes: 3 * 1024 * 1024,
+        },
+    );
+    let configs = [big, capabilities_config(OTHER_INSTANCE, false, false)];
+    let remote_cache_compression_instances =
+        RemoteCacheCompressionInstances::from_capabilities_configs(&configs);
+    let server = CapabilitiesServer::new(
+        &configs,
+        &HashMap::new(),
+        &remote_cache_compression_instances,
+        &[],
+        &HashMap::new(),
+    )
+    .await?;
+
+    assert_eq!(
+        max_batch_total_size_bytes(&get_capabilities(&server, AC_INSTANCE).await?),
+        3 * 1024 * 1024
+    );
+    assert_eq!(
+        max_batch_total_size_bytes(&get_capabilities(&server, OTHER_INSTANCE).await?),
+        64 * 1024
     );
     Ok(())
 }
