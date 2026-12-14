@@ -36,6 +36,7 @@ use tokio::sync::Semaphore;
 
 const CHILD_ENV: &str = "NL_INPUT_STACK_CASE";
 const CONTENTS: &[u8] = b"deep input stack probe";
+const PHASE_TIMEOUT: Duration = Duration::from_mins(1);
 
 struct InputTree {
     fast: Arc<FilesystemStore>,
@@ -178,7 +179,7 @@ fn run_case(case: String) -> Result<(), Error> {
                 eprintln!("CASE {case} PREWARM_BEGIN stack_bytes=33554432");
                 runtime.block_on(Box::pin(async {
                     tokio::time::timeout(
-                        Duration::from_secs(30),
+                        PHASE_TIMEOUT,
                         tree.materialize(&destinations.path().join("warm"), false),
                     )
                     .await
@@ -194,7 +195,7 @@ fn run_case(case: String) -> Result<(), Error> {
                     eprintln!("CASE {case} MATERIALIZE_BEGIN");
                     runtime.block_on(Box::pin(async move {
                         tokio::time::timeout(
-                            Duration::from_secs(30),
+                            PHASE_TIMEOUT,
                             tree.materialize(&destinations.path().join("probe"), hot),
                         )
                         .await
@@ -220,13 +221,18 @@ fn isolated_input_stack() -> Result<(), Error> {
         return run_case(case);
     }
     let mut failures = Vec::new();
-    let deep = if cfg!(target_os = "linux") { 512 } else { 256 };
+    let linear_deep = if cfg!(target_os = "linux") { 512 } else { 256 };
     let stack_bytes = 2 * 1024 * 1024;
-    for depth in [128, deep] {
-        for (mode, fetches) in ["none", "default", "subtree"]
-            .into_iter()
-            .flat_map(|mode| [1, 64].into_iter().map(move |fetches| (mode, fetches)))
-        {
+    for (mode, fetches) in ["none", "default", "subtree"]
+        .into_iter()
+        .flat_map(|mode| [1, 64].into_iter().map(move |fetches| (mode, fetches)))
+    {
+        // Subtree caching materializes each ancestor's cached subtree, creating
+        // O(depth^2) directories on disk (131k at 512 vs 33k at 256). Keep 256
+        // (2x the 128-level 2 MiB stack-overflow depth) so slower CI disks stay
+        // well within timeout budgets.
+        let deep = if mode == "subtree" { 256 } else { linear_deep };
+        for depth in [128, deep] {
             for temperature in ["cold", "hot"] {
                 let case = format!("{mode}:{temperature}:{depth}:{stack_bytes}:{fetches}");
                 eprintln!("CASE {case} BEGIN");
