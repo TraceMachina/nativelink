@@ -20,7 +20,7 @@
 // provides the plain names. These forwarders give the glibc names a
 // definition on musl targets. nativelink-error/build.rs compiles this file
 // for cargo, because that crate is what pulls AWS-LC into binaries that never
-// link nativelink-store. The `aws_lc_musl_shims` target in BUILD.bazel does
+// link nativelink-store. The `aws_lc_musl_shims` target in this package does
 // the same for Bazel, attached to aws-lc-sys from MODULE.bazel.
 //
 // No libc header is included on purpose: the same glibc headers would rename

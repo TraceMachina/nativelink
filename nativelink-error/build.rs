@@ -13,17 +13,17 @@
 // limitations under the License.
 
 //! Gives AWS-LC's glibc-named libc references a definition on musl targets.
-//! See `nativelink-store/aws_lc_musl_shims.c` for the why. This crate is the
-//! one that pulls AWS-LC in through `mongodb`'s rustls, so the shim has to be
-//! compiled here: coverage builds test crates that link this crate and never
-//! link `nativelink-store`. Bazel gets the same objects through the
+//! See `aws_lc_musl_shims.c` for the why. This crate is the one that pulls
+//! AWS-LC in through `mongodb`'s rustls, so the shim has to be compiled here:
+//! coverage builds test crates that link this crate and never link
+//! `nativelink-store`. Bazel gets the same objects through the
 //! `aws_lc_musl_shims` target, attached to `aws-lc-sys` in `MODULE.bazel`.
 
 fn main() {
-    println!("cargo:rerun-if-changed=../nativelink-store/aws_lc_musl_shims.c");
+    println!("cargo:rerun-if-changed=aws_lc_musl_shims.c");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {
         cc::Build::new()
-            .file("../nativelink-store/aws_lc_musl_shims.c")
+            .file("aws_lc_musl_shims.c")
             .warnings(true)
             .compile("aws_lc_musl_shims");
     }
