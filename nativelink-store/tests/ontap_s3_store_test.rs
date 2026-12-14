@@ -399,7 +399,7 @@ async fn smoke_test_get_part() -> Result<(), Error> {
                             "https://{BUCKET_NAME}.s3.{VSERVER_NAME}.amazonaws.com/{VALID_HASH1}-{AC_ENTRY_SIZE}?x-id=GetObject"
                         )
                     )
-                    .header("range", format!("bytes={}-{}", OFFSET, OFFSET + LENGTH))
+                    .header("range", format!("bytes={}-{}", OFFSET, OFFSET + LENGTH - 1))
                     .body(SdkBody::empty())
                     .unwrap(),
                 http::Response::builder().status(StatusCode::OK).body(SdkBody::empty()).unwrap()
@@ -436,6 +436,176 @@ async fn smoke_test_get_part() -> Result<(), Error> {
         .await?;
 
     mock_client.assert_requests_match(&[]);
+    Ok(())
+}
+
+type MockOntapStore = OntapS3Store<fn() -> MockInstantWrapped>;
+
+fn get_part_store(
+    http_client: impl aws_smithy_runtime_api::client::http::HttpClient + 'static,
+) -> Result<Arc<MockOntapStore>, Error> {
+    let test_config = Builder::new()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::from_static(VSERVER_NAME))
+        .http_client(http_client)
+        .build();
+    OntapS3Store::new_with_client_and_jitter(
+        &(ExperimentalOntapS3Spec {
+            bucket: BUCKET_NAME.to_string(),
+            vserver_name: VSERVER_NAME.to_string(),
+            endpoint: "https://example.com".to_string(),
+            common: CommonObjectSpec {
+                retry: nativelink_config::stores::Retry {
+                    max_retries: 6,
+                    delay: 0.,
+                    jitter: 0.,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        aws_sdk_s3::Client::from_conf(test_config),
+        Arc::new(move |_delay| Duration::from_secs(0)),
+        MockInstantWrapped::default,
+    )
+}
+
+/// A store above that already sent the first bytes (a cache tier that ended
+/// short) resumes at `offset`; the range starts there, not past it.
+#[nativelink_test]
+async fn get_part_range_starts_at_offset_with_bytes_already_sent() -> Result<(), Error> {
+    const BLOB: &[u8] = b"0123456789abcdef0123456789abcdef";
+    const SENT: usize = 16;
+    let mock_client = StaticReplayClient::new(vec![ReplayEvent::new(
+        http::Request::builder()
+            .uri(format!(
+                "https://{BUCKET_NAME}.s3.{VSERVER_NAME}.amazonaws.com/{VALID_HASH1}-{}?x-id=GetObject",
+                BLOB.len()
+            ))
+            .header("range", format!("bytes={SENT}-"))
+            .body(SdkBody::empty())
+            .unwrap(),
+        http::Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .body(SdkBody::from(&BLOB[SENT..]))
+            .unwrap(),
+    )]);
+    let store = get_part_store(mock_client.clone())?;
+    let digest = DigestInfo::try_new(VALID_HASH1, BLOB.len() as u64)?;
+    let (mut writer, mut reader) = make_buf_channel_pair();
+    writer.send(Bytes::from_static(&BLOB[..SENT])).await?;
+    let (read, data) = join!(
+        store
+            .as_store_driver_pin()
+            .get_part(digest.into(), &mut writer, SENT as u64, None),
+        reader.consume(None)
+    );
+    read?;
+    assert_eq!(data?, BLOB);
+    mock_client.assert_requests_match(&[]);
+    Ok(())
+}
+
+/// The S3 API refusing the range means its copy is shorter than the read: a
+/// missing copy, answered once and not retried.
+#[nativelink_test]
+async fn get_part_invalid_range_is_not_found_and_not_retried() -> Result<(), Error> {
+    let invalid_range = || {
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .body(SdkBody::from(
+                    "<Error><Code>InvalidRange</Code><Message>The requested range is not satisfiable</Message></Error>",
+                ))
+                .unwrap(),
+        )
+    };
+    let mock_client = StaticReplayClient::new((0..7).map(|_| invalid_range()).collect());
+    let store = get_part_store(mock_client.clone())?;
+    let digest = DigestInfo::try_new(VALID_HASH1, 32)?;
+    let err = store
+        .get_part_unchunked(digest, 16, None)
+        .await
+        .expect_err("ONTAP refused the range");
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
+    assert_eq!(mock_client.actual_requests().count(), 1);
+    Ok(())
+}
+
+const RANGED_BLOB: &[u8] = b"0123456789abcdef0123456789abcdef";
+
+/// An endpoint holding [`RANGED_BLOB`] that answers a `GET` with the bytes
+/// its range names, the end included, and a `HEAD` with its size, as S3
+/// does.
+fn serving_ranges() -> aws_smithy_runtime_api::client::http::SharedHttpClient {
+    aws_smithy_http_client::test_util::infallible_client_fn(|request| {
+        let len = RANGED_BLOB.len();
+        if request.method() == http::Method::HEAD {
+            return http::Response::builder()
+                .header("content-length", len.to_string())
+                .body(SdkBody::empty())
+                .unwrap();
+        }
+        let range = request.headers()["range"].to_str().unwrap();
+        let (start, end) = range
+            .strip_prefix("bytes=")
+            .unwrap()
+            .split_once('-')
+            .unwrap();
+        let start: usize = start.parse().unwrap();
+        let end = end.parse::<usize>().map_or(len, |end| (end + 1).min(len));
+        if start >= len {
+            return http::Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .body(SdkBody::from(
+                    "<Error><Code>InvalidRange</Code><Message>The requested range is not satisfiable</Message></Error>",
+                ))
+                .unwrap();
+        }
+        http::Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .body(SdkBody::from(&RANGED_BLOB[start..end]))
+            .unwrap()
+    })
+}
+
+/// A store above sent the first half of a read of bytes 8 to 24 and resumes
+/// at 16 for the other 8: the reader gets the bytes it asked for, not one
+/// more.
+#[nativelink_test]
+async fn a_resumed_read_gets_exactly_the_bytes_asked_for() -> Result<(), Error> {
+    let store = get_part_store(serving_ranges())?;
+    let digest = DigestInfo::try_new(VALID_HASH1, RANGED_BLOB.len() as u64)?;
+    let (mut writer, mut reader) = make_buf_channel_pair();
+    writer.send(Bytes::from_static(&RANGED_BLOB[8..16])).await?;
+    let (read, data) = join!(
+        store
+            .as_store_driver_pin()
+            .get_part(digest.into(), &mut writer, 16, Some(8)),
+        reader.consume(None)
+    );
+    read?;
+    assert_eq!(data?, &RANGED_BLOB[8..24]);
+    assert_eq!(store.get_part_unchunked(digest, 4, Some(0)).await?, "");
+    Ok(())
+}
+
+/// A read that starts where the blob ends is empty, as in the memory and
+/// filesystem stores, whether the key names the size or not. A read past
+/// the end is still missing.
+#[nativelink_test]
+async fn get_part_at_the_end_is_empty_and_past_it_is_not_found() -> Result<(), Error> {
+    let store = get_part_store(serving_ranges())?;
+    let digest = DigestInfo::try_new(VALID_HASH1, RANGED_BLOB.len() as u64)?;
+    assert_eq!(store.get_part_unchunked(digest, 32, None).await?, "");
+    assert_eq!(store.get_part_unchunked("named", 32, None).await?, "");
+    let err = store
+        .get_part_unchunked(digest, 33, None)
+        .await
+        .expect_err("read past the end");
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
     Ok(())
 }
 
@@ -491,7 +661,7 @@ async fn ensure_empty_string_in_stream_works_test() -> Result<(), Error> {
                             "https://{BUCKET_NAME}.s3.{VSERVER_NAME}.amazonaws.com/{VALID_HASH1}-{CAS_ENTRY_SIZE}?x-id=GetObject"
                         )
                     )
-                    .header("range", format!("bytes={}-{}", 0, CAS_ENTRY_SIZE))
+                    .header("range", format!("bytes={}-{}", 0, CAS_ENTRY_SIZE - 1))
                     .body(SdkBody::empty())
                     .unwrap(),
                 http::Response

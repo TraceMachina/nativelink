@@ -29,7 +29,7 @@ use nativelink_util::common::DigestInfo;
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::metrics_utils::CounterWithTime;
 use nativelink_util::store_trait::{
-    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
+    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo, blob_presence,
 };
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -277,10 +277,13 @@ impl CompletenessCheckingStore {
                     .err_tip(
                         || "Error calling has_with_results() inside CompletenessCheckingStore::has",
                     )?;
-                let missed_indexes = has_results
-                    .iter()
-                    .zip(indexes)
-                    .filter_map(|(r, index)| r.map_or_else(|| Some(index), |_| None));
+                let missed_indexes = has_results.iter().zip(&digests).zip(indexes).filter_map(
+                    |((size, key), index)| {
+                        blob_presence(&key.borrow().into_digest(), *size)
+                            .is_none()
+                            .then_some(index)
+                    },
+                );
                 {
                     let mut state = state_mux.lock();
                     for index in missed_indexes {

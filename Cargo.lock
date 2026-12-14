@@ -2970,6 +2970,7 @@ dependencies = [
  "nativelink-util",
  "nativelink-worker",
  "rand 0.9.4",
+ "rcgen",
  "reqwest",
  "rustls-pki-types",
  "sha2 0.10.9",

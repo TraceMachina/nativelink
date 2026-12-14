@@ -707,6 +707,42 @@ async fn execute_missing_command_returns_precondition_failure()
     Ok(())
 }
 
+/// A command the CAS holds at another length than its digest names (empty,
+/// as a failed upload leaves it) is reported missing like an absent one, so
+/// the client uploads it again instead of a worker failing to read it.
+#[nativelink_test]
+async fn execute_reports_a_short_command_missing() -> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = make_store_manager().await?;
+    let (execution_server, _) = make_execution_server(&store_manager)?;
+    let cas_store = store_manager.get_store("main_cas").unwrap();
+    let command_digest = make_fake_digest(0xc1, 8);
+    cas_store
+        .update_oneshot(command_digest, bytes::Bytes::new())
+        .await?;
+    let input_root_digest = upload_action(&cas_store, &Action::default()).await?;
+    let action_digest = upload_action(
+        &cas_store,
+        &Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(input_root_digest.into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let Err(status) = execution_server
+        .execute(Request::new(make_execute_request(action_digest)))
+        .await
+    else {
+        panic!("execute should fail while the command is short");
+    };
+    assert_eq!(status.code(), TonicCode::FailedPrecondition);
+    let pf = decode_precondition_failure(&status)?;
+    assert_eq!(pf.violations.len(), 1);
+    assert_eq!(pf.violations[0].subject, blob_subject(&command_digest));
+    Ok(())
+}
+
 // REv2 (remote_execution.proto, Execution.Execute): the MISSING subject is
 // `blobs/{digest_function/}{hash}/{size}`, and the digest function may only
 // be omitted for MD5, MURMUR3, SHA1, SHA256, SHA384, SHA512 or VSO. A BLAKE3

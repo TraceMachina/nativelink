@@ -34,7 +34,7 @@ steps:
           limit: 2
 
   # CI / Cargo's macOS job, on a Buildkite-hosted Mac in the trusted cluster
-  # (queue macos, cloud-platform's Buildkite Terraform). Windows stays on GitHub.
+  # (queue macos, cloud-platform's Buildkite Terraform).
   - label: ":rust: Cargo on macOS"
     key: cargo-macos
     agents:
@@ -42,6 +42,8 @@ steps:
     command: .buildkite/cargo-macos.sh
     timeout_in_minutes: 90
     retry: *retry
+
+  # CI / Cargo's Windows job runs on nativelink-deploy: deploy/cargo-windows.yml.
 
   - label: ":nix: Cargo in the dev shell"
     key: nix-cargo
@@ -97,4 +99,14 @@ steps:
     concurrency_group: nativelink-nightly
     command: .buildkite/fuzz.sh
     timeout_in_minutes: 45
+    retry: *retry
+
+  # CI / Coverage. The HTML report is an artifact.
+  - label: ":rust: Coverage"
+    key: coverage
+    priority: -1
+    concurrency: 3
+    concurrency_group: nativelink-nightly
+    command: .buildkite/coverage.sh
+    timeout_in_minutes: 180
     retry: *retry
