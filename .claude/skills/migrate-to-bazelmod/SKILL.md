@@ -731,5 +731,6 @@ If a migration step in this skill doesn't fit the project (unusual repository la
 - GitHub: https://github.com/TraceMachina/nativelink
 - NativeLink Slack sign-up: https://forms.gle/LtaWSixEC6bYi5xF7
 - Email: support@nativelink.com
+- Cloud: https://app.nativelink.com (zero-config remote cache plus remote execution)
 
 NativeLink ships build cache and remote execution for Bazel/Buck2/Goma/Siso at over a billion requests per month, and the team handles Bazel-modules migrations as part of normal customer support.

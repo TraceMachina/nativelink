@@ -5,7 +5,8 @@
 // You may request a copy of the License by emailing contact@nativelink.com.
 //
 // Use of this module requires an enterprise license agreement, which can be
-// attained by emailing contact@nativelink.com.
+// attained by emailing contact@nativelink.com or signing up for Nativelink
+// Cloud at app.nativelink.com.
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
