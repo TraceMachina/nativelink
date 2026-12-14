@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
+use std::cell::RefCell;
 use std::collections::HashMap;
 #[cfg(target_family = "unix")]
 use std::env;
@@ -22,7 +23,7 @@ use std::io::Write;
 #[cfg(target_family = "unix")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 mod utils {
@@ -37,8 +38,8 @@ use nativelink_config::stores::{
 };
 use nativelink_error::{Code, Error, ErrorContext, make_err, make_input_err};
 use nativelink_macro::nativelink_test;
-use nativelink_proto::build::bazel::remote::execution::v2::Platform;
 use nativelink_proto::build::bazel::remote::execution::v2::platform::Property;
+use nativelink_proto::build::bazel::remote::execution::v2::{Platform, RequestMetadata};
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_worker::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ConnectWorkerRequest, ConnectionResult, ExecuteResult, KillOperationRequest, OperationMemory,
@@ -64,6 +65,7 @@ use pretty_assertions::assert_eq;
 use prost::Message;
 use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
+use tracing::Subscriber;
 use utils::local_worker_test_utils::{
     TestContext, setup_grpc_stream, setup_local_worker, setup_local_worker_with_config,
 };
@@ -2551,5 +2553,341 @@ async fn a_hung_action_cache_save_does_not_hold_the_completion() -> Result<(), E
         ),
         "{response:?}"
     );
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct RecordedSpan {
+    name: &'static str,
+    metadata: &'static tracing::Metadata<'static>,
+    parent_id: Option<u64>,
+    fields: HashMap<String, String>,
+    ref_count: usize,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct FieldCollector(HashMap<String, String>);
+
+impl tracing::field::Visit for FieldCollector {
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.0.insert(field.name().to_owned(), value.to_string());
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name().to_owned(), value.to_string());
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().to_owned(), value.to_owned());
+    }
+
+    fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn core::fmt::Debug) {}
+}
+
+thread_local! {
+    static SPAN_STACK: RefCell<Vec<tracing::span::Id>> = const { RefCell::new(Vec::new()) };
+}
+
+struct SpanRecorder {
+    next_id: AtomicU64,
+    spans: Mutex<HashMap<u64, RecordedSpan>>,
+}
+
+impl SpanRecorder {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            spans: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn is_span_closed(&self, name: &str) -> bool {
+        self.spans
+            .lock()
+            .unwrap()
+            .values()
+            .any(|span| span.name == name && span.closed)
+    }
+
+    fn spans_snapshot(&self) -> HashMap<u64, RecordedSpan> {
+        self.spans.lock().unwrap().clone()
+    }
+}
+
+impl Subscriber for SpanRecorder {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let raw_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = tracing::span::Id::from_u64(raw_id);
+        let parent_id = if let Some(parent) = attrs.parent() {
+            Some(parent.into_u64())
+        } else if attrs.is_contextual() {
+            SPAN_STACK.with(|stack| stack.borrow().last().map(tracing::span::Id::into_u64))
+        } else {
+            None
+        };
+        let mut collector = FieldCollector::default();
+        attrs.record(&mut collector);
+        self.spans.lock().unwrap().insert(
+            raw_id,
+            RecordedSpan {
+                name: attrs.metadata().name(),
+                metadata: attrs.metadata(),
+                parent_id,
+                fields: collector.0,
+                ref_count: 1,
+                closed: false,
+            },
+        );
+        id
+    }
+
+    fn record(&self, span: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        let mut collector = FieldCollector::default();
+        values.record(&mut collector);
+        if let Some(recorded) = self.spans.lock().unwrap().get_mut(&span.into_u64()) {
+            recorded.fields.extend(collector.0);
+        }
+    }
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, _event: &tracing::Event<'_>) {}
+
+    fn enter(&self, span: &tracing::span::Id) {
+        SPAN_STACK.with(|stack| stack.borrow_mut().push(span.clone()));
+    }
+
+    fn exit(&self, span: &tracing::span::Id) {
+        SPAN_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|entry| entry == span) {
+                stack.remove(pos);
+            }
+        });
+    }
+
+    fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
+        if let Some(span) = self.spans.lock().unwrap().get_mut(&id.into_u64()) {
+            span.ref_count += 1;
+        }
+        id.clone()
+    }
+
+    fn try_close(&self, id: tracing::span::Id) -> bool {
+        let mut spans = self.spans.lock().unwrap();
+        if let Some(span) = spans.get_mut(&id.into_u64()) {
+            span.ref_count -= 1;
+            if span.ref_count == 0 {
+                span.closed = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn current_span(&self) -> tracing::span::Current {
+        let Some(id) = SPAN_STACK.with(|stack| stack.borrow().last().cloned()) else {
+            return tracing::span::Current::none();
+        };
+        let spans = self.spans.lock().unwrap();
+        match spans.get(&id.into_u64()) {
+            Some(span) => tracing::span::Current::new(id, span.metadata),
+            None => tracing::span::Current::none(),
+        }
+    }
+}
+
+#[allow(
+    clippy::future_not_send,
+    reason = "tracing::subscriber::DefaultGuard is !Send on this single-threaded tokio test"
+)]
+#[nativelink_test]
+async fn worker_start_action_records_lifecycle_spans() -> Result<(), Error> {
+    let recorder = Arc::new(SpanRecorder::new());
+    let subscriber_guard = tracing::subscriber::set_default(Arc::clone(&recorder));
+
+    let mut test_context = setup_local_worker_with_config(LocalWorkerConfig {
+        worker_api_endpoint: EndpointConfig {
+            timeout: Some(10000.),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let tx_stream = connected_worker(&mut test_context).await?;
+
+    let expected_worker_id = "foobar";
+    let expected_operation_id = "op-span-test";
+    let action_digest = DigestInfo::new([3u8; 32], 10);
+    let action_info = ActionInfo {
+        command_digest: DigestInfo::new([1u8; 32], 10),
+        input_root_digest: DigestInfo::new([2u8; 32], 10),
+        timeout: Duration::from_secs(1),
+        platform_properties: HashMap::new(),
+        priority: 0,
+        load_timestamp: SystemTime::UNIX_EPOCH,
+        insert_timestamp: SystemTime::UNIX_EPOCH,
+        unique_qualifier: ActionUniqueQualifier::Uncacheable(ActionUniqueKey {
+            execution_scope: None,
+            instance_name: INSTANCE_NAME.to_string(),
+            digest_function: DigestHasherFunc::Sha256,
+            digest: action_digest,
+        }),
+    };
+
+    tx_stream
+        .send(Frame::data(
+            encode_stream_proto(&UpdateForWorker {
+                update: Some(Update::StartAction(StartExecute {
+                    request_metadata: Some(RequestMetadata {
+                        tool_invocation_id: "inv-123".to_string(),
+                        correlated_invocations_id: "corr-456".to_string(),
+                        action_id: "act-789".to_string(),
+                        action_mnemonic: "CppCompile".to_string(),
+                        target_id: "//pkg:target".to_string(),
+                        ..Default::default()
+                    }),
+                    execute_request: Some((&action_info).into()),
+                    operation_id: expected_operation_id.to_string(),
+                    queued_timestamp: None,
+                    platform: Some(Platform::default()),
+                    worker_id: expected_worker_id.to_string(),
+                })),
+            })
+            .unwrap(),
+        ))
+        .await
+        .map_err(|e| make_input_err!("Could not send : {:?}", e))?;
+
+    let running_action = Arc::new(MockRunningAction::new());
+    test_context
+        .actions_manager
+        .expect_create_and_add_action(Ok(running_action.clone()))
+        .await;
+
+    let action_result = ActionResult {
+        exit_code: 7,
+        ..ActionResult::default()
+    };
+    running_action
+        .simple_expect_get_finished_result(Ok(action_result))
+        .await?;
+
+    test_context
+        .actions_manager
+        .expect_cache_action_result()
+        .await;
+    let execution_response = test_context.client.expect_execution_response(Ok(())).await;
+    assert_eq!(execution_response.operation_id, expected_operation_id);
+
+    for _ in 0..100 {
+        if recorder.is_span_closed("worker.run_action") {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    drop(subscriber_guard);
+
+    let spans = recorder.spans_snapshot();
+    let run_action_spans: Vec<(u64, &RecordedSpan)> = spans
+        .iter()
+        .filter(|(_, span)| span.name == "worker.run_action")
+        .map(|(id, span)| (*id, span))
+        .collect();
+    assert_eq!(
+        run_action_spans.len(),
+        1,
+        "expected exactly one worker.run_action span"
+    );
+    let (run_action_id, run_action_span) = run_action_spans[0];
+    assert!(
+        run_action_span.closed,
+        "worker.run_action span should be closed after reporting result"
+    );
+
+    let expected_digest = format!("{}/10", action_digest.packed_hash());
+    assert_eq!(
+        run_action_span.fields.get("operation_id").map(String::as_str),
+        Some(expected_operation_id)
+    );
+    assert_eq!(
+        run_action_span.fields.get("worker_id").map(String::as_str),
+        Some(expected_worker_id)
+    );
+    assert_eq!(
+        run_action_span
+            .fields
+            .get("action_digest")
+            .map(String::as_str),
+        Some(expected_digest.as_str())
+    );
+    assert_eq!(
+        run_action_span
+            .fields
+            .get("bazel.tool_invocation_id")
+            .map(String::as_str),
+        Some("inv-123")
+    );
+    assert_eq!(
+        run_action_span
+            .fields
+            .get("bazel.correlated_invocations_id")
+            .map(String::as_str),
+        Some("corr-456")
+    );
+    assert_eq!(
+        run_action_span
+            .fields
+            .get("bazel.action_id")
+            .map(String::as_str),
+        Some("act-789")
+    );
+    assert_eq!(
+        run_action_span
+            .fields
+            .get("bazel.action_mnemonic")
+            .map(String::as_str),
+        Some("CppCompile")
+    );
+    assert_eq!(
+        run_action_span
+            .fields
+            .get("bazel.target_id")
+            .map(String::as_str),
+        Some("//pkg:target")
+    );
+    assert_eq!(
+        run_action_span.fields.get("exit_code").map(String::as_str),
+        Some("7")
+    );
+
+    for stage_name in [
+        "worker.preconditions",
+        "worker.create_and_add_action",
+        "worker.prepare_action",
+        "worker.execute",
+        "worker.upload_results",
+        "worker.get_finished_result",
+        "worker.cleanup",
+        "worker.cache_action_result",
+        "worker.report_result",
+    ] {
+        let stage_span = spans
+            .values()
+            .find(|span| span.name == stage_name)
+            .unwrap_or_else(|| panic!("missing expected stage span {stage_name}"));
+        assert_eq!(
+            stage_span.parent_id,
+            Some(run_action_id),
+            "stage span {stage_name} should be a child of worker.run_action"
+        );
+    }
+
     Ok(())
 }
