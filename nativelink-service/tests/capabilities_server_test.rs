@@ -17,12 +17,14 @@ use std::sync::Arc;
 
 use futures::join;
 use nativelink_config::cas_server::{
-    CapabilitiesConfig, CapabilitiesRemoteExecutionConfig, WithInstanceName,
+    CapabilitiesConfig, CapabilitiesRemoteExecutionConfig, CasChunkingConfig, CasChunkingFunction,
+    CasStoreConfig, WithInstanceName,
 };
 use nativelink_macro::nativelink_test;
 use nativelink_proto::build::bazel::remote::execution::v2::capabilities_server::Capabilities;
 use nativelink_proto::build::bazel::remote::execution::v2::{
-    GetCapabilitiesRequest, ServerCapabilities, compressor, digest_function,
+    FastCdc2020Params, GetCapabilitiesRequest, RepMaxCdcParams, ServerCapabilities, compressor,
+    digest_function,
 };
 use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
 use nativelink_scheduler::mock_scheduler::MockActionScheduler;
@@ -300,6 +302,78 @@ async fn configured_max_batch_total_size_applies_only_to_its_instance()
     assert_eq!(
         max_batch_total_size_bytes(&get_capabilities(&server, OTHER_INSTANCE).await?),
         64 * 1024
+    );
+    Ok(())
+}
+
+fn chunking_cas_config(
+    instance_name: &str,
+    chunking_function: CasChunkingFunction,
+) -> WithInstanceName<CasStoreConfig> {
+    WithInstanceName::new(
+        instance_name.to_string(),
+        CasStoreConfig {
+            cas_store: "cas".to_string(),
+            experimental_chunking: Some(CasChunkingConfig {
+                index_store: Some("index".to_string()),
+                chunking_function,
+                avg_chunk_size_bytes: 0,
+                min_chunk_size_bytes: 0,
+                horizon_size_bytes: None,
+                max_chunk_count: 0,
+            }),
+        },
+    )
+}
+
+#[nativelink_test]
+async fn chunking_instances_advertise_their_chunking_function()
+-> Result<(), Box<dyn core::error::Error>> {
+    const FAST_CDC_INSTANCE: &str = "fast_cdc";
+    const REP_MAX_CDC_INSTANCE: &str = "rep_max_cdc";
+    let configs = [
+        capabilities_config(FAST_CDC_INSTANCE, false, false),
+        capabilities_config(REP_MAX_CDC_INSTANCE, false, false),
+    ];
+    let cas_configs = [
+        chunking_cas_config(FAST_CDC_INSTANCE, CasChunkingFunction::FastCdc2020),
+        chunking_cas_config(REP_MAX_CDC_INSTANCE, CasChunkingFunction::RepMaxCdc),
+    ];
+    let server = CapabilitiesServer::new(
+        &configs,
+        &HashMap::new(),
+        &RemoteCacheCompressionInstances::from_capabilities_configs(&configs),
+        &cas_configs,
+        &HashMap::new(),
+    )
+    .await?;
+
+    let fast_cdc = get_capabilities(&server, FAST_CDC_INSTANCE)
+        .await?
+        .cache_capabilities
+        .expect("cache capabilities should be set");
+    assert!(fast_cdc.split_blob_support && fast_cdc.splice_blob_support);
+    assert_eq!(
+        fast_cdc.fast_cdc_2020_params,
+        Some(FastCdc2020Params {
+            avg_chunk_size_bytes: 512 * 1024,
+            seed: 0,
+        })
+    );
+    assert_eq!(fast_cdc.rep_max_cdc_params, None);
+
+    let rep_max_cdc = get_capabilities(&server, REP_MAX_CDC_INSTANCE)
+        .await?
+        .cache_capabilities
+        .expect("cache capabilities should be set");
+    assert!(rep_max_cdc.split_blob_support && rep_max_cdc.splice_blob_support);
+    assert_eq!(rep_max_cdc.fast_cdc_2020_params, None);
+    assert_eq!(
+        rep_max_cdc.rep_max_cdc_params,
+        Some(RepMaxCdcParams {
+            min_chunk_size_bytes: 256 * 1024,
+            horizon_size_bytes: 8 * 256 * 1024,
+        })
     );
     Ok(())
 }
