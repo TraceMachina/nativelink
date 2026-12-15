@@ -77,9 +77,12 @@ async fn spawn_proxy(responses: Vec<Vec<u8>>) -> (String, SeenRequests) {
 }
 
 fn partial(first: usize, last: usize, body: &[u8]) -> Vec<u8> {
+    partial_of(first, last, DATA.len(), body)
+}
+
+fn partial_of(first: usize, last: usize, total: usize, body: &[u8]) -> Vec<u8> {
     let mut response = format!(
-        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-{last}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        DATA.len(),
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-{last}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         last - first + 1
     )
     .into_bytes();
@@ -185,6 +188,43 @@ async fn retries_a_response_for_the_wrong_range() -> Result<(), Error> {
 
     assert_eq!(&bytes[..], DATA);
     assert_eq!(requests.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn rejects_a_short_partial_that_claims_to_be_complete() -> Result<(), Error> {
+    // `bytes 0-0/12` is self-consistent but ends 11 bytes short of the
+    // object; it must be refused before any byte is passed on.
+    let (prefix, requests) = spawn_proxy(vec![
+        partial_of(0, 0, DATA.len(), b"h"),
+        partial(0, 11, DATA),
+    ])
+    .await;
+    let store = store(prefix, 0, ReadProxyFallback::None, vec![])?;
+
+    let bytes = store.get_part_unchunked(digest(), 0, None).await?;
+
+    assert_eq!(&bytes[..], DATA);
+    let ranges: Vec<_> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.1.clone())
+        .collect();
+    assert_eq!(ranges, vec!["bytes=0-", "bytes=0-"]);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn accepts_a_range_clipped_at_the_end_of_the_object() -> Result<(), Error> {
+    // Asking past the end is answered up to the last byte of the object.
+    let (prefix, requests) = spawn_proxy(vec![partial(5, 11, b" world!")]).await;
+    let store = store(prefix, 0, ReadProxyFallback::None, vec![])?;
+
+    let bytes = store.get_part_unchunked(digest(), 5, Some(100)).await?;
+
+    assert_eq!(&bytes[..], b" world!");
+    assert_eq!(requests.lock().unwrap().len(), 1);
     Ok(())
 }
 

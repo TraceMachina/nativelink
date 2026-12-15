@@ -75,6 +75,8 @@ impl fmt::Debug for HttpReadProxy {
 }
 
 impl HttpReadProxy {
+    /// Builds the proxy with a default HTTP client: rustls with the webpki
+    /// roots, like the other object stores.
     pub fn new(spec: &ReadProxySpec, retry: &Retry) -> Result<Self, Error> {
         install_default_rustls_crypto_provider();
         let mut roots = rustls::RootCertStore::empty();
@@ -82,8 +84,22 @@ impl HttpReadProxy {
         let tls_config = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let client = reqwest::Client::builder()
-            .use_preconfigured_tls(tls_config)
+        Self::with_client_builder(
+            spec,
+            retry,
+            reqwest::Client::builder().use_preconfigured_tls(tls_config),
+        )
+    }
+
+    /// Builds the proxy on a caller's client builder, so a store can reuse
+    /// its own TLS, DNS resolver and connection-pool settings. The spec's
+    /// connect and read timeouts are applied on top.
+    pub fn with_client_builder(
+        spec: &ReadProxySpec,
+        retry: &Retry,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self, Error> {
+        let client = builder
             .connect_timeout(Duration::from_secs(spec.connect_timeout_s))
             .read_timeout(Duration::from_secs(spec.read_timeout_s))
             .build()
@@ -203,16 +219,32 @@ impl HttpReadProxy {
                     .get(CONTENT_RANGE)
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_content_range);
-                match content_range {
-                    Some((first, last)) if first == start => Some(last - first + 1),
-                    _ => {
-                        return RetryResult::Retry(make_err!(
-                            Code::Unavailable,
-                            "Read proxy answered {} with a Content-Range that does not start at byte {start}",
-                            key.as_str()
-                        ));
-                    }
+                let Some((first, last, total)) = content_range.filter(|r| r.0 == start) else {
+                    return RetryResult::Retry(make_err!(
+                        Code::Unavailable,
+                        "Read proxy answered {} with a Content-Range that does not start at byte {start}",
+                        key.as_str()
+                    ));
+                };
+                // A short answer can still be internally consistent, so the
+                // range must also end where a complete answer ends: at the
+                // requested end, or at the end of the object if that comes
+                // first. Checked before any byte reaches the writer.
+                let complete_last = match (end_inclusive, total) {
+                    (Some(end), Some(total)) => Some(end.min(total - 1)),
+                    (None, Some(total)) => Some(total - 1),
+                    (Some(end), None) => Some(end),
+                    (None, None) => None,
+                };
+                if complete_last != Some(last) {
+                    return RetryResult::Retry(make_err!(
+                        Code::Unavailable,
+                        "Read proxy answered {} with bytes {first}-{last} of {}, which does not complete the requested range",
+                        key.as_str(),
+                        total.map_or_else(|| "*".to_string(), |t| t.to_string())
+                    ));
                 }
+                Some(last - first + 1)
             }
             // A full body is only usable when the read started at byte 0.
             StatusCode::OK if start == 0 => response.content_length(),
@@ -295,10 +327,14 @@ pub fn reject_read_proxy(common: &CommonObjectSpec, provider: &str) -> Result<()
     Ok(())
 }
 
-/// Parses `bytes {first}-{last}/{total or *}`.
-fn parse_content_range(value: &str) -> Option<(u64, u64)> {
-    let (range, _total) = value.strip_prefix("bytes ")?.split_once('/')?;
+/// Parses `bytes {first}-{last}/{total or *}`; the total is `None` for `*`.
+fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
     let (first, last) = range.split_once('-')?;
-    let (first, last) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
-    (first <= last).then_some((first, last))
+    let (first, last): (u64, u64) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
+    let total = match total.trim() {
+        "*" => None,
+        total => Some(total.parse::<u64>().ok()?),
+    };
+    (first <= last && total.is_none_or(|total| last < total)).then_some((first, last, total))
 }
