@@ -4,7 +4,9 @@
 set -euo pipefail
 
 echo "+++ :nix: Coverage"
-out=$(nix build -L --no-link --print-out-paths --no-write-lock-file .#nativelinkCoverageForHost)
+# Cap parallel rustc/linker jobs to the warm agent's CPU reservation so the
+# coverage build does not spawn a full host's worth of compilers inside 48Gi.
+out=$(nix build -L --cores 6 --no-link --print-out-paths --no-write-lock-file .#nativelinkCoverageForHost)
 cat "$out/text/index.txt"
 
 tar -czf coverage-html.tar.gz -C "$out/html" .

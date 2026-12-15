@@ -174,7 +174,12 @@
 
     platform(
         name = "aarch64-unknown-linux-musl",
-        constraint_values = ["@local-remote-execution//libc:musl"],
+        constraint_values = [
+            "@llvm//constraints/libc:musl",
+            "@llvm//constraints/pie:off",
+            "@local-remote-execution//libc:musl",
+            "@rules_rs//rs/platforms/constraints:musl",
+        ],
         exec_properties = {
             # tag is from nix eval .#packages.aarch64-linux.nativelink-worker-lre-rs.imageTag
             "container-image": "ghcr.io/tracemachina/nativelink-worker-lre-rs:$(nix eval --raw .#packages.aarch64-linux.nativelink-worker-lre-rs.imageTag)",
@@ -194,7 +199,12 @@
 
     platform(
         name = "x86_64-unknown-linux-musl",
-        constraint_values = ["@local-remote-execution//libc:musl"],
+        constraint_values = [
+            "@llvm//constraints/libc:musl",
+            "@llvm//constraints/pie:off",
+            "@local-remote-execution//libc:musl",
+            "@rules_rs//rs/platforms/constraints:musl",
+        ],
         exec_properties = {
             # tag is from nix eval .#packages.x86_64-linux.nativelink-worker-lre-rs.imageTag
             "container-image": "ghcr.io/tracemachina/nativelink-worker-lre-rs:$(nix eval --raw .#packages.x86_64-linux.nativelink-worker-lre-rs.imageTag)",

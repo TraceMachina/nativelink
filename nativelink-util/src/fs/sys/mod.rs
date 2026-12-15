@@ -35,17 +35,26 @@ mod windows;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::*;
 #[cfg(target_os = "linux")]
-pub use linux::{clone_file_pristine, set_freebind};
+pub use linux::{
+    CodeDigestCache, CodeFileCollector, CodeFileList, clone_file_pristine,
+    relink_cloned_code_files, set_freebind,
+};
 #[cfg(target_os = "macos")]
 pub(crate) use macos::*;
 #[cfg(target_os = "macos")]
-pub use macos::{clone_file_pristine, file_metadata_for_tests, set_freebind};
+pub use macos::{
+    CodeDigestCache, CodeFileCollector, CodeFileList, clone_file_pristine, file_metadata_for_tests,
+    relink_cloned_code_files, set_freebind,
+};
 #[cfg(unix)]
 pub(crate) use unix::*;
 #[cfg(windows)]
 pub(crate) use windows::*;
 #[cfg(windows)]
-pub use windows::{clone_file_pristine, set_freebind};
+pub use windows::{
+    CodeDigestCache, CodeFileCollector, CodeFileList, clone_file_pristine,
+    relink_cloned_code_files, set_freebind,
+};
 
 /// Whether the host platform supports copy-on-write cloning (`clonefile(2)` on
 /// APFS). Callers can gate startup probes and warnings on this constant instead
