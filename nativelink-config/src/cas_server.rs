@@ -407,8 +407,8 @@ pub struct CasChunkingConfig {
 
     /// The content-defined chunking function advertised to clients and
     /// used for server-side chunking in `SplitBlob`. Clients only chunk
-    /// with a function the server advertises, and chunks deduplicate only
-    /// between clients and servers using the same function and parameters.
+    /// with a function the server advertises, and chunks only match between
+    /// clients and servers using the same function and parameters.
     /// Bazel supports `rep_max_cdc` from 9.3.0 and 8.9.0, and picks it up
     /// automatically when it is the only function advertised.
     ///
@@ -557,9 +557,8 @@ impl CasChunkingConfig {
                         Self::MAX_MIN_CHUNK_SIZE_BYTES
                     ));
                 }
-                let horizon_size_bytes = self
-                    .horizon_size_bytes
-                    .unwrap_or(8 * min_chunk_size_bytes);
+                let horizon_size_bytes =
+                    self.horizon_size_bytes.unwrap_or(8 * min_chunk_size_bytes);
                 if horizon_size_bytes > Self::MAX_HORIZON_SIZE_BYTES {
                     return Err(make_err!(
                         Code::InvalidArgument,

@@ -70,9 +70,8 @@ impl CapabilitiesServer {
         let mut chunking_params_for_instance = HashMap::new();
         for cas_config in cas_configs {
             if let Some(chunking_config) = &cas_config.experimental_chunking {
-                let chunking_params = chunking_config
-                    .validated_chunking_params()
-                    .err_tip(|| {
+                let chunking_params =
+                    chunking_config.validated_chunking_params().err_tip(|| {
                         format!(
                             "In 'experimental_chunking' of instance '{}'",
                             cas_config.instance_name
