@@ -247,6 +247,11 @@ NativeLink doesn't allow direct commits or human-created side branches in the
    remaining issues. Feel free to ask for help if you have trouble getting CI
    for your pull request green.
 
+   CI runs on Buildkite. The required `buildkite/nativelink-pre-merge` check
+   links to an internal page. If you can't open it, use the Details link of the
+   `nativelink-pre-merge (public logs)` check: it shows your build's logs and
+   passes or fails with the required check.
+
 7. If you need to make additional changes, don't use a regular `git commit` on
    the pull request branch. Instead use `git commit --amend` and `git push -f`
    to update the commit in-place. The changes between the commit versions will
