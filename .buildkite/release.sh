@@ -12,6 +12,8 @@ mode=${1:?check, assets, publish, refs or config-reference}
 tag=${NL_TAG:-}
 version=${tag#v}
 release=${NL_RELEASE:-false}
+# GitHub still releases, with its Windows build, until the windows queue has agents.
+[[ ${NL_WINDOWS:-0} == 1 ]] || release=false
 
 # The tag must name this build's commit: no build signs another commit as it.
 release_tag "$tag"
@@ -19,7 +21,7 @@ release_tag "$tag"
 tools() { nix shell --no-write-lock-file --inputs-from . "$@"; }
 
 off() {
-    buildkite-agent annotate --style info --context "release-$mode" "$1 NL_RELEASE is off."
+    buildkite-agent annotate --style info --context "release-$mode" "$1 Releasing is off: NL_RELEASE isn't true, or the windows queue has no agents."
     exit 0
 }
 
@@ -33,7 +35,7 @@ assets() {
     local linux=(x86_64-unknown-linux-musl:nativelink-x86_64-linux aarch64-unknown-linux-musl:nativelink-aarch64-linux)
     local entry target attr asset stage native
     shopt -s nullglob
-    rm -rf dist result-* release-tag
+    rm -rf dist result-*
     mkdir dist
 
     echo "--- :nix: Building the Linux binaries"
@@ -59,24 +61,13 @@ assets() {
     }
 
     echo "--- :buildkite: Fetching the macOS and Windows builds"
-    # macOS only from post-merge's build of this tag at this commit.
-    local from=${BUILDKITE_TRIGGERED_FROM_BUILD_ID:?triggered by nativelink-post-merge}
-    [[ ${BUILDKITE_TRIGGERED_FROM_BUILD_PIPELINE_SLUG:-} == nativelink-post-merge ]] || {
-        echo "Not triggered by nativelink-post-merge." >&2
-        exit 1
-    }
-    buildkite-agent artifact download release-tag . --build "$from"
-    [[ $(< release-tag) == "$tag $(git rev-parse HEAD)" ]] || {
-        echo "Build $from isn't the $tag build of $(git rev-parse HEAD)." >&2
-        exit 1
-    }
-    buildkite-agent artifact download 'dist/*' . --build "$from"
+    # Both from this build's own steps: a deploy agent can't read a build in
+    # another cluster, such as post-merge's.
+    buildkite-agent artifact download 'dist/*.tar.gz' . --step release-macos
     [[ -f dist/nativelink-$version-aarch64-apple-darwin.tar.gz ]] || {
-        echo "The tag build left no macOS tarball." >&2
+        echo "release-macos left no macOS tarball." >&2
         exit 1
     }
-    # Windows comes from this build's release-windows step, never post-merge's.
-    rm -f dist/*.zip
     if [[ ${NL_WINDOWS:-0} == 1 ]]; then
         buildkite-agent artifact download 'dist/*.zip' . --step release-windows
         [[ -f dist/nativelink-$version-x86_64-pc-windows-msvc.zip ]] || {

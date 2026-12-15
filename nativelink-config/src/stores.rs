@@ -1284,6 +1284,17 @@ pub struct ExistenceCacheSpec {
     /// value will cause items to never be removed from the store causing
     /// infinite memory usage.
     pub eviction_policy: Option<EvictionPolicy>,
+
+    /// Stop waiting for the backend after this long when checking whether
+    /// blobs exist, and answer with what is known so far. Blobs that have not
+    /// been checked yet are reported as missing, which makes a client upload
+    /// them (the same thing it does when its own request times out, but it
+    /// keeps the answers that did arrive). The unfinished backend lookup is
+    /// stopped, not left running in the background.
+    /// Set this a little below the client's own timeout (Siso allows 10s).
+    /// Default: 0. Zero means wait for the backend however long it takes.
+    #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
+    pub lookup_timeout_seconds: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -1857,7 +1868,9 @@ pub struct ClientTlsConfig {
     #[serde(default, deserialize_with = "convert_optional_string_with_shellexpand")]
     pub key_file: Option<String>,
 
-    /// If set the client will use the native roots for TLS connections.
+    /// If set the client will use the native roots for TLS connections,
+    /// instead of `ca_file`. A client certificate set with `cert_file` and
+    /// `key_file` is still presented.
     ///
     /// Default: false
     #[serde(default)]
@@ -1947,6 +1960,22 @@ pub struct GrpcSpec {
     /// Default: 0 (disabled)
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
     pub rpc_timeout_s: u64,
+
+    /// Maximum time (seconds) a single request waits for a connection to
+    /// the upstream to open. When it is exceeded the request fails with
+    /// `Unavailable`.
+    ///
+    /// A request waits when no connection is open, for instance while the
+    /// upstream is unreachable: the requests on a connection that breaks
+    /// fail at once, and later ones wait for the store to reconnect. With
+    /// `max_concurrent_requests` set, the wait for a free slot counts too.
+    ///
+    /// A value of 0 (the default) waits until a connection opens, however
+    /// long that takes.
+    ///
+    /// Default: 0 (no limit)
+    #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
+    pub connection_wait_timeout_s: u64,
 
     /// Use legacy `ByteStream` resource name format, omitting the digest
     /// function component from the path.

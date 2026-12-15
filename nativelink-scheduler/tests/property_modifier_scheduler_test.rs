@@ -468,3 +468,69 @@ async fn replace_retains_type_in_underlying_manager() -> Result<(), Error> {
     assert_eq!(Ok(vec![name]), known_props);
     Ok(())
 }
+
+/// The platform properties the nested scheduler receives for an action that
+/// sets `properties`, after `modifications`.
+async fn properties_after(
+    modifications: Vec<PropertyModification>,
+    properties: &[(&str, &str)],
+) -> HashMap<String, String> {
+    let context = make_modifier_scheduler(modifications);
+    let mut action_info = make_base_action_info(UNIX_EPOCH, DigestInfo::zero_digest())
+        .as_ref()
+        .clone();
+    action_info.platform_properties = properties
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+        .collect();
+    let action_info = Arc::new(action_info);
+    let (_forward_watch_channel_tx, forward_watch_channel_rx) =
+        watch::channel(Arc::new(ActionState {
+            client_operation_id: OperationId::default(),
+            stage: ActionStage::Queued,
+            action_digest: action_info.unique_qualifier.digest(),
+            last_transition_timestamp: SystemTime::now(),
+        }));
+    let client_operation_id = OperationId::default();
+    let (_, (_, action_info)) = join!(
+        context
+            .modifier_scheduler
+            .add_action(client_operation_id.clone(), action_info.clone()),
+        context
+            .mock_scheduler
+            .expect_add_action(Ok(Box::new(TokioWatchActionStateResult::new(
+                client_operation_id,
+                action_info,
+                forward_watch_channel_rx
+            )))),
+    );
+    action_info.platform_properties
+}
+
+fn default_pool() -> PropertyModification {
+    PropertyModification::Default(PlatformPropertyAddition {
+        name: "pool".to_string(),
+        value: "default".to_string(),
+    })
+}
+
+#[nativelink_test]
+async fn property_modifier_default_adds_when_absent() -> Result<(), Error> {
+    assert_eq!(
+        HashMap::from([
+            ("cpu_arch".to_string(), "arm64".to_string()),
+            ("pool".to_string(), "default".to_string()),
+        ]),
+        properties_after(vec![default_pool()], &[("cpu_arch", "arm64")]).await
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn property_modifier_default_keeps_the_clients_value() -> Result<(), Error> {
+    assert_eq!(
+        HashMap::from([("pool".to_string(), "gpu".to_string())]),
+        properties_after(vec![default_pool()], &[("pool", "gpu")]).await
+    );
+    Ok(())
+}

@@ -36,7 +36,7 @@ use nativelink_util::digest_hasher::{
     DigestHasher, DigestHasherFunc, DigestHasherImpl, default_digest_hasher_func,
     digest_hasher_func_from_context, make_ctx_for_hash_func,
 };
-use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo};
+use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo, blob_presence};
 use opentelemetry::context::FutureExt;
 use prost::Message;
 use reqwest::{Client, NoProxy, Proxy};
@@ -460,12 +460,8 @@ impl FetchServer {
                     let Some(blob) = asset_response.blob_digest.as_ref() else {
                         continue;
                     };
-                    if downloader
-                        .cas
-                        .has(DigestInfo::try_from(blob)?)
-                        .await?
-                        .is_none()
-                    {
+                    let blob = DigestInfo::try_from(blob)?;
+                    if blob_presence(&blob, downloader.cas.has(blob).await?).is_none() {
                         continue;
                     }
                 }

@@ -507,6 +507,25 @@ pub struct CapabilitiesConfig {
         deserialize_with = "convert_boolean_with_shellexpand"
     )]
     pub remote_cache_compression: bool,
+
+    /// The largest total size, in bytes, of the blobs a client may send in
+    /// one `BatchUpdateBlobs` (or ask for in one `BatchReadBlobs`) call. This
+    /// is advertised to clients as `max_batch_total_size_bytes`; blobs that
+    /// do not fit are sent one at a time over `ByteStream` instead.
+    ///
+    /// Raising it lets clients that upload serially (Siso, for example) move
+    /// many small blobs per round trip. Keep it below the
+    /// `max_decoding_message_size` of every listener serving this instance
+    /// (4 MiB by default) with some room for protobuf overhead, and below any
+    /// request size limit in a proxy in front of the server.
+    ///
+    /// Default: 0, which means 64 KiB.
+    #[serde(
+        default,
+        skip_serializing_if = "is_default",
+        deserialize_with = "convert_data_size_with_shellexpand"
+    )]
+    pub max_batch_total_size_bytes: usize,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -1067,6 +1086,22 @@ pub struct HttpListener {
     #[serde(default)]
     pub tcp_nodelay: bool,
 
+    /// Seconds the process waits at shutdown for this listener's open
+    /// connections to finish. On SIGTERM a listener that does not serve the
+    /// worker API stops accepting, closes its socket and sends GOAWAY on each
+    /// connection; streams already open are served until they end or this
+    /// passes. Keep it under the pod's termination grace period minus any
+    /// `preStop` delay: the default leaves room for a 10 second `preStop`
+    /// within the Kubernetes default of 30 seconds. 0 does not wait, and the
+    /// process exits with the connections still open.
+    ///
+    /// Default: 15
+    #[serde(
+        default = "default_shutdown_drain_timeout_s",
+        deserialize_with = "convert_numeric_with_shellexpand"
+    )]
+    pub shutdown_drain_timeout_s: u64,
+
     /// Data transport compression configuration to use for this service.
     #[serde(default)]
     pub compression: HttpCompressionConfig,
@@ -1086,6 +1121,10 @@ pub struct HttpListener {
     /// Default: None
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+}
+
+const fn default_shutdown_drain_timeout_s() -> u64 {
+    15
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -2065,6 +2104,10 @@ pub struct LocalWorkerConfig {
 #[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "one switch per experimental behavior"
+)]
 pub struct DirectoryCacheConfig {
     /// Maximum number of cached directories.
     /// Default: 1000
@@ -2184,6 +2227,50 @@ pub struct DirectoryCacheConfig {
     /// Default: false (executable files are copied; existing behavior)
     #[serde(default)]
     pub experimental_clone_executables: bool,
+
+    /// Optional and experimental, macOS only: after a cached input tree is
+    /// cloned into an action, replace its dynamic libraries, loadable bundles
+    /// and `#!` scripts with hardlinks to the cache's own copies.
+    ///
+    /// macOS caches its exec-time malware assessment (Gatekeeper and
+    /// `XProtect`) per file, keyed on the inode and its change time, never on
+    /// content. A cached tree reaches an action as one APFS `clonefile(2)`
+    /// clone, in which every file is a new inode, so each library an action
+    /// loads and each script it runs is assessed in full again, in every
+    /// action. A hardlink keeps the inode. Making the link still moves the
+    /// inode's change time, which costs a re-evaluation without the malware
+    /// scan: a few milliseconds per megabyte, where a new inode costs about a
+    /// tenth of a second more than that and runs the scanner.
+    ///
+    /// Files are recognized by their first bytes, read once per distinct
+    /// blob, because Bazel marks every input executable. Everything else
+    /// stays a clone, including two kinds of code:
+    /// * Mach-O main executables. `dyld` resolves `@executable_path` from a
+    ///   name the kernel recorded for the inode, and an inode with one name
+    ///   per action can resolve it into another action's tree. A main
+    ///   executable is therefore still assessed once per action.
+    /// * Libraries named in `private_inode_libraries` (by default
+    ///   `libjvm.dylib`), which find their own location the same way.
+    ///
+    /// Risks to weigh before turning this on:
+    /// * A library that locates files relative to itself through `dladdr`, as
+    ///   `libjvm.dylib` does, can find another action's tree once it is
+    ///   hardlinked. Add it to `private_inode_libraries` or leave this off if
+    ///   your actions load one.
+    /// * Linked files share one inode across actions and with the CAS store
+    ///   (the `0o444` blob for non-executable libraries, or the `0o555`
+    ///   executable variant for executable libraries and scripts). Under
+    ///   same-UID local execution on macOS, an action that runs `chmod +w`
+    ///   and modifies one of these inputs (for example `install_name_tool`,
+    ///   `codesign`, `strip`, or a test editing a script in place) mutates
+    ///   the shared inode for all concurrent and future actions.
+    ///
+    /// When the tree cannot be cloned and is hardlinked file by file, this
+    /// option changes nothing.
+    ///
+    /// Default: false
+    #[serde(default)]
+    pub experimental_hardlink_code_files: bool,
 }
 
 fn default_private_inode_libraries() -> Vec<String> {
@@ -3234,6 +3321,30 @@ mod tests {
             serde_json5::from_str(r#"{"remote_cache_compression": true}"#).unwrap();
 
         assert!(config.remote_cache_compression);
+    }
+
+    #[test]
+    fn shutdown_drain_timeout_defaults_to_15_and_keeps_an_explicit_0() {
+        let listener: HttpListener = serde_json5::from_str(r#"{ socket_address: ":0" }"#).unwrap();
+        assert_eq!(listener.shutdown_drain_timeout_s, 15);
+        let listener: HttpListener =
+            serde_json5::from_str(r#"{ socket_address: ":0", shutdown_drain_timeout_s: 0 }"#)
+                .unwrap();
+        assert_eq!(listener.shutdown_drain_timeout_s, 0);
+    }
+
+    #[test]
+    fn capabilities_config_max_batch_total_size_accepts_data_sizes() {
+        let config: CapabilitiesConfig = serde_json5::from_str("{}").unwrap();
+        assert_eq!(config.max_batch_total_size_bytes, 0);
+
+        let config: CapabilitiesConfig =
+            serde_json5::from_str(r#"{"max_batch_total_size_bytes": "3mb"}"#).unwrap();
+        assert_eq!(config.max_batch_total_size_bytes, 3_000_000);
+
+        let config: CapabilitiesConfig =
+            serde_json5::from_str(r#"{"max_batch_total_size_bytes": 3145728}"#).unwrap();
+        assert_eq!(config.max_batch_total_size_bytes, 3 * 1024 * 1024);
     }
 
     #[test]

@@ -3420,3 +3420,28 @@ async fn incomplete_whole_file_does_not_replace_existing_blob() -> Result<(), Er
     assert_eq!(store.get_part_unchunked(key, 0, None).await?, good);
     Ok(())
 }
+
+/// A file shorter than its digest left on disk before a restart (an older
+/// version's truncated write) is indexed at its own length. Handing it out
+/// for that digest would give an action a short input.
+#[nativelink_test]
+async fn a_file_left_short_of_its_digest_is_dropped_on_first_use() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let dir = format!("{content_path}/{DIGEST_FOLDER_V2}");
+    fs::create_dir_all(&dir).await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    std::fs::write(format!("{dir}/{digest}-1"), &VALUE1[..5])?;
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path,
+        temp_path: make_temp_path("temp_path"),
+        block_size: 1,
+        ..Default::default()
+    })
+    .await?;
+
+    let err = store.get_file_entry_for_digest(&digest).await.unwrap_err();
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
+    assert_eq!(store.has(digest).await?, None);
+    assert!(list_file_names(&dir).await?.is_empty());
+    Ok(())
+}

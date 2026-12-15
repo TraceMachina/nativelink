@@ -98,11 +98,26 @@ fn store(
     fallback: ReadProxyFallback,
     bucket_events: Vec<ReplayEvent>,
 ) -> Result<ProxiedS3Store, Error> {
+    store_with_bucket(
+        url_prefix,
+        min_size_bytes,
+        fallback,
+        StaticReplayClient::new(bucket_events),
+    )
+}
+
+/// As [`store`], with a bucket client the test keeps to inspect requests.
+fn store_with_bucket(
+    url_prefix: String,
+    min_size_bytes: u64,
+    fallback: ReadProxyFallback,
+    bucket: StaticReplayClient,
+) -> Result<ProxiedS3Store, Error> {
     let config = Builder::new()
         .behavior_version(BehaviorVersion::latest())
         .region(Region::from_static("testregion"))
         .credentials_provider(Credentials::new("AKID", "SECRET", None, None, "test"))
-        .http_client(StaticReplayClient::new(bucket_events))
+        .http_client(bucket)
         .build();
     S3Store::new_with_client_and_jitter(
         &ExperimentalAwsSpec {
@@ -282,6 +297,25 @@ async fn direct_fallback_reads_from_the_bucket() -> Result<(), Error> {
     let bytes = store.get_part_unchunked(digest(), 0, None).await?;
 
     assert_eq!(&bytes[..], DATA);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn direct_fallback_resumes_after_the_proxy_bytes() -> Result<(), Error> {
+    // The proxy delivers "hello " and then goes away; the bucket must be
+    // asked only for the rest, so no byte reaches the reader twice.
+    let (prefix, _requests) = spawn_proxy(vec![partial(0, 11, b"hello ")]).await;
+    let bucket = StaticReplayClient::new(vec![bucket_serves(b"world!")]);
+    let store = store_with_bucket(prefix, 0, ReadProxyFallback::Direct, bucket.clone())?;
+
+    let bytes = store.get_part_unchunked(digest(), 0, None).await?;
+
+    assert_eq!(&bytes[..], DATA);
+    let ranges: Vec<_> = bucket
+        .actual_requests()
+        .map(|r| r.headers().get("range").unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(ranges, vec!["bytes=6-"]);
     Ok(())
 }
 

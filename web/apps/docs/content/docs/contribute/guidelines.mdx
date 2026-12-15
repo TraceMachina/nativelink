@@ -173,10 +173,13 @@ gets you past those in one read.
 
 Your contribution is licensed under the license that applies to the file or
 module you change. Most of the repository is `FSL-1.1-Apache-2.0`; a handful
-of files are Apache-2.0; and two areas,
-`nativelink-util/src/metrics.rs` and everything under
-`nativelink-worker/src/persistent_worker/`, are **Business Source
-License**. Copy the header from the file next to the one you are creating
+of files are Apache-2.0; and three areas,
+`nativelink-util/src/metrics.rs`, everything under
+`nativelink-worker/src/persistent_worker/`, and worker affinity
+(`nativelink-scheduler/src/worker_affinity.rs` and its test), are
+**Business Source License**. The hooks worker affinity adds to the
+FSL-licensed scheduler files stay FSL; keep the logic itself in
+`worker_affinity.rs`. Copy the header from the file next to the one you are creating
 rather than from memory.
 
 Meaningful contributors may be eligible for license waivers on the Business
