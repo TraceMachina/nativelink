@@ -929,3 +929,46 @@ fn property_modifier_default_refuses_unknown_fields() {
         .is_err()
     );
 }
+
+#[test]
+fn chunking_function_names_and_defaults() {
+    use nativelink_config::cas_server::{CasChunkingConfig, CasChunkingParams};
+
+    for (input, expected) in [
+        (
+            "{index_store: 'index'}",
+            CasChunkingParams::FastCdc2020 {
+                avg_chunk_size_bytes: 512 * 1024,
+            },
+        ),
+        (
+            "{index_store: 'index', chunking_function: 'fast_cdc_2020', avg_chunk_size_bytes: 65536}",
+            CasChunkingParams::FastCdc2020 {
+                avg_chunk_size_bytes: 65536,
+            },
+        ),
+        (
+            "{index_store: 'index', chunking_function: 'rep_max_cdc'}",
+            CasChunkingParams::RepMaxCdc {
+                min_chunk_size_bytes: 256 * 1024,
+                horizon_size_bytes: 2 * 1024 * 1024,
+            },
+        ),
+        (
+            "{index_store: 'index', chunking_function: 'rep_max_cdc', min_chunk_size_bytes: 4096, horizon_size_bytes: 0}",
+            CasChunkingParams::RepMaxCdc {
+                min_chunk_size_bytes: 4096,
+                horizon_size_bytes: 0,
+            },
+        ),
+    ] {
+        let config: CasChunkingConfig = serde_json5::from_str(input).unwrap();
+        assert_eq!(config.validated_chunking_params().unwrap(), expected, "{input}");
+    }
+    assert!(
+        serde_json5::from_str::<CasChunkingConfig>(
+            "{index_store: 'index', chunking_function: 'fast_cdc2020'}"
+        )
+        .is_err()
+    );
+}

@@ -22,7 +22,9 @@ use bytes::Bytes;
 use fastcdc::v2020::{AsyncStreamCDC, Normalization};
 use futures::stream::{FuturesUnordered, Stream};
 use futures::{StreamExt, TryStreamExt};
-use nativelink_config::cas_server::{CasStoreConfig, InstanceName, WithInstanceName};
+use nativelink_config::cas_server::{
+    CasChunkingParams, CasStoreConfig, InstanceName, WithInstanceName,
+};
 use nativelink_error::{Code, Error, ResultExt, error_if, make_err, make_input_err};
 use nativelink_metric::{
     MetricFieldData, MetricKind, MetricPublishKnownKindData, MetricsComponent, group, publish,
@@ -45,10 +47,12 @@ use nativelink_store::store_manager::StoreManager;
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, make_ctx_for_hash_func};
+use nativelink_util::rep_max_cdc::RepMaxCdc;
 use nativelink_util::spawn_blocking;
 use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo, blob_presence};
 use opentelemetry::context::FutureExt;
 use prost::Message;
+use tokio_util::codec::FramedRead;
 use tokio_util::io::StreamReader;
 use tonic::{Request, Response, Status};
 use tracing::{Instrument, Level, debug, error_span, instrument, warn};
@@ -152,13 +156,49 @@ impl MetricsComponent for ChunkingMetrics {
     }
 }
 
+/// Chunking function and parameters used for server-side chunking.
+#[derive(Debug, Clone, Copy)]
+enum Chunker {
+    FastCdc2020 { avg_size: u32 },
+    RepMaxCdc { min_size: u32, horizon_size: u32 },
+}
+
+impl Chunker {
+    fn new(params: CasChunkingParams) -> Result<Self, Error> {
+        Ok(match params {
+            CasChunkingParams::FastCdc2020 {
+                avg_chunk_size_bytes,
+            } => Self::FastCdc2020 {
+                avg_size: u32::try_from(avg_chunk_size_bytes)
+                    .err_tip(|| "avg_chunk_size_bytes did not fit in u32")?,
+            },
+            CasChunkingParams::RepMaxCdc {
+                min_chunk_size_bytes,
+                horizon_size_bytes,
+            } => Self::RepMaxCdc {
+                min_size: u32::try_from(min_chunk_size_bytes)
+                    .err_tip(|| "min_chunk_size_bytes did not fit in u32")?,
+                horizon_size: u32::try_from(horizon_size_bytes)
+                    .err_tip(|| "horizon_size_bytes did not fit in u32")?,
+            },
+        })
+    }
+
+    const fn chunking_function(self) -> chunking_function::Value {
+        match self {
+            Self::FastCdc2020 { .. } => chunking_function::Value::FastCdc2020,
+            Self::RepMaxCdc { .. } => chunking_function::Value::RepMaxCdc,
+        }
+    }
+}
+
 /// Per-instance state for the experimental chunking RPCs.
 #[derive(Debug, Clone)]
 struct ChunkingInstance {
     /// Store holding blob-digest -> chunk-layout mappings.
     index_store: Store,
-    /// Average chunk size used for server-side `FastCDC` 2020 chunking.
-    avg_chunk_size_bytes: u32,
+    /// Chunking function used for on-demand chunking in `SplitBlob`.
+    chunker: Chunker,
     /// Maximum number of chunks accepted in a `SpliceBlob` request or
     /// produced by on-demand chunking.
     max_chunk_count: usize,
@@ -229,8 +269,8 @@ impl CasServer {
                 make_input_err!("'cas_store': '{}' does not exist", config.cas_store)
             })?;
             if let Some(chunking_config) = &config.experimental_chunking {
-                let avg_chunk_size_bytes = chunking_config
-                    .validated_avg_chunk_size_bytes()
+                let chunking_params = chunking_config
+                    .validated_chunking_params()
                     .err_tip(|| {
                         format!(
                             "In 'experimental_chunking' of instance '{}'",
@@ -270,15 +310,14 @@ impl CasServer {
                         "'experimental_chunking.index_store': '{index_store_name}' does not exist"
                     )
                 })?;
-                let avg_chunk_size_bytes = u32::try_from(avg_chunk_size_bytes)
-                    .err_tip(|| "avg_chunk_size_bytes did not fit in u32")?;
+                let chunker = Chunker::new(chunking_params)?;
                 let max_chunk_count = usize::try_from(chunking_config.resolved_max_chunk_count())
                     .err_tip(|| "max_chunk_count did not fit in usize")?;
                 chunking_instances.insert(
                     config.instance_name.clone(),
                     ChunkingInstance {
                         index_store,
-                        avg_chunk_size_bytes,
+                        chunker,
                         max_chunk_count,
                     },
                 );
@@ -812,8 +851,9 @@ impl CasServer {
             return Ok(Response::new(layout));
         }
 
-        // No usable layout: chunk the blob on demand with FastCDC 2020,
-        // store the chunks and the layout, and serve the result. This is the
+        // No usable layout: chunk the blob on demand with the configured
+        // chunking function, store the chunks and the layout, and serve the
+        // result. This is the
         // path taken for blobs that were uploaded whole (e.g. outputs
         // produced by remote execution workers).
         let split_response = self
@@ -833,10 +873,11 @@ impl CasServer {
         Ok(Response::new(split_response))
     }
 
-    /// Chunks the blob with `FastCDC` 2020 (normalization level 2, parameters
-    /// derived from the configured average chunk size per the REAPI spec),
-    /// uploads any missing chunks to the CAS, registers the layout in the
-    /// index store, and returns it.
+    /// Chunks the blob with the instance's chunking function (`FastCDC` 2020
+    /// with normalization level 2 and sizes derived from the configured
+    /// average per the REAPI spec, or `RepMaxCDC`), uploads any missing
+    /// chunks to the CAS, registers the layout in the index store, and
+    /// returns it.
     async fn chunk_blob_on_demand(
         &self,
         store: &Store,
@@ -844,8 +885,7 @@ impl CasServer {
         blob_digest: DigestInfo,
         digest_function_value: i32,
     ) -> Result<SplitBlobResponse, Error> {
-        let avg_size = chunking_instance.avg_chunk_size_bytes;
-        let (min_size, max_size) = (avg_size / 4, avg_size * 4);
+        let chunker = chunking_instance.chunker;
         // Chunk digests MUST use the blob's digest function. When the client
         // leaves the field unset it has to be inferred from the blob content
         // (an extra read pass) since the hash length alone is ambiguous.
@@ -869,47 +909,68 @@ impl CasServer {
         // which aborts the in-flight read instead of leaving it blocked.
         let chunk_fut = async move {
             let mut bytes_reader = StreamReader::new(rx);
-            let mut cdc = AsyncStreamCDC::with_level(
-                &mut bytes_reader,
-                min_size,
-                avg_size,
-                max_size,
-                Normalization::Level2,
-            );
+            let store_chunk = move |chunk_result: Result<Bytes, std::io::Error>| async move {
+                let chunk = chunk_result
+                    .map_err(|e| make_err!(Code::Internal, "Failed to chunk blob: {e:?}"))
+                    .err_tip(|| "In chunk_blob_on_demand")?;
+                let mut hasher = hasher_func.hasher();
+                hasher.update(&chunk);
+                let chunk_digest = hasher.finalize_digest();
+                // The existence check also touches pre-existing chunks,
+                // extending their lifetimes (best effort). Chunking is
+                // deterministic, so repeated splits of similar blobs
+                // mostly find their chunks present.
+                let held = store
+                    .has(chunk_digest)
+                    .await
+                    .err_tip(|| "In chunk_blob_on_demand")?;
+                if blob_presence(&chunk_digest, held).is_none() {
+                    store
+                        .update_oneshot(chunk_digest, chunk)
+                        .await
+                        .err_tip(|| {
+                            format!("Failed to store chunk {chunk_digest} in chunk_blob_on_demand")
+                        })?;
+                }
+                Ok::<Digest, Error>(chunk_digest.into())
+            };
             // Chunks are hashed and stored CHUNK_CONCURRENCY at a time while
             // the blob keeps streaming; `buffered` preserves chunk order.
-            let chunk_digests: Vec<Digest> = pin!(cdc.as_stream())
-                .map(|chunk_result| async {
-                    let chunk = chunk_result
-                        .map_err(|e| make_err!(Code::Internal, "Failed to chunk blob: {e:?}"))
-                        .err_tip(|| "In chunk_blob_on_demand")?;
-                    let mut hasher = hasher_func.hasher();
-                    hasher.update(&chunk.data);
-                    let chunk_digest = hasher.finalize_digest();
-                    // The existence check also touches pre-existing chunks,
-                    // extending their lifetimes (best effort). FastCDC is
-                    // deterministic, so repeated splits of similar blobs
-                    // mostly find their chunks present.
-                    let held = store
-                        .has(chunk_digest)
+            match chunker {
+                Chunker::FastCdc2020 { avg_size } => {
+                    let mut cdc = AsyncStreamCDC::with_level(
+                        &mut bytes_reader,
+                        avg_size / 4,
+                        avg_size,
+                        avg_size * 4,
+                        Normalization::Level2,
+                    );
+                    pin!(cdc.as_stream())
+                        .map(|chunk_result| {
+                            chunk_result
+                                .map(|chunk| Bytes::from(chunk.data))
+                                .map_err(std::io::Error::other)
+                        })
+                        .map(store_chunk)
+                        .buffered(CHUNK_CONCURRENCY)
+                        .try_collect::<Vec<Digest>>()
                         .await
-                        .err_tip(|| "In chunk_blob_on_demand")?;
-                    if blob_presence(&chunk_digest, held).is_none() {
-                        store
-                            .update_oneshot(chunk_digest, chunk.data.into())
-                            .await
-                            .err_tip(|| {
-                                format!(
-                                    "Failed to store chunk {chunk_digest} in chunk_blob_on_demand"
-                                )
-                            })?;
-                    }
-                    Ok::<Digest, Error>(chunk_digest.into())
-                })
-                .buffered(CHUNK_CONCURRENCY)
-                .try_collect()
-                .await?;
-            Ok::<Vec<Digest>, Error>(chunk_digests)
+                }
+                Chunker::RepMaxCdc {
+                    min_size,
+                    horizon_size,
+                } => {
+                    let rep_max_cdc = RepMaxCdc::new(min_size as usize, horizon_size as usize);
+                    let capacity = usize::try_from(blob_digest.size_bytes())
+                        .unwrap_or(usize::MAX)
+                        .min(rep_max_cdc.peek_size());
+                    FramedRead::with_capacity(bytes_reader, rep_max_cdc, capacity)
+                        .map(store_chunk)
+                        .buffered(CHUNK_CONCURRENCY)
+                        .try_collect::<Vec<Digest>>()
+                        .await
+                }
+            }
         };
         let (read_res, chunk_res) = futures::join!(read_fut, chunk_fut);
         // Prefer the read error (the chunker error is usually a consequence
@@ -928,7 +989,7 @@ impl CasServer {
 
         let split_response = SplitBlobResponse {
             chunk_digests,
-            chunking_function: chunking_function::Value::FastCdc2020.into(),
+            chunking_function: chunker.chunking_function().into(),
         };
         Self::write_chunk_layout(&chunking_instance.index_store, blob_digest, &split_response)
             .await?;
