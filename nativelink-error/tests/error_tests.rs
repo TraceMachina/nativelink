@@ -101,6 +101,18 @@ fn transport_error_round_trip_stays_unavailable() {
     assert_eq!(round_tripped.code, Code::Unavailable);
 }
 
+// A NativeLink server that relays a bare "transport error" as `Unknown`
+// appends its version to the message. The next hop must still recognise
+// the transport shape and treat it as retryable `Unavailable`.
+#[test]
+fn versioned_transport_error_stays_unavailable() {
+    let err = Error::new(Code::Unknown, "transport error".to_string());
+    let status: tonic::Status = err.into();
+    assert_eq!(status.code(), Code::Unknown);
+    let round_tripped: Error = status.into();
+    assert_eq!(round_tripped.code, Code::Unavailable);
+}
+
 #[test]
 fn walkdir_source_error() {
     for entry in WalkDir::new("/bad/path") {

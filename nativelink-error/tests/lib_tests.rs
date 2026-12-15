@@ -119,6 +119,33 @@ fn test_error_to_status_conversion() {
 }
 
 #[test]
+fn test_error_to_status_conversion_appends_version() {
+    let error = make_err!(Code::Internal, "Disk full").append("While writing blob");
+    let tonic_status: TonicStatus = error.into();
+    assert_eq!(
+        tonic_status.message(),
+        format!(
+            "Disk full : While writing blob : NativeLink v{}",
+            nativelink_error::NATIVELINK_VERSION
+        )
+    );
+}
+
+// `ac_server` clears the messages of an action cache miss to keep that
+// frequent reply small. The version must not undo that.
+#[test]
+fn test_error_to_status_conversion_keeps_empty_message_empty() {
+    let error = Error {
+        code: Code::NotFound,
+        messages: vec![],
+        context: ErrorContext::None,
+    };
+    let tonic_status: TonicStatus = error.into();
+    assert_eq!(tonic_status.code(), TonicCode::NotFound);
+    assert_eq!(tonic_status.message(), "");
+}
+
+#[test]
 fn test_encode_error_conversion() {
     let error: Error = make_err!(Code::Internal, "Encode failure mock");
     assert_eq!(error.code, Code::Internal);

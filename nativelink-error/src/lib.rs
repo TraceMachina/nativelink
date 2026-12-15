@@ -504,9 +504,25 @@ fn is_transport_status(status: &tonic::Status) -> bool {
     msg == "transport error" || msg.starts_with("transport error : ")
 }
 
+/// The release version stamped on errors sent to clients. Cargo sets it
+/// from the workspace version; a Bazel build reports `0.0.0` unless its
+/// target sets `version`, the same as `nativelink --version`.
+pub const NATIVELINK_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 impl From<Error> for tonic::Status {
     fn from(val: Error) -> Self {
-        Self::new(val.code, val.messages.join(" : "))
+        let message = val.message_string();
+        // An empty message stays empty: `ac_server` clears the messages of
+        // every action cache miss to keep that frequent reply small.
+        if message.is_empty() {
+            return Self::new(val.code, message);
+        }
+        // Appended as one more " : " segment, so a proxied
+        // "transport error : ..." still matches `is_transport_status`.
+        Self::new(
+            val.code,
+            format!("{message} : NativeLink v{NATIVELINK_VERSION}"),
+        )
     }
 }
 
