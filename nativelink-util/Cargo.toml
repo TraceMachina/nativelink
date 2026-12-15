@@ -129,3 +129,7 @@ tracing-test = { version = "0.2.5", default-features = false, features = [
 [package.metadata.cargo-machete]
 # Used by nativelink_test macro
 ignored = ["tracing-test"]
+
+[[bin]]
+name = "cdc-bench"
+path = "src/bin/cdc_bench.rs"
