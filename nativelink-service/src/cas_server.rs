@@ -269,9 +269,8 @@ impl CasServer {
                 make_input_err!("'cas_store': '{}' does not exist", config.cas_store)
             })?;
             if let Some(chunking_config) = &config.experimental_chunking {
-                let chunking_params = chunking_config
-                    .validated_chunking_params()
-                    .err_tip(|| {
+                let chunking_params =
+                    chunking_config.validated_chunking_params().err_tip(|| {
                         format!(
                             "In 'experimental_chunking' of instance '{}'",
                             config.instance_name

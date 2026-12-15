@@ -36,6 +36,7 @@ pub const GEAR_HASH_WINDOW_SIZE_BYTES: usize = 64;
     clippy::unreadable_literal,
     reason = "kept in the same format as the upstream tables for comparison"
 )]
+#[rustfmt::skip]
 pub const GEAR: [u64; 256] = [
     0x3b5d3c7d207e37dc, 0x784d68ba91123086, 0xcd52880f882e7298, 0xeacf8e4e19fdcca7,
     0xc31f385dfbd1632b, 0x1d5f27001e25abe6, 0x83130bde3c9ad991, 0xc4b225676e9b7649,
@@ -291,7 +292,12 @@ impl RepMaxCdc {
                 }
             }
             let first_chunk = min_size + incomplete_chunks[first_chunk_index];
-            self.rebase_after_first_chunk(&mut incomplete_chunks, first_chunk_index, first_chunk, d);
+            self.rebase_after_first_chunk(
+                &mut incomplete_chunks,
+                first_chunk_index,
+                first_chunk,
+                d,
+            );
             first_chunk
         } else {
             complete_chunks.reverse();

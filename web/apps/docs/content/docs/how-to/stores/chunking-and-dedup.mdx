@@ -138,8 +138,8 @@ experimental_chunking: {
 `avg_chunk_size_bytes` applies only to FastCDC, and `min_chunk_size_bytes` and
 `horizon_size_bytes` apply only to RepMaxCDC; setting an option of the other
 function is rejected at startup. Changing the function or its parameters
-on a running cache stops new chunks from deduplicating against old ones until
-the old chunks age out.
+on a running cache means new chunks no longer match old ones until the old
+chunks age out.
 
 ## When it helps, and when it doesn't [#when-it-helps-and-when-it-doesnt]
 

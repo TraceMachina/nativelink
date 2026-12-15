@@ -186,8 +186,14 @@ async fn matches_reapi_test_vectors() -> Result<(), Box<dyn core::error::Error>>
         );
         let mut offset = 0;
         for (length, expected) in lengths.iter().zip(&section.chunks) {
-            assert_eq!(offset, expected.offset, "offset, min {min} horizon {horizon}");
-            assert_eq!(*length, expected.length, "length, min {min} horizon {horizon}");
+            assert_eq!(
+                offset, expected.offset,
+                "offset, min {min} horizon {horizon}"
+            );
+            assert_eq!(
+                *length, expected.length,
+                "length, min {min} horizon {horizon}"
+            );
             assert_eq!(
                 hex::encode(Sha256::digest(&TEST_INPUT[offset..offset + length])),
                 expected.sha256_hex,
@@ -210,11 +216,13 @@ async fn streaming_matches_reapi_test_vectors() -> Result<(), Box<dyn core::erro
                 rng: SmallRng::seed_from_u64(max_read as u64),
                 max_read,
             };
-            let chunks: Vec<_> =
-                FramedRead::new(reader, RepMaxCdc::new(section.min_size, section.horizon_size))
-                    .map(|chunk| chunk.expect("chunking failed"))
-                    .collect()
-                    .await;
+            let chunks: Vec<_> = FramedRead::new(
+                reader,
+                RepMaxCdc::new(section.min_size, section.horizon_size),
+            )
+            .map(|chunk| chunk.expect("chunking failed"))
+            .collect()
+            .await;
             let got: Vec<_> = chunks
                 .iter()
                 .map(|chunk| (chunk.len(), hex::encode(Sha256::digest(chunk))))
@@ -288,7 +296,10 @@ async fn chunk_sizes_within_bounds() -> Result<(), Box<dyn core::error::Error>> 
             "chunk of {length} bytes"
         );
     }
-    assert!(*last >= min_size && *last < 2 * min_size, "last chunk {last}");
+    assert!(
+        *last >= min_size && *last < 2 * min_size,
+        "last chunk {last}"
+    );
     Ok(())
 }
 

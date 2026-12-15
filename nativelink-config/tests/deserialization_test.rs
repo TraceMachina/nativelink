@@ -963,7 +963,11 @@ fn chunking_function_names_and_defaults() {
         ),
     ] {
         let config: CasChunkingConfig = serde_json5::from_str(input).unwrap();
-        assert_eq!(config.validated_chunking_params().unwrap(), expected, "{input}");
+        assert_eq!(
+            config.validated_chunking_params().unwrap(),
+            expected,
+            "{input}"
+        );
     }
     assert!(
         serde_json5::from_str::<CasChunkingConfig>(

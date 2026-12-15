@@ -2154,8 +2154,8 @@ fn make_rep_max_cdc_cas_server(
 #[nativelink_test]
 async fn split_blob_on_demand_with_rep_max_cdc_matches_test_vectors()
 -> Result<(), Box<dyn core::error::Error>> {
-    const TEST_INPUT: &[u8] =
-        include_bytes!("../../nativelink-util/tests/data/SekienAkashita.jpg");
+    const TEST_INPUT: &[u8] = include_bytes!("../../nativelink-util/tests/data/SekienAkashita.jpg");
+    #[rustfmt::skip]
     const EXPECTED_CHUNKS: [(i64, &str); 19] = [
         (7026, "3c386537b8c3200dd2ab6623f6096a576d07844a4a0d5d2994d13e24887dae46"),
         (5198, "cc7fb08694b471e3ba660b700b347775d1e7a55db8f308c176e2eb6776b5222c"),
@@ -2227,8 +2227,18 @@ async fn split_blob_on_demand_with_rep_max_cdc_matches_test_vectors()
 async fn chunking_rejects_invalid_rep_max_cdc_config() -> Result<(), Box<dyn core::error::Error>> {
     let store_manager = make_chunking_store_manager().await?;
     let cases: [(u64, u64, Option<u64>, &str); 3] = [
-        (524_288, 0, None, "'experimental_chunking.avg_chunk_size_bytes' only applies"),
-        (0, 63, None, "'experimental_chunking.min_chunk_size_bytes' is 63"),
+        (
+            524_288,
+            0,
+            None,
+            "'experimental_chunking.avg_chunk_size_bytes' only applies",
+        ),
+        (
+            0,
+            63,
+            None,
+            "'experimental_chunking.min_chunk_size_bytes' is 63",
+        ),
         (
             0,
             4096,
@@ -2266,7 +2276,9 @@ async fn chunking_rejects_invalid_rep_max_cdc_config() -> Result<(), Box<dyn cor
     )
     .expect_err("expected the config to be rejected");
     assert!(
-        error.to_string().contains("only apply when 'chunking_function' is 'rep_max_cdc'"),
+        error
+            .to_string()
+            .contains("only apply when 'chunking_function' is 'rep_max_cdc'"),
         "unexpected error: {error}"
     );
     Ok(())
