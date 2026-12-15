@@ -102,7 +102,7 @@
         src = pkgs.lib.cleanSourceWith {
           src = (craneLibFor pkgs).path ./.;
           filter = path: type:
-            (builtins.match "^.*(tests/.+\.json5|examples/.+\.json5|data/.+|nativelink-config/README\.md|nativelink-store/aws_lc_musl_shims\.c)" path != null)
+            (builtins.match "^.*(tests/.+\.json5|examples/.+\.json5|data/.+|nativelink-config/README\.md|nativelink-error/aws_lc_musl_shims\.c)" path != null)
             || ((craneLibFor pkgs).filterCargoSources path type);
         };
 
@@ -390,6 +390,9 @@
               #                    Our regular builds also have this issue, but we
               #                    should investigate further.
               hardeningDisable = ["fortify"];
+              # Coverage builds every test binary under the release profile;
+              # full LTO across them OOM-kills CI runners.
+              CARGO_PROFILE_RELEASE_LTO = "false";
             };
           cargoExtraArgs = builtins.concatStringsSep " " [
             "--workspace"
@@ -506,12 +509,6 @@
             buck2-with-nativelink-test = pkgs.callPackage integration_tests/buck2/buck2-with-nativelink-test.nix {
               inherit nativelink buck2;
             };
-            update-module-hashes = pkgs.callPackage tools/updaters/rewrite-module.nix {
-              python-with-requests = pkgs.python3.withPackages (ps:
-                with ps; [
-                  ps.requests
-                ]);
-            };
             generate-bazel-rc = pkgs.callPackage tools/generate-bazel-rc/build.nix {craneLib = craneLibFor pkgs;};
             generate-stores-config = pkgs.callPackage nativelink-config/generate-stores-config/build.nix {craneLib = craneLibFor pkgs;};
           }
@@ -585,7 +582,6 @@
               pkgs.pre-commit
               pkgs.git-cliff
               pkgs.buck2
-              packages.update-module-hashes
               pkgs.python3
 
               # Rust
