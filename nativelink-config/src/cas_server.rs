@@ -507,6 +507,25 @@ pub struct CapabilitiesConfig {
         deserialize_with = "convert_boolean_with_shellexpand"
     )]
     pub remote_cache_compression: bool,
+
+    /// The largest total size, in bytes, of the blobs a client may send in
+    /// one `BatchUpdateBlobs` (or ask for in one `BatchReadBlobs`) call. This
+    /// is advertised to clients as `max_batch_total_size_bytes`; blobs that
+    /// do not fit are sent one at a time over `ByteStream` instead.
+    ///
+    /// Raising it lets clients that upload serially (Siso, for example) move
+    /// many small blobs per round trip. Keep it below the
+    /// `max_decoding_message_size` of every listener serving this instance
+    /// (4 MiB by default) with some room for protobuf overhead, and below any
+    /// request size limit in a proxy in front of the server.
+    ///
+    /// Default: 0, which means 64 KiB.
+    #[serde(
+        default,
+        skip_serializing_if = "is_default",
+        deserialize_with = "convert_data_size_with_shellexpand"
+    )]
+    pub max_batch_total_size_bytes: usize,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -3312,6 +3331,20 @@ mod tests {
             serde_json5::from_str(r#"{ socket_address: ":0", shutdown_drain_timeout_s: 0 }"#)
                 .unwrap();
         assert_eq!(listener.shutdown_drain_timeout_s, 0);
+    }
+
+    #[test]
+    fn capabilities_config_max_batch_total_size_accepts_data_sizes() {
+        let config: CapabilitiesConfig = serde_json5::from_str("{}").unwrap();
+        assert_eq!(config.max_batch_total_size_bytes, 0);
+
+        let config: CapabilitiesConfig =
+            serde_json5::from_str(r#"{"max_batch_total_size_bytes": "3mb"}"#).unwrap();
+        assert_eq!(config.max_batch_total_size_bytes, 3_000_000);
+
+        let config: CapabilitiesConfig =
+            serde_json5::from_str(r#"{"max_batch_total_size_bytes": 3145728}"#).unwrap();
+        assert_eq!(config.max_batch_total_size_bytes, 3 * 1024 * 1024);
     }
 
     #[test]

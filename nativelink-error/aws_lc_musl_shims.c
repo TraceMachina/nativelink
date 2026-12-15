@@ -18,8 +18,10 @@
 // under `_GNU_SOURCE` with glibc 2.38+, and `fopen` becomes `fopen64` under
 // `_FILE_OFFSET_BITS=64`. The Rust side then links against musl, which only
 // provides the plain names. These forwarders give the glibc names a
-// definition on musl targets. build.rs compiles this file for cargo; the
-// `aws_lc_musl_shims` target in BUILD.bazel does the same for Bazel.
+// definition on musl targets. nativelink-error/build.rs compiles this file
+// for cargo, because that crate is what pulls AWS-LC into binaries that never
+// link nativelink-store. The `aws_lc_musl_shims` target in this package does
+// the same for Bazel, attached to aws-lc-sys from MODULE.bazel.
 //
 // No libc header is included on purpose: the same glibc headers would rename
 // the calls made here too. The musl functions are declared by hand under
