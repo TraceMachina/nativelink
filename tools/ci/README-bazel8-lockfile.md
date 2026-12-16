@@ -36,8 +36,8 @@ checkout with Bazelisk:
 
 ```bash
 cp MODULE.bazel8.lock MODULE.bazel.lock
-USE_BAZEL_VERSION=8.8.2 bazel test //... --nobuild \
-    --lockfile_mode=error --extra_toolchains=@rust_toolchains//:all
+USE_BAZEL_VERSION=8.8.2 bazel build //... --nobuild \
+    --lockfile_mode=error --config=nl-toolchain
 ```
 
 This checks resolution and analysis. The CI lane runs the full test suite;

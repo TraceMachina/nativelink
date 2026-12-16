@@ -845,6 +845,22 @@ where
         <It as IntoIterator>::IntoIter: Send,
         K: 'static,
     {
+        self.insert_many_if(inserts, || true).await
+    }
+
+    /// Same as `insert_many()`, but `cond` is evaluated under the map lock
+    /// and nothing is inserted if it returns false. Since `remove()` takes the
+    /// same lock, state that is changed before a `remove()` is visible to
+    /// `cond` whenever the insert would otherwise land after that removal.
+    /// `cond` must be quick and must not call back into this map.
+    /// Returns the replaced items if any.
+    pub async fn insert_many_if<It, F>(&self, inserts: It, cond: F) -> Vec<T>
+    where
+        It: IntoIterator<Item = (K, T)> + Send,
+        <It as IntoIterator>::IntoIter: Send,
+        F: FnOnce() -> bool + Send,
+        K: 'static,
+    {
         let mut inserts = inserts.into_iter().peekable();
         // Shortcut for cases where there are no inserts, so we don't need to lock.
         if inserts.peek().is_none() {
@@ -853,6 +869,9 @@ where
 
         let (items_to_unref, removal_futures) = {
             let mut state = self.state.lock();
+            if !cond() {
+                return Vec::new();
+            }
             self.inner_insert_many(&mut state, inserts, self.elapsed_seconds())
         };
 

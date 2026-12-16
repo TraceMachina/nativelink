@@ -43,7 +43,7 @@ use nativelink_util::{background_spawn, tls_utils};
 use parking_lot::Mutex;
 use tokio::select;
 use tokio::sync::watch;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tonic::{Request, Streaming};
 use tracing::{error, info, warn};
 
@@ -109,7 +109,14 @@ pub struct GrpcScheduler {
     retrier: Retrier,
     connection_manager: ConnectionManager,
     forward_headers: Vec<String>,
+    /// How long one call to the upstream may go unanswered before it is
+    /// given up.
+    answer_within: Duration,
 }
+
+/// Room for what an Execute's answer waits on, yet well inside a client's
+/// own timeout.
+const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 
 impl GrpcScheduler {
     pub fn new(spec: &GrpcSpec) -> Result<Self, Error> {
@@ -141,6 +148,11 @@ impl GrpcScheduler {
                 .iter()
                 .map(|name| name.to_lowercase())
                 .collect(),
+            answer_within: if spec.answer_timeout_s == 0 {
+                ANSWER_WITHIN
+            } else {
+                Duration::from_secs(spec.answer_timeout_s)
+            },
         })
     }
 
@@ -156,22 +168,38 @@ impl GrpcScheduler {
         request
     }
 
-    async fn perform_request<F, Fut, R, I>(&self, input: I, mut request: F) -> Result<R, Error>
+    async fn perform_request<F, Fut, R, I>(
+        &self,
+        input: I,
+        retry_unanswered: bool,
+        mut request: F,
+    ) -> Result<R, Error>
     where
         F: FnMut(I) -> Fut + Send + Copy,
         Fut: Future<Output = Result<R, Error>> + Send,
         R: Send,
         I: Send + Clone,
     {
+        // A call never answered would hold its client for good.
+        let answer_within = self.answer_within;
         self.retrier
             .retry(unfold(input, move |input| async move {
                 let input_clone = input.clone();
-                Some((
-                    request(input_clone)
-                        .await
-                        .map_or_else(RetryResult::Retry, RetryResult::Ok),
-                    input,
-                ))
+                let result = if let Ok(result) = timeout(answer_within, request(input_clone)).await
+                {
+                    result.map_or_else(RetryResult::Retry, RetryResult::Ok)
+                } else {
+                    let err = make_err!(
+                        Code::DeadlineExceeded,
+                        "No answer from the upstream scheduler within {answer_within:?}"
+                    );
+                    if retry_unanswered {
+                        RetryResult::Retry(err)
+                    } else {
+                        RetryResult::Err(err)
+                    }
+                };
+                Some((result, input))
             }))
             .await
     }
@@ -256,7 +284,7 @@ impl GrpcScheduler {
             return Ok(supported_props.clone());
         }
 
-        self.perform_request(instance_name, |instance_name| async move {
+        self.perform_request(instance_name, true, |instance_name| async move {
             // Not in the cache, lookup the capabilities with the upstream.
             let channel = self
                 .connection_manager
@@ -319,8 +347,10 @@ impl GrpcScheduler {
             inline_stderr: false,
             inline_output_files: Vec::new(),
         };
+        // Not sent again once unanswered: the upstream may have queued it,
+        // and an uncacheable action is never merged, so it would run twice.
         let result_stream = self
-            .perform_request(request, |request| async move {
+            .perform_request(request, false, |request| async move {
                 let channel = self
                     .connection_manager
                     .connection(format!("add_action: {:?}", request.action_digest))
@@ -355,7 +385,7 @@ impl GrpcScheduler {
             name: client_operation_id.to_string(),
         };
         let result_stream = self
-            .perform_request(request, |request| async move {
+            .perform_request(request, true, |request| async move {
                 let channel = self
                     .connection_manager
                     .connection(format!("filter_operations: {}", request.name))
