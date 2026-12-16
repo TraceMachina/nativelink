@@ -12,6 +12,8 @@ worker_image=docker.io/library/node:22-bookworm@sha256:0e5f906573693feaa1e21057e
 repo=${BUILDKITE_REPO#https://github.com/}
 repo=${repo%.git}
 
+oidc=$(buildkite-agent oidc request-token --audience https://ci.nativelink.com --lifetime 3600)
+
 flags=(
     --config=nl-toolchain
     --config=nl-quiet
@@ -30,6 +32,8 @@ flags=(
     --build_metadata=runner="$BUILDKITE_AGENT_NAME"
     --build_metadata=author="$BUILDKITE_BUILD_CREATOR_EMAIL"
     --build_metadata=job_started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    # Note we don't call it anything starting BUILDKITE as those get trimmed out currently
+    --build_metadata=bk-oidc="$oidc"
     # Part of every cache key: both lanes must pass the same values.
     --extra_toolchains=@@rules_python++python+pythons_hub//:all
     --remote_default_exec_properties=container-image="$worker_image"
