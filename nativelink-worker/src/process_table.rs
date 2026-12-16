@@ -92,28 +92,32 @@ pub fn live_process_table() -> Vec<(ProcEntry, Option<u64>)> {
 
 /// The memory `pid` holds, in KiB, as close as the platform gets to the
 /// process's share of its resident pages: `Pss` on Linux, the physical
-/// footprint on macOS, the private commit charge on Windows. `None` when
-/// the process cannot be read.
+/// footprint on macOS raised by the pages it misses, the private commit
+/// charge on Windows. `None` when the process cannot be read.
 pub fn read_process_memory_kb(pid: u32) -> Option<u64> {
     platform::read_process_memory_kb(pid)
 }
 
 /// Whether [`read_process_memory_kb`] costs more than reading a counter.
-/// Only on Linux: `smaps_rollup` walks the page tables of every mapping,
-/// about 3 ms per resident GiB, where macOS and Windows read figures the
-/// kernel keeps. Only there does the sampler read
-/// [`read_process_memory_bound_kb`] first to skip the exact figure.
-pub const EXACT_MEMORY_READ_WALKS_PAGES: bool = cfg!(target_os = "linux");
+/// On Linux `smaps_rollup` walks the page tables of every mapping, about
+/// 3 ms per resident GiB; on macOS the region walk costs about 7 ms per
+/// resident GiB. Windows reads a figure the kernel keeps. Where it walks,
+/// the sampler reads [`read_process_memory_bound_kb`] first to skip the
+/// exact figure.
+pub const EXACT_MEMORY_READ_WALKS_PAGES: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
-/// A figure for `pid`, in KiB, that [`read_process_memory_kb`] never
-/// exceeds, read from a counter. On Linux `RSS` from `statm`, which counts
-/// every resident page in full where `Pss` counts a shared one in part;
-/// elsewhere the exact figure, itself a counter read. `None` when the
-/// process cannot be read.
+/// A figure for `pid`, in KiB, read from a counter, that bounds
+/// [`read_process_memory_kb`]. On Linux `RSS` from `statm`, which counts
+/// every resident page in full where `Pss` counts a shared one in part, so
+/// the exact figure never exceeds it; on macOS the physical footprint, which
+/// the exact figure never falls below; elsewhere the exact figure, itself a
+/// counter read. `None` when the process cannot be read.
 pub fn read_process_memory_bound_kb(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     return platform::read_process_resident_kb(pid);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    return platform::read_process_footprint_kb(pid);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     return platform::read_process_memory_kb(pid);
 }
 
@@ -282,11 +286,117 @@ mod platform {
             .collect()
     }
 
+    /// `struct proc_regioninfo`, which libc does not bind, with only the
+    /// fields read here named.
+    #[repr(C)]
+    #[derive(Default)]
+    struct RegionInfo {
+        _protection_to_flags: [u32; 4],
+        _offset: u64,
+        _behavior_to_shared_now_private: [u32; 5],
+        pages_swapped_out: u32,
+        pages_dirtied: u32,
+        ref_count: u32,
+        _shadow_depth: u32,
+        share_mode: u32,
+        _private_resident_to_depth: [u32; 4],
+        address: u64,
+        size: u64,
+    }
+    const _: () = assert!(size_of::<RegionInfo>() == 96);
+
+    const PROC_PIDREGIONINFO: c_int = 7;
+    const SM_COW: u32 = 1;
+    const SM_PRIVATE: u32 = 2;
+    const P_TRANSLATED: i32 = 0x0002_0000;
+
+    /// The footprint, or more when [`held_pages_kb`] finds pages it does
+    /// not charge.
+    pub(super) fn read_process_memory_kb(pid: u32) -> Option<u64> {
+        let footprint_kb = read_process_footprint_kb(pid)?;
+        Some(footprint_kb.max(held_pages_kb(pid).unwrap_or(0)))
+    }
+
     /// `ri_phys_footprint` is what macOS charges the process: its private
     /// resident and compressed pages, not the shared pages `RSS` counts once
     /// per process.
-    pub(super) fn read_process_memory_kb(pid: u32) -> Option<u64> {
+    pub(super) fn read_process_footprint_kb(pid: u32) -> Option<u64> {
         rusage(pid).map(|usage| usage.ri_phys_footprint / 1024)
+    }
+
+    /// The dirty and compressed pages of every region whose memory no other
+    /// mapping shares, in KiB. The footprint charges a page only while the
+    /// page tables map it, so a block `realloc` moved (its copy is mapped on
+    /// first touch) or a region set to `PROT_NONE` drops out of it though
+    /// the process still holds the memory. A region shared with a forked
+    /// parent or child is left to the footprint, which charges it once.
+    /// `None` for a process under Rosetta, whose 4 KiB pages the kernel
+    /// would count in units this process cannot tell from its own.
+    fn held_pages_kb(pid: u32) -> Option<u64> {
+        let pid = c_int::try_from(pid).ok()?;
+        if translated(pid)? {
+            return None;
+        }
+        let size = c_int::try_from(size_of::<RegionInfo>()).ok()?;
+        // SAFETY: `sysconf` takes an int and returns a long, with no memory
+        // safety considerations.
+        let page_kb = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()? / 1024;
+        let mut pages = 0u64;
+        let mut address = 0u64;
+        loop {
+            let mut region = RegionInfo::default();
+            // SAFETY: the buffer is a RegionInfo of `size` bytes that
+            // outlives the call; the kernel returns the region at or after
+            // `address`.
+            let read = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    PROC_PIDREGIONINFO,
+                    address,
+                    (&raw mut region).cast(),
+                    size,
+                )
+            };
+            if read != size {
+                break;
+            }
+            if region.ref_count == 1 && matches!(region.share_mode, SM_PRIVATE | SM_COW) {
+                pages += u64::from(region.pages_dirtied) + u64::from(region.pages_swapped_out);
+            }
+            let next = region.address.saturating_add(region.size);
+            if next <= address {
+                break;
+            }
+            address = next;
+        }
+        Some(pages * page_kb)
+    }
+
+    /// Whether `pid` runs under Rosetta, from `kinfo_proc`'s `p_flag`;
+    /// libc binds neither the struct nor the flag.
+    fn translated(pid: c_int) -> Option<bool> {
+        // `struct kinfo_proc` is 648 bytes and `kp_proc.p_flag` an int at
+        // byte 32.
+        let mut info = [0u8; 648];
+        let mut size = info.len();
+        let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        // SAFETY: the name and the buffer outlive the call, and `size` is
+        // the buffer's length in bytes.
+        let status = unsafe {
+            libc::sysctl(
+                name.as_mut_ptr(),
+                4,
+                info.as_mut_ptr().cast(),
+                &raw mut size,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 || size != info.len() {
+            return None;
+        }
+        let flag = i32::from_ne_bytes(info[32..36].try_into().ok()?);
+        Some(flag & P_TRANSLATED != 0)
     }
 
     pub(super) fn read_process_cpu_ticks(pid: u32) -> Option<u64> {

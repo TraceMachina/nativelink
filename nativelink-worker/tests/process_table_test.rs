@@ -169,12 +169,64 @@ async fn cpu_time_read_fresh_moves_past_a_held_snapshot() {
     assert!(spent_ms >= 100, "{spent_ms} ms");
 }
 
-/// The cheap figure the sampler reads first is never below the exact one,
-/// for this process or for a child that shares no pages with it.
+/// macOS charges a process's footprint through its page tables, so a block
+/// `realloc` moved drops out of the footprint until the copy is touched,
+/// though the process still holds it. The memory figure keeps counting it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_block_realloc_moved_still_counts() {
+    const SIZE: usize = 256 << 20;
+    const BLOCKER: usize = 1 << 20;
+    let pid = std::process::id();
+    let before_kb = read_process_memory_kb(pid).expect("this process is readable");
+    // SAFETY: every pointer written to comes from the allocation just made
+    // and stays inside it; the blocker is only mapped and unmapped.
+    let (old, moved, blocker) = unsafe {
+        let old = libc::malloc(SIZE).cast::<u8>();
+        assert!(!old.is_null());
+        for offset in (0..SIZE).step_by(4096) {
+            old.add(offset).write_volatile(1);
+        }
+        // A mapping where the block ends keeps realloc from growing it in place.
+        let end = old.add(libc::malloc_size(old.cast()));
+        let blocker = libc::mmap(
+            end.cast(),
+            BLOCKER,
+            libc::PROT_READ,
+            libc::MAP_ANON | libc::MAP_PRIVATE,
+            -1,
+            0,
+        );
+        (
+            old,
+            libc::realloc(old.cast(), 2 * SIZE).cast::<u8>(),
+            blocker,
+        )
+    };
+    let after_kb = read_process_memory_kb(pid).expect("this process is readable");
+    // SAFETY: both were allocated above and are released once.
+    unsafe {
+        libc::free(moved.cast());
+        if blocker != libc::MAP_FAILED {
+            libc::munmap(blocker, BLOCKER);
+        }
+    }
+    assert_ne!(moved, old, "realloc moved the block");
+    assert!(
+        after_kb >= before_kb + 200 * 1024,
+        "{before_kb} KiB before, {after_kb} KiB holding a moved 256 MiB block"
+    );
+}
+
+/// The cheap figure the sampler reads first bounds the exact one, for this
+/// process or for a child that shares no pages with it: from above on Linux,
+/// from below on macOS, where the exact figure adds pages the footprint does
+/// not charge.
 #[test]
 fn the_memory_bound_covers_the_exact_figure() {
     // Linux counts RSS per CPU and, before 6.16, reads it without the
     // updates each CPU has pending, so it can trail `Pss` by that much.
+    // On macOS the two reads are moments apart while this process allocates.
     const COUNTER_LAG_KB: u64 = 16 * 1024;
     let mut child = spawn_idle_child();
     let pids = [std::process::id(), child.id()];
@@ -195,9 +247,16 @@ fn the_memory_bound_covers_the_exact_figure() {
             panic!("both figures are readable: {bound_kb:?} {exact_kb:?}");
         };
         assert!(exact_kb > 0);
-        assert!(
-            exact_kb <= bound_kb + COUNTER_LAG_KB,
-            "{exact_kb} > {bound_kb}"
-        );
+        if cfg!(target_os = "macos") {
+            assert!(
+                exact_kb + COUNTER_LAG_KB >= bound_kb,
+                "{exact_kb} < {bound_kb}"
+            );
+        } else {
+            assert!(
+                exact_kb <= bound_kb + COUNTER_LAG_KB,
+                "{exact_kb} > {bound_kb}"
+            );
+        }
     }
 }
