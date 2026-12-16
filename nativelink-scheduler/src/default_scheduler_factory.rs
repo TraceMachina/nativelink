@@ -38,6 +38,7 @@ use crate::property_modifier_scheduler::PropertyModifierScheduler;
 use crate::resource_sketch::ResourceSketch;
 use crate::simple_scheduler::SimpleScheduler;
 use crate::store_awaited_action_db::StoreAwaitedActionDb;
+use crate::worker_affinity::WorkerAffinity;
 use crate::worker_scheduler::WorkerScheduler;
 
 /// Default timeout for recently completed actions in seconds.
@@ -150,6 +151,13 @@ async fn inner_scheduler_factory(
             // API lists it. A snapshot in the named store is what a restart
             // starts from; the hints file only seeds an empty sketch.
             let sketch = Arc::new(HistoricalResourceScheduler::sketch_from_spec(spec));
+            if let Some(affinity) = &spec.worker_affinity {
+                // Business Source License: see worker_affinity.rs.
+                sketch.set_worker_affinity(Arc::new(WorkerAffinity::new(
+                    affinity,
+                    Duration::from_secs(spec.window_days.saturating_mul(86_400)),
+                )));
+            }
             let mut snapshot_store = match (&spec.snapshot_store, spec.learn_from_workers) {
                 (Some(name), true) => {
                     let store = store_manager.get_store(name);

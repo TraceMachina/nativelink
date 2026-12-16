@@ -140,8 +140,8 @@ Free to run, built to scale with your company. Three tiers.
 with no limit on cores or machines: the distributed scheduler, remote
 cache and remote execution, every supported build system (Bazel, Buck2, Siso, Pants, Goma, Soong, CMake via recc, BuildStream, GN, Cargo),
 on AWS, GCP, Azure or your own hardware, with community support on Slack. Most
-of the repository is FSL-1.1-Apache-2.0; metrics and remote persistent workers
-are Business Source Licensed, so sharing one deployment across a team in
+of the repository is FSL-1.1-Apache-2.0; metrics, remote persistent workers and
+worker affinity are Business Source Licensed, so sharing one deployment across a team in
 production needs an Enterprise licence (https://nativelink.com/license). Start at https://docs.nativelink.com.
 
 **Enterprise: unlimited cores and machines.** It runs entirely in your
@@ -2494,8 +2494,9 @@ get most overall.
     For permitted use, yes. Most of the repository is `FSL-1.1-Apache-2.0`,
     which allows internal use, modification, and redistribution for
     non-competing purposes, and converts to Apache 2.0 two years after each
-    version ships. Two modules, metrics and persistent workers, carry a
-    Business Source License instead, and using those in shared, production or
+    version ships. Three modules, metrics, persistent workers and worker
+    affinity, carry a Business Source License instead, and using those in
+    shared, production or
     commercial settings needs a separate agreement. Nothing in the binary
     enforces any of that, which is exactly why
     [Open source and Enterprise](/reference/oss-and-enterprise) exists.
@@ -2659,9 +2660,9 @@ want instead of choosing from a menu.
 builds is code you can audit. On licensing, use the precise words rather than
 the loose ones: most of the repository is under the Functional Source License
 (`FSL-1.1-Apache-2.0`), which is source-available and converts to Apache 2.0
-over time, and two modules, metrics and persistent workers, are under the
-Business Source License and require an enterprise agreement for production
-use.
+over time, and three modules, metrics, persistent workers and worker
+affinity, are under the Business Source License and require an enterprise
+agreement for production use.
 
 ## Is this for you? [#is-this-for-you]
 
@@ -2755,8 +2756,9 @@ one: it depends on how much waiting there actually is.
 "Source-available" is the accurate phrase. Most of the repository is under the
 Functional Source License, which lets you read, modify and use the code with a
 restriction on offering it as a competing service, and converts to Apache 2.0
-on a schedule. Two modules, metrics and persistent workers, are
-Business Source Licensed and need an enterprise agreement for production use.
+on a schedule. Three modules, metrics, persistent workers and worker
+affinity, are Business Source Licensed and need an enterprise agreement for
+production use.
 Everything in these docs is runnable without one unless the page says otherwise.
 
 </Accordion>
@@ -4564,8 +4566,6 @@ and invokes `siso ninja`:
 autoninja -C out/Default chrome
 ```
 
-The repository's own Chromium example does the same thing from a script:
-<SourceLink file="deploy/chromium-example/build_chromium_tests.sh" symbol="deploy/chromium-example/build_chromium_tests.sh" />.
 Chromium's Siso config also expects a `backend.star` that names the
 platform properties (`OSFamily`, `container-image`) your workers must
 advertise; see [Chromium](/getting-started/connect-your-build/chromium#worker-requirements).
@@ -4648,10 +4648,7 @@ export RBE_tls_ca_cert=/etc/nativelink/tls/ca.crt
 ```
 
 `SISO_REAPI_INSTANCE` must match an `instance_name` your NativeLink
-server exposes. The repository's own Chromium example uses the default
-empty instance name (`SISO_REAPI_INSTANCE=''`) and also sets
-`SISO_REAPI_CAS_ADDRESS` to the same endpoint:
-<SourceLink file="deploy/chromium-example/build_chromium_tests.sh" symbol="deploy/chromium-example/build_chromium_tests.sh" />.
+server exposes.
 
 For local development against a non-TLS NativeLink:
 
@@ -5345,8 +5342,8 @@ everything until it warms back up.
   <Accordion title="Is self-hosting free?" id="is-self-hosting-free">
     Yes, for permitted use. Most of the monorepo is
     `FSL-1.1-Apache-2.0`: internal use, modification, and redistribution
-    for non-competing purposes are allowed. Metrics and remote persistent
-    workers are Business Source License modules: fine for an individual
+    for non-competing purposes are allowed. Metrics, remote persistent
+    workers and worker affinity are Business Source License modules: fine for an individual
     developer's cache, but shared, production, or commercial use of those
     modules needs NativeLink Enterprise or an intentionally
     inexpensive commercial license. Meaningful contributors may be
@@ -10690,6 +10687,27 @@ re-upload.
 
 <SourceLink file="nativelink-config/src/stores.rs" symbol="CommonObjectSpec" />
 
+## Limits on each request [#limits-on-each-request]
+
+Every request to the bucket has three fixed limits, for all four providers.
+None of them is a setting. A request that hits one fails, and is retried
+like any other failed request, under `retry`.
+
+| Waiting for | Limit | What it catches |
+| --- | --- | --- |
+| A connection | 15 seconds (30 for `ontap`), and 10 seconds for a single `PutObject` | An endpoint that accepts the connection and never finishes the TLS handshake |
+| The connection to take the request | 3 minutes | An HTTP/2 connection whose streams all stay busy |
+| The bucket, once the request is under way | 1 minute with nothing moving | A request the bucket never answers, or a download that stops part way |
+
+The one-minute clock only runs while NativeLink is waiting on the bucket.
+Time a download spends waiting on a slow client does not count, so a slow
+reader is never cut. On HTTP/1.1, which is what AWS speaks, the clock starts
+as soon as the request has a connection; on HTTP/2, once it has a stream.
+
+A single `PutObject` waits less for its answer: 10 seconds after its last
+byte, plus the body's time at 128 KiB/s, and never more than a minute. That
+is 14 seconds for 512 KiB and 42 seconds for 4 MiB.
+
 ## Steps [#steps]
 
 <Steps>
@@ -10706,7 +10724,12 @@ nothing else. The store never lists or deletes objects (only the
 <li>
 
 **Add a lifecycle rule** that aborts incomplete multipart uploads after a few
-days. A process killed mid-upload leaves orphaned parts you are billed for.
+days. NativeLink aborts a failed upload itself, but leaves its parts to this
+rule when it can't: when the process is killed or stops before the abort
+finishes, when the abort still fails after its retries, and, for `aws`, `r2`
+and `oss`, when 16 aborts are already under way, as in an outage that fails
+many uploads at once. You are billed for those parts until the rule removes
+them.
 
 </li>
 
@@ -16392,7 +16415,7 @@ each one decides where you have to point the collector:
 | Cache | `nativelink_cache_*` | Any process with a store wrapped in `cache_metrics` | Hit rate, operation latency, bytes in and out, per cache type |
 | Execution | `nativelink_execution_*` | The scheduler | Queue time, stage durations, active and completed counts, retries, and per-action CPU time and peak memory as reported by the worker that ran it |
 | Worker fleet | `nativelink_worker_*` | The scheduler | Workers connected, joins and departures by reason, keepalives, and how many are paused or draining |
-| Scheduler | `nativelink_scheduler_matching_*` | The scheduler | How long each matching pass takes, whether it succeeded, and how many waiting actions took room that opened mid-pass ahead of newer ones |
+| Scheduler | `nativelink_scheduler_matching_*` | The scheduler | How long each matching pass takes, whether it succeeded, and how many waiting actions took room that opened mid-pass ahead of newer ones. With `worker_affinity` configured, `nativelink_scheduler_matching_worker_affinity_total` counts placements by `outcome`: `warm` and `filled` (on a preferred worker), `deferred` (waited for one), `fell_back` (ran elsewhere after the wait) |
 | Sizing | `nativelink_scheduler_hints_*` | The scheduler, with `historical_resource` configured | Actions sized, by source (`target`, `command_digest`, `mnemonic`, `seed`, `file`, `cold_start`, `none`; the `cold_start` share falls as the sketch learns), the sketch's keys and capacity by family, its evictions and samples, and the snapshot's size, age and failed writes |
 | gRPC server | `nativelink_rpc_server_duration_*` | Every process, for every gRPC service it serves | Request latency by service, method and status code |
 | Store tier | `nativelink_store_tier_*` | Any process with a `fast_slow` store | Fast and slow tier hits, misses and stale reads, and bytes read from each tier |
@@ -20645,11 +20668,39 @@ nothing else on it. Every pass tries it first and finds each worker partly
 busy, then fills the room that opens with newer, smaller actions, so no
 worker ever drains for it while the fleet reads as free. **`reservation_hold`**
 is for that action: once it has waited `hold_after_s` and fits no busy worker
-until more than one of that worker's actions finish (an action one completion
-would make room for is only waiting its turn, which the pass order gives it),
-the pass holds a worker that would fit it idle (fewest actions running, then
-most memory free as last reported, never one that declined that much while
-idle) and offers it nothing else; as its actions finish the held action is
+until more than one of that worker's actions finish, the pass holds a worker
+for it. An action one completion would make room for is waiting its turn,
+which the pass order gives it, and gets no hold while turns are given. That
+stops being true when the completion it waits on is scarce: while one large
+action runs anywhere, one completion would make room for every queued action
+of that size, on that one worker, and the rest of the fleet goes on handing
+its room out a small action at a time. Such an action is therefore held for
+as well, once some worker that could run it has, since the action had waited
+`hold_after_s`, given actions behind it in the queue (they joined later and
+are no more urgent) enough room to have held it. What counts is when those
+actions were placed, not when they joined: a build queues thousands of actions
+in its first seconds, and the small ones still being placed minutes later pass
+a large one over as surely as later arrivals do. A queue served in turn never
+shows that, because what runs joined the queue before what waits, and neither
+does a more urgent arrival placed first. Room the worker has but the action can't use
+there (a dispatch already on its way, the worker's own report of free memory)
+is not room given away, and an action that ran and was queued again counts its
+wait from when it was queued again. Each replica judges this on its own
+workers, so with several replicas the one whose turn it is to hold does so
+only when its own workers show it; a replica that sees the action passed over
+on its own workers holds for it once the owner has had `max_hold_s` to.
+`scheduler.hold.waiting_turn` is how many queued actions the last pass could
+have held a worker for and left waiting their turn this way, by how long they
+have waited since they were last queued; a count that stays in the older
+buckets is a size whose turn is not coming. Nothing is counted while as many
+workers are held as may be: the pass then reads no worker to tell. The worker
+held is one that would fit the action idle (fewest actions running, then most
+memory free as last reported, never one that declined that much while idle).
+An action that was passed over is held for only on a worker that has been
+giving its room to actions behind it: that room is known to come free, where
+the worker with the fewest actions is often one running another action as
+large, and a hold there waits on that one action. The held worker is offered
+nothing else; as its actions finish the held action is
 placed there the moment the ledger and the live veto allow. The hold stays
 through the dispatch until the worker takes the action; a worker that declines
 it sends it back to the queue with the hold kept, unless it declined idle, in
@@ -20663,7 +20714,8 @@ once per replica (a tenth of the workers connected to it by default). A hold is
 local to the scheduler replica the worker is connected to; replicas sharing a
 queue take turns per action, by a hash of the action over the replicas whose
 workers would fit it as the fleet census last read them, so one worker is held
-for it fleet-wide. `scheduler.worker.holds` counts holds by outcome and
+for it fleet-wide, but for an action passed over on another replica's workers
+for longer than `max_hold_s`. `scheduler.worker.holds` counts holds by outcome and
 `scheduler.worker.held` is how many workers are held right now. An action no
 connected worker would fit even idle gets no hold; that is the unsatisfiable
 path, or a sizing class larger than the workers less their overhead.
@@ -20761,6 +20813,22 @@ Old keys expire after `window_days`, and full families evict their least recentl
 used entries. Monitor capacity and evictions as the number of distinct keys grows.
 The writer encodes one shard at a time without cloning the entire sketch;
 lock contention and snapshot latency still need workload measurements.
+
+With `learn_from_workers`, the same usage reports can also drive **worker
+affinity** (`worker_affinity`, Business Source License; see
+[Open source and Enterprise](/reference/oss-and-enterprise#worker-affinity-activates-from-your-config)).
+A key (target and mnemonic, else command, never a mnemonic alone) whose cold
+runs fetched at least `min_input_bytes` from the CAS is offered first to at
+most `candidates` workers (default 3) that could take it: those that ran it
+most recently, then workers its key ranks highest by rendezvous hashing. When
+none of them is free, the action waits only if one of them holds its inputs,
+but no longer than `max_wait_s` or the key's cold fetch time, and the pass
+that leaves it waiting arms its own wake-up for that moment. The wait does not
+mark the action's shape as full, so other actions still take the free worker.
+Until capacity changes, later actions of the same key wait without the
+workers being scanned again. Affinity is held in
+memory only and is not part of the snapshot: after a restart, keys converge
+again by rendezvous hash as they run.
 
 Each replica writes `historical_resource_sketch/<replica_id>` in `snapshot_store`
 every `snapshot_interval_s`. Set `replica_id` to a stable identity unique among
@@ -21837,7 +21905,7 @@ plain Apache 2.0 on the second anniversary of its publication; the grant is
 irrevocable and written into the license itself, not a promise made
 elsewhere.
 
-Five files are **Business Source License** instead, and they are worth
+Seven files are **Business Source License** instead, and they are worth
 knowing by name because they are the ones an internal license review will
 flag:
 
@@ -21845,11 +21913,14 @@ flag:
 | --- | --- |
 | `nativelink-util/src/metrics.rs` | The metrics collection layer |
 | `nativelink-worker/src/persistent_worker/`: `mod.rs`, `pool.rs`, `live_worker.rs`, `protocol.rs` | Remote persistent workers |
+| `nativelink-scheduler/src/worker_affinity.rs`, `nativelink-scheduler/tests/worker_affinity_test.rs` | Worker affinity for actions with large inputs, developed in conjunction with one of Trace Machina's customers |
 
 <Callout type="info" title="Copy the header, don't recall it">
   When you add a file, copy the license header from the file next to it
   rather than from memory. A new file under `persistent_worker/` needs the
-  BUSL header; a new file in the same crate's `src/` does not.
+  BUSL header; a new file in the same crate's `src/` does not. The same goes
+  for worker affinity: copy from `worker_affinity.rs` only for code that is
+  part of it.
 </Callout>
 
 Nothing in the repository requires a contributor license agreement or a
@@ -22446,8 +22517,8 @@ looking for a knob, it is in the configuration file; see the
 ## Telemetry variables [#telemetry-variables]
 
 These are read once, at startup, by `nativelink-util`'s tracing initialiser.
-Apart from the one
-[runtime variable](#runtime-variables) below, they are the only variables
+Apart from the
+[runtime variables](#runtime-variables) below, they are the only variables
 that change the binary's own behaviour.
 
 <SourceLink file="nativelink-util/src/telemetry.rs" symbol="init_tracing" />
@@ -22559,18 +22630,26 @@ names explicitly.
 
 <SourceLink file="src/bin/nativelink.rs" symbol="main" />
 
-NativeLink builds its Tokio runtime without setting a thread stack size, so
-the Rust standard library decides it.
+A release build of NativeLink leaves the stack size of its Tokio threads to
+the Rust standard library. Unless `RUST_MIN_STACK` is set, a debug build gives
+them 8 MiB: without optimizations it keeps more of each request on the stack.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `RUST_MIN_STACK` | `2097152` (2 MiB) | Stack size, in bytes, of every thread spawned without an explicit size. That includes the Tokio worker threads that poll every request and the blocking-pool threads. Read once, when the first such thread starts. |
+| `RUST_MIN_STACK` | `2097152` (2 MiB); `8388608` (8 MiB) for the Tokio threads of a debug build | Stack size, in bytes, of every thread spawned without an explicit size. That includes the Tokio worker threads that poll every request and the blocking-pool threads, in a debug build too. Read once, when the first such thread starts. |
+| `NL_CORE_DUMP_ON_ABORT` | not set | Linux only. Set to `1` or `true` to keep the default abort, which dumps core, for a debugging session. Unset, an abort (a stack overflow, a failed allocation, a panic while panicking) prints `Aborted; exiting without a core dump` and exits at once with status `134`. Read once, at startup. |
 
 A request is polled through every store in its chain, so a deep chain of
 nested stores needs more stack on a single poll than a flat one. If a server
 aborts with `thread 'tokio-rt-worker' has overflowed its stack`, raising this
 (to `8388608`, 8 MiB, say) is a mitigation, not a fix. Please report the
 crash with your store configuration.
+
+On Linux an abort exits without a core dump unless `NL_CORE_DUMP_ON_ABORT`
+is set. While the kernel writes a core to a piped handler such as
+`systemd-coredump`, the process keeps its listening sockets: clients and TCP
+probes still connect and nothing answers, for minutes with a heap of several
+GiB. Set the variable only where you will collect the core.
 
 ## What NativeLink does not read [#what-nativelink-does-not-read]
 
@@ -22615,7 +22694,7 @@ If anything here disagrees with the binary, the source wins:
 
 # https://docs.nativelink.com/reference/oss-and-enterprise
 
-**Open source and Enterprise**: What the open-source distribution actually contains, which two modules are licensed differently, why nothing in the binary enforces that, and what the paid tiers are for.
+**Open source and Enterprise**: What the open-source distribution actually contains, which three modules are licensed differently, why nothing in the binary enforces that, and what the paid tiers are for.
 
 **Who this is for:** anyone who has to answer "are we allowed to run this?",
 and anyone deciding between self-hosting and NativeLink Enterprise. **What you'll
@@ -22639,14 +22718,14 @@ The whole of NativeLink is in the public repository. No separate
 feature flag that divides them. What differs between the free and paid product
 is the *licence you hold*, not the *code you run*.
 
-Two modules inside that one codebase carry a different licence from the rest.
-Both are compiled into every binary, both are active by default, and nothing
-checks whether you are entitled to them.
+Three modules inside that one codebase carry a different licence from the rest.
+All three are compiled into every binary, two of them are active by default,
+and nothing checks whether you are entitled to any of them.
 
 | Question | Answer |
 | --- | --- |
 | What licence covers most of the code? | `FSL-1.1-Apache-2.0`, the Functional Source License, converting to Apache 2.0 two years after each version ships |
-| What covers the rest? | Business Source License 1.1, on two modules: metrics and persistent workers |
+| What covers the rest? | Business Source License 1.1, on three modules: metrics, persistent workers and worker affinity |
 | Does the binary enforce the split? | No. No licence key, no check, no gate, no feature flag |
 | Is the free build limited in size, workers, or team? | No |
 | Does it contact Trace Machina? | No |
@@ -22682,13 +22761,14 @@ service is what the licence is written to prevent.
 
 ## The Business Source Licensed modules [#the-business-source-licensed-modules]
 
-Five files in the tree carry a Business Source License 1.1 header instead of
-the repository licence. They form two modules:
+Seven files in the tree carry a Business Source License 1.1 header instead of
+the repository licence. They form three modules:
 
 | Module | Files | What it is |
 | --- | --- | --- |
 | Metrics | `nativelink-util/src/metrics.rs` | Every OpenTelemetry instrument NativeLink declares: the cache counters and histograms, the execution stage and result metrics, and the attribute sets attached to them |
 | Persistent workers | `nativelink-worker/src/persistent_worker/{mod,pool,live_worker,protocol}.rs` | Bazel's persistent-worker protocol: keeping a compiler process warm across actions instead of starting one per action |
+| Worker affinity | `nativelink-scheduler/src/worker_affinity.rs`, `nativelink-scheduler/tests/worker_affinity_test.rs` | Scheduling an action with large inputs back onto the few workers that already hold them, instead of downloading the inputs again elsewhere |
 
 Their headers say the same thing, verbatim:
 
@@ -22704,17 +22784,18 @@ route to either agreement.)
 
 The wording matters. It is a licence obligation attached to *use of the
 module*, which is a different question from whether you may run the binary at
-all. You may run the binary; whether you may exercise those two modules in a
+all. You may run the binary; whether you may exercise those modules in a
 shared, production or commercial setting depends on a separate agreement.
 
 ## Nothing in the binary enforces any of this [#nothing-in-the-binary-enforces-any-of-this]
 
 <Callout type="warn" title="No licence check exists anywhere in the codebase">
   No licence key field exists in the configuration schema. No startup
-  validation reads one. No runtime gate wraps either module. Searching the
-  whole tree for enforcement turns up exactly five hits: the five header
-  comments listed above, and nothing else. Both modules are compiled
-  unconditionally and both run by default. **You can be out of compliance
+  validation reads one. No runtime gate wraps any of the modules. Searching
+  the whole tree for enforcement turns up exactly seven hits: the seven header
+  comments listed above, and nothing else. All three modules are compiled
+  unconditionally; metrics and persistent workers run by default, and worker
+  affinity runs as soon as it is configured. **You can be out of compliance
   without ever seeing an error, a warning, or a log line.** The boundary here
   is legal, not technical, and the software will not help you find it.
 </Callout>
@@ -22779,6 +22860,43 @@ resolved executable, same startup-flag prefix (the arguments before the first
 isolation you give up, is on
 [Persistent workers](/remote-execution/persistent-workers).
 
+### Worker affinity activates from your config [#worker-affinity-activates-from-your-config]
+
+Unlike the other two, worker affinity has a configuration surface, and it is
+off unless you set it: `worker_affinity` on a `historical_resource`
+scheduler, which also needs `learn_from_workers: true`. Setting that block is
+the use the licence is about. Worker affinity was developed in conjunction
+with one of Trace Machina's customers, whose critical path was dominated by
+actions that download many gigabytes of inputs. Not all of its test code is
+included prior to acquiring a license.
+
+```json5
+historical_resource: {
+  learn_from_workers: true,
+  worker_affinity: {
+    candidates: 3,             // workers an action is preferred on, 1 to 16
+    min_input_bytes: "1GiB",   // only keys that fetched this much get affinity
+    max_wait_s: "60s",         // longest wait for a preferred worker
+  },
+  scheduler: { simple: { /* ... */ } },
+}
+```
+
+An action's key is its target and mnemonic, or its command when the client
+sends no target; never a mnemonic alone. A key whose runs on workers that had
+not run it fetched at least `min_input_bytes` from the CAS (bytes already in
+the worker's local store do not count) is offered first to at most
+`candidates` workers that could take it: not draining, paused or too small,
+and, for a retry, not on the node it failed on. Those that ran it most recently
+lead, then workers its key ranks highest by rendezvous hashing, so cold runs
+converge on the same few workers. When none of those is free, it waits only if
+one of them holds its inputs and no worker is held for it, at most
+`max_wait_s` and never longer than the key's cold fetch time, and then any
+worker that can run it takes it. Each new cold measurement weighs half, so one
+slow fetch fades. Smaller actions are matched exactly as without the block. The `scheduler.matching.worker_affinity`
+counter, labelled by `outcome` (`warm`, `filled`, `deferred`, `fell_back`),
+shows what it is doing.
+
 ## What the open-source build does not limit [#what-the-open-source-build-does-not-limit]
 
 Nothing in the code artificially constrains scale. Specifically, there is no
@@ -22806,7 +22924,7 @@ The honest answer, from inside this repository, is that the paid tier is not
 a different codebase, so this documentation cannot enumerate its feature list
 by reading the source. What can be said accurately:
 
-It carries the licence for the two Business Source modules in shared,
+It carries the licence for the three Business Source modules in shared,
 production and commercial settings, which for most teams running metrics-driven
 operations is the substantive difference, since as shown above there is no way
 to run without touching that module.
@@ -22852,9 +22970,10 @@ status to print.
   <Accordion title="Can I run NativeLink commercially for free?" id="can-i-run-nativelink-commercially-for-free">
     Running it as your own build infrastructure is internal use, which the
     Functional Source License permits regardless of whether your company is
-    commercial. The separate question is the two Business Source modules:
+    commercial. The separate question is the three Business Source modules:
     metrics in a shared or production setting needs a licence, and metrics
-    cannot be switched off. Read the
+    cannot be switched off. Worker affinity needs one as soon as you
+    configure it. Read the
     [licence page](https://nativelink.com/license) against your actual
     situation rather than inferring from this summary.
   </Accordion>
@@ -22882,7 +23001,7 @@ status to print.
   <Accordion title="Is there a feature I can only get by paying?" id="is-there-a-feature-i-can-only-get-by-paying">
     Not in the binary. Every code path in the open-source distribution runs in
     the open-source distribution; that is the point of the section above about
-    enforcement. What you buy is the entitlement to two of those paths in
+    enforcement. What you buy is the entitlement to three of those paths in
     settings the Business Source License restricts, plus the managed service
     and support that sit outside the repository entirely.
   </Accordion>
@@ -22891,6 +23010,7 @@ status to print.
 <SourceLink file="LICENSE" symbol="Grant of Future License" />
 <SourceLink file="nativelink-util/src/metrics.rs" symbol="CACHE_METRICS" />
 <SourceLink file="nativelink-worker/src/running_actions_manager.rs" symbol="action_supports_persistent_workers" />
+<SourceLink file="nativelink-scheduler/src/worker_affinity.rs" symbol="WorkerAffinity" />
 
 <NextStep href="/getting-started/shared-cache" title="Shared cache">
   The self-host-or-Enterprise decision worked through as an operational question
@@ -23176,8 +23296,8 @@ works. **Time:** thirty minutes, most of it one-time setup.
 
 NativeLink accepts contributions from anyone. The process is more specific
 than most projects' (signed commits, a fork, one commit per pull request,
-review in Reviewable rather than in GitHub's own UI), and the specificity is
-deliberate: it keeps `main` a linear history of signed, reviewable commits.
+and review on the GitHub pull request), and the specificity is
+deliberate: it keeps `main` a linear history of signed commits.
 <SourceLink file="CONTRIBUTING.md" symbol="CONTRIBUTING.md" />
 is the authoritative version; this page is the orientation around it.
 
@@ -23279,9 +23399,8 @@ as a pull request from a fork.
     The word "and" in a title is the signal to split the commit.
   </li>
   <li>
-    **Push and open the PR** from your fork, then click the purple
-    **Reviewable** button on the GitHub page to add reviewers with
-    `+@somereviewer`. Review conversation happens there.
+    **Push and open the PR** from your fork, then request reviewers on the
+    pull request. Review conversation happens there.
   </li>
   <li>
     **Revise with `--amend`, not a follow-up commit.**
@@ -23291,8 +23410,8 @@ as a pull request from a fork.
     git push -f
     ```
 
-    Reviewable keeps the diff between commit versions visible, so nothing is
-    lost by rewriting, and the branch stays one commit, which is what lands.
+    The branch stays one commit, which is what lands. Comment on the pull
+    request to point reviewers at what changed.
   </li>
 </Steps>
 
@@ -23337,10 +23456,13 @@ gets you past those in one read.
 
 Your contribution is licensed under the license that applies to the file or
 module you change. Most of the repository is `FSL-1.1-Apache-2.0`; a handful
-of files are Apache-2.0; and two areas,
-`nativelink-util/src/metrics.rs` and everything under
-`nativelink-worker/src/persistent_worker/`, are **Business Source
-License**. Copy the header from the file next to the one you are creating
+of files are Apache-2.0; and three areas,
+`nativelink-util/src/metrics.rs`, everything under
+`nativelink-worker/src/persistent_worker/`, and worker affinity
+(`nativelink-scheduler/src/worker_affinity.rs` and its test), are
+**Business Source License**. The hooks worker affinity adds to the
+FSL-licensed scheduler files stay FSL; keep the logic itself in
+`worker_affinity.rs`. Copy the header from the file next to the one you are creating
 rather than from memory.
 
 Meaningful contributors may be eligible for license waivers on the Business
@@ -23368,14 +23490,14 @@ depending on one.
     cryptographically signed.
   </Accordion>
   <Accordion title="I need to change something after review started." id="change-after-review">
-    Amend and force-push. `git commit --amend && git push -f`. Reviewable
-    tracks the diff between commit versions, so reviewers can see exactly
-    what you changed without a follow-up commit polluting the history.
+    Amend and force-push. `git commit --amend && git push -f`. The branch
+    stays one commit. Comment on the pull request so reviewers can see what
+    changed.
   </Accordion>
   <Accordion title="How long until someone looks at my PR?" id="how-long-until-review">
     Every PR is reviewed by a core contributor, including PRs from core
     contributors. No turnaround is published; if a PR goes quiet,
-    comment on it or ping in the Reviewable thread.
+    comment on the pull request.
   </Accordion>
 </Accordions>
 
@@ -23947,7 +24069,6 @@ are introspecting structure or graphing a number. See
 
 | Directory | What it is |
 | --- | --- |
-| `deploy/` | Chromium checkout helper (`chromium-example/build_chromium_tests.sh`) |
 | `deployment-examples/` | Reference deployments you copy and adapt: `docker-compose`, `metrics`, `persistent-workers`, `rhel` |
 | `integration_tests/` | Shell-driven end-to-end suites plus BuildStream, Buck2 and Mongo harnesses |
 | `local-remote-execution/` | The Nix-based LRE toolchain generation; see [LRE](/explanations/lre) |
@@ -23955,12 +24076,6 @@ are introspecting structure or graphing a number. See
 | `tools/` | Nix modules, pre-commit hooks, toolchain definitions, CI helpers |
 | `web/` | The docs and marketing sites: pnpm workspace, **not** part of the Bazel build |
 | `assets/` | The logo SVGs |
-
-<Callout type="info" title="`deploy/` and `deployment-examples/` are two different things">
-  They are not alternative spellings of each other. `deploy/` checks out
-  Chromium for a local build. `deployment-examples/` is the copyable
-  manifests.
-</Callout>
 
 ## Conventions you will notice immediately [#conventions-you-will-notice-immediately]
 
@@ -23974,10 +24089,12 @@ configuration of its own; all of it is centralised in the root
 `[workspace.lints]`.
 
 Three license headers are in use. FSL-1.1-Apache-2.0 is the default and
-covers the overwhelming majority of files; a handful are Apache-2.0; and two
+covers the overwhelming majority of files; a handful are Apache-2.0; and three
 areas are **Business Source License**:
-`nativelink-util/src/metrics.rs` and all of
-`nativelink-worker/src/persistent_worker/`. Copy the header from the file
+`nativelink-util/src/metrics.rs`, all of
+`nativelink-worker/src/persistent_worker/`, and worker affinity
+(`nativelink-scheduler/src/worker_affinity.rs` and its test,
+`nativelink-scheduler/tests/worker_affinity_test.rs`). Copy the header from the file
 next to the one you are creating rather than from memory.
 
 ## Common questions [#common-questions]
@@ -24256,8 +24373,9 @@ for one.
   <Accordion title="Which license header do I put on a new file?" id="which-license-header">
     Copy it from the file next to yours. FSL-1.1-Apache-2.0 is the default;
     `nativelink-util/src/metrics.rs` and everything under
-    `nativelink-worker/src/persistent_worker/` are Business Source License,
-    and a handful of files are Apache-2.0.
+    `nativelink-worker/src/persistent_worker/` and worker affinity
+    (`nativelink-scheduler/src/worker_affinity.rs` and its test) are Business
+    Source License, and a handful of files are Apache-2.0.
   </Accordion>
   <Accordion title="`cargo fmt` keeps fighting with CI. Why?" id="cargo-fmt-fights-ci">
     The formatting config uses nightly-only options. Stable `cargo fmt`
@@ -24835,45 +24953,52 @@ The shape of it:
   <li>
     **Create a signed tag on the release commit**: `git tag -s v1.x.y`, with
     the tag message equal to the tag name. Use the `v<major>.<minor>.<patch>`
-    form: the image workflow fires on any tag, but the config-reference
-    workflow only fires on `v1.*`.
+    form: only those tags start a release.
   </li>
   <li>
-    **Push the tag to your fork first.** That triggers the image workflow in
-    your own repository, which is the dry run. Only push to `upstream` once
-    it is green.
+    **Push the tag upstream.** That starts a `nativelink-post-merge` build of
+    the tag on Buildkite, which starts a `nativelink-deploy` build that
+    builds the binaries, pushes the images, signs every asset and uploads
+    them to a draft release, in about an hour. Forks run nothing, so to try
+    the images first, start a `nativelink-core-eng-individual` build of the
+    release commit with `CI_FULL=1`.
   </li>
   <li>
-    **Confirm the config reference regenerated.** Pushing the tag upstream
-    triggers `config-reference.yaml`, which opens an auto-merging PR against
-    `main`. If it did not fire, re-run it from the Actions tab or regenerate
-    by hand with
+    **Check the draft's assets** once `Sign and upload v1.x.y` is green: 29
+    files. For each target, a `.tar.gz` (Unix) or `.zip` (Windows) and an
+    `.spdx.json` SBOM, each with its `.sig` and `.pem`; then the release's
+    `.sha256` checksums, with their `.sig` and `.pem`, and the
+    `.intoto.jsonl` provenance over them, with its `.pem`.
+  </li>
+  <li>
+    **Write the release notes on the draft**, attributing every entry to its
+    author.
+  </li>
+  <li>
+    **Publish** by unblocking the deploy build's `Publish v1.x.y` step once
+    its image steps are green, and not before: opened early, it publishes as
+    soon as signing ends. The same build then checks the release references
+    and opens the config reference pull request. If that step failed,
+    regenerate by hand with
     `pnpm run --filter @nativelink/docs gen:config-reference v1.x.y`.
-  </li>
-  <li>
-    **Write the release notes**, attributing every entry to its author, then
-    publish. Publishing is what triggers the signed-artifacts workflow.
-  </li>
-  <li>
-    **Verify the assets landed**: for each target, a `.tar.gz` (Unix) or `.zip`
-    (Windows) plus its `.sig` and `.pem`, an `.spdx.json` SBOM, and an
-    `.intoto.jsonl` provenance file.
   </li>
 </Steps>
 
 ## What the tag triggers [#what-the-tag-triggers]
 
-| Workflow | Fires on | Produces |
+| Buildkite step file | Runs on | Produces |
 | --- | --- | --- |
-| `tagged_image.yaml` | Any tag push | Four OCI images pushed to GHCR |
-| `image.yaml` | Push to `main` (and pull requests, for the build) | A `YYYY-MM-DD-<sha>` image plus a Trivy scan |
-| `config-reference.yaml` | `v1.*` tags, and weekly | Regenerated config reference, auto-merged |
-| `release.yaml` | Publishing a GitHub Release | Signed binaries, SBOMs, SLSA provenance |
+| `.buildkite/release.yml` | `nativelink-post-merge`, for a `v*.*.*` tag push | A `nativelink-deploy` release build of the tag |
+| `.buildkite/deploy/release.yml` | `nativelink-deploy`, started by the above | Four OCI images tagged with the release; the Linux binaries, the macOS binary from a hosted Mac and the Windows binary, signed on a draft release; then publishing, the release references check and the config reference PR |
+| `.buildkite/deploy/images.yml` | `nativelink-deploy`, for each push to `main` | A `YYYY-MM-DD-<sha>` image plus a Trivy scan |
+| `.buildkite/deploy/config-reference.yml` | `nativelink-deploy`, weekly | Regenerated config reference PR |
 
-`release.yaml` builds four targets (`x86_64-unknown-linux-musl`,
+The release covers four targets (`x86_64-unknown-linux-musl`,
 `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` and
-`x86_64-pc-windows-msvc`), signs each with keyless Sigstore cosign, and attaches
-SLSA Build Level 3 provenance.
+`x86_64-pc-windows-msvc`), and signs each with keyless Sigstore cosign as the
+`nativelink-deploy` pipeline. Its provenance is a signed statement of which
+pipeline built which commit, over the release's checksums. It is not SLSA
+Build Level 3, which only GitHub's generator provides.
 
 <Callout type="info" title="Cosign is pinned to v2.5.3 on purpose">
   Cosign v3 stopped emitting the separate `.sig` and `.pem` files. The
@@ -24885,11 +25010,15 @@ SLSA Build Level 3 provenance.
 Verify any asset locally:
 
 ```bash
-slsa-verifier verify-artifact nativelink-1.x.y-x86_64-unknown-linux-musl.tar.gz \
-  --provenance-path nativelink-1.x.y.intoto.jsonl \
-  --source-uri github.com/TraceMachina/nativelink \
-  --source-tag v1.x.y
+cosign verify-blob nativelink-1.x.y-x86_64-unknown-linux-musl.tar.gz \
+  --signature nativelink-1.x.y-x86_64-unknown-linux-musl.tar.gz.sig \
+  --certificate nativelink-1.x.y-x86_64-unknown-linux-musl.tar.gz.pem \
+  --certificate-identity https://buildkite.com/trace-machina/nativelink-deploy \
+  --certificate-oidc-issuer https://agent.buildkite.com
 ```
+
+Releases from before the move to Buildkite were signed by GitHub Actions, with
+SLSA provenance that `slsa-verifier` checks.
 
 ## What the version number promises [#what-the-version-number-promises]
 
@@ -24953,9 +25082,11 @@ versions do not need regenerating.
     commit, not an interface.
   </Accordion>
   <Accordion title="A release shipped without signed assets. Can it be fixed?" id="backfill-signed-assets">
-    Yes. Re-run `Signed release artifacts` from the Actions tab with the tag
-    as the input; it rebuilds, re-signs, and attaches the assets to the
-    existing release.
+    Yes. Set the release back to draft, delete the tag upstream and push the
+    same tag again; the deploy build the push starts signs and attaches the
+    assets, and unblocking `Publish v1.x.y` publishes it. Publishing marks it as
+    the latest release, so for an older release, mark the newest one latest
+    again afterwards. `CONTRIBUTING.md` has the commands.
   </Accordion>
   <Accordion title="Which version do the docs describe?" id="which-version-do-docs-describe">
     The configuration reference is generated per release and version-switched

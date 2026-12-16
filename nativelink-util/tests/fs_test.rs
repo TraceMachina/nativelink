@@ -76,6 +76,57 @@ async fn hard_link_many_links_in_order_and_isolates_failures()
     Ok(())
 }
 
+/// A file at its filesystem's link limit (65,000 on ext4) still gets its
+/// inputs: `hard_link` and `hard_link_many` copy it, with its mode, instead of
+/// failing. Linux only, and a no-op where links never run out, as on tmpfs;
+/// APFS takes hundreds of thousands of links to one file.
+#[cfg(target_os = "linux")]
+#[nativelink_test]
+async fn hard_link_copies_a_file_at_its_link_limit() -> Result<(), Box<dyn core::error::Error>> {
+    use nativelink_util::fs::hard_link;
+
+    let dir = env::temp_dir().join("hard_link_limit_test");
+    drop(remove_dir_all(&dir).await);
+    fs::create_dir_all(&dir)?;
+    let src = dir.join("src");
+    fs::write(&src, "export { default } from '@mui/material/SvgIcon';")?;
+    fs::set_permissions(&src, Permissions::from_mode(0o555))?;
+
+    let mut at_limit = false;
+    for i in 0..70_000 {
+        match fs::hard_link(&src, dir.join(format!("fill{i}"))) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::TooManyLinks => {
+                at_limit = true;
+                break;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if !at_limit {
+        remove_dir_all(&dir).await?;
+        return Ok(());
+    }
+
+    hard_link(&src, dir.join("one.dst")).await?;
+    let results = hard_link_many(vec![
+        (src.clone(), dir.join("many_a.dst")),
+        (src.clone(), dir.join("many_b.dst")),
+    ])
+    .await?;
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+
+    for dst in ["one.dst", "many_a.dst", "many_b.dst"] {
+        let meta = fs::metadata(dir.join(dst))?;
+        assert_ne!(meta.ino(), fs::metadata(&src)?.ino(), "{dst} is a copy");
+        assert_eq!(meta.mode() & 0o777, 0o555, "{dst} keeps the mode");
+        assert_eq!(fs::read(dir.join(dst))?, fs::read(&src)?);
+    }
+
+    remove_dir_all(&dir).await?;
+    Ok(())
+}
+
 /// `clone_file_many` is the batch for files that must not share an inode: each
 /// destination is a file of its own with its source's contents and mode, one
 /// result per input, positionally aligned. A missing source is `NotFound`,
@@ -310,4 +361,83 @@ fn read_dir_needs_only_one_blocking_thread() -> Result<(), Box<dyn core::error::
         drop(read_dir);
         Ok(())
     })
+}
+
+#[nativelink_test]
+async fn ensure_dir_writable_mode_repairs_readonly_dir() -> Result<(), Box<dyn core::error::Error>>
+{
+    let dir = env::temp_dir().join("ensure_dir_writable_mode_test");
+    drop(remove_dir_all(&dir).await);
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, Permissions::from_mode(0o500))?;
+
+    nativelink_util::fs::ensure_dir_writable_mode(&dir).await?;
+
+    assert_eq!(fs::metadata(&dir)?.permissions().mode() & 0o777, 0o755);
+    remove_dir_all(&dir).await?;
+    Ok(())
+}
+
+#[nativelink_test]
+async fn set_file_mode_readonly_async_and_sync_set_expected_modes()
+-> Result<(), Box<dyn core::error::Error>> {
+    let dir = env::temp_dir().join("set_file_mode_readonly_test");
+    drop(remove_dir_all(&dir).await);
+    fs::create_dir_all(&dir)?;
+
+    let async_ro = dir.join("async_ro");
+    let async_exec = dir.join("async_exec");
+    let sync_ro = dir.join("sync_ro");
+    let sync_exec = dir.join("sync_exec");
+    for path in [&async_ro, &async_exec, &sync_ro, &sync_exec] {
+        fs::write(path, "data")?;
+    }
+
+    nativelink_util::fs::set_file_mode_readonly(&async_ro, false).await?;
+    nativelink_util::fs::set_file_mode_readonly(&async_exec, true).await?;
+    nativelink_util::fs::set_file_mode_readonly_sync(&sync_ro, false)?;
+    nativelink_util::fs::set_file_mode_readonly_sync(&sync_exec, true)?;
+
+    assert_eq!(fs::metadata(&async_ro)?.permissions().mode() & 0o777, 0o444);
+    assert_eq!(
+        fs::metadata(&async_exec)?.permissions().mode() & 0o777,
+        0o555
+    );
+    assert_eq!(fs::metadata(&sync_ro)?.permissions().mode() & 0o777, 0o444);
+    assert_eq!(
+        fs::metadata(&sync_exec)?.permissions().mode() & 0o777,
+        0o555
+    );
+
+    // Exercise `FileSlot::advise_dontneed` (no-op on non-Linux, posix_fadvise on Linux).
+    let slot = nativelink_util::fs::open_file(&async_ro, 0, u64::MAX)
+        .await?
+        .into_inner();
+    slot.advise_dontneed();
+    drop(slot);
+
+    remove_dir_all(&dir).await?;
+    Ok(())
+}
+
+#[nativelink_test]
+async fn symlink_creates_file_and_dir_links() -> Result<(), Box<dyn core::error::Error>> {
+    let dir = env::temp_dir().join("fs_symlink_test");
+    drop(remove_dir_all(&dir).await);
+    fs::create_dir_all(dir.join("target_dir"))?;
+    let target_file = dir.join("target.txt");
+    fs::write(&target_file, "hello")?;
+
+    let file_link = dir.join("link_to_file");
+    let dir_link = dir.join("link_to_dir");
+    nativelink_util::fs::symlink("target.txt", &file_link).await?;
+    nativelink_util::fs::symlink("target_dir", &dir_link).await?;
+
+    assert_eq!(fs::read_to_string(&file_link)?, "hello");
+    assert!(fs::metadata(&dir_link)?.is_dir());
+    assert!(fs::symlink_metadata(&file_link)?.is_symlink());
+    assert!(fs::symlink_metadata(&dir_link)?.is_symlink());
+
+    remove_dir_all(&dir).await?;
+    Ok(())
 }

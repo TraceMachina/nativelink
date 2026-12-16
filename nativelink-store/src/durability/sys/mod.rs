@@ -12,16 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Gives AWS-LC's glibc-named libc references a definition on musl targets.
-//! See `aws_lc_musl_shims.c` for the why; Bazel gets the same objects through
-//! the `aws_lc_musl_shims` target in `BUILD.bazel`.
+#[cfg(target_os = "macos")]
+mod coalescer;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
+mod windows;
 
-fn main() {
-    println!("cargo:rerun-if-changed=aws_lc_musl_shims.c");
-    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {
-        cc::Build::new()
-            .file("aws_lc_musl_shims.c")
-            .warnings(true)
-            .compile("aws_lc_musl_shims");
-    }
-}
+#[cfg(target_os = "linux")]
+pub(super) use linux::*;
+#[cfg(target_os = "macos")]
+pub(super) use macos::*;
+#[cfg(windows)]
+pub(super) use windows::*;

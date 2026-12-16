@@ -37,10 +37,7 @@ export RBE_tls_ca_cert=/etc/nativelink/tls/ca.crt
 ```
 
 `SISO_REAPI_INSTANCE` must match an `instance_name` your NativeLink
-server exposes. The repository's own Chromium example uses the default
-empty instance name (`SISO_REAPI_INSTANCE=''`) and also sets
-`SISO_REAPI_CAS_ADDRESS` to the same endpoint:
-<SourceLink file="deploy/chromium-example/build_chromium_tests.sh" symbol="deploy/chromium-example/build_chromium_tests.sh" />.
+server exposes.
 
 For local development against a non-TLS NativeLink:
 

@@ -66,45 +66,52 @@ The shape of it:
   <li>
     **Create a signed tag on the release commit**: `git tag -s v1.x.y`, with
     the tag message equal to the tag name. Use the `v<major>.<minor>.<patch>`
-    form: the image workflow fires on any tag, but the config-reference
-    workflow only fires on `v1.*`.
+    form: only those tags start a release.
   </li>
   <li>
-    **Push the tag to your fork first.** That triggers the image workflow in
-    your own repository, which is the dry run. Only push to `upstream` once
-    it is green.
+    **Push the tag upstream.** That starts a `nativelink-post-merge` build of
+    the tag on Buildkite, which starts a `nativelink-deploy` build that
+    builds the binaries, pushes the images, signs every asset and uploads
+    them to a draft release, in about an hour. Forks run nothing, so to try
+    the images first, start a `nativelink-core-eng-individual` build of the
+    release commit with `CI_FULL=1`.
   </li>
   <li>
-    **Confirm the config reference regenerated.** Pushing the tag upstream
-    triggers `config-reference.yaml`, which opens an auto-merging PR against
-    `main`. If it did not fire, re-run it from the Actions tab or regenerate
-    by hand with
+    **Check the draft's assets** once `Sign and upload v1.x.y` is green: 29
+    files. For each target, a `.tar.gz` (Unix) or `.zip` (Windows) and an
+    `.spdx.json` SBOM, each with its `.sig` and `.pem`; then the release's
+    `.sha256` checksums, with their `.sig` and `.pem`, and the
+    `.intoto.jsonl` provenance over them, with its `.pem`.
+  </li>
+  <li>
+    **Write the release notes on the draft**, attributing every entry to its
+    author.
+  </li>
+  <li>
+    **Publish** by unblocking the deploy build's `Publish v1.x.y` step once
+    its image steps are green, and not before: opened early, it publishes as
+    soon as signing ends. The same build then checks the release references
+    and opens the config reference pull request. If that step failed,
+    regenerate by hand with
     `pnpm run --filter @nativelink/docs gen:config-reference v1.x.y`.
-  </li>
-  <li>
-    **Write the release notes**, attributing every entry to its author, then
-    publish. Publishing is what triggers the signed-artifacts workflow.
-  </li>
-  <li>
-    **Verify the assets landed**: for each target, a `.tar.gz` (Unix) or `.zip`
-    (Windows) plus its `.sig` and `.pem`, an `.spdx.json` SBOM, and an
-    `.intoto.jsonl` provenance file.
   </li>
 </Steps>
 
 ## What the tag triggers [#what-the-tag-triggers]
 
-| Workflow | Fires on | Produces |
+| Buildkite step file | Runs on | Produces |
 | --- | --- | --- |
-| `tagged_image.yaml` | Any tag push | Four OCI images pushed to GHCR |
-| `image.yaml` | Push to `main` (and pull requests, for the build) | A `YYYY-MM-DD-<sha>` image plus a Trivy scan |
-| `config-reference.yaml` | `v1.*` tags, and weekly | Regenerated config reference, auto-merged |
-| `release.yaml` | Publishing a GitHub Release | Signed binaries, SBOMs, SLSA provenance |
+| `.buildkite/release.yml` | `nativelink-post-merge`, for a `v*.*.*` tag push | A `nativelink-deploy` release build of the tag |
+| `.buildkite/deploy/release.yml` | `nativelink-deploy`, started by the above | Four OCI images tagged with the release; the Linux binaries, the macOS binary from a hosted Mac and the Windows binary, signed on a draft release; then publishing, the release references check and the config reference PR |
+| `.buildkite/deploy/images.yml` | `nativelink-deploy`, for each push to `main` | A `YYYY-MM-DD-<sha>` image plus a Trivy scan |
+| `.buildkite/deploy/config-reference.yml` | `nativelink-deploy`, weekly | Regenerated config reference PR |
 
-`release.yaml` builds four targets (`x86_64-unknown-linux-musl`,
+The release covers four targets (`x86_64-unknown-linux-musl`,
 `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` and
-`x86_64-pc-windows-msvc`), signs each with keyless Sigstore cosign, and attaches
-SLSA Build Level 3 provenance.
+`x86_64-pc-windows-msvc`), and signs each with keyless Sigstore cosign as the
+`nativelink-deploy` pipeline. Its provenance is a signed statement of which
+pipeline built which commit, over the release's checksums. It is not SLSA
+Build Level 3, which only GitHub's generator provides.
 
 <Callout type="info" title="Cosign is pinned to v2.5.3 on purpose">
   Cosign v3 stopped emitting the separate `.sig` and `.pem` files. The
@@ -116,11 +123,15 @@ SLSA Build Level 3 provenance.
 Verify any asset locally:
 
 ```bash
-slsa-verifier verify-artifact nativelink-1.x.y-x86_64-unknown-linux-musl.tar.gz \
-  --provenance-path nativelink-1.x.y.intoto.jsonl \
-  --source-uri github.com/TraceMachina/nativelink \
-  --source-tag v1.x.y
+cosign verify-blob nativelink-1.x.y-x86_64-unknown-linux-musl.tar.gz \
+  --signature nativelink-1.x.y-x86_64-unknown-linux-musl.tar.gz.sig \
+  --certificate nativelink-1.x.y-x86_64-unknown-linux-musl.tar.gz.pem \
+  --certificate-identity https://buildkite.com/trace-machina/nativelink-deploy \
+  --certificate-oidc-issuer https://agent.buildkite.com
 ```
+
+Releases from before the move to Buildkite were signed by GitHub Actions, with
+SLSA provenance that `slsa-verifier` checks.
 
 ## What the version number promises [#what-the-version-number-promises]
 
@@ -184,9 +195,11 @@ versions do not need regenerating.
     commit, not an interface.
   </Accordion>
   <Accordion title="A release shipped without signed assets. Can it be fixed?" id="backfill-signed-assets">
-    Yes. Re-run `Signed release artifacts` from the Actions tab with the tag
-    as the input; it rebuilds, re-signs, and attaches the assets to the
-    existing release.
+    Yes. Set the release back to draft, delete the tag upstream and push the
+    same tag again; the deploy build the push starts signs and attaches the
+    assets, and unblocking `Publish v1.x.y` publishes it. Publishing marks it as
+    the latest release, so for an older release, mark the newest one latest
+    again afterwards. `CONTRIBUTING.md` has the commands.
   </Accordion>
   <Accordion title="Which version do the docs describe?" id="which-version-do-docs-describe">
     The configuration reference is generated per release and version-switched

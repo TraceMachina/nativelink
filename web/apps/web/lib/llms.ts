@@ -191,8 +191,8 @@ speaks the Remote Execution API works without modification.`,
 with no limit on cores or machines: the distributed scheduler, remote
 cache and remote execution, every supported build system (${BUILD_SYSTEMS_SENTENCE}),
 on AWS, GCP, Azure or your own hardware, with community support on Slack. Most
-of the repository is FSL-1.1-Apache-2.0; metrics and remote persistent workers
-are Business Source Licensed, so sharing one deployment across a team in
+of the repository is FSL-1.1-Apache-2.0; metrics, remote persistent workers and
+worker affinity are Business Source Licensed, so sharing one deployment across a team in
 production needs an Enterprise licence (${SITE}/license). Start at ${DOCS}.
 
 **Enterprise: unlimited cores and machines.** It runs entirely in your

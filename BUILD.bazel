@@ -65,6 +65,8 @@ rust_test(
     crate = ":nativelink_lib",
     proc_macro_deps = ["//nativelink-macro"],
     deps = [
+        "//nativelink-proto",
+        "@crates//:rcgen",
         "@crates//:reqwest",
         "@crates//:tracing-test",
     ],
@@ -184,4 +186,10 @@ genrule(
     name = "chunking_test_artifact",
     outs = ["chunking_test_artifact.txt"],
     cmd = "seq 1 1000000 > \"$@\"",
+)
+
+platform(
+    name = "windows_msvc",
+    constraint_values = ["@llvm//constraints/windows/abi:msvc"],
+    parents = ["@platforms//host"],
 )
