@@ -21,7 +21,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use nativelink_config::cas_server::WithInstanceName;
-use nativelink_config::stores::{CommonObjectSpec, ExperimentalAwsSpec, MemorySpec, StoreSpec};
+use nativelink_config::stores::{
+    CommonObjectSpec, ExperimentalAwsSpec, MemorySpec, StoreSpec, VerifySpec,
+};
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
@@ -43,12 +45,13 @@ use nativelink_store::s3_store::S3Store;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
-use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
+use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, make_ctx_for_hash_func};
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
+use opentelemetry::context::FutureExt;
 use pretty_assertions::assert_eq;
 use prost::Message;
 use prost_types::Timestamp;
@@ -2107,5 +2110,109 @@ async fn chunking_infers_blake3_when_digest_function_unset()
         .await?
         .into_inner();
     assert_eq!(split_response.chunk_digests, vec![other_digest]);
+    Ok(())
+}
+
+// The same, with the CAS behind a verify store that checks hashes, as a
+// deployed CAS usually is. The verify store checks a write against the
+// function in context, and an unset request leaves the global default
+// (SHA256) there, so chunks of a BLAKE3 blob were rejected unless the
+// server writes them under the function it inferred.
+#[nativelink_test]
+async fn chunking_writes_blake3_through_a_hash_verifying_cas()
+-> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = Arc::new(StoreManager::new());
+    store_manager.add_store(
+        "main_cas",
+        store_factory(
+            &StoreSpec::Verify(Box::new(VerifySpec {
+                verify_size: true,
+                verify_hash: true,
+                backend: StoreSpec::Memory(MemorySpec::default()),
+            })),
+            &store_manager,
+            None,
+        )
+        .await?,
+    )?;
+    store_manager.add_store(
+        "chunk_index",
+        store_factory(
+            &StoreSpec::Memory(MemorySpec::default()),
+            &store_manager,
+            None,
+        )
+        .await?,
+    )?;
+    // The smallest average chunk size, so the blob below splits into many
+    // chunks that are not yet in the CAS.
+    let cas_server = make_chunking_cas_server_with_avg(&store_manager, 1024)?;
+    let store = store_manager.get_store("main_cas").unwrap();
+    let blake3 = || make_ctx_for_hash_func(DigestHasherFunc::Blake3);
+    let blake3_digest = |data: &[u8]| -> Digest {
+        let mut hasher = DigestHasherFunc::Blake3.hasher();
+        hasher.update(data);
+        hasher.finalize_digest().into()
+    };
+
+    // A blob that does not repeat, so FastCDC finds real boundaries.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let blob: Vec<u8> = (0..20_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect();
+    let blob_digest = blake3_digest(&blob);
+    store
+        .update_oneshot(
+            DigestInfo::try_from(blob_digest.clone())?,
+            blob.clone().into(),
+        )
+        .with_context(blake3()?)
+        .await?;
+
+    // Split with `digest_function` unset: the chunks are written through the
+    // verifying CAS and come back as BLAKE3 digests.
+    let split_response = cas_server
+        .split_blob(Request::new(SplitBlobRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digest: Some(blob_digest.clone()),
+            digest_function: 0,
+            chunking_function: chunking_function::Value::FastCdc2020.into(),
+        }))
+        .await?
+        .into_inner();
+    assert!(split_response.chunk_digests.len() > 1);
+    let mut offset = 0;
+    for chunk_digest in &split_response.chunk_digests {
+        let size = usize::try_from(chunk_digest.size_bytes)?;
+        assert_eq!(chunk_digest, &blake3_digest(&blob[offset..offset + size]));
+        offset += size;
+    }
+    assert_eq!(offset, blob.len());
+
+    // Splice two chunks into a new blob with `digest_function` unset: the
+    // spliced blob is written through the verifying CAS too.
+    let spliced = &split_response.chunk_digests[..2];
+    let spliced_size = usize::try_from(spliced[0].size_bytes + spliced[1].size_bytes)?;
+    let spliced_digest = blake3_digest(&blob[..spliced_size]);
+    let splice_response = cas_server
+        .splice_blob(Request::new(SpliceBlobRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digest: Some(spliced_digest.clone()),
+            chunk_digests: spliced.to_vec(),
+            digest_function: 0,
+            chunking_function: chunking_function::Value::FastCdc2020.into(),
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(splice_response.blob_digest, Some(spliced_digest.clone()));
+    let spliced_data = store
+        .get_part_unchunked(DigestInfo::try_from(spliced_digest)?, 0, None)
+        .await?;
+    assert_eq!(&spliced_data[..], &blob[..spliced_size]);
     Ok(())
 }
