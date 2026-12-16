@@ -45,6 +45,7 @@ use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::store_trait::Store;
+use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn, spawn_blocking, tls_utils};
 use opentelemetry::context::Context;
 use parking_lot::Mutex;
@@ -52,7 +53,7 @@ use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::{process, time};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Streaming, async_trait};
-use tracing::{Level, debug, error, event, info, info_span, instrument, trace, warn};
+use tracing::{Instrument, Level, debug, error, event, info, info_span, instrument, trace, warn};
 
 use crate::running_actions_manager::{
     ExecutionConfiguration, MISSING_INPUT_ERROR_TIP, Metrics as RunningActionManagerMetrics,
@@ -662,7 +663,6 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
 
                             let execute_request = start_execute.execute_request.as_ref();
                             let operation_id = start_execute.operation_id.clone();
-                            let operation_id_to_log = operation_id.clone();
                             let tracked_operation_id = operation_id.clone();
                             let maybe_instance_name = execute_request.map(|v| v.instance_name.clone());
                             let action_digest = execute_request.and_then(|v| v.action_digest.clone());
@@ -670,6 +670,49 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 .ok_or_else(|| make_input_err!("Expected execute_request to be set"))
                                 .and_then(|v| DigestHasherFunc::try_from(v.digest_function))
                                 .err_tip(|| "In LocalWorkerImpl::new()")?;
+
+                            let action_digest_str = action_digest
+                                .as_ref()
+                                .map(|digest| format!("{}/{}", digest.hash, digest.size_bytes));
+                            let action_span = info_span!(
+                                "worker.run_action",
+                                operation_id = operation_id.as_str(),
+                                worker_id = self.worker_id.as_str(),
+                                digest_function = digest_hasher.to_string(),
+                                action_digest = action_digest_str.as_deref().unwrap_or_default(),
+                                bazel.tool_invocation_id = tracing::field::Empty,
+                                bazel.correlated_invocations_id = tracing::field::Empty,
+                                bazel.action_id = tracing::field::Empty,
+                                bazel.action_mnemonic = tracing::field::Empty,
+                                bazel.target_id = tracing::field::Empty,
+                                exit_code = tracing::field::Empty,
+                            );
+                            if let Some(metadata) = start_execute.request_metadata.as_ref() {
+                                if !metadata.tool_invocation_id.is_empty() {
+                                    action_span.record(
+                                        "bazel.tool_invocation_id",
+                                        metadata.tool_invocation_id.as_str(),
+                                    );
+                                }
+                                if !metadata.correlated_invocations_id.is_empty() {
+                                    action_span.record(
+                                        "bazel.correlated_invocations_id",
+                                        metadata.correlated_invocations_id.as_str(),
+                                    );
+                                }
+                                if !metadata.action_id.is_empty() {
+                                    action_span.record("bazel.action_id", metadata.action_id.as_str());
+                                }
+                                if !metadata.action_mnemonic.is_empty() {
+                                    action_span.record(
+                                        "bazel.action_mnemonic",
+                                        metadata.action_mnemonic.as_str(),
+                                    );
+                                }
+                                if !metadata.target_id.is_empty() {
+                                    action_span.record("bazel.target_id", metadata.target_id.as_str());
+                                }
+                            }
 
                             let start_action_fut = {
                                 let precondition_script_cfg = self.config.experimental_precondition_script.clone();
@@ -706,7 +749,12 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 let single_use = self.config.single_use;
                                 self.metrics.clone().wrap(move |metrics| async move {
                                     metrics.preconditions.wrap(preconditions_met(precondition_script_cfg, &extra_envs, precondition_timeout))
-                                    .and_then(|()| running_actions_manager.create_and_add_action(worker_id, start_execute))
+                                    .instrument(info_span!("worker.preconditions"))
+                                    .and_then(|()| {
+                                        running_actions_manager
+                                            .create_and_add_action(worker_id, start_execute)
+                                            .instrument(info_span!("worker.create_and_add_action"))
+                                    })
                                     .map(move |r| {
                                         // Now that we either failed or registered our action, we can
                                         // consider the action to no longer be in transit.
@@ -721,7 +769,12 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                         action
                                             .clone()
                                             .prepare_action()
-                                            .and_then(RunningAction::execute)
+                                            .instrument(info_span!("worker.prepare_action"))
+                                            .and_then(|action| {
+                                                action
+                                                    .execute()
+                                                    .instrument(info_span!("worker.execute"))
+                                            })
                                             .and_then(|result| async move {
                                                 // Reusable workers release their slot during upload.
                                                 // A single-use worker must never advertise another slot.
@@ -730,11 +783,18 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                 }
                                                 Ok(result)
                                             })
-                                            .and_then(RunningAction::upload_results)
+                                            .and_then(|action| {
+                                                action
+                                                    .upload_results()
+                                                    .instrument(info_span!("worker.upload_results"))
+                                            })
                                             .and_then(|action| async move {
                                                 let resource_usage = action.resource_usage();
                                                 let do_not_cache = action.do_not_cache();
-                                                let action_result = action.get_finished_result().await?;
+                                                let action_result = action
+                                                    .get_finished_result()
+                                                    .instrument(info_span!("worker.get_finished_result"))
+                                                    .await?;
                                                 Ok(FinishedActionResult {
                                                     action_result,
                                                     resource_usage,
@@ -743,7 +803,11 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                             })
                                             // Note: We need ensure we run cleanup even if one of the other steps fail.
                                             .then(|result| async move {
-                                                if let Err(e) = action.cleanup().await {
+                                                if let Err(e) = action
+                                                    .cleanup()
+                                                    .instrument(info_span!("worker.cleanup"))
+                                                    .await
+                                                {
                                                     return Result::<FinishedActionResult, Error>::Err(e).merge(result);
                                                 }
                                                 result
@@ -754,6 +818,8 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
 
                             let make_publish_future = {
                                 let mut grpc_client = self.grpc_client.clone();
+                                let publish_span = action_span.clone();
+                                let record_span = action_span.clone();
 
                                 let running_actions_manager = self.running_actions_manager.clone();
                                 let ac_saves = Arc::clone(&self.ac_saves);
@@ -763,9 +829,12 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                         .err_tip(|| "`instance_name` could not be resolved; this is likely an internal error in local_worker.")?;
                                     match res {
                                         Ok(FinishedActionResult { mut action_result, resource_usage, do_not_cache }) => {
+                                            record_span.record("exit_code", action_result.exit_code);
                                             // Save in the action cache before notifying the scheduler that we've completed.
                                             if let Some(digest_info) = action_digest.clone().and_then(|action_digest| action_digest.try_into().ok()) {
-                                                action_result = save_action_result(Arc::clone(&ac_saves), Arc::clone(&running_actions_manager), digest_info, action_result, digest_hasher, do_not_cache).await;
+                                                action_result = save_action_result(Arc::clone(&ac_saves), Arc::clone(&running_actions_manager), digest_info, action_result, digest_hasher, do_not_cache)
+                                                    .instrument(info_span!("worker.cache_action_result"))
+                                                    .await;
                                             }
                                             let resource_usage = resource_usage.map(|mut resource_usage| {
                                                 resource_usage.operation_id.clone_from(&operation_id);
@@ -782,6 +851,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                     resource_usage,
                                                 }
                                             )
+                                            .instrument(info_span!("worker.report_result"))
                                             .await
                                             .err_tip(|| "Error while calling execution_response")?;
                                         },
@@ -833,19 +903,26 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                     operation_id,
                                                     result: Some(execute_result::Result::ExecuteResponse(action_stage.into())),
                                                     resource_usage: None,
-                                                }).await.err_tip(|| "Error calling execution_response with missing inputs")?;
+                                                })
+                                                .instrument(info_span!("worker.report_result"))
+                                                .await
+                                                .err_tip(|| "Error calling execution_response with missing inputs")?;
                                             } else {
                                                 grpc_client.execution_response(ExecuteResult{
                                                     instance_name,
                                                     operation_id,
                                                     result: Some(execute_result::Result::InternalError(e.into())),
                                                     resource_usage: None,
-                                                }).await.err_tip(|| "Error calling execution_response with error")?;
+                                                })
+                                                .instrument(info_span!("worker.report_result"))
+                                                .await
+                                                .err_tip(|| "Error calling execution_response with error")?;
                                             }
                                         },
                                     }
                                     Ok(())
                                 }
+                                .instrument(publish_span)
                             };
 
                             let add_future_channel = add_future_channel.clone();
@@ -856,17 +933,13 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             let start_action_fut: BoxFuture<'static, Result<FinishedActionResult, Error>> =
                                 start_action_fut.boxed();
                             let launch = {
-                                let span = info_span!(
-                                    "worker_start_action_ctx",
-                                    operation_id = operation_id_to_log,
-                                    digest_function = %digest_hasher.to_string(),
-                                );
+                                let launch_span = action_span.clone();
                                 move || {
-                                    span.in_scope(|| {
-                                        let _guard = Context::current_with_value(digest_hasher)
-                                            .attach();
-                                        spawn!("worker_start_action", start_action_fut)
-                                    })
+                                    JoinHandleDropGuard::new(background_spawn!(
+                                        span: launch_span,
+                                        ctx: Some(Context::current_with_value(digest_hasher)),
+                                        fut: start_action_fut
+                                    ))
                                 }
                             };
 
@@ -878,6 +951,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             let running_operations_fail = running_operations.clone();
                             let tracked_done = tracked_operation_id.clone();
                             let tracked_fail = tracked_operation_id.clone();
+                            let log_span = action_span.clone();
                             // Counted from the dispatch, so the next one is
                             // admitted against this slot while the
                             // acknowledgement is still on its way.
@@ -887,7 +961,12 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             futures.push(
                                 async move {
                                     if let Some(acknowledgement) = acknowledgement {
-                                        acknowledgement.await?;
+                                        acknowledgement
+                                            .instrument(info_span!(
+                                                parent: &action_span,
+                                                "worker.execute_accepted"
+                                            ))
+                                            .await?;
                                     }
                                     if let Some(accepted_action) = spent_mark {
                                         accepted_action.store(true, Ordering::Release);
@@ -897,7 +976,9 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 .map(move |res| {
                                     let res = res?;
                                     if let Err(err) = &res {
-                                        error!(?err, "Error executing action");
+                                        log_span.in_scope(|| {
+                                            error!(?err, "Error executing action");
+                                        });
                                     }
                                     add_future_channel
                                         .send(make_publish_future(res).then(move |res| {
