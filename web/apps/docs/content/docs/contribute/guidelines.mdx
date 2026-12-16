@@ -12,8 +12,8 @@ works. **Time:** thirty minutes, most of it one-time setup.
 
 NativeLink accepts contributions from anyone. The process is more specific
 than most projects' (signed commits, a fork, one commit per pull request,
-review in Reviewable rather than in GitHub's own UI), and the specificity is
-deliberate: it keeps `main` a linear history of signed, reviewable commits.
+and review on the GitHub pull request), and the specificity is
+deliberate: it keeps `main` a linear history of signed commits.
 <SourceLink file="CONTRIBUTING.md" symbol="CONTRIBUTING.md" />
 is the authoritative version; this page is the orientation around it.
 
@@ -115,9 +115,8 @@ as a pull request from a fork.
     The word "and" in a title is the signal to split the commit.
   </li>
   <li>
-    **Push and open the PR** from your fork, then click the purple
-    **Reviewable** button on the GitHub page to add reviewers with
-    `+@somereviewer`. Review conversation happens there.
+    **Push and open the PR** from your fork, then request reviewers on the
+    pull request. Review conversation happens there.
   </li>
   <li>
     **Revise with `--amend`, not a follow-up commit.**
@@ -127,8 +126,8 @@ as a pull request from a fork.
     git push -f
     ```
 
-    Reviewable keeps the diff between commit versions visible, so nothing is
-    lost by rewriting, and the branch stays one commit, which is what lands.
+    The branch stays one commit, which is what lands. Comment on the pull
+    request to point reviewers at what changed.
   </li>
 </Steps>
 
@@ -207,14 +206,14 @@ depending on one.
     cryptographically signed.
   </Accordion>
   <Accordion title="I need to change something after review started." id="change-after-review">
-    Amend and force-push. `git commit --amend && git push -f`. Reviewable
-    tracks the diff between commit versions, so reviewers can see exactly
-    what you changed without a follow-up commit polluting the history.
+    Amend and force-push. `git commit --amend && git push -f`. The branch
+    stays one commit. Comment on the pull request so reviewers can see what
+    changed.
   </Accordion>
   <Accordion title="How long until someone looks at my PR?" id="how-long-until-review">
     Every PR is reviewed by a core contributor, including PRs from core
     contributors. No turnaround is published; if a PR goes quiet,
-    comment on it or ping in the Reviewable thread.
+    comment on the pull request.
   </Accordion>
 </Accordions>
 

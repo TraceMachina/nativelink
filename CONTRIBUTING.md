@@ -240,8 +240,7 @@ NativeLink doesn't allow direct commits or human-created side branches in the
    button that you can click to create a new pull request from your
    fork to the main repository.
 
-6. Once you opened the pull request, click on the purple `Reviewable` button in
-   the GitHub page for the pull request to add reviewers with `+@somereviewer`.
+6. Once you opened the pull request, request reviewers on the GitHub page.
 
    The reviewers will take it from there and guide you through any potential
    remaining issues. Feel free to ask for help if you have trouble getting CI
@@ -254,8 +253,8 @@ NativeLink doesn't allow direct commits or human-created side branches in the
 
 7. If you need to make additional changes, don't use a regular `git commit` on
    the pull request branch. Instead use `git commit --amend` and `git push -f`
-   to update the commit in-place. The changes between the commit versions will
-   remain visible in the Reviewable UI.
+   to update the commit in-place. The branch stays one commit. Comment on the
+   pull request to point reviewers at what changed.
 
 ### Using `git rebase`
 
