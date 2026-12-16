@@ -17,6 +17,7 @@ use core::fmt::Debug;
 use core::marker::PhantomData;
 use core::ops::{Bound, RangeBounds};
 use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -240,7 +241,9 @@ where
 }
 
 type RedisConnectFuture<C> = dyn Future<Output = Result<C, Error>> + Send;
-type RedisConnectFn<C> = dyn Fn() -> Pin<Box<RedisConnectFuture<C>>> + Send + Sync;
+/// Connects, and sets the flag it is given once that connection loses its
+/// server, if the connection is one that should then be resolved again.
+type RedisConnectFn<C> = dyn Fn(Arc<AtomicBool>) -> Pin<Box<RedisConnectFuture<C>>> + Send + Sync;
 
 pub struct StandardRedisManager<C>
 where
@@ -254,9 +257,10 @@ where
     /// data only if the version number matches the existing version number.
     update_if_version_matches_script: Script,
 
-    /// The client pool connecting to the backing Redis instance(s) and a Uuid
-    /// for this connection in order to avoid multiple reconnection attempts.
-    connection_manager: tokio::sync::RwLock<(C, Uuid)>,
+    /// The client pool connecting to the backing Redis instance(s), a Uuid
+    /// for this connection in order to avoid multiple reconnection attempts,
+    /// and whether this connection has lost its server since.
+    connection_manager: tokio::sync::RwLock<(C, Uuid, Arc<AtomicBool>)>,
 
     /// Serializes reconnect attempts so a Sentinel master failover triggers a
     /// single re-resolution instead of a thundering herd. Kept separate from
@@ -297,12 +301,17 @@ where
     }
 
     async fn new(connect_func: Box<RedisConnectFn<C>>) -> Result<Self, Error> {
-        let connection_manager = connect_func().await?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let connection_manager = connect_func(lost.clone()).await?;
         let update_if_version_matches_script = Script::new(LUA_VERSION_SET_SCRIPT);
         let connection = Self {
             connect_func,
             update_if_version_matches_script,
-            connection_manager: tokio::sync::RwLock::new((connection_manager, Uuid::new_v4())),
+            connection_manager: tokio::sync::RwLock::new((
+                connection_manager,
+                Uuid::new_v4(),
+                lost,
+            )),
             reconnect_lock: tokio::sync::Mutex::new(()),
             subscriptions: Mutex::new(HashSet::new()),
         };
@@ -316,7 +325,14 @@ where
 
 impl RedisManager<ConnectionManager> for StandardRedisManager<ConnectionManager> {
     async fn get_connection(&self) -> Result<(ConnectionManager, Uuid), Error> {
-        Ok(self.connection_manager.read().await.clone())
+        let (connection_manager, uuid, lost) = self.connection_manager.read().await.clone();
+        // redis-rs reopens a dropped connection to the address it was given,
+        // which after a failover or a pod replacement may be a replica or an
+        // empty new node. Ask the sentinels again rather than read from it.
+        if lost.load(Ordering::Acquire) {
+            return self.reconnect(uuid).await;
+        }
+        Ok((connection_manager, uuid))
     }
 
     async fn reconnect(&self, uuid: Uuid) -> Result<(ConnectionManager, Uuid), Error> {
@@ -325,7 +341,7 @@ impl RedisManager<ConnectionManager> for StandardRedisManager<ConnectionManager>
         {
             let guard = self.connection_manager.read().await;
             if guard.1 != uuid {
-                return Ok(guard.clone());
+                return Ok((guard.0.clone(), guard.1));
             }
         }
         // Serialize reconnect attempts on a dedicated lock so a failover storm
@@ -339,11 +355,12 @@ impl RedisManager<ConnectionManager> for StandardRedisManager<ConnectionManager>
         {
             let guard = self.connection_manager.read().await;
             if guard.1 != uuid {
-                return Ok(guard.clone());
+                return Ok((guard.0.clone(), guard.1));
             }
         }
         record_connection_reconnect("redis");
-        let mut connection_manager = (self.connect_func)().await?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let mut connection_manager = (self.connect_func)(lost.clone()).await?;
         let new_uuid = Uuid::new_v4();
         self.configure(&mut connection_manager).await?;
         let subscriptions = {
@@ -375,7 +392,7 @@ impl RedisManager<ConnectionManager> for StandardRedisManager<ConnectionManager>
                 connection_manager.psubscribe(&subscription).await?;
                 replayed.insert(subscription);
             }
-            *guard = (connection_manager.clone(), new_uuid);
+            *guard = (connection_manager.clone(), new_uuid, lost);
         }
         info!(old = %uuid, new = %new_uuid, "StandardRedisManager re-resolved the Redis master");
         Ok((connection_manager, new_uuid))
@@ -853,9 +870,12 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
     async fn connect(
         spec: RedisSpec,
         tx: UnboundedSender<PushInfo>,
+        lost: Arc<AtomicBool>,
     ) -> Result<ConnectionManager, Error> {
         let connection_timeout = Duration::from_millis(spec.connection_timeout_ms);
         let command_timeout = Duration::from_millis(spec.command_timeout_ms);
+        // Only a sentinel's answer can go stale: a standard address is the server.
+        let resolved = matches!(spec.mode, RedisMode::Sentinel);
 
         let addr = &spec.addresses[0];
         let local_addr = addr.clone();
@@ -930,7 +950,12 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
                 .set_number_of_retries(spec.retry.max_retries)
                 .set_connection_timeout(Some(connection_timeout))
                 .set_response_timeout(Some(command_timeout))
-                .set_push_sender(tx)
+                .set_push_sender(move |info: PushInfo| {
+                    if resolved && info.kind == redis::PushKind::Disconnection {
+                        lost.store(true, Ordering::Release);
+                    }
+                    tx.send(info)
+                })
         };
 
         let mut connection_manager =
@@ -971,8 +996,8 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
             Duration::from_millis(spec.health_check_timeout_ms),
             (spec.key_ttl_s > 0).then(|| Duration::from_secs(spec.key_ttl_s)),
             subscriber_channel,
-            StandardRedisManager::new(Box::new(move || {
-                Box::pin(Self::connect(spec.clone(), tx.clone()))
+            StandardRedisManager::new(Box::new(move |lost| {
+                Box::pin(Self::connect(spec.clone(), tx.clone(), lost))
             }))
             .await?,
         )
@@ -3654,7 +3679,7 @@ mod psubscribe_reconnect_race_tests {
     }
 
     /// Parses one RESP command (array of bulk strings) from the client.
-    async fn parse_command(stream: &mut TcpStream) -> Option<Vec<String>> {
+    pub(super) async fn parse_command(stream: &mut TcpStream) -> Option<Vec<String>> {
         let header = read_line(stream).await?;
         if !header.starts_with('*') {
             return Some(vec![header]);
@@ -3781,7 +3806,7 @@ mod psubscribe_reconnect_race_tests {
             // Keep the push receiver alive for the whole test.
             let (push_tx, _push_rx) = tokio::sync::mpsc::unbounded_channel();
             let url = format!("redis://127.0.0.1:{port}/?protocol=resp3");
-            let connect_func = Box::new(move || {
+            let connect_func = Box::new(move |_lost| {
                 let url = url.clone();
                 let push_tx = push_tx.clone();
                 Box::pin(async move {
@@ -3844,6 +3869,149 @@ mod psubscribe_reconnect_race_tests {
                  subscription but the live post-reconnect connection was only \
                  subscribed to {conn1_patterns:?}; keyspace notifications for \
                  \"pat\" are silently lost until the next reconnect",
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "deterministic in-test RESP servers need a hand-built runtime and raw spawns"
+)]
+mod sentinel_reresolve_tests {
+    use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+    use core::time::Duration;
+    use std::sync::Arc;
+
+    use nativelink_config::stores::{RedisMode, RedisSpec};
+    use redis::AsyncCommands;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{Notify, watch};
+
+    use super::psubscribe_reconnect_race_tests::parse_command;
+    use super::{RedisManager, RedisStore};
+
+    /// A fake node: the sentinel names the node on `master_port`; a data node
+    /// answers GET with its own name.
+    struct Node {
+        name: &'static str,
+        master_port: Arc<AtomicU16>,
+        script_hash: String,
+        accepted: AtomicUsize,
+        accepted_notify: Notify,
+        drop_all: watch::Sender<u32>,
+    }
+
+    fn bulk(s: &str) -> String {
+        format!("${}\r\n{s}\r\n", s.len())
+    }
+
+    async fn serve(mut stream: TcpStream, node: Arc<Node>) {
+        let mut dropped = node.drop_all.subscribe();
+        loop {
+            let cmd = tokio::select! {
+                cmd = parse_command(&mut stream) => cmd,
+                _ = dropped.changed() => return,
+            };
+            let Some(cmd) = cmd else { return };
+            let reply = match cmd.first().map(|c| c.to_ascii_uppercase()).as_deref() {
+                Some("HELLO") => "%3\r\n$6\r\nserver\r\n$5\r\nredis\r\n$7\r\nversion\r\n$5\r\n7.4.0\r\n$5\r\nproto\r\n:3\r\n".to_string(),
+                Some("SENTINEL") => format!(
+                    "*1\r\n%4\r\n{}{}{}{}{}:{}\r\n{}{}",
+                    bulk("name"),
+                    bulk("master"),
+                    bulk("ip"),
+                    bulk("127.0.0.1"),
+                    bulk("port"),
+                    node.master_port.load(Ordering::Acquire),
+                    bulk("flags"),
+                    bulk("master"),
+                ),
+                Some("ROLE") => "*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n".to_string(),
+                Some("SCRIPT") => bulk(&node.script_hash),
+                Some("GET") => bulk(node.name),
+                _ => "+OK\r\n".to_string(),
+            };
+            if stream.write_all(reply.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn start(name: &'static str, master_port: Arc<AtomicU16>) -> (Arc<Node>, u16) {
+        let node = Arc::new(Node {
+            name,
+            master_port,
+            script_hash: redis::Script::new(super::LUA_VERSION_SET_SCRIPT)
+                .get_hash()
+                .to_string(),
+            accepted: AtomicUsize::new(0),
+            accepted_notify: Notify::new(),
+            drop_all: watch::channel(0).0,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepting = node.clone();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                accepting.accepted.fetch_add(1, Ordering::AcqRel);
+                accepting.accepted_notify.notify_one();
+                tokio::spawn(serve(stream, accepting.clone()));
+            }
+        });
+        (node, port)
+    }
+
+    /// The master's connection drops, the sentinels now name another node,
+    /// and the old address answers again, as when the old master's pod is
+    /// replaced after a failover. redis-rs reopens its connection to the old
+    /// address on its own; the store must ask the sentinels instead of reading
+    /// from whatever answers there.
+    #[test]
+    fn reresolves_the_master_after_its_connection_drops() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let master_port = Arc::new(AtomicU16::new(0));
+            let (old, old_port) = start("old", master_port.clone()).await;
+            let (_new, new_port) = start("new", master_port.clone()).await;
+            let (_sentinel, sentinel_port) = start("sentinel", master_port.clone()).await;
+            master_port.store(old_port, Ordering::Release);
+
+            let store = RedisStore::new_standard(RedisSpec {
+                addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
+                mode: RedisMode::Sentinel,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let get = || async {
+                let (mut connection, _) = store.connection_manager.get_connection().await.unwrap();
+                connection.get::<_, String>("key").await.unwrap()
+            };
+            assert_eq!(get().await, "old");
+
+            master_port.store(new_port, Ordering::Release);
+            let before = old.accepted.load(Ordering::Acquire);
+            old.drop_all.send_modify(|generation| *generation += 1);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while old.accepted.load(Ordering::Acquire) <= before {
+                    old.accepted_notify.notified().await;
+                }
+            })
+            .await
+            .expect("redis-rs never reopened its connection to the old address");
+
+            assert_eq!(
+                get().await,
+                "new",
+                "the store read from the old master's address after its connection dropped, \
+                 instead of asking the sentinels for the master again"
             );
         });
     }
