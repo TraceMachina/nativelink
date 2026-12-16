@@ -43,6 +43,16 @@ steps:
     timeout_in_minutes: 90
     retry: *retry
 
+  # Same hosted Mac. Rebuilds the standard library with AddressSanitizer, so it
+  # is slower than the Cargo step above. It does not run on pull requests.
+  - label: ":rust: asan on macOS"
+    key: asan-macos
+    agents:
+      queue: macos
+    command: .buildkite/asan-macos.sh
+    timeout_in_minutes: 180
+    retry: *retry
+
   # CI / Cargo's Windows job runs on nativelink-deploy: deploy/cargo-windows.yml.
 
   - label: ":nix: Cargo in the dev shell"
