@@ -935,10 +935,7 @@ where
         // only two removal operations (Delete Blob, Put Block List) discard every
         // uncommitted block under the name, so a cleanup for one failed or
         // cancelled upload destroys the staged blocks of concurrent uploads of the
-        // same digest and fails their commits with InvalidBlockList. Orphaned
-        // blocks are reclaimed by Azure's collection, or earlier by an out-of-band
-        // sweep that only touches names left uncommitted far longer than any live
-        // upload can be.
+        // same digest and fails their commits with InvalidBlockList.
         self.upload_staged_blocks(&blob_path, reader, upload_size)
             .await
     }

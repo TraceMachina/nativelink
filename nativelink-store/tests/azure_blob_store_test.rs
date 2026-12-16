@@ -107,7 +107,6 @@ struct MockTransport {
     upload: Mutex<VecDeque<CannedResponse>>,
     stage_block: Mutex<VecDeque<CannedResponse>>,
     commit: Mutex<VecDeque<CannedResponse>>,
-    block_list: Mutex<VecDeque<CannedResponse>>,
     /// Every blob path a `Delete Blob` request named, in order.
     deleted: Mutex<Vec<String>>,
     /// Raw XML body of the last `commit_block_list` request (the committed block
@@ -186,30 +185,6 @@ impl MockTransport {
     }
 }
 
-/// The XML Azure returns for Get Block List: block ids are base64 in the
-/// body, as the SDK's own serializer writes them.
-fn block_list_ok(committed: &[&str], uncommitted: &[&str]) -> CannedResponse {
-    let blocks = |ids: &[&str]| -> String {
-        let mut out = String::new();
-        for id in ids {
-            out.push_str("<Block><Name>");
-            out.push_str(&azure_core::base64::encode(id.as_bytes()));
-            out.push_str("</Name><Size>5242880</Size></Block>");
-        }
-        out
-    };
-    CannedResponse {
-        status: StatusCode::Ok,
-        headers: vec![("content-type", "application/xml".to_string())],
-        body: format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList><CommittedBlocks>{}</CommittedBlocks><UncommittedBlocks>{}</UncommittedBlocks></BlockList>",
-            blocks(committed),
-            blocks(uncommitted)
-        )
-        .into_bytes(),
-    }
-}
-
 fn build_response(canned: CannedResponse) -> AsyncRawResponse {
     let mut headers = Headers::new();
     for (key, value) in canned.headers {
@@ -257,9 +232,6 @@ impl MockTransport {
         let query = request.url().query().unwrap_or_default().to_owned();
         let canned = match request.method() {
             Method::Head => Self::pop(&self.properties).unwrap_or_else(|| properties_ok(0)),
-            Method::Get if query.contains("comp=blocklist") => {
-                Self::pop(&self.block_list).unwrap_or_else(|| block_list_ok(&[], &[]))
-            }
             Method::Delete => {
                 self.deleted
                     .lock()
