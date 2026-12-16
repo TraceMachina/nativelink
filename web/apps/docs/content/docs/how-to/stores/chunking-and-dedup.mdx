@@ -141,6 +141,30 @@ function is rejected at startup. Changing the function or its parameters
 on a running cache means new chunks no longer match old ones until the old
 chunks age out.
 
+### Comparing on your own data [#comparing-on-your-own-data]
+
+Because a switch invalidates existing chunks, measure on your own artifacts
+first. `cdc-bench`, in the NativeLink repository, runs both functions over the
+same files and reports chunk sizes, the share of the bytes the CAS keeps after
+deduplication, and chunking throughput. Pass several successive versions of
+the same build outputs:
+
+```sh
+cargo run --release -p nativelink-util --bin cdc-bench -- \
+  --target-avg 256K,512K builds/v1 builds/v2 builds/v3
+```
+
+Lower `stored` is better: it's the share of those bytes that would be kept
+after deduplication. For each target average, the tool pairs FastCDC with that
+`avg_chunk_size_bytes` and RepMaxCDC with a `min_chunk_size_bytes` of three
+quarters of it, so both produce about the same number of chunks. Run it
+without paths for a synthetic corpus of small random edits, and with `--help`
+for the other options.
+
+The two defaults aren't equivalent: FastCDC averages 512 KiB, while RepMaxCDC's
+256 KiB minimum averages about 343 KiB. For RepMaxCDC chunks the size of
+FastCDC's defaults, set `min_chunk_size_bytes: 393216` (384 KiB).
+
 ## When it helps, and when it doesn't [#when-it-helps-and-when-it-doesnt]
 
 Chunking pays off when clients reach the cache across a real network (WAN,
