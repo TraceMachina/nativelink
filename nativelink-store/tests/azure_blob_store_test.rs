@@ -146,6 +146,10 @@ impl MockTransport {
         self.upload.lock().unwrap().push_back(response);
     }
 
+    fn push_commit(&self, response: CannedResponse) {
+        self.commit.lock().unwrap().push_back(response);
+    }
+
     fn request_count(&self) -> usize {
         self.count.load(Ordering::SeqCst)
     }
@@ -1102,6 +1106,56 @@ async fn test_multipart_upload_large_file() -> Result<(), Error> {
         );
         last_pos = pos;
     }
+    Ok(())
+}
+
+/// Sending the same block list again cannot restore a block Azure does not
+/// have, so the commit is sent once. The error stays `Aborted`, which tells
+/// the caller that uploading the content again can succeed.
+#[nativelink_test]
+async fn invalid_block_list_is_not_retried() -> Result<(), Error> {
+    let mock = MockTransport::new();
+    mock.push_commit(CannedResponse {
+        status: StatusCode::BadRequest,
+        headers: vec![("x-ms-error-code", "InvalidBlockList".to_string())],
+        body: Vec::new(),
+    });
+    let retry = Retry {
+        max_retries: 3,
+        ..Default::default()
+    };
+    let store = create_test_store(Arc::clone(&mock), Some(retry), None)?;
+
+    let send_data = two_block_payload();
+    let digest = DigestInfo::try_new(TEST_HASH, send_data.len())?;
+    let err = store
+        .update_oneshot(StoreKey::from(&digest), send_data.into())
+        .await
+        .expect_err("a refused block list fails the upload");
+
+    assert_eq!(err.code, Code::Aborted, "{err:?}");
+    assert_eq!(mock.request_count(), 3, "two staged blocks and one commit");
+    Ok(())
+}
+
+/// Any other commit failure is still retried.
+#[nativelink_test]
+async fn failed_block_list_commit_is_retried() -> Result<(), Error> {
+    let mock = MockTransport::new();
+    mock.push_commit(error_response(StatusCode::InternalServerError));
+    let retry = Retry {
+        max_retries: 3,
+        ..Default::default()
+    };
+    let store = create_test_store(Arc::clone(&mock), Some(retry), None)?;
+
+    let send_data = two_block_payload();
+    let digest = DigestInfo::try_new(TEST_HASH, send_data.len())?;
+    store
+        .update_oneshot(StoreKey::from(&digest), send_data.into())
+        .await?;
+
+    assert_eq!(mock.request_count(), 4, "two staged blocks and two commits");
     Ok(())
 }
 
