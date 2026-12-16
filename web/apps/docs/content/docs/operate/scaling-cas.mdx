@@ -411,13 +411,6 @@ several CAS pods, no HPA for the CAS, and no readiness gate accounting for the
 startup scan. Anyone scaling the CAS horizontally is operating outside every
 path this repository exercises.
 
-**The Kubernetes example stores the CAS in the container.**
-`kubernetes/nativelink/nativelink.yaml` is a single Deployment with
-`replicas: 1`, and its filesystem store points at a path under `/tmp` inside the
-container: no PersistentVolumeClaim, no StatefulSet, not even an `emptyDir`.
-Every pod restart wipes the CAS and the AC. It is a demo topology, and the
-composition inside its config is worth reading even though the storage isn't.
-
 **Sharding has no deployment example.** The only `shard` block in the tree is a
 single-shard entry in a config-parser coverage fixture, which exercises no
 distribution behaviour at all.

@@ -1,0 +1,20 @@
+---
+# nativelink-post-merge's steps for a vMAJOR.MINOR.PATCH tag push, in place of
+# pipeline.yml (cloud-platform's Buildkite Terraform picks the file).
+# nativelink-deploy, triggered below, builds the Linux binaries, the images,
+# the macOS binary on its hosted Mac and the Windows binary on its windows
+# queue, then signs, uploads and publishes.
+steps:
+  # Draft release, tagged images and signed assets; a maintainer publishes.
+  # Async: the deploy build waits on that person, this one needn't.
+  - label: ":rocket: Release ${BUILDKITE_TAG}"
+    key: deploy-release
+    trigger: nativelink-deploy
+    async: true
+    build:
+      commit: "${BUILDKITE_COMMIT}"
+      branch: main
+      message: "Release ${BUILDKITE_TAG}"
+      env:
+        DEPLOY: release
+        NL_TAG: "${BUILDKITE_TAG}"

@@ -3,6 +3,233 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.10.0](https://github.com/TraceMachina/nativelink/compare/v1.9.5..v1.10.0) - 2026-12-14
+
+### Upgrade and rollback
+
+- Existing configs upgrade to v1.10.0 unchanged, with one exception: an S3
+  store that sets `max_concurrent_requests` now needs `max_concurrent_reads`
+  between 1 and one below it, or it refuses to start. v1.9.5 ignored both
+  on S3.
+- New optional config fields: `shutdown_drain_timeout_s` on HTTP listeners
+  (default 15), `answer_timeout_s` on the `grpc` scheduler (default 30),
+  `connection_wait_timeout_s` on `grpc` stores (default 0, off),
+  `max_batch_total_size_bytes` on `capabilities` instances (default 0,
+  keeping the existing 64 KiB limit), the `default` platform property
+  modification, `worker_affinity` under `historical_resource`, and
+  `directory_cache.experimental_hardlink_code_files` (macOS, off). v1.9.5
+  rejects each of them, so roll the binaries before the config, and remove
+  them from the config before rolling back.
+- On SIGTERM a listener that does not serve the worker API stops accepting,
+  sends GOAWAY and serves open streams for up to `shutdown_drain_timeout_s`.
+  That fits the Kubernetes default grace period of 30 seconds with a 10
+  second `preStop`; a larger value needs a longer grace period.
+- The `grpc` scheduler retries a call its upstream leaves unanswered for
+  `answer_timeout_s`, except Execute, which now fails with
+  `DeadlineExceeded`. A `ByteStream` read or write whose client moves
+  nothing for 3 minutes also ends with `DeadlineExceeded`. On Linux an
+  abort exits without a core dump unless `NL_CORE_DUMP_ON_ABORT` is set.
+- S3 requests are bounded on connecting, stalling and answering, so a hung
+  endpoint fails into a retry. When an S3 store configures `retry`, the AWS
+  SDK is capped at a single attempt so `retry.max_retries` bounds total
+  attempts instead of multiplying with SDK retries (without `retry`, the
+  SDK keeps its defaults). Each existence check keeps at most 256 requests
+  in flight, so a very large one takes longer.
+- With Redis as a `fast_slow` fast tier, its errors and hangs are misses
+  served by the slow tier. Action Cache writes still fail while that Redis
+  is down. A stored copy whose length is not its digest's counts as missing
+  and is fetched or written again.
+- Workers save the action result to the Action Cache off the completion
+  path and wait for it at most 15 seconds, so a lookup right after a
+  completion may miss and rerun the action. Output uploads that fail with a
+  transient error are retried.
+- `execution.completed.count` counts each completion once. With the
+  in-memory scheduler backend, absolute rates halve to the true number and
+  the series labelled only with `execution.result` is gone; ratios are
+  unchanged.
+- A client TLS config with `use_native_roots` and a certificate now
+  presents the certificate; it was ignored before.
+- Debug builds give Tokio threads an 8 MiB stack unless `RUST_MIN_STACK` is
+  set. Release builds are unchanged.
+- Worker affinity is a Business Source License module, off unless
+  configured, and needs `learn_from_workers`.
+- Bazel builds now register Rust toolchains via `rules_rs`
+  (`@default_rust_toolchains//...`), removing `@rust_toolchains`. Any local
+  scripts passing `--extra_toolchains=@rust_toolchains//:all` can drop that
+  flag.
+
+### ⛰️  Features
+
+- *(capabilities)* make max_batch_total_size_bytes configurable ([#3439](https://github.com/TraceMachina/nativelink/issues/3439)) - ([2f4018e](https://github.com/TraceMachina/nativelink/commit/2f4018e79fe7913f30c56bc14508735acaf35270))
+- Hardlink libraries and scripts into cloned directory cache trees on macOS ([#3308](https://github.com/TraceMachina/nativelink/issues/3308)) - ([f22e642](https://github.com/TraceMachina/nativelink/commit/f22e642f2a416d091888955525edbabc9e8e4513))
+- Drain client connections on shutdown: close the listener, send GOAWAY and hold the process until they end ([#3407](https://github.com/TraceMachina/nativelink/issues/3407)) - ([14d3058](https://github.com/TraceMachina/nativelink/commit/14d305835ad4692454cce5f24b4616e397995da9))
+- Add an optional limit on how long a gRPC store call waits for a connection ([#3410](https://github.com/TraceMachina/nativelink/issues/3410)) - ([629efa2](https://github.com/TraceMachina/nativelink/commit/629efa234f09093a9989f883abf1d1ca2d63d637))
+- Add a default platform property modification that keeps the action's value ([#3409](https://github.com/TraceMachina/nativelink/issues/3409)) - ([4264f69](https://github.com/TraceMachina/nativelink/commit/4264f69db0782c2f97f77217058df42b8a290b7a))
+- worker affinity for actions with large inputs (BSL) ([#3393](https://github.com/TraceMachina/nativelink/issues/3393)) - ([eef763c](https://github.com/TraceMachina/nativelink/commit/eef763c69972c3d33c94a200142a906eada44e4d))
+- Spread GCS requests over several HTTP/2 connections ([#3396](https://github.com/TraceMachina/nativelink/issues/3396)) - ([c9aca8f](https://github.com/TraceMachina/nativelink/commit/c9aca8f7e907ff705eea74db7ca82a1ef8d688dc))
+
+### 🐛 Bug Fixes
+
+- *(scheduler)* count each completed action once in execution.completed.count ([#3423](https://github.com/TraceMachina/nativelink/issues/3423)) - ([f4b4552](https://github.com/TraceMachina/nativelink/commit/f4b4552d49376c1ced5874d86fc3385d3e56f0ba))
+- Let the S3 store own retries instead of the AWS SDK ([#3419](https://github.com/TraceMachina/nativelink/issues/3419)) - ([957aa62](https://github.com/TraceMachina/nativelink/commit/957aa62c0c657ad5680c26c4754b1839bb915cfb))
+- Give Tokio threads an 8 MiB stack in debug builds unless RUST_MIN_STACK is set ([#3426](https://github.com/TraceMachina/nativelink/issues/3426)) - ([eccc1bf](https://github.com/TraceMachina/nativelink/commit/eccc1bfcea079035c2b08461fa9962f318362095))
+- box the fill future so an unoptimized worker stays within its thread stack ([#3425](https://github.com/TraceMachina/nativelink/issues/3425)) - ([dc00aad](https://github.com/TraceMachina/nativelink/commit/dc00aadf54dba83c5e3273ec90c4cacbaff99d5f))
+- Bound the gRPC scheduler, origin events and idle ByteStream transfers, and exit on abort without a core dump ([#3414](https://github.com/TraceMachina/nativelink/issues/3414)) - ([3d1e069](https://github.com/TraceMachina/nativelink/commit/3d1e0698894a2b01792bca886dfe8ab9acd81507))
+- Bound in-flight existence checks in the S3 store ([#3415](https://github.com/TraceMachina/nativelink/issues/3415)) - ([c1b1dc5](https://github.com/TraceMachina/nativelink/commit/c1b1dc519fec71e6ccb1b06a00102a7ea8d2eb12))
+- fall back to memory.events for the memory pressure kill on kernels without PSI ([#3416](https://github.com/TraceMachina/nativelink/issues/3416)) - ([e084ccd](https://github.com/TraceMachina/nativelink/commit/e084ccd0982afde1683ef19fd913c8114aed9052))
+- kill an action on its first sample over its memory ceiling while the worker's cgroup is near its limit ([#3417](https://github.com/TraceMachina/nativelink/issues/3417)) - ([ed6f42a](https://github.com/TraceMachina/nativelink/commit/ed6f42ab4649e152e2b952539b7f78ebfae90269))
+- retry output uploads, save the action result off the completion path, and admit an action that runs alone ([#3413](https://github.com/TraceMachina/nativelink/issues/3413)) - ([93796b3](https://github.com/TraceMachina/nativelink/commit/93796b32f848e716be582f2591d7a773b2cd167a))
+- S3 store: bound each request, abort failed uploads in the background, and fix resumed ranges ([#3412](https://github.com/TraceMachina/nativelink/issues/3412)) - ([2fb9f64](https://github.com/TraceMachina/nativelink/commit/2fb9f6476eff86d5a14e341819bc853798d74f9d))
+- treat a copy of the wrong length as missing, and a Redis fast tier as a cache ([#3411](https://github.com/TraceMachina/nativelink/issues/3411)) - ([1048b82](https://github.com/TraceMachina/nativelink/commit/1048b825fc3427b8564ddb0421cbffaaab61f375))
+- Present the client certificate when TLS uses native roots ([#3406](https://github.com/TraceMachina/nativelink/issues/3406)) - ([9dd2752](https://github.com/TraceMachina/nativelink/commit/9dd2752010c8b52a2eff9115cbdb347c0dce2119))
+- Copy an input instead of failing when its source is at the filesystem's hard link limit ([#3390](https://github.com/TraceMachina/nativelink/issues/3390)) - ([2a37eff](https://github.com/TraceMachina/nativelink/commit/2a37eff5a01512dc555b5910e68549084c3c653b))
+
+### 🧪 Testing & CI
+
+- *(coverage)* disable LTO and cap Nix build cores for coverage ([#3437](https://github.com/TraceMachina/nativelink/issues/3437)) - ([0e3b960](https://github.com/TraceMachina/nativelink/commit/0e3b960c2e4816c660d60dd3b5dbd4458e0554d8))
+- *(scheduler)* drop mpsc receivers in worker affinity unit tests ([#3401](https://github.com/TraceMachina/nativelink/issues/3401)) - ([c4911ee](https://github.com/TraceMachina/nativelink/commit/c4911eeee7617d7686869bef52514d72b750e800))
+- *(store)* avoid LeakSanitizer cycle in hung Redis cache tier test ([#3422](https://github.com/TraceMachina/nativelink/issues/3422)) - ([58339f9](https://github.com/TraceMachina/nativelink/commit/58339f9434b33f041338cee68f036f56fb29322c))
+- leave the stack overflow to Rust's handler under AddressSanitizer ([#3427](https://github.com/TraceMachina/nativelink/issues/3427)) - ([bc25aef](https://github.com/TraceMachina/nativelink/commit/bc25aef5bcbdd9ced43c97b400c26f3788e07e71))
+- build the release's macOS binary in nativelink-deploy ([#3421](https://github.com/TraceMachina/nativelink/issues/3421)) - ([403a47f](https://github.com/TraceMachina/nativelink/commit/403a47f1b61055ed3dd21c834660ad64417224e1))
+- Test a CAS whose slow tier is a gRPC store to another CAS ([#3408](https://github.com/TraceMachina/nativelink/issues/3408)) - ([8649b1b](https://github.com/TraceMachina/nativelink/commit/8649b1bf0f15ef5e84a1fc6b219a31f2ae6ac9b8))
+- publish images and tagged images, and release once Windows agents exist ([#3404](https://github.com/TraceMachina/nativelink/issues/3404)) - ([b92b81d](https://github.com/TraceMachina/nativelink/commit/b92b81d3cf0bd6ecc6932bb7d076af63c233117d))
+- Load single-arch test images through DOCKER_HOST ([#3398](https://github.com/TraceMachina/nativelink/issues/3398)) - ([11d695f](https://github.com/TraceMachina/nativelink/commit/11d695f42aab98665e8803ce3330b5694565ac7a))
+- images, releases, Windows and coverage ([#3395](https://github.com/TraceMachina/nativelink/issues/3395)) - ([ba4d2f4](https://github.com/TraceMachina/nativelink/commit/ba4d2f4b37f33341ad68c47cafa146108a77fca4))
+- Build the LRE examples on the LRE platform ([#3392](https://github.com/TraceMachina/nativelink/issues/3392)) - ([ee2035f](https://github.com/TraceMachina/nativelink/commit/ee2035fa38a01d81db5c00f588724bc6a56d8b38))
+
+### ⚙️ Miscellaneous
+
+- Migrate Rust toolchains to rules_rs ([#3436](https://github.com/TraceMachina/nativelink/issues/3436)) - ([66195bc](https://github.com/TraceMachina/nativelink/commit/66195bcd1fcda55e00aaaf5aed973419bbe42022))
+- Isolate OS filesystem and durability primitives behind sys/ modules ([#3375](https://github.com/TraceMachina/nativelink/issues/3375)) - ([61b0eb0](https://github.com/TraceMachina/nativelink/commit/61b0eb035782dc2e7650a31e506e9a682d604015))
+
+## [1.9.5](https://github.com/TraceMachina/nativelink/compare/v1.9.4..v1.9.5) - 2026-12-09
+
+### Upgrade and rollback
+
+- Existing configs upgrade to v1.9.5 and roll back to v1.9.4 unchanged.
+  A new optional store kind, `external`, names a provider the embedding
+  binary registered and passes that provider a `config` value. The stock
+  binary registers none, so an `external` store fails at startup and names
+  the missing provider. v1.9.4 rejects the variant, so remove any
+  `external` store before rolling that config back. Stores nested inside
+  the provider's `config` are opaque to config-wide processing, including
+  `grpc` store adjustments.
+- v1.9.4 still has the Action Cache bug below, so a rollback brings it back.
+- A `FastSlowStore` in front of a `GrpcStore` with `store_type: "ac"` failed
+  every non-empty Action Cache miss with `DataLoss` (`Expected
+  18446744073709551615 upload bytes`). Existence checks now report the
+  protobuf encoded length, and a missing entry is a miss rather than an
+  error. CAS and event-sink stores are unchanged.
+- `serde_json` moves from 1.0.150 to 1.0.157 for three RustSec advisories.
+  No config or API change.
+- The dev shell no longer provides `build-chromium-tests`.
+  `deploy/chromium-example/build_chromium_tests.sh` is gone.
+
+### ⛰️  Features
+
+- Add external store provider hooks ([#3221](https://github.com/TraceMachina/nativelink/issues/3221)) - ([bffdd32](https://github.com/TraceMachina/nativelink/commit/bffdd32d70945aed8b05b94d3f71021f8d8cfe74))
+
+### 🐛 Bug Fixes
+
+- Fix GrpcStore AC existence sizing and FastSlowStore cache fills ([#3385](https://github.com/TraceMachina/nativelink/issues/3385)) - ([c05c3b5](https://github.com/TraceMachina/nativelink/commit/c05c3b5599c9e374683191f3e6a185e0ad761f57))
+
+### 🧪 Testing & CI
+
+- Make the canonical-path worker test pass on Windows ([#3384](https://github.com/TraceMachina/nativelink/issues/3384)) - ([92d1da7](https://github.com/TraceMachina/nativelink/commit/92d1da7dda81afdbd2eabf1f15afc09bb4dbdb7c))
+
+### ⚙️ Miscellaneous
+
+- Remove the Chromium example script ([#3382](https://github.com/TraceMachina/nativelink/issues/3382)) - ([4453f20](https://github.com/TraceMachina/nativelink/commit/4453f2003733556243f422ab28d88ef1031a12bd))
+
+### ⬆️ Bumps & Version Updates
+
+- Update vulnerable dependencies for nine OSV advisories ([#3386](https://github.com/TraceMachina/nativelink/issues/3386)) - ([f6ede93](https://github.com/TraceMachina/nativelink/commit/f6ede93eb44359f62ad7b0205ce6d815ef326b2a))
+
+## [1.9.4](https://github.com/TraceMachina/nativelink/compare/v1.9.3..v1.9.4) - 2026-12-08
+
+### Upgrade and rollback
+
+- No wire-breaking changes; rolling upgrades from and rollbacks to v1.9.3
+  are safe. Workers gain one optional field, `private_inode_libraries`
+  (macOS only, default `["libjvm.dylib"]`). v1.9.3 rejects unknown worker
+  fields, so remove it from the config before rolling a worker back.
+- With `reservation_hold` set, a queued action that later, smaller arrivals
+  keep passing over now gets a hold once a worker could run it after one
+  completion. Small actions can wait longer on an oversubscribed fleet;
+  `max_held_workers` bounds it. New gauge: `scheduler.hold.waiting_turn`.
+- macOS workers give main executables and the listed libraries a cloned
+  inode instead of a shared hardlink, which fixes JVM actions that
+  intermittently read `java.home` files from a deleted directory. Expect
+  about 280 ms more per JVM action on a Mac with SIP enabled. `.exec` gains a
+  `main/` folder, wiped at startup, so no migration is needed.
+- Linux workers keep the executable bit on empty input files marked
+  executable.
+- Rust API: `get_executable_hardlink_source(s)` in `nativelink-store` is now
+  `get_executable_source(s)` with a new return type, and `download_to_directory_bounded` and
+  `prepare_action_inputs` in `nativelink-worker` take the library list as a
+  new last argument.
+
+### 🐛 Bug Fixes
+
+- hold a worker for a queued action that is passed over while one completion would fit it ([#3377](https://github.com/TraceMachina/nativelink/issues/3377)) - ([59d894d](https://github.com/TraceMachina/nativelink/commit/59d894dcc57034b40ba11519179b90bd2b6252ec))
+- Give macOS main executables and listed libraries their own inode when staging inputs ([#3138](https://github.com/TraceMachina/nativelink/issues/3138)) - ([4ff578e](https://github.com/TraceMachina/nativelink/commit/4ff578e0e2a0c4c508574a702eb8a55a36375bff))
+- Keep the executable bit on empty executable inputs on Linux ([#3161](https://github.com/TraceMachina/nativelink/issues/3161)) - ([a3fc361](https://github.com/TraceMachina/nativelink/commit/a3fc36127e402f6eb0f5d2bc4f3ebe4ab404d0e5))
+
+### 🧪 Testing & CI
+
+- Make three macOS Cargo tests independent of the runner ([#3378](https://github.com/TraceMachina/nativelink/issues/3378)) - ([430c739](https://github.com/TraceMachina/nativelink/commit/430c7395a32b26533885e288a650e13496d5dbb7))
+- Keep Bazelisk's download across RBE toolchain runs ([#3374](https://github.com/TraceMachina/nativelink/issues/3374)) - ([a26ea0c](https://github.com/TraceMachina/nativelink/commit/a26ea0ca391bdba9b967261b7ccdc96a47dc8216))
+- Group CI builds by stage and retire duplicate GitHub Actions CI ([#3371](https://github.com/TraceMachina/nativelink/issues/3371)) - ([94889de](https://github.com/TraceMachina/nativelink/commit/94889de0f30be8b77fb18b48c03776b28ca6f318))
+- Fail pre-commit on unreferenced configs and dev-shell packages ([#3360](https://github.com/TraceMachina/nativelink/issues/3360)) - ([156eb34](https://github.com/TraceMachina/nativelink/commit/156eb341d614ca329c7dd0f6a646061a176e19d0))
+- Require PR screenshots for website and docs changes ([#3367](https://github.com/TraceMachina/nativelink/issues/3367)) - ([f0d0df2](https://github.com/TraceMachina/nativelink/commit/f0d0df2623d7f7d3540bfd0d9e70b55ddc34313a))
+- Fix main's asan lint failure, retry a remote 502, and size fork-lane tests to the pod ([#3365](https://github.com/TraceMachina/nativelink/issues/3365)) - ([b3a8292](https://github.com/TraceMachina/nativelink/commit/b3a829262022596e2b51d44651e3c41ef1e89ef9))
+- Run Vale, Web and Release references on branch builds of pull requests ([#3347](https://github.com/TraceMachina/nativelink/issues/3347)) - ([f9d9fb2](https://github.com/TraceMachina/nativelink/commit/f9d9fb2a19e122fc1b2f3847e2aa1d1c0ab408f6))
+- Fix the nightly Simulation pin, weekly link sweep, and duplicate Slack alerts ([#3362](https://github.com/TraceMachina/nativelink/issues/3362)) - ([6f628bb](https://github.com/TraceMachina/nativelink/commit/6f628bbf25d8a1b0aa09da45dc801cc4c014eb3d))
+
+### ⚙️ Miscellaneous
+
+- replace Third Wave logo with Alibaba on home page ([#3373](https://github.com/TraceMachina/nativelink/issues/3373)) - ([1f53bcc](https://github.com/TraceMachina/nativelink/commit/1f53bcc1ffbce90f7f06b07bd6b4fdc520899d5b))
+- simplify pricing page to starting at $149 per engineer per month ([#3372](https://github.com/TraceMachina/nativelink/issues/3372)) - ([3ff47cf](https://github.com/TraceMachina/nativelink/commit/3ff47cf5c64e8313de68b40103ef9b36ea5c95e2))
+- Linux build requires hermetic setup ([#3363](https://github.com/TraceMachina/nativelink/issues/3363)) - ([cdf4143](https://github.com/TraceMachina/nativelink/commit/cdf4143b43f41e338edfa2dcbd48238fb8b2293f))
+- Remove leftover Pulumi tooling and broken kustomizations ([#3358](https://github.com/TraceMachina/nativelink/issues/3358)) - ([32c5fb5](https://github.com/TraceMachina/nativelink/commit/32c5fb58e9cfc6a7b7c143e090dab7469c8fa901))
+- Remove leftover native-cli config files. ([#3357](https://github.com/TraceMachina/nativelink/issues/3357)) - ([70a547d](https://github.com/TraceMachina/nativelink/commit/70a547ddaf077e9ec5ef7ae486f67bc617097640))
+- Remove kubernetes folder ([#3356](https://github.com/TraceMachina/nativelink/issues/3356)) - ([3c664e7](https://github.com/TraceMachina/nativelink/commit/3c664e7cfbc26b4c356267561bbe4953b632f022))
+
+## [1.9.3](https://github.com/TraceMachina/nativelink/compare/v1.9.2..v1.9.3) - 2026-12-03
+
+### Upgrade and rollback
+
+- No config schema or wire-breaking changes; rolling upgrades from and
+  rollbacks to v1.9.2 are safe. Anyone running v1.9.2 should upgrade to
+  v1.9.3 to pick up the scheduler wedge fix.
+- Fixes a scheduler deadlock introduced in v1.9.2 where `task_change_fut`
+  remained pinned across `do_try_match` and could strand the matching pass
+  behind an abandoned worker-pool mutex waiter while idle workers remained
+  registered.
+- Service entry config deserialization errors now name the offending field
+  with line and column numbers, and unknown fields in list-form service
+  entries emit a warning at startup and in `nativelink --check` instead of
+  being silently ignored.
+
+### ⛰️  Features
+
+- Name the field in service entry errors and warn on unknown fields ([#3312](https://github.com/TraceMachina/nativelink/issues/3312)) - ([7a8cb2e](https://github.com/TraceMachina/nativelink/commit/7a8cb2ec2bcbe0da17461bca2ec91bb4c97a642f))
+
+### 🐛 Bug Fixes
+
+- Fix a scheduler wedge behind an abandoned worker-pool lock wait ([#3351](https://github.com/TraceMachina/nativelink/issues/3351)) - ([2cdb9fa](https://github.com/TraceMachina/nativelink/commit/2cdb9fa05f759546545366c145a6b0fcdeac2497))
+
+### 📚 Documentation
+
+- add the robotics, autonomy and simulation use case ([#3303](https://github.com/TraceMachina/nativelink/issues/3303)) - ([08dfa19](https://github.com/TraceMachina/nativelink/commit/08dfa194a97e1ffc51ef7e9898fc849613cfa499))
+
+### 🧪 Testing & CI
+
+- Fix main's Buildkite asan and Integration failures ([#3345](https://github.com/TraceMachina/nativelink/issues/3345)) - ([3364a80](https://github.com/TraceMachina/nativelink/commit/3364a8049661a82bdb32e1e3def67e28bf82a5c3))
+- Run the nightly jobs on Buildkite ([#3344](https://github.com/TraceMachina/nativelink/issues/3344)) - ([948eaf0](https://github.com/TraceMachina/nativelink/commit/948eaf0e92df6ef9a16c6a4f22022f7cb1f71b6c))
+- Run CI / Fuzz on Buildkite ([#3341](https://github.com/TraceMachina/nativelink/issues/3341)) - ([722abe1](https://github.com/TraceMachina/nativelink/commit/722abe161ad1e615ef805d24ec9c55776a603f01))
+- Run CI / Integration on Buildkite ([#3340](https://github.com/TraceMachina/nativelink/issues/3340)) - ([1ea9e56](https://github.com/TraceMachina/nativelink/commit/1ea9e5656a94265e5246da1bb149d7dafffb4614))
+
 ## [1.9.2](https://github.com/TraceMachina/nativelink/compare/v1.9.1..v1.9.2) - 2026-12-01
 
 ### Upgrade and rollback

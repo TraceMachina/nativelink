@@ -80,7 +80,7 @@ NativeLink seamlessly integrates with build tools that use the Remote Execution 
 
 To start, you can deploy NativeLink as a Docker image (as shown below). The setups below are for trying NativeLink out; for production, pin an exact release as described under [Prebuilt images](#-prebuilt-images). See the [contribution docs](https://nativelink.com/docs/contribute/nix/) for instructions on how to build from source with [Bazel](https://nativelink.com/docs/contribute/bazel/), [Cargo](https://nativelink.com/docs/contribute/cargo/), and [Nix](https://nativelink.com/docs/contribute/nix/).
 
-You can find a few example deployments in the [Docs](https://nativelink.com/docs/deployment-examples/kubernetes).
+You can find a few example deployments in the [examples and templates](https://nativelink.com/docs/remote-execution/examples-and-templates).
 
 ### 📦 Prebuilt images
 

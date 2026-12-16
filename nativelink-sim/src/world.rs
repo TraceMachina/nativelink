@@ -357,15 +357,15 @@ impl World {
         let mut providers: HashMap<String, Arc<dyn KnownPlatformPropertyProvider>> = HashMap::new();
         providers.insert(SCHEDULER_NAME.to_string(), client.clone());
         let execution = ExecutionServer::new(
-            &[WithInstanceName {
-                instance_name: INSTANCE_NAME.to_string(),
-                config: ExecutionConfig {
+            &[WithInstanceName::new(
+                INSTANCE_NAME.to_string(),
+                ExecutionConfig {
                     cas_store: CAS_NAME.to_string(),
                     scheduler: SCHEDULER_NAME.to_string(),
                     experimental_buck2_invocation_isolation: false,
                     execute_stream_heartbeat_s: 0,
                 },
-            }],
+            )],
             &providers,
             &self.store_manager,
         )?

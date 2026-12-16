@@ -56,7 +56,7 @@ jobs:
         id: check
         run: |
           set +e
-          python3 .github/scripts/check_pr_body.py pr-body.md > result.md
+          python3 tools/ci/check_pr_body.py pr-body.md > result.md
           echo "exit_code=$?" >> "$GITHUB_OUTPUT"
           cat result.md
 

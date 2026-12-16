@@ -8,7 +8,7 @@ autoexamples = false
 autotests = true
 edition = "2024"
 name = "nativelink-error"
-version = "1.9.2"
+version = "1.10.0"
 
 [dependencies]
 nativelink-metric = { path = "../nativelink-metric" }
@@ -49,5 +49,13 @@ zip = { version = "9.0.0", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 caps = { version = "0.5.6", default-features = false }
 
+[build-dependencies]
+# Compiles aws_lc_musl_shims.c for musl targets; see nativelink-error/build.rs.
+cc = { version = "1.2", default-features = false }
+
 [dev-dependencies]
 tracing = { version = "0.1.41", default-features = false }
+
+[package.metadata.cargo-machete]
+# Used by build.rs to compile aws_lc_musl_shims.c. cargo-machete does not see that.
+ignored = ["cc"]

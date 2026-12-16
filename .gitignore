@@ -19,7 +19,6 @@ __pycache__
 .pre-commit-config.yaml
 result
 trivy-results.sarif
-Pulumi.dev.yaml
 rust-project.json
 lre.bazelrc
 nixos.bazelrc
@@ -34,3 +33,4 @@ nativelink_config.schema.json
 node_modules/
 
 /ci-metadata.bazelrc
+/local-metadata.bazelrc

@@ -17,14 +17,19 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures::StreamExt;
 use mock_instant::thread_local::MockClock;
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
-use nativelink_scheduler::awaited_action_db::{AwaitedActionDb, AwaitedActionSubscriber};
 use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
-use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId};
+use nativelink_scheduler::simple_scheduler_state_manager::SimpleSchedulerStateManager;
+use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
+use nativelink_util::operation_state_manager::{
+    ClientStateManager, MatchingEngineStateManager, OperationFilter, OperationStageFlags,
+    UpdateOperationType, WorkerStateManager,
+};
 use opentelemetry::metrics::{
     Counter, InstrumentBuilder, InstrumentProvider, Meter, MeterProvider, SyncInstrument,
 };
@@ -86,6 +91,8 @@ impl SyncInstrument<u64> for RecordingInstrument {
 /// by default) and later series, including the bounded per-worker ones, fell
 /// into the single `otel.metric.overflow=true` point. Completing more
 /// distinct actions than that budget must not grow the attribute-set count.
+/// The completions run through the state manager, which is where they are
+/// counted.
 #[nativelink_test]
 async fn completed_count_attribute_sets_stay_bounded() -> Result<(), Error> {
     // More distinct actions than the SDK's default cardinality limit (2000).
@@ -96,23 +103,49 @@ async fn completed_count_attribute_sets_stay_bounded() -> Result<(), Error> {
     global::set_meter_provider(RecordingMeterProvider(sets.clone()));
 
     let notify = Arc::new(Notify::new());
-    let db = memory_awaited_action_db_factory(0, &notify, MockInstantWrapped::default);
+    let state_mgr = SimpleSchedulerStateManager::new(
+        0,
+        Duration::from_mins(2),
+        Duration::from_mins(5),
+        Duration::ZERO,
+        memory_awaited_action_db_factory(0, &notify, MockInstantWrapped::default),
+        MockInstantWrapped::default,
+        None,
+    );
+    let worker_id = WorkerId::from(String::from("worker"));
     for i in 0..DISTINCT_ACTIONS {
         let mut hash = [0u8; 32];
         hash[..8].copy_from_slice(&i.to_be_bytes());
         let action_info = make_base_action_info(make_system_time(0), DigestInfo::new(hash, 512));
-        let subscriber = db
-            .add_action(OperationId::default(), action_info, Duration::from_mins(1))
+        let client = state_mgr
+            .add_action(OperationId::default(), action_info)
             .await?;
-        let mut action = subscriber.borrow().await?;
-        let mut state = action.state().as_ref().clone();
-        state.stage = ActionStage::Completed(ActionResult {
-            exit_code: 0,
-            ..ActionResult::default()
-        });
-        action.worker_set_state(Arc::new(state), make_system_time(1));
-        db.update_awaited_action(action).await?;
-        drop(subscriber);
+        let queued = MatchingEngineStateManager::filter_operations(
+            state_mgr.as_ref(),
+            OperationFilter {
+                stages: OperationStageFlags::Queued,
+                ..Default::default()
+            },
+        )
+        .await?
+        .next()
+        .await
+        .expect("the action just added is queued");
+        let operation_id = queued.as_state().await?.0.client_operation_id.clone();
+        state_mgr
+            .assign_operation(&operation_id, Ok(&worker_id))
+            .await?;
+        state_mgr
+            .update_operation(
+                &operation_id,
+                &worker_id,
+                UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(ActionResult {
+                    exit_code: 0,
+                    ..ActionResult::default()
+                })),
+            )
+            .await?;
+        drop(client);
     }
 
     let recorded = sets.lock().unwrap();
@@ -122,7 +155,7 @@ async fn completed_count_attribute_sets_stay_bounded() -> Result<(), Error> {
             "execution.completed.count must not carry the per-action digest: {set:?}"
         );
     }
-    // Every completion had the same result, so this database must contribute
+    // Every completion had the same worker and result, so the count holds
     // exactly one attribute set, however many distinct actions complete.
     assert_eq!(
         recorded.len(),
@@ -134,6 +167,10 @@ async fn completed_count_attribute_sets_stay_bounded() -> Result<(), Error> {
     assert_eq!(
         set.get("execution.result").map(String::as_str),
         Some("success")
+    );
+    assert_eq!(
+        set.get("execution.worker_id").map(String::as_str),
+        Some("worker")
     );
     assert_eq!(*count, DISTINCT_ACTIONS);
     Ok(())

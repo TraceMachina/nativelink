@@ -158,10 +158,9 @@ authentication proxy you have not written.
 
 ## The committed certificates are not usable [#the-committed-certificates-are-not-usable]
 
-Two directories in the repository contain a certificate and a key:
+One directory in the repository contain a certificate and a key:
 
 - `deployment-examples/docker-compose/example-do-not-use-in-prod-{rootca.crt,key.pem}`
-- `kubernetes/resources/insecure-certs/example-do-not-use-in-prod-{rootca.crt,key.pem}`
 
 They are **the same file**, byte for byte. And they are unusable for three
 independent reasons:
