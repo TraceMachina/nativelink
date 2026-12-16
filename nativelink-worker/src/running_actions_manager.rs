@@ -2923,6 +2923,13 @@ enum SymlinkUpload {
     Directory(DirectoryNode, VecDeque<ProtoDirectory>),
 }
 
+/// Shared across a directory upload and the child directories it walks.
+#[derive(Clone, Copy, Debug)]
+struct DirectoryUpload<'a> {
+    readonly_inputs_root: Option<&'a Path>,
+    deadline: Option<Instant>,
+}
+
 fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
     cas_store: Pin<&'a impl StoreLike>,
     full_dir_path: P,
@@ -2930,10 +2937,13 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
     hasher: DigestHasherFunc,
     digest_uploaders: Arc<Mutex<HashMap<DigestInfo, DigestUploader>>>,
     uploads: Arc<Semaphore>,
-    readonly_inputs_root: Option<&'a Path>,
-    deadline: Option<Instant>,
+    upload: DirectoryUpload<'a>,
 ) -> BoxFuture<'a, Result<(Directory, VecDeque<ProtoDirectory>), Error>> {
     Box::pin(async move {
+        let DirectoryUpload {
+            readonly_inputs_root,
+            deadline,
+        } = upload;
         let mut file_futures = Vec::new();
         let mut dir_futures = Vec::new();
         let mut symlink_futures = Vec::new();
@@ -2970,8 +2980,7 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                             hasher,
                             digest_uploaders.clone(),
                             uploads.clone(),
-                            readonly_inputs_root,
-                            deadline,
+                            upload,
                         )
                         .and_then(move |(dir, all_dirs)| async move {
                             let directory_name = full_path
@@ -3059,8 +3068,10 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                                 hasher,
                                 digest_uploaders,
                                 uploads,
-                                None,
-                                deadline,
+                                DirectoryUpload {
+                                    readonly_inputs_root: None,
+                                    deadline,
+                                },
                             )
                             .await?;
                             let directory_name = full_path
@@ -5219,8 +5230,10 @@ impl RunningActionImpl {
                                 hasher,
                                 digest_uploaders,
                                 uploads,
-                                readonly_inputs_root,
-                                deadline,
+                                DirectoryUpload {
+                                    readonly_inputs_root,
+                                    deadline,
+                                },
                             )
                             .and_then(|(root_dir, children)| async move {
                                 let tree = ProtoTree {
@@ -5265,8 +5278,10 @@ impl RunningActionImpl {
                                                 hasher,
                                                 digest_uploaders,
                                                 uploads,
-                                                readonly_inputs_root,
-                                                deadline,
+                                                DirectoryUpload {
+                                                    readonly_inputs_root,
+                                                    deadline,
+                                                },
                                             )
                                             .and_then(|(root_dir, children)| async move {
                                                 let tree = ProtoTree {
