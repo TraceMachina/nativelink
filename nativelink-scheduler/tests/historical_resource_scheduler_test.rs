@@ -27,7 +27,7 @@ use nativelink_config::schedulers::{
     ColdStartSpec, HistoricalResourceSpec, SchedulerSpec, SimpleSpec, SizeClassSpec,
     TimeoutClassSpec,
 };
-use nativelink_config::stores::{MemorySpec, SizePartitioningSpec, StoreSpec};
+use nativelink_config::stores::{FilesystemSpec, MemorySpec, SizePartitioningSpec, StoreSpec};
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
 use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
@@ -37,11 +37,12 @@ use nativelink_scheduler::historical_resource_scheduler::{
 };
 use nativelink_scheduler::mock_scheduler::MockActionScheduler;
 use nativelink_scheduler::resource_sketch::{Observation, SketchKey};
+use nativelink_store::filesystem_store::{FileEntryImpl, FilesystemStore};
 use nativelink_store::memory_store::MemoryStore;
 use nativelink_store::size_partitioning_store::SizePartitioningStore;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::action_messages::{ActionStage, ActionState, OperationId};
-use nativelink_util::common::DigestInfo;
+use nativelink_util::common::{DigestInfo, make_temp_path};
 use nativelink_util::operation_state_manager::ClientStateManager;
 use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_to_baggage};
 use nativelink_util::store_trait::{Store, StoreKey, StoreLike};
@@ -944,6 +945,69 @@ async fn configured_replica_identity_restores_without_hostname_dependency() -> R
     let mut invalid = base_spec(String::new(), None);
     invalid.replica_id = "x".repeat(257);
     assert!(HistoricalResourceScheduler::validate(&invalid).is_err());
+    Ok(())
+}
+
+/// The filesystem store keeps a string key as one file name in one
+/// directory, so a snapshot key must hold no `/`: with one, the rename into
+/// place named a directory the store never creates and every write failed,
+/// while the start-up probe, whose key has none, passed.
+#[nativelink_test]
+async fn a_filesystem_snapshot_store_keeps_the_sketch_across_a_restart() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let filesystem = || async {
+        Ok::<_, Error>(Store::new(
+            FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+                content_path: content_path.clone(),
+                temp_path: temp_path.clone(),
+                eviction_policy: None,
+                ..Default::default()
+            })
+            .await?,
+        ))
+    };
+    let spec = base_spec(String::new(), None);
+    let now = now_s();
+    let key = SketchKey::for_attempt(Some("//restored:t"), Some("TestRunner"), "unused");
+    let own_key = snapshot_key("scheduler-0");
+    {
+        let store = filesystem().await?;
+        HistoricalResourceScheduler::probe_snapshot_store(&store, "snapshots").await?;
+        let sketch = HistoricalResourceScheduler::sketch_from_spec(&spec);
+        sketch.observe(
+            key.clone(),
+            &Observation {
+                peak_memory_kb: 4096,
+                now_s: now,
+                ..Observation::default()
+            },
+        );
+        store
+            .update_oneshot(
+                StoreKey::Str(own_key.as_str().into()),
+                sketch.encode_snapshot(now).into(),
+            )
+            .await?;
+    }
+    let store = filesystem().await?;
+    let restored = HistoricalResourceScheduler::sketch_from_spec(&spec);
+    HistoricalResourceScheduler::load_snapshots(&restored, &store, &own_key).await;
+    let entry = restored.lookup(&key, now).unwrap();
+    assert_eq!(entry.max_memory_kb(), 4096);
+    assert_eq!(entry.memory_samples(), 1);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_replica_id_with_a_path_separator_is_refused() -> Result<(), Error> {
+    let mut spec = base_spec(String::new(), None);
+    for replica_id in ["pool/scheduler-0", "pool\\scheduler-0"] {
+        spec.replica_id = replica_id.to_string();
+        assert!(HistoricalResourceScheduler::validate(&spec).is_err());
+    }
+    spec.replica_id = "scheduler-0".to_string();
+    assert!(HistoricalResourceScheduler::validate(&spec).is_ok());
     Ok(())
 }
 

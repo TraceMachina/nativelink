@@ -356,7 +356,7 @@ workers being scanned again. Affinity is held in
 memory only and is not part of the snapshot: after a restart, keys converge
 again by rendezvous hash as they run.
 
-Each replica writes `historical_resource_sketch/<replica_id>` in `snapshot_store`
+Each replica writes `historical_resource_sketch_<replica_id>` in `snapshot_store`
 every `snapshot_interval_s`. Set `replica_id` to a stable identity unique among
 concurrent writers, or leave it empty to use the pod's hostname. On startup the
 scheduler prefers its own snapshot. A replacement pod whose key is missing
