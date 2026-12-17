@@ -195,9 +195,12 @@ impl Downloader {
         } else {
             None
         };
-        let cas = stores
-            .get_store(&config.cas_store)
-            .ok_or_else(|| make_input_err!("Fetch downloader CAS store does not exist"))?;
+        let cas = stores.get_store(&config.cas_store).ok_or_else(|| {
+            make_input_err!(
+                "Fetch downloader 'cas_store': '{}' does not exist",
+                config.cas_store
+            )
+        })?;
         Ok(Self {
             client: builder
                 .build()
