@@ -55,6 +55,7 @@ use nativelink_util::store_trait::{
 };
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn};
+use opentelemetry::Context;
 use opentelemetry::context::FutureExt;
 use parking_lot::Mutex;
 use tokio::time::sleep;
@@ -1618,7 +1619,9 @@ impl ByteStreamServer {
                     })
                 }
             }
-        })))
+        })
+        // Polled after the handler returns, so it carries the handler's context.
+        .with_context(Context::current())))
     }
 
     async fn inner_query_write_status(
