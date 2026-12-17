@@ -79,6 +79,12 @@ commit_parsers = [
 
   # Custom rules for specific commits.
 
+  # v1.10.2: pinned by subject, since their bodies trip the generic word rules.
+  { message = "ask the Redis sentinels for the master again after its connection drops", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "count macOS memory an action holds that its footprint does not charge", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "keep the request's digest function inside RPC and worker task spans", group = "<!-- 2 -->🐛 Bug Fixes" },
+  { message = "skip the PR template check for tracemachina-bot", group = "<!-- 4 -->🧪 Testing & CI" },
+
   # v1.10.1: pinned by subject, since their bodies trip the generic word rules.
   { message = "Coalesce existence checks in ExistenceCacheStore", group = "<!-- 1 -->⛰️  Features" },
   { message = "Point fork contributors to their public Buildkite logs", group = "<!-- 3 -->📚 Documentation" },
