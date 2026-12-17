@@ -3990,13 +3990,8 @@ async fn an_abandoned_action_is_never_sent_to_a_worker() -> Result<(), Error> {
             scheduler.do_try_match_for_test().await?;
         }
         let live_digest = DigestInfo::new([95u8; 32], 512);
-        let _live = setup_action(
-            &scheduler,
-            live_digest,
-            HashMap::new(),
-            make_system_time(2),
-        )
-        .await?;
+        let _live =
+            setup_action(&scheduler, live_digest, HashMap::new(), make_system_time(2)).await?;
         let mut rx_from_worker = setup_new_worker(
             &scheduler,
             WorkerId("worker_id".to_string()),

@@ -1066,8 +1066,7 @@ where
             return Ok(false);
         }
         if !may_judge_elapsed
-            || awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout
-                >= now
+            || awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout >= now
         {
             return Ok(false);
         }
@@ -1370,7 +1369,8 @@ where
                 completeness.add_abandoned();
                 return Ok(None);
             }
-        } else if awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout < now
+        } else if awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout
+            < now
             && self.may_judge_elapsed(now)
         {
             // This may change if the version is out of date or a separate
