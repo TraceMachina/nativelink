@@ -639,9 +639,8 @@ impl CasServer {
     /// Returns the digest function explicitly requested by the client, or
     /// `None` when the field was left unset. REAPI's length-based inference
     /// cannot be used as a fallback here: SHA256 and BLAKE3 digests are both
-    /// 32 bytes, and `NativeLink` announces support for both. Notably Bazel
-    /// (9.1.1) leaves this field unset even when running with
-    /// `--digest_function=blake3`.
+    /// 32 bytes, and `NativeLink` announces support for both. Bazel sets the
+    /// field; this covers clients that do not.
     fn explicit_hasher_func(digest_function_value: i32) -> Option<DigestHasherFunc> {
         digest_function::Value::try_from(digest_function_value)
             .ok()
@@ -911,6 +910,13 @@ impl CasServer {
                 .await?;
             Ok::<Vec<Digest>, Error>(chunk_digests)
         };
+        // The chunks are written under the resolved function, not the
+        // request's: a verify store in the CAS checks a write against the
+        // function in context, and an unset request leaves the global
+        // default there, which rejects chunks of a BLAKE3 blob.
+        let chunk_fut = chunk_fut.with_context(
+            make_ctx_for_hash_func(hasher_func).err_tip(|| "In chunk_blob_on_demand")?,
+        );
         let (read_res, chunk_res) = futures::join!(read_fut, chunk_fut);
         // Prefer the read error (the chunker error is usually a consequence
         // of it); merge keeps both messages when both fail.
@@ -1025,13 +1031,16 @@ impl CasServer {
         // commits it.
         // When the client sets the digest function, verify with exactly that
         // function. When it is unset the hash length is ambiguous (SHA256
-        // and BLAKE3 are both 32 bytes), so hash with both candidates and
-        // accept whichever reproduces the expected digest.
-        let candidate_hasher_funcs: Vec<DigestHasherFunc> =
-            match Self::explicit_hasher_func(request.digest_function) {
-                Some(hasher_func) => vec![hasher_func],
-                None => vec![DigestHasherFunc::Sha256, DigestHasherFunc::Blake3],
-            };
+        // and BLAKE3 are both 32 bytes), and chunks share the blob's
+        // function, so infer it from the first chunk. The blob is then
+        // written under that function, since a verify store in the CAS
+        // checks against the function in context.
+        let hasher_func = match Self::explicit_hasher_func(request.digest_function) {
+            Some(hasher_func) => hasher_func,
+            None => Self::infer_blob_hasher_func(&store, chunk_digests[0])
+                .await
+                .err_tip(|| "Inferring the digest function in splice_blob")?,
+        };
         let verification_failed = AtomicBool::new(false);
         let verification_failed_ref = &verification_failed;
         let (tx, rx) = make_buf_channel_pair();
@@ -1041,10 +1050,7 @@ impl CasServer {
         // of leaving it waiting for more data.
         let send_fut = async move {
             let mut tx = tx;
-            let mut hashers: Vec<_> = candidate_hasher_funcs
-                .iter()
-                .map(DigestHasherFunc::hasher)
-                .collect();
+            let mut hasher = hasher_func.hasher();
             let mut fetch_stream = futures::stream::iter(chunk_digests.into_iter().map(
                 move |chunk_digest| {
                     let store = send_store.clone();
@@ -1070,28 +1076,18 @@ impl CasServer {
             .buffered(CHUNK_CONCURRENCY);
             while let Some(data) = fetch_stream.next().await {
                 let data = data?;
-                for hasher in &mut hashers {
-                    hasher.update(&data);
-                }
+                hasher.update(&data);
                 tx.send(data)
                     .await
                     .err_tip(|| "Failed to send chunk data in splice_blob")?;
             }
             drop(fetch_stream);
-            let computed_digests: Vec<DigestInfo> = hashers
-                .iter_mut()
-                .map(DigestHasher::finalize_digest)
-                .collect();
-            if !computed_digests.contains(&blob_digest) {
+            let computed_digest = hasher.finalize_digest();
+            if computed_digest != blob_digest {
                 verification_failed_ref.store(true, Ordering::Relaxed);
                 return Err(make_err!(
                     Code::InvalidArgument,
-                    "Digest of spliced blob ({}) does not match the expected digest ({blob_digest}) in splice_blob",
-                    computed_digests
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(" / ")
+                    "Digest of spliced blob ({computed_digest}) does not match the expected digest ({blob_digest}) in splice_blob"
                 ));
             }
             tx.send_eof()
@@ -1103,7 +1099,9 @@ impl CasServer {
             rx,
             UploadSizeInfo::ExactSize(blob_digest.size_bytes()),
         );
-        let (send_res, update_res) = futures::join!(send_fut, update_fut);
+        let (send_res, update_res) = async { futures::join!(send_fut, update_fut) }
+            .with_context(make_ctx_for_hash_func(hasher_func).err_tip(|| "In splice_blob")?)
+            .await;
         if verification_failed.load(Ordering::Relaxed) {
             self.chunking_metrics
                 .splice_verification_failures
@@ -1153,12 +1151,13 @@ impl ContentAddressableStorage for CasServer {
     ) -> Result<Response<FindMissingBlobsResponse>, Status> {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
+        let span = error_span!("cas_server_find_missing_blobs");
         self.inner_find_missing_blobs(request)
-            .instrument(error_span!("cas_server_find_missing_blobs"))
             .with_context(
-                make_ctx_for_hash_func(digest_function)
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
                     .err_tip(|| "In CasServer::find_missing_blobs")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on find_missing_blobs() command")
             .map_err(Into::into)
@@ -1178,12 +1177,13 @@ impl ContentAddressableStorage for CasServer {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
 
+        let span = error_span!("cas_server_batch_update_blobs");
         self.inner_batch_update_blobs(request)
-            .instrument(error_span!("cas_server_batch_update_blobs"))
             .with_context(
-                make_ctx_for_hash_func(digest_function)
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
                     .err_tip(|| "In CasServer::batch_update_blobs")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on batch_update_blobs() command")
             .map_err(Into::into)
@@ -1203,12 +1203,13 @@ impl ContentAddressableStorage for CasServer {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
 
+        let span = error_span!("cas_server_batch_read_blobs");
         self.inner_batch_read_blobs(request)
-            .instrument(error_span!("cas_server_batch_read_blobs"))
             .with_context(
-                make_ctx_for_hash_func(digest_function)
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
                     .err_tip(|| "In CasServer::batch_read_blobs")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on batch_read_blobs() command")
             .map_err(Into::into)
@@ -1227,12 +1228,14 @@ impl ContentAddressableStorage for CasServer {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
 
+        let span = error_span!("cas_server_get_tree");
         let resp = self
             .inner_get_tree(request)
-            .instrument(error_span!("cas_server_get_tree"))
             .with_context(
-                make_ctx_for_hash_func(digest_function).err_tip(|| "In CasServer::get_tree")?,
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
+                    .err_tip(|| "In CasServer::get_tree")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on get_tree() command")
             .map(|stream| -> Response<Self::GetTreeStream> { Response::new(Box::pin(stream)) })
@@ -1261,11 +1264,13 @@ impl ContentAddressableStorage for CasServer {
     ) -> Result<Response<SplitBlobResponse>, Status> {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
+        let span = error_span!("cas_server_split_blob");
         self.inner_split_blob(request)
-            .instrument(error_span!("cas_server_split_blob"))
             .with_context(
-                make_ctx_for_hash_func(digest_function).err_tip(|| "In CasServer::split_blob")?,
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
+                    .err_tip(|| "In CasServer::split_blob")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on split_blob() command")
             .map_err(Into::into)
@@ -1289,11 +1294,13 @@ impl ContentAddressableStorage for CasServer {
     ) -> Result<Response<SpliceBlobResponse>, Status> {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
+        let span = error_span!("cas_server_splice_blob");
         self.inner_splice_blob(request)
-            .instrument(error_span!("cas_server_splice_blob"))
             .with_context(
-                make_ctx_for_hash_func(digest_function).err_tip(|| "In CasServer::splice_blob")?,
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
+                    .err_tip(|| "In CasServer::splice_blob")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on splice_blob() command")
             .map_err(Into::into)

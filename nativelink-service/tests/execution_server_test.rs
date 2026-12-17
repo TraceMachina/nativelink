@@ -1041,6 +1041,7 @@ async fn missing_input_drops_the_blob_from_the_existence_cache()
     });
     let cache = ExistenceCacheStore::new(
         &ExistenceCacheSpec {
+            lookup_timeout_seconds: 0,
             backend: StoreSpec::Noop(NoopSpec::default()),
             eviction_policy: None,
         },

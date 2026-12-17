@@ -37,7 +37,7 @@ use tracing::{Level, instrument};
 
 use crate::wire_compression::RemoteCacheCompressionInstances;
 
-const MAX_BATCH_TOTAL_SIZE: i64 = 64 * 1024;
+const DEFAULT_MAX_BATCH_TOTAL_SIZE: i64 = 64 * 1024;
 
 #[derive(Debug, Default)]
 pub struct CapabilitiesServer {
@@ -54,6 +54,9 @@ pub struct CapabilitiesServer {
     // instance absent here is treated as writable, matching the previous
     // always-true behaviour.
     ac_read_only_for_instance: HashMap<InstanceName, bool>,
+    // Instances that configure their own batch size limit. Others advertise
+    // `DEFAULT_MAX_BATCH_TOTAL_SIZE`.
+    max_batch_total_size_for_instance: HashMap<InstanceName, i64>,
 }
 
 impl CapabilitiesServer {
@@ -85,8 +88,20 @@ impl CapabilitiesServer {
             }
         }
 
+        let mut max_batch_total_size_for_instance = HashMap::new();
         let mut supported_node_properties_for_instance = HashMap::new();
         for config in configs {
+            if config.max_batch_total_size_bytes != 0 {
+                let max_batch_total_size = i64::try_from(config.max_batch_total_size_bytes)
+                    .err_tip(|| {
+                        format!(
+                            "'max_batch_total_size_bytes' of instance '{}' is too large",
+                            config.instance_name
+                        )
+                    })?;
+                max_batch_total_size_for_instance
+                    .insert(config.instance_name.clone(), max_batch_total_size);
+            }
             if let Some(remote_execution_cfg) = &config.remote_execution {
                 let scheduler =
                     scheduler_map
@@ -115,6 +130,7 @@ impl CapabilitiesServer {
             remote_cache_compression_instances: remote_cache_compression_instances.clone(),
             chunking_params_for_instance,
             ac_read_only_for_instance: ac_read_only_for_instance.clone(),
+            max_batch_total_size_for_instance,
         })
     }
 
@@ -177,6 +193,11 @@ impl Capabilities for CapabilitiesServer {
             .get(&instance_name)
             .copied()
             .unwrap_or(false);
+        let max_batch_total_size_bytes = self
+            .max_batch_total_size_for_instance
+            .get(&instance_name)
+            .copied()
+            .unwrap_or(DEFAULT_MAX_BATCH_TOTAL_SIZE);
         let resp = ServerCapabilities {
             cache_capabilities: Some(CacheCapabilities {
                 digest_functions: vec![
@@ -187,7 +208,7 @@ impl Capabilities for CapabilitiesServer {
                     update_enabled: action_cache_update_enabled,
                 }),
                 cache_priority_capabilities: None,
-                max_batch_total_size_bytes: MAX_BATCH_TOTAL_SIZE,
+                max_batch_total_size_bytes,
                 symlink_absolute_path_strategy: SymlinkAbsolutePathStrategy::Disallowed.into(),
                 supported_compressors: supported_compressors.clone(),
                 supported_batch_update_compressors: supported_compressors,
