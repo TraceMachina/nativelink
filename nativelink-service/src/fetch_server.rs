@@ -619,11 +619,13 @@ impl Fetch for FetchServer {
     ) -> Result<Response<FetchBlobResponse>, Status> {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
+        let span = error_span!("fetch_server_fetch_blob");
         self.inner_fetch_blob(request)
-            .instrument(error_span!("fetch_server_fetch_blob"))
             .with_context(
-                make_ctx_for_hash_func(digest_function).err_tip(|| "In FetchServer::fetch_blob")?,
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
+                    .err_tip(|| "In FetchServer::fetch_blob")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on fetch_blob() command")
             .map_err(Into::into)

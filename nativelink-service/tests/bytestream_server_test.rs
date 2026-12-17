@@ -43,13 +43,17 @@ use nativelink_store::store_manager::StoreManager;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::channel_body_for_tests::ChannelBody;
 use nativelink_util::common::{DigestInfo, encode_stream_proto};
-use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
+use nativelink_util::digest_hasher::{
+    DigestHasher, DigestHasherFunc, digest_hasher_func_from_context,
+};
 use nativelink_util::health_utils::HealthStatusIndicator;
 use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, default_health_status_indicator, spawn};
+use opentelemetry::trace::{TraceContextExt, TraceId, TracerProvider};
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use pretty_assertions::assert_eq;
 use sha2::{Digest as ShaDigest, Sha256};
 use tokio::io::DuplexStream;
@@ -63,6 +67,10 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Streaming, async_trait};
 use tonic_prost::ProstCodec;
 use tower::service_fn;
+use tracing::Instrument;
+use tracing::instrument::WithSubscriber;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing_subscriber::layer::SubscriberExt;
 
 const INSTANCE_NAME: &str = "foo_instance_name";
 const HASH1: &str = "0123456789abcdef000000000000000000000000000000000123456789abcdef";
@@ -2908,5 +2916,135 @@ async fn a_read_woken_after_its_client_stopped_is_dropped()
     tokio::time::sleep(Duration::from_mins(5)).await;
     let status = stream.next().await.unwrap().unwrap_err();
     assert_eq!(status.code(), Code::DeadlineExceeded);
+    Ok(())
+}
+
+/// Records the digest function and OpenTelemetry trace each read runs under.
+#[derive(Debug, MetricsComponent)]
+struct ContextProbeStore {
+    inner: Store,
+    seen: Arc<parking_lot::Mutex<Vec<(DigestHasherFunc, TraceId)>>>,
+}
+
+#[async_trait]
+impl StoreDriver for ContextProbeStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        self.inner.has_with_results(keys, results).await
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        self.inner.update(key, reader, size_info).await
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.seen.lock().push((
+            digest_hasher_func_from_context(),
+            opentelemetry::Context::current()
+                .span()
+                .span_context()
+                .trace_id(),
+        ));
+        self.inner.get_part(key, writer, offset, length).await
+    }
+
+    fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(ContextProbeStore);
+
+// Tonic polls a read's stream after the handler returns, outside its span, so
+// the stream has to carry the request's digest function and trace itself.
+#[nativelink_test]
+async fn read_streams_keep_the_request_digest_function() -> Result<(), Box<dyn core::error::Error>>
+{
+    let data = Bytes::from("read with BLAKE3 ".repeat(256));
+    let mut hasher = DigestHasherFunc::Blake3.hasher();
+    hasher.update(&data);
+    let digest = hasher.finalize_digest();
+    let inner = store_factory(
+        &StoreSpec::Memory(MemorySpec::default()),
+        &Arc::new(StoreManager::new()),
+        None,
+    )
+    .await?;
+    inner.update_oneshot(digest, data.clone()).await?;
+    let seen = Arc::default();
+    let store_manager = StoreManager::new();
+    store_manager.add_store(
+        "main_cas",
+        Store::new(Arc::new(ContextProbeStore {
+            inner,
+            seen: Arc::clone(&seen),
+        })),
+    )?;
+    let bs_server =
+        make_bytestream_server_with_remote_cache_compression(&store_manager, None, true)?;
+
+    for blobs in ["blobs", "compressed-blobs/zstd"] {
+        let tracer = SdkTracerProvider::builder().build().tracer("test");
+        let (read, trace_id) = async {
+            let outer = tracing::info_span!("outer");
+            let trace_id = outer.context().span().span_context().trace_id();
+            let mut stream = bs_server
+                .read(Request::new(ReadRequest {
+                    resource_name: format!(
+                        "{INSTANCE_NAME}/{blobs}/blake3/{}/{}",
+                        digest.packed_hash(),
+                        data.len()
+                    ),
+                    read_offset: 0,
+                    read_limit: 0,
+                }))
+                .instrument(outer)
+                .await?
+                .into_inner();
+            let mut read = 0;
+            while let Some(response) = stream.next().await {
+                read += response?.data.len();
+            }
+            Ok::<_, Box<dyn core::error::Error>>((read, trace_id))
+        }
+        .with_subscriber(
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer)),
+        )
+        .await?;
+        assert!(read > 0, "{blobs}");
+        let (func, seen_trace_id) = seen.lock().pop().expect("the store saw the read");
+        assert_eq!(func, DigestHasherFunc::Blake3, "{blobs}");
+        assert_eq!(seen_trace_id, trace_id, "{blobs}");
+    }
     Ok(())
 }
