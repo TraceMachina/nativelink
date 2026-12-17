@@ -17,6 +17,7 @@ overrides:
   "dompurify": "^3.5.0"
   "postcss": "^8.5.23"
   "picomatch": "^4.0.7"
+  "semver@6.3.1": "6.3.2"
 
 packages:
   - apps/*

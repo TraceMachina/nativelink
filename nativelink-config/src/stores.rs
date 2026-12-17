@@ -1284,6 +1284,17 @@ pub struct ExistenceCacheSpec {
     /// value will cause items to never be removed from the store causing
     /// infinite memory usage.
     pub eviction_policy: Option<EvictionPolicy>,
+
+    /// Stop waiting for the backend after this long when checking whether
+    /// blobs exist, and answer with what is known so far. Blobs that have not
+    /// been checked yet are reported as missing, which makes a client upload
+    /// them (the same thing it does when its own request times out, but it
+    /// keeps the answers that did arrive). The unfinished backend lookup is
+    /// stopped, not left running in the background.
+    /// Set this a little below the client's own timeout (Siso allows 10s).
+    /// Default: 0. Zero means wait for the backend however long it takes.
+    #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
+    pub lookup_timeout_seconds: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

@@ -4,7 +4,7 @@ lints.workspace = true
 [package]
 edition = "2024"
 name = "nativelink-store"
-version = "1.9.5"
+version = "1.10.1"
 
 [dependencies]
 nativelink-config = { path = "../nativelink-config" }
@@ -142,10 +142,6 @@ wincode = { version = "0.5.4", default-features = false, features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { version = "0.2.177", default-features = false }
 
-[build-dependencies]
-# Compiles aws_lc_musl_shims.c for musl targets; see that file.
-cc = { version = "1.2", default-features = false }
-
 [dev-dependencies]
 nativelink-macro = { path = "../nativelink-macro" }
 
@@ -200,4 +196,4 @@ caps = { version = "0.5.6", default-features = false }
 
 [package.metadata.cargo-machete]
 # Used by nativelink_test macro
-ignored = ["cc", "tracing-test"]
+ignored = ["tracing-test"]

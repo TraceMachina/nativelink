@@ -21,7 +21,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use nativelink_config::cas_server::WithInstanceName;
-use nativelink_config::stores::{CommonObjectSpec, ExperimentalAwsSpec, MemorySpec, StoreSpec};
+use nativelink_config::stores::{
+    CommonObjectSpec, ExperimentalAwsSpec, MemorySpec, StoreSpec, VerifySpec,
+};
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
@@ -43,17 +45,26 @@ use nativelink_store::s3_store::S3Store;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
-use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
+use nativelink_util::digest_hasher::{
+    DigestHasher, DigestHasherFunc, digest_hasher_func_from_context, make_ctx_for_hash_func,
+};
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
+use opentelemetry::context::FutureExt;
+use opentelemetry::trace::{SpanContext, TraceContextExt, TracerProvider};
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use pretty_assertions::assert_eq;
 use prost::Message;
 use prost_types::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tonic::{Code, Request};
+use tracing::Instrument;
+use tracing::instrument::WithSubscriber;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing_subscriber::layer::SubscriberExt;
 
 const INSTANCE_NAME: &str = "foo_instance_name";
 const HASH1: &str = "0123456789abcdef000000000000000000000000000000000123456789abcdef";
@@ -2052,10 +2063,10 @@ async fn max_chunk_count_limits_split_and_splice() -> Result<(), Box<dyn core::e
     Ok(())
 }
 
-// Bazel 9.1.1 with --digest_function=blake3 leaves `digest_function` unset in
-// SplitBlob/SpliceBlob requests, which is length-ambiguous (SHA256 and
-// BLAKE3 are both 32 bytes). The server must infer the function instead of
-// assuming the default.
+// Bazel sets `digest_function` in SplitBlob/SpliceBlob requests, but another
+// client may leave it unset, which is length-ambiguous (SHA256 and BLAKE3 are
+// both 32 bytes). The server must infer the function instead of assuming the
+// default.
 #[nativelink_test]
 async fn chunking_infers_blake3_when_digest_function_unset()
 -> Result<(), Box<dyn core::error::Error>> {
@@ -2107,5 +2118,244 @@ async fn chunking_infers_blake3_when_digest_function_unset()
         .await?
         .into_inner();
     assert_eq!(split_response.chunk_digests, vec![other_digest]);
+    Ok(())
+}
+
+// The same, with the CAS behind a verify store that checks hashes, as a
+// deployed CAS usually is. The verify store checks a write against the
+// function in context, and an unset request leaves the global default
+// (SHA256) there, so chunks of a BLAKE3 blob were rejected unless the
+// server writes them under the function it inferred.
+#[nativelink_test]
+async fn chunking_writes_blake3_through_a_hash_verifying_cas()
+-> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = Arc::new(StoreManager::new());
+    store_manager.add_store(
+        "main_cas",
+        store_factory(
+            &StoreSpec::Verify(Box::new(VerifySpec {
+                verify_size: true,
+                verify_hash: true,
+                backend: StoreSpec::Memory(MemorySpec::default()),
+            })),
+            &store_manager,
+            None,
+        )
+        .await?,
+    )?;
+    store_manager.add_store(
+        "chunk_index",
+        store_factory(
+            &StoreSpec::Memory(MemorySpec::default()),
+            &store_manager,
+            None,
+        )
+        .await?,
+    )?;
+    // The smallest average chunk size, so the blob below splits into many
+    // chunks that are not yet in the CAS.
+    let cas_server = make_chunking_cas_server_with_avg(&store_manager, 1024)?;
+    let store = store_manager.get_store("main_cas").unwrap();
+    let blake3 = || make_ctx_for_hash_func(DigestHasherFunc::Blake3);
+    let blake3_digest = |data: &[u8]| -> Digest {
+        let mut hasher = DigestHasherFunc::Blake3.hasher();
+        hasher.update(data);
+        hasher.finalize_digest().into()
+    };
+
+    // A blob that does not repeat, so FastCDC finds real boundaries.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let blob: Vec<u8> = (0..20_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect();
+    let blob_digest = blake3_digest(&blob);
+    store
+        .update_oneshot(
+            DigestInfo::try_from(blob_digest.clone())?,
+            blob.clone().into(),
+        )
+        .with_context(blake3()?)
+        .await?;
+
+    // Split with `digest_function` unset: the chunks are written through the
+    // verifying CAS and come back as BLAKE3 digests.
+    let split_response = cas_server
+        .split_blob(Request::new(SplitBlobRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digest: Some(blob_digest.clone()),
+            digest_function: 0,
+            chunking_function: chunking_function::Value::FastCdc2020.into(),
+        }))
+        .await?
+        .into_inner();
+    assert!(split_response.chunk_digests.len() > 1);
+    let mut offset = 0;
+    for chunk_digest in &split_response.chunk_digests {
+        let size = usize::try_from(chunk_digest.size_bytes)?;
+        assert_eq!(chunk_digest, &blake3_digest(&blob[offset..offset + size]));
+        offset += size;
+    }
+    assert_eq!(offset, blob.len());
+
+    // Splice two chunks into a new blob with `digest_function` unset: the
+    // spliced blob is written through the verifying CAS too.
+    let spliced = &split_response.chunk_digests[..2];
+    let spliced_size = usize::try_from(spliced[0].size_bytes + spliced[1].size_bytes)?;
+    let spliced_digest = blake3_digest(&blob[..spliced_size]);
+    let splice_response = cas_server
+        .splice_blob(Request::new(SpliceBlobRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digest: Some(spliced_digest.clone()),
+            chunk_digests: spliced.to_vec(),
+            digest_function: 0,
+            chunking_function: chunking_function::Value::FastCdc2020.into(),
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(splice_response.blob_digest, Some(spliced_digest.clone()));
+    let spliced_data = store
+        .get_part_unchunked(DigestInfo::try_from(spliced_digest)?, 0, None)
+        .await?;
+    assert_eq!(&spliced_data[..], &blob[..spliced_size]);
+    Ok(())
+}
+
+/// Records the digest function and OpenTelemetry span each write runs under,
+/// and the span tracing says it runs in.
+#[derive(Debug, MetricsComponent)]
+struct ContextProbeStore {
+    inner: Store,
+    seen: Arc<parking_lot::Mutex<Vec<(DigestHasherFunc, SpanContext, SpanContext)>>>,
+}
+
+#[async_trait]
+impl StoreDriver for ContextProbeStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        self.inner.has_with_results(keys, results).await
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        self.seen.lock().push((
+            digest_hasher_func_from_context(),
+            opentelemetry::Context::current()
+                .span()
+                .span_context()
+                .clone(),
+            tracing::Span::current()
+                .context()
+                .span()
+                .span_context()
+                .clone(),
+        ));
+        self.inner.update(key, reader, size_info).await
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.inner.get_part(key, writer, offset, length).await
+    }
+
+    fn inner_store(&self, _digest: Option<StoreKey>) -> &'_ dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(ContextProbeStore);
+
+// Behind a verify store, as the Helm chart renders the CAS, and under the
+// OpenTelemetry layer the server runs with: entering a span makes the span's
+// own context current, so the request's digest function must be set inside it,
+// from the span's context, or spans made in the handler lose their parent.
+#[nativelink_test]
+async fn batch_update_blobs_runs_in_its_span_with_the_request_digest_function()
+-> Result<(), Box<dyn core::error::Error>> {
+    for func in [DigestHasherFunc::Sha256, DigestHasherFunc::Blake3] {
+        let store_manager = Arc::new(StoreManager::new());
+        let spec = StoreSpec::Verify(Box::new(VerifySpec {
+            verify_size: true,
+            verify_hash: true,
+            backend: StoreSpec::Memory(MemorySpec::default()),
+        }));
+        let seen = Arc::default();
+        store_manager.add_store(
+            "main_cas",
+            Store::new(Arc::new(ContextProbeStore {
+                inner: store_factory(&spec, &store_manager, None).await?,
+                seen: Arc::clone(&seen),
+            })),
+        )?;
+        let cas_server = make_cas_server(&store_manager)?;
+        let data = format!("a blob hashed with {func}").into_bytes();
+        let mut hasher = func.hasher();
+        hasher.update(&data);
+        let request = BatchUpdateBlobsRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            requests: vec![batch_update_blobs_request::Request {
+                digest: Some(hasher.finalize_digest().into()),
+                data: data.into(),
+                compressor: compressor::Value::Identity.into(),
+            }],
+            digest_function: func.proto_digest_func().into(),
+        };
+        let tracer = SdkTracerProvider::builder().build().tracer("test");
+        let (response, trace_id) = async {
+            let outer = tracing::info_span!("outer");
+            let trace_id = outer.context().span().span_context().trace_id();
+            let response = cas_server
+                .batch_update_blobs(Request::new(request))
+                .instrument(outer)
+                .await;
+            (response, trace_id)
+        }
+        .with_subscriber(
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer)),
+        )
+        .await;
+        assert_eq!(
+            response?.into_inner().responses[0].status,
+            Some(GrpcStatus::default()),
+            "{func}"
+        );
+        let (seen_func, otel_span, tracing_span) =
+            seen.lock().pop().expect("the store saw the write");
+        assert_eq!(seen_func, func);
+        assert_eq!(otel_span, tracing_span, "{func}");
+        assert_eq!(otel_span.trace_id(), trace_id, "{func}");
+    }
     Ok(())
 }
