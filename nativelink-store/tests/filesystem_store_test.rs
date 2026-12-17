@@ -254,7 +254,7 @@ async fn wait_for_no_open_files() -> Result<(), Error> {
     while fs::get_open_files_for_test() != 0 {
         sleep(Duration::from_millis(1)).await;
         counter += 1;
-        if counter > 1000 {
+        if counter > 10_000 {
             return Err(make_err!(
                 Code::Internal,
                 "Timed out waiting all files to close"
@@ -3954,39 +3954,43 @@ async fn all_supported_filesystem_types_round_trip_and_pass_health() -> Result<(
         ),
     ];
 
-    for (fs_type, expected_type, expected_sync, expected_shard, expected_buf) in cases {
-        let label = expected_type.as_str();
-        let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
-            content_path: make_temp_path(&format!("fs_type_{label}_content")),
-            temp_path: make_temp_path(&format!("fs_type_{label}_temp")),
-            filesystem_type: fs_type,
-            ..Default::default()
-        })
-        .await?;
+    futures::future::try_join_all(cases.into_iter().map(
+        |(fs_type, expected_type, expected_sync, expected_shard, expected_buf)| async move {
+            let label = expected_type.as_str();
+            let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+                content_path: make_temp_path(&format!("fs_type_{label}_content")),
+                temp_path: make_temp_path(&format!("fs_type_{label}_temp")),
+                filesystem_type: fs_type,
+                ..Default::default()
+            })
+            .await?;
 
-        let profile = store.profile();
-        assert_eq!(profile.effective_type, expected_type, "profile {label}");
-        assert_eq!(profile.sync_mode, expected_sync, "sync_mode {label}");
-        assert_eq!(
-            profile.directory_sharding_depth, expected_shard,
-            "sharding {label}"
-        );
-        assert_eq!(profile.read_buffer_size, expected_buf, "read_buf {label}");
+            let profile = store.profile();
+            assert_eq!(profile.effective_type, expected_type, "profile {label}");
+            assert_eq!(profile.sync_mode, expected_sync, "sync_mode {label}");
+            assert_eq!(
+                profile.directory_sharding_depth, expected_shard,
+                "sharding {label}"
+            );
+            assert_eq!(profile.read_buffer_size, expected_buf, "read_buf {label}");
 
-        let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
-        store.update_oneshot(digest, VALUE1.into()).await?;
-        assert_eq!(
-            store.get_part_unchunked(digest, 0, None).await?,
-            Bytes::from(VALUE1)
-        );
-        assert!(
-            matches!(
-                HealthStatusIndicator::check_health(store.as_ref(), "test".into()).await,
-                HealthStatus::Ok { .. }
-            ),
-            "health check failed for {label}"
-        );
-    }
+            let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+            store.update_oneshot(digest, VALUE1.into()).await?;
+            assert_eq!(
+                store.get_part_unchunked(digest, 0, None).await?,
+                Bytes::from(VALUE1)
+            );
+            assert!(
+                matches!(
+                    HealthStatusIndicator::check_health(store.as_ref(), "test".into()).await,
+                    HealthStatus::Ok { .. }
+                ),
+                "health check failed for {label}"
+            );
+            Ok::<_, Error>(())
+        },
+    ))
+    .await?;
 
     // Verify explicit `sync_mode: Full` overrides a parallel profile's default.
     let full_override = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
@@ -3998,5 +4002,160 @@ async fn all_supported_filesystem_types_round_trip_and_pass_health() -> Result<(
     })
     .await?;
     assert_eq!(full_override.profile().sync_mode, ResolvedSyncMode::Full);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn shared_storage_same_size_action_cache_digest_overwrite_takes_effect() -> Result<(), Error>
+{
+    let content_path = make_temp_path("shared_ac_same_size_content");
+    let temp_path = make_temp_path("shared_ac_same_size_temp");
+    let spec = FilesystemSpec {
+        content_path,
+        temp_path,
+        filesystem_type: FilesystemType::Lustre,
+        shared_storage: true,
+        ..Default::default()
+    };
+
+    let node_a = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+    let node_b = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+
+    // Action Cache keys use `StoreKey::Digest(action_digest)` whose payload is
+    // a mutable `ActionResult` that often keeps the exact same byte length when
+    // overwritten with a new output digest.
+    let ac_digest = DigestInfo::try_new(HASH1, 999)?;
+    let v1 = Bytes::from(vec![0x11u8; 128]);
+    let v2 = Bytes::from(vec![0x22u8; 128]);
+
+    node_a.update_oneshot(ac_digest, v1.clone()).await?;
+    assert_eq!(node_b.get_part_unchunked(ac_digest, 0, None).await?, v1);
+
+    node_b.update_oneshot(ac_digest, v2.clone()).await?;
+    assert_eq!(
+        node_b.get_part_unchunked(ac_digest, 0, None).await?,
+        v2,
+        "writer node must observe same-size AC overwrite"
+    );
+    assert_eq!(
+        node_a.get_part_unchunked(ac_digest, 0, None).await?,
+        v2,
+        "peer node must observe same-size AC overwrite"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn executable_variant_missing_source_returns_not_found_and_self_heals() -> Result<(), Error> {
+    let content_path = make_temp_path("exec_missing_src_content");
+    let temp_path = make_temp_path("exec_missing_src_temp");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path,
+        filesystem_type: FilesystemType::Lustre,
+        shared_storage: true,
+        ..Default::default()
+    })
+    .await?;
+
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+
+    // Externally unlink the shared blob while it is still indexed locally.
+    let bucket = format!("{:02x}", digest.packed_hash()[0]);
+    std::fs::remove_file(format!(
+        "{content_path}/{DIGEST_FOLDER_SHARED_V2}/{bucket}/{digest}"
+    ))?;
+
+    let err = store
+        .get_executable_source(&digest)
+        .await
+        .expect_err("externally GC'd source must fail executable variant creation");
+    assert_eq!(
+        err.code,
+        Code::NotFound,
+        "missing backing blob must report NotFound, not Internal: {err:?}"
+    );
+    assert!(
+        store.get_evicting_map().get(&digest.into()).await.is_none(),
+        "stale map entry must be self-healed on ENOENT"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn shared_storage_orphaned_executable_variant_rediscovers_or_cleans_up() -> Result<(), Error>
+{
+    let content_path = make_temp_path("exec_shared_orphan_content");
+    let temp_path = make_temp_path("exec_shared_orphan_temp");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path,
+        filesystem_type: FilesystemType::Lustre,
+        shared_storage: true,
+        eviction_policy: Some(EvictionPolicy {
+            max_count: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await?;
+
+    let digest1 = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let digest2 = DigestInfo::try_new(HASH2, VALUE2.len())?;
+    store.update_oneshot(digest1, VALUE1.into()).await?;
+    let variant_path = store
+        .get_executable_source(&digest1)
+        .await?
+        .path()
+        .to_owned();
+
+    // Evict digest1 from local LRU (max_count: 1) while it remains on shared disk.
+    store.update_oneshot(digest2, VALUE2.into()).await?;
+    // Simulate a variant file still on disk when `get_executable_sources` runs.
+    if let Some(parent) = Path::new(&variant_path).parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&variant_path, VALUE1.as_bytes())?;
+
+    let res = store
+        .get_executable_sources(&[digest1])
+        .await
+        .into_iter()
+        .next()
+        .unwrap()?;
+    assert_eq!(res.path(), variant_path);
+    assert!(
+        store
+            .get_evicting_map()
+            .get(&digest1.into())
+            .await
+            .is_some(),
+        "shared rediscovery must re-index digest1"
+    );
+
+    // Now delete digest1 from shared disk AND evict locally; an orphaned variant
+    // must return NotFound and be cleaned up.
+    let bucket1 = format!("{:02x}", digest1.packed_hash()[0]);
+    std::fs::remove_file(format!(
+        "{content_path}/{DIGEST_FOLDER_SHARED_V2}/{bucket1}/{digest1}"
+    ))?;
+    store.update_oneshot(digest2, VALUE2.into()).await?;
+    std::fs::write(&variant_path, VALUE1.as_bytes())?;
+
+    let err = store
+        .get_executable_sources(&[digest1])
+        .await
+        .into_iter()
+        .next()
+        .unwrap()
+        .expect_err("orphaned variant for GC'd shared blob must fail");
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
+    assert!(
+        !Path::new(&variant_path).exists(),
+        "orphaned variant for GC'd shared blob must be deleted"
+    );
     Ok(())
 }

@@ -1576,6 +1576,72 @@ where
     Ok(false)
 }
 
+/// Reference-counted per-digest lock entry shared between
+/// `get_executable_source` and [`ExecutableVariantRemover`].
+#[cfg(unix)]
+#[derive(Debug)]
+struct ExecutableLockEntry {
+    lock: Arc<Mutex<()>>,
+    refs: usize,
+}
+
+#[cfg(unix)]
+type ExecutableLockMap = std::sync::Mutex<HashMap<DigestInfo, ExecutableLockEntry>>;
+
+/// Releases a digest's entry in [`ExecutableLockMap`] on drop (including if
+/// cancelled while awaiting the async mutex), removing the map entry only when
+/// zero waiters remain.
+#[cfg(unix)]
+struct ExecutableLockRef {
+    locks: Arc<ExecutableLockMap>,
+    digest: DigestInfo,
+}
+
+#[cfg(unix)]
+impl Drop for ExecutableLockRef {
+    fn drop(&mut self) {
+        let mut map = self.locks.lock().expect("executable_locks poisoned");
+        if let Some(entry) = map.get_mut(&self.digest) {
+            entry.refs -= 1;
+            if entry.refs == 0 {
+                map.remove(&self.digest);
+            }
+        }
+    }
+}
+
+/// RAII per-digest guard serializing executable-variant creation and eviction
+/// removal without breaking mutual exclusion across queued waiters.
+#[cfg(unix)]
+struct ExecutableLockGuard {
+    // Field drop order is declaration order: `_ref` decrements/removes under
+    // the map lock while `_guard` is still held, then `_guard` wakes any
+    // queued waiter.
+    _ref: ExecutableLockRef,
+    _guard: async_lock::MutexGuardArc<()>,
+}
+
+#[cfg(unix)]
+impl ExecutableLockGuard {
+    async fn acquire(locks: Arc<ExecutableLockMap>, digest: DigestInfo) -> Self {
+        let lock = {
+            let mut map = locks.lock().expect("executable_locks poisoned");
+            let entry = map.entry(digest).or_insert_with(|| ExecutableLockEntry {
+                lock: Arc::new(Mutex::new(())),
+                refs: 0,
+            });
+            entry.refs += 1;
+            entry.lock.clone()
+        };
+        let lock_ref = ExecutableLockRef { locks, digest };
+        let guard = lock.lock_arc().await;
+        Self {
+            _ref: lock_ref,
+            _guard: guard,
+        }
+    }
+}
+
 /// Deletes a digest's `.exec` variant (see
 /// [`FilesystemStore::get_executable_source`]) when that digest is
 /// evicted or replaced in the primary CAS `evicting_map`. Without this, the
@@ -1585,13 +1651,15 @@ where
 /// roughly `2 * max_bytes` in the worst case (every blob also executable).
 #[cfg(unix)]
 #[derive(Debug)]
-struct ExecutableVariantRemover {
+struct ExecutableVariantRemover<Fe: FileEntry> {
     exec_root: String,
     exec_shard_depth: u8,
+    evicting_map: Weak<FsEvictingMap<'static, Fe>>,
+    executable_locks: Arc<ExecutableLockMap>,
 }
 
 #[cfg(unix)]
-impl RemoveItemCallback for ExecutableVariantRemover {
+impl<Fe: FileEntry> RemoveItemCallback for ExecutableVariantRemover<Fe> {
     fn callback<'a>(
         &'a self,
         store_key: StoreKey<'a>,
@@ -1600,6 +1668,19 @@ impl RemoveItemCallback for ExecutableVariantRemover {
             let StoreKey::Digest(digest) = store_key else {
                 return;
             };
+            let _lock = ExecutableLockGuard::acquire(self.executable_locks.clone(), digest).await;
+            // Eviction callbacks run outside the `EvictingMap` lock, so by the
+            // time this callback executes, another task may have re-inserted or
+            // leased `digest`. Never unlink a variant whose digest is live!
+            if let Some(map) = self.evicting_map.upgrade()
+                && map.is_present_or_leased(&StoreKey::Digest(digest))
+            {
+                debug!(
+                    %digest,
+                    "Skipping executable variant deletion because digest is resident or leased"
+                );
+                return;
+            }
             // A digest's variant is in one folder at most. macOS also keeps
             // main executables in their own folder.
             let folders: &[&str] = if fs::SEPARATES_MAIN_EXECUTABLES {
@@ -1677,12 +1758,13 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     /// in single-node mode, `{content_path}.exec/{instance_id}` in shared mode).
     #[cfg(unix)]
     exec_root: String,
-    /// Per-digest single-flight locks guarding creation of the executable
-    /// variant in `{exec_root}`, so each variant's writable fd is opened
-    /// exactly once. The outer lock is sync and only ever held to
-    /// get/insert/remove the per-digest async lock — never across I/O.
+    /// Per-digest single-flight locks guarding creation and eviction removal of
+    /// the executable variant in `{exec_root}`, so each variant's writable fd
+    /// is opened at most once and deferred eviction callbacks never unlink a
+    /// freshly re-indexed or leased variant. The outer lock is sync and only
+    /// ever held to get/insert/remove the per-digest async lock — never across I/O.
     #[cfg(unix)]
-    executable_locks: std::sync::Mutex<HashMap<DigestInfo, Arc<Mutex<()>>>>,
+    executable_locks: Arc<ExecutableLockMap>,
     /// False when the startup wipe could not safely remove old executable
     /// variants from a read-only filesystem. Ordinary CAS reads remain
     /// available, but executable hardlink sources must not reuse stale files.
@@ -1736,7 +1818,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             base_dir: &str,
             concurrency: usize,
         ) -> Result<(), Error> {
-            const CHUNK_SIZE: usize = 32;
+            const CHUNK_SIZE: usize = 64;
             let chunks: Vec<Vec<PathBuf>> = (0u8..=u8::MAX)
                 .map(|bucket| PathBuf::from(format!("{base_dir}/{bucket:02x}")))
                 .collect::<Vec<_>>()
@@ -1749,7 +1831,21 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 .map(|dirs| {
                     fs::call_with_permit(move |_| {
                         for dir in dirs {
-                            match std::fs::create_dir_all(&dir) {
+                            // `base_dir` was already created above; `create_dir`
+                            // avoids walking and re-statting every ancestor
+                            // component across all 256 buckets on network/parallel
+                            // filesystems.
+                            let res = match std::fs::create_dir(&dir) {
+                                Ok(()) => Ok(()),
+                                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                                    Ok(())
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                    std::fs::create_dir_all(&dir)
+                                }
+                                Err(err) => Err(err),
+                            };
+                            match res {
                                 Ok(()) => {}
                                 Err(err) if is_non_writable_io_err(&err) => {
                                     warn!(
@@ -1893,6 +1989,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             |id| format!("{}{EXECUTABLE_DIR_SUFFIX}/{id}", spec.content_path),
         );
         #[cfg(unix)]
+        let executable_locks = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        #[cfg(unix)]
         let executable_variants_enabled = {
             let enabled = prepare_executable_dir(&exec_root, !profile.shared_storage).await?;
             if !enabled {
@@ -1909,6 +2007,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     ExecutableVariantRemover {
                         exec_root: exec_root.clone(),
                         exec_shard_depth: profile.exec_sharding_depth,
+                        evicting_map: Arc::downgrade(&evicting_map),
+                        executable_locks: executable_locks.clone(),
                     },
                 )));
             }
@@ -1985,7 +2085,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             #[cfg(unix)]
             exec_root,
             #[cfg(unix)]
-            executable_locks: std::sync::Mutex::new(HashMap::new()),
+            executable_locks,
             #[cfg(unix)]
             executable_variants_enabled,
         }))
@@ -2155,17 +2255,38 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         }
         let mut indexed = indexed.into_iter();
 
+        let in_flight = self.active_executable_locks(digests);
         let mut tasks = Vec::with_capacity(digests.len());
-        for (digest, hit) in digests.iter().copied().zip(hits) {
+        for ((digest, hit), has_lock) in digests.iter().copied().zip(hits).zip(in_flight) {
             let orphaned = hit.is_some() && indexed.next().flatten().is_none();
             tasks.push(async move {
                 match hit {
-                    Some(_) if orphaned => Err(make_err!(
-                        Code::NotFound,
-                        "{digest} has an executable variant on disk but no indexed blob; fill the fast store again"
-                    )),
-                    Some(source) => Ok(source),
-                    None => self.get_executable_source(&digest).await,
+                    Some(source) if orphaned => {
+                        if self.profile.shared_storage {
+                            if self
+                                .discover_shared_entry(&digest.into())
+                                .await?
+                                .is_some_and(|entry| entry.data_size() == digest.size_bytes())
+                            {
+                                return self.get_executable_source(&digest).await;
+                            }
+                            #[cfg(unix)]
+                            let _lock = ExecutableLockGuard::acquire(
+                                self.executable_locks.clone(),
+                                digest,
+                            )
+                            .await;
+                            if !self.evicting_map.is_present_or_leased(&digest.into()) {
+                                drop(fs::remove_file(source.path()).await);
+                            }
+                        }
+                        Err(make_err!(
+                            Code::NotFound,
+                            "{digest} has an executable variant on disk but no indexed blob; fill the fast store again"
+                        ))
+                    }
+                    Some(source) if !has_lock => Ok(source),
+                    Some(_) | None => self.get_executable_source(&digest).await,
                 }
             });
         }
@@ -2283,35 +2404,57 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             ));
         }
 
-        // Fast path: the variant already exists, so the caller can link it
-        // with no writable fd anywhere in sight.
-        if let Some(source) = self.materialized_variant(digest).await {
+        // Fast path: the variant already exists and no creator or eviction
+        // remover is currently in-flight for this digest, so the caller can
+        // link it with no writable fd anywhere in sight.
+        if let Some(source) = self.materialized_variant(digest).await
+            && !self.has_active_executable_lock(digest)
+        {
             return Ok(source);
         }
 
-        // Single-flight: exactly one task ever opens a writable fd for this
-        // variant. Without this, a cold-cache burst of concurrent actions
-        // would each open a writer for the same executable — the very window
-        // ETXTBSY exploits.
-        let lock = {
-            let mut locks = self
-                .executable_locks
-                .lock()
-                .expect("executable_locks poisoned");
-            locks
-                .entry(*digest)
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
-        };
-        let _guard = lock.lock().await;
+        // Resolve the backing CAS blob *before* taking the per-digest
+        // executable lock. In `shared_storage` mode `get_file_entry_for_digest`
+        // may insert into `evicting_map` and trigger `ExecutableVariantRemover`
+        // for a different evicted digest; keeping `ExecutableLockGuard` strictly
+        // below `evicting_map` mutations in lock order prevents ABBA deadlocks.
+        let file_entry = self
+            .get_file_entry_for_digest(digest)
+            .await
+            .err_tip(|| "Resolving CAS blob for executable variant")?;
+        let src_path = file_entry
+            .get_file_path_locked(|p| async move { Ok(p) })
+            .await?;
+
+        // Single-flight: serialize creation and deferred eviction removal for
+        // this digest so each variant's writable fd is opened at most once and
+        // an in-flight removal cannot unlink a freshly published variant.
+        let guard = ExecutableLockGuard::acquire(self.executable_locks.clone(), *digest).await;
 
         // Re-check: another task may have constructed it while we waited.
         if let Some(source) = self.materialized_variant(digest).await {
-            self.forget_executable_lock(digest);
             return Ok(source);
         }
 
-        let result = self.create_executable_variant(digest).await;
+        let result = self.create_executable_variant(digest, src_path).await;
+        let still_present = self.evicting_map.is_present_or_leased(&digest.into());
+
+        // Release the per-digest executable lock before any `evicting_map`
+        // mutation that could fire remove callbacks.
+        drop(guard);
+
+        if let Err(err) = &result
+            && err.code == Code::NotFound
+        {
+            // Backing CAS blob disappeared (evicted or externally GC'd) before
+            // copy started; drop the stale index entry so callers fall back
+            // cleanly to repopulate from the slow store.
+            self.evicting_map
+                .remove_if(&digest.into(), |map_entry| {
+                    Arc::ptr_eq(map_entry, &file_entry)
+                })
+                .await;
+        }
 
         // The digest may have been evicted mid-copy: its eviction callback ran
         // before the rename published the variant, so nothing owns the file
@@ -2322,7 +2465,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         // — cheaper to log and let this action succeed with the still-valid
         // file than to fail an otherwise-successful action over it.
         if let Ok(source) = &result
-            && self.evicting_map.get(&digest.into()).await.is_none()
+            && !still_present
         {
             warn!(
                 %digest,
@@ -2332,9 +2475,6 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             );
         }
 
-        // Drop the per-digest lock entry regardless of outcome so the map
-        // cannot grow unbounded; a concurrent waiter already cloned the Arc.
-        self.forget_executable_lock(digest);
         result
     }
 
@@ -2352,31 +2492,37 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     }
 
     #[cfg(unix)]
-    fn forget_executable_lock(&self, digest: &DigestInfo) {
+    fn active_executable_locks(&self, digests: &[DigestInfo]) -> Vec<bool> {
+        let locks = self
+            .executable_locks
+            .lock()
+            .expect("executable_locks poisoned");
+        digests.iter().map(|d| locks.contains_key(d)).collect()
+    }
+
+    #[cfg(not(unix))]
+    fn active_executable_locks(&self, digests: &[DigestInfo]) -> Vec<bool> {
+        vec![false; digests.len()]
+    }
+
+    #[cfg(unix)]
+    fn has_active_executable_lock(&self, digest: &DigestInfo) -> bool {
         self.executable_locks
             .lock()
             .expect("executable_locks poisoned")
-            .remove(digest);
+            .contains_key(digest)
     }
 
     /// Materializes the 0o555 executable variant for `digest`, in the folder
     /// that says how callers materialize it. Must be called under the
-    /// per-digest single-flight guard.
+    /// per-digest single-flight guard; performs only filesystem I/O (never
+    /// mutates `evicting_map`).
     #[cfg(unix)]
     async fn create_executable_variant(
         &self,
         digest: &DigestInfo,
+        src_path: OsString,
     ) -> Result<ExecutableSource, Error> {
-        // Resolve the on-disk CAS blob (0o444) to copy from. Must be present in
-        // this tier; callers populate the fast store first.
-        let file_entry = self
-            .get_file_entry_for_digest(digest)
-            .await
-            .err_tip(|| "Resolving CAS blob for executable variant")?;
-        let src_path = file_entry
-            .get_file_path_locked(|p| async move { Ok(p) })
-            .await?;
-
         let shared_path = self.variant_path(DIGEST_FOLDER_V2, digest);
         let private_path = self.variant_path(MAIN_EXECUTABLE_FOLDER, digest);
         let mut temp_owned = shared_path.clone();
@@ -2403,60 +2549,75 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                         )
                     })?;
                 }
-                std::fs::copy(&src_path, &temp_owned).map_err(|e| {
-                    make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
-                })?;
-                match fs::set_file_mode_readonly_sync(&temp_owned, true) {
-                    Ok(()) => {}
-                    Err(e) if tolerant_chmod && e.kind() == std::io::ErrorKind::Unsupported => {
-                        warn!(
-                            ?e,
-                            ?temp_owned,
-                            "Filesystem does not support chmod on executable variant; continuing"
-                        );
-                    }
-                    Err(e) => {
-                        return Err(make_err!(
-                            Code::Internal,
-                            "executable-variant chmod 0o555 failed: {e:?}"
-                        ));
-                    }
-                }
-                // Belt-and-suspenders flush before publish. The `.exec`
-                // directory is cleared before executable variants are enabled,
-                // so durability is not needed across process restarts. The
-                // flush still ensures a published variant is complete for the
-                // current process.
-                let f = std::fs::File::open(&temp_owned)
-                    .map_err(|e| make_err!(Code::Internal, "executable-variant reopen: {e:?}"))?;
-                // Decided before the variant is published, so it is only ever
-                // found in the folder that says how to materialize it.
-                let main_executable =
-                    fs::requires_private_executable_inode(&mut &f).map_err(|e| {
-                        make_err!(Code::Internal, "executable-variant header read: {e:?}")
+                let publish = || -> Result<ExecutableSource, Error> {
+                    std::fs::copy(&src_path, &temp_owned).map_err(|e| {
+                        let code = if e.kind() == std::io::ErrorKind::NotFound {
+                            Code::NotFound
+                        } else {
+                            Code::Internal
+                        };
+                        make_err!(code, "executable-variant copy failed: {e:?}")
                     })?;
-                DurabilityBarrier::sync_for_publish_with_mode(&f, sync_mode)
-                    .map_err(|e| make_err!(Code::Internal, "executable-variant fsync: {e:?}"))?;
-                drop(f);
-                let source = if main_executable {
-                    if exec_shard_depth > 0
-                        && let Some(parent) = Path::new(&private_path).parent()
-                    {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            make_err!(
+                    match fs::set_file_mode_readonly_sync(&temp_owned, true) {
+                        Ok(()) => {}
+                        Err(e)
+                            if tolerant_chmod && e.kind() == std::io::ErrorKind::Unsupported =>
+                        {
+                            warn!(
+                                ?e,
+                                ?temp_owned,
+                                "Filesystem does not support chmod on executable variant; continuing"
+                            );
+                        }
+                        Err(e) => {
+                            return Err(make_err!(
                                 Code::Internal,
-                                "executable-variant main shard dir creation failed: {e:?}"
-                            )
-                        })?;
+                                "executable-variant chmod 0o555 failed: {e:?}"
+                            ));
+                        }
                     }
-                    ExecutableSource::Private(private_path)
-                } else {
-                    ExecutableSource::Shared(shared_path)
+                    // Belt-and-suspenders flush before publish. The `.exec`
+                    // directory is cleared before executable variants are enabled,
+                    // so durability is not needed across process restarts. The
+                    // flush still ensures a published variant is complete for the
+                    // current process.
+                    let f = std::fs::File::open(&temp_owned).map_err(|e| {
+                        make_err!(Code::Internal, "executable-variant reopen: {e:?}")
+                    })?;
+                    // Decided before the variant is published, so it is only ever
+                    // found in the folder that says how to materialize it.
+                    let main_executable = fs::requires_private_executable_inode(&mut &f).map_err(
+                        |e| make_err!(Code::Internal, "executable-variant header read: {e:?}"),
+                    )?;
+                    DurabilityBarrier::sync_for_publish_with_mode(&f, sync_mode).map_err(|e| {
+                        make_err!(Code::Internal, "executable-variant fsync: {e:?}")
+                    })?;
+                    drop(f);
+                    let source = if main_executable {
+                        if exec_shard_depth > 0
+                            && let Some(parent) = Path::new(&private_path).parent()
+                        {
+                            std::fs::create_dir_all(parent).map_err(|e| {
+                                make_err!(
+                                    Code::Internal,
+                                    "executable-variant main shard dir creation failed: {e:?}"
+                                )
+                            })?;
+                        }
+                        ExecutableSource::Private(private_path)
+                    } else {
+                        ExecutableSource::Shared(shared_path)
+                    };
+                    rename_fn(temp_owned.as_os_str(), source.path()).map_err(|e| {
+                        make_err!(Code::Internal, "executable-variant rename failed: {e:?}")
+                    })?;
+                    Ok(source)
                 };
-                rename_fn(temp_owned.as_os_str(), source.path()).map_err(|e| {
-                    make_err!(Code::Internal, "executable-variant rename failed: {e:?}")
-                })?;
-                Ok(source)
+                let res = publish();
+                if res.is_err() {
+                    drop(std::fs::remove_file(&temp_owned));
+                }
+                res
             }
         )
         .await
@@ -2597,35 +2758,12 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
 
             let from_path = encoded_file_path.get_file_path();
 
-            // In shared-storage mode, if another node already published an
-            // immutable digest blob of the exact expected length, avoid an
-            // unnecessary overwrite rename and discard our temp file.
-            if shared_storage
-                && matches!(key, StoreKey::Digest(_))
-                && fs::metadata(&final_path)
-                    .await
-                    .is_ok_and(|meta| meta.is_file() && meta.len() == entry.data_size())
-            {
-                trace!(
-                    ?key,
-                    ?final_path,
-                    "Shared digest blob already present on disk; skipping redundant rename"
-                );
-                drop(fs::remove_file(&from_path).await);
-                encoded_file_path.path_type = target_path_type;
-                encoded_file_path.key = key.clone();
-                encoded_file_path.version = target_version;
-                drop(encoded_file_path);
-                drop(
-                    evicting_map
-                        .insert_if(key.clone().into(), entry.clone(), |present, new| {
-                            present.data_size() != new.data_size()
-                                && present.generation() < new.generation()
-                        })
-                        .await,
-                );
-                return Ok(());
-            }
+            // Always publish via atomic `rename(2)` in shared-storage mode as
+            // well: it costs a single metadata RPC (cheaper than `stat` +
+            // `unlink`), keeps open reader FDs on the old inode untouched on
+            // POSIX, and ensures mutable Action Cache entries keyed by
+            // `StoreKey::Digest` are never silently dropped when an overwrite
+            // has the same byte length as the previous `ActionResult`.
 
             // Lock the blob down as read-only *before* it lands at its final
             // content path, so every hardlink of it (the worker directory cache
@@ -2708,10 +2846,14 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 })
                 .await;
             if !inserted {
-                // A newer upload completed first. Retire our unindexed content
-                // file too (a no-op in shared_storage mode where the path is
-                // shared).
-                info!(%key, "Newer generation already emplaced, dropping");
+                // A newer upload completed first (or in shared mode an equal-size
+                // entry already points at the same deterministic path). Retire our
+                // unindexed content file (a no-op for `PathType::SharedContent`).
+                if shared_storage {
+                    debug!(%key, "Retaining existing equal-size shared map entry");
+                } else {
+                    info!(%key, "Newer generation already emplaced, dropping");
+                }
                 entry.unref().await;
             }
             Ok(())
@@ -2829,15 +2971,22 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                     })
                     .collect();
                 let lengths = fs::metadata_len_many(paths).await?;
-                for (idx, maybe_len) in non_zero_indices.into_iter().zip(lengths) {
+                // Check local index state for the entire batch under one lock
+                // instead of acquiring the eviction-map mutex per key.
+                let mut cached_sizes = vec![None; non_zero_indices.len()];
+                self.evicting_map
+                    .sizes_for_keys(
+                        non_zero_indices.iter().map(|&idx| &own_keys[idx]),
+                        &mut cached_sizes,
+                        false, /* peek */
+                    )
+                    .await;
+                for ((idx, maybe_len), cached_len) in
+                    non_zero_indices.into_iter().zip(lengths).zip(cached_sizes)
+                {
                     if let Some(data_size) = maybe_len {
                         results[idx] = Some(data_size);
-                        let existing_matches = self
-                            .evicting_map
-                            .get(&own_keys[idx])
-                            .await
-                            .is_some_and(|entry| entry.data_size() == data_size);
-                        if !existing_matches {
+                        if cached_len != Some(data_size) {
                             let generation = self.get_and_update_generation()?;
                             let entry = Arc::new(Fe::create(
                                 data_size,
@@ -2864,7 +3013,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                                     .await,
                             );
                         }
-                    } else {
+                    } else if cached_len.is_some() {
                         let _removed = self.evicting_map.remove(&own_keys[idx]).await;
                     }
                 }

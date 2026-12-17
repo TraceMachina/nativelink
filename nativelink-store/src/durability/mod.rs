@@ -85,7 +85,7 @@ impl DurabilityBarrier {
                     file.as_ref().sync_all().await.map_err(Into::into)
                 }
             }
-            ResolvedSyncMode::Data => file.as_ref().sync_data().await.map_err(Into::into),
+            ResolvedSyncMode::Data => sys::flush_file_data(file).await,
             ResolvedSyncMode::None => Ok(()),
         }
     }
@@ -103,7 +103,7 @@ impl DurabilityBarrier {
     ) -> std::io::Result<()> {
         match sync_mode {
             ResolvedSyncMode::Full => sys::sync_for_publish(file),
-            ResolvedSyncMode::Data => file.sync_data(),
+            ResolvedSyncMode::Data => sys::sync_data_for_publish(file),
             ResolvedSyncMode::None => Ok(()),
         }
     }
