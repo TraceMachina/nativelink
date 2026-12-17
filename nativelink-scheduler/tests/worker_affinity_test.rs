@@ -365,6 +365,7 @@ fn historical_spec(
         hints_file: String::new(),
         refresh_interval_s: 0,
         learn_from_workers,
+        mnemonic_fallback: true,
         headroom_percent: 0,
         window_days: 7,
         memory_budget_bytes: 16 << 20,
