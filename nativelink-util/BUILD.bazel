@@ -119,8 +119,7 @@ rust_binary(
     deps = [
         ":nativelink-util",
         "@crates//:blake3",
-        "@crates//:bytes",
-        "@crates//:tokio-util",
+        "@crates//:fastcdc",
     ],
 )
 

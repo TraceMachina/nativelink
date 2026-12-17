@@ -146,24 +146,30 @@ chunks age out.
 Because a switch invalidates existing chunks, measure on your own artifacts
 first. `cdc-bench`, in the NativeLink repository, runs both functions over the
 same files and reports chunk sizes, the share of the bytes the CAS keeps after
-deduplication, and chunking throughput. Pass several successive versions of
-the same build outputs:
+deduplication, and in-memory chunking throughput. Use `--baseline` to see
+how many bytes an incremental build adds to a cache that already has the
+previous build's outputs:
 
 ```sh
 cargo run --release -p nativelink-util --bin cdc-bench -- \
-  --target-avg 256K,512K builds/v1 builds/v2 builds/v3
+  --target-avg 256K,512K --baseline builds/v1 builds/v2
 ```
 
-Lower `stored` is better: it's the share of those bytes that would be kept
-after deduplication. For each target average, the tool pairs FastCDC with that
-`avg_chunk_size_bytes` and RepMaxCDC with a `min_chunk_size_bytes` of three
-quarters of it, so both produce about the same number of chunks. Run it
-without paths for a synthetic corpus of small random edits, and with `--help`
-for the other options.
+`stored` is the share of the entire corpus kept after deduplication. With
+`--baseline`, `new bytes` counts only bytes the rebuilt outputs add, and
+`rebuilt %` shows that number as a share of the rebuilt outputs. The report
+also shows how many new bytes a whole-blob cache would need.
 
-The two defaults aren't equivalent: FastCDC averages 512 KiB, while RepMaxCDC's
-256 KiB minimum averages about 343 KiB. For RepMaxCDC chunks the size of
-FastCDC's defaults, set `min_chunk_size_bytes: 393216` (384 KiB).
+By default, the RepMaxCDC minimum is three quarters of the corresponding
+FastCDC target, with a floor of 1 KiB. Actual chunk counts depend on the files.
+For a fair comparison, use `--rep-min` to tune RepMaxCDC until both algorithms
+produce similar counts. Run without paths for a synthetic corpus of small
+random edits. The benchmark doesn't time hashing, network requests, or CAS I/O.
+
+The defaults start at different sizes: FastCDC targets 512 KiB, while
+RepMaxCDC starts with a 256 KiB minimum. To compare them at a larger size,
+384 KiB is a starting point for the RepMaxCDC minimum. Check the actual counts
+before choosing a setting.
 
 ## When it helps, and when it doesn't [#when-it-helps-and-when-it-doesnt]
 
