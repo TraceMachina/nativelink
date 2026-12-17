@@ -639,9 +639,8 @@ impl CasServer {
     /// Returns the digest function explicitly requested by the client, or
     /// `None` when the field was left unset. REAPI's length-based inference
     /// cannot be used as a fallback here: SHA256 and BLAKE3 digests are both
-    /// 32 bytes, and `NativeLink` announces support for both. Notably Bazel
-    /// (9.1.1) leaves this field unset even when running with
-    /// `--digest_function=blake3`.
+    /// 32 bytes, and `NativeLink` announces support for both. Bazel sets the
+    /// field; this covers clients that do not.
     fn explicit_hasher_func(digest_function_value: i32) -> Option<DigestHasherFunc> {
         digest_function::Value::try_from(digest_function_value)
             .ok()

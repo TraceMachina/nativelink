@@ -2057,10 +2057,10 @@ async fn max_chunk_count_limits_split_and_splice() -> Result<(), Box<dyn core::e
     Ok(())
 }
 
-// Bazel 9.1.1 with --digest_function=blake3 leaves `digest_function` unset in
-// SplitBlob/SpliceBlob requests, which is length-ambiguous (SHA256 and
-// BLAKE3 are both 32 bytes). The server must infer the function instead of
-// assuming the default.
+// Bazel sets `digest_function` in SplitBlob/SpliceBlob requests, but another
+// client may leave it unset, which is length-ambiguous (SHA256 and BLAKE3 are
+// both 32 bytes). The server must infer the function instead of assuming the
+// default.
 #[nativelink_test]
 async fn chunking_infers_blake3_when_digest_function_unset()
 -> Result<(), Box<dyn core::error::Error>> {
