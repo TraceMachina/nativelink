@@ -3,6 +3,49 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.10.1](https://github.com/TraceMachina/nativelink/compare/v1.10.0..v1.10.1) - 2026-12-17
+
+### Upgrade and rollback
+
+- Existing configs upgrade to v1.10.1 unchanged.
+- New optional config field: `lookup_timeout_seconds` on `existence_cache`
+  stores (default 0, off). v1.10.0 rejects it, so roll the binaries before
+  the config, and remove it from the config before rolling back.
+- `SplitBlob` and `SpliceBlob` now write chunks and spliced blobs under the
+  digest function they were checked with. Bazel leaves `digest_function`
+  unset on both, so with `--digest_function=blake3` v1.10.0 wrote them under
+  SHA256, and a CAS behind a `verify` store with `verify_hash` rejected every
+  such write. Rolling back to v1.10.0 brings that failure back.
+- Concurrent existence checks through an `existence_cache` store for the
+  same digests now share one backend lookup, run in chunks of up to 256
+  digests.
+
+### ⛰️  Features
+
+- *(worker)* wrap full action lifecycle in a unified tracing span ([#3433](https://github.com/TraceMachina/nativelink/issues/3433)) - ([8c27727](https://github.com/TraceMachina/nativelink/commit/8c27727cf1e862ea16003d6625a792ce9b7dd439))
+- Coalesce existence checks in ExistenceCacheStore ([#3397](https://github.com/TraceMachina/nativelink/issues/3397)) - ([f1f5b54](https://github.com/TraceMachina/nativelink/commit/f1f5b5460aab2e0316155750d0e2d8bcfcc42100))
+
+### 🐛 Bug Fixes
+
+- *(cas)* write split and spliced blobs under the hash they were checked with ([#3455](https://github.com/TraceMachina/nativelink/issues/3455)) - ([ffea1df](https://github.com/TraceMachina/nativelink/commit/ffea1df02be8e14871c3b8b10c9c2c4796f16bf9))
+
+### 📚 Documentation
+
+- Drop Reviewable from the contribution docs ([#3435](https://github.com/TraceMachina/nativelink/issues/3435)) - ([f030e8e](https://github.com/TraceMachina/nativelink/commit/f030e8e12eb1619ce7357add448d7590f088be67))
+- release on Buildkite ([#3420](https://github.com/TraceMachina/nativelink/issues/3420)) - ([9216801](https://github.com/TraceMachina/nativelink/commit/9216801db0f5fa957fe301314d3cd9d6334b8a37))
+- Point fork contributors to their public Buildkite logs ([#3434](https://github.com/TraceMachina/nativelink/issues/3434)) - ([852ef39](https://github.com/TraceMachina/nativelink/commit/852ef3952436a59a0ee4854a816617bd1b9bd8f2))
+
+### 🧪 Testing & CI
+
+- Run AddressSanitizer on the hosted macOS Buildkite queue. ([#3446](https://github.com/TraceMachina/nativelink/issues/3446)) - ([4defb10](https://github.com/TraceMachina/nativelink/commit/4defb10bad45bfe96672635ce3dcd2c1d9c6fffa))
+- remove screenshot requirement from PR template check ([#3429](https://github.com/TraceMachina/nativelink/issues/3429)) - ([92afaae](https://github.com/TraceMachina/nativelink/commit/92afaaeec9e6780fc3ca15a84245ba9abc37fa98))
+
+### ⬆️ Bumps & Version Updates
+
+- Bump semver in /nativelink-store/tests/azurite_runner ([#3450](https://github.com/TraceMachina/nativelink/issues/3450)) - ([d2ca8d2](https://github.com/TraceMachina/nativelink/commit/d2ca8d2996f32083565c45079b1187c1463b4632))
+- Update dependency semver to v7.8.6 [SECURITY] ([#3448](https://github.com/TraceMachina/nativelink/issues/3448)) - ([d5a5f37](https://github.com/TraceMachina/nativelink/commit/d5a5f3734c02e05155be27b45f2091ad50c516eb))
+- Bump tedious in /nativelink-store/tests/azurite_runner ([#3441](https://github.com/TraceMachina/nativelink/issues/3441)) - ([d908dc5](https://github.com/TraceMachina/nativelink/commit/d908dc544cdf4738390ad93834341a08b4c49fe2))
+
 ## [1.10.0](https://github.com/TraceMachina/nativelink/compare/v1.9.5..v1.10.0) - 2026-12-14
 
 ### Upgrade and rollback

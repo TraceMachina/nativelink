@@ -33,9 +33,11 @@ jobs:
     permissions:
       pull-requests: write
     # Bots never fill in a template, and a maintainer can wave through a
-    # one-line fix with the skip-pr-template label.
+    # one-line fix with the skip-pr-template label. tracemachina-bot is a
+    # user account, so it is named.
     if: >-
       github.event.pull_request.user.type != 'Bot' &&
+      github.event.pull_request.user.login != 'tracemachina-bot' &&
       !contains(github.event.pull_request.labels.*.name, 'skip-pr-template')
     steps:
       - name: Checkout
