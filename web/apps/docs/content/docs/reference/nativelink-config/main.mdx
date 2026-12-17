@@ -877,13 +877,17 @@ See [`experimental_cloud_object_store`](#experimental_cloud_object_store) for de
 
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `content_path` | string | Yes | — | Path on the system where to store the actual content. This is where the bulk of the data will be placed. On service boot this folder will be scanned and all files will be added to the cache. In the event one of the files doesn't match the criteria, the file will be deleted. |
-| `temp_path` | string | Yes | — | A temporary location of where files that are being uploaded or deleted will be placed while the content cannot be guaranteed to be accurate. This location must be on the same block device as `content_path` so atomic moves can happen (i.e. move without copy). All files in this folder will be deleted on every startup. |
-| `read_buffer_size` | integer (uint32) | — | 32k | Buffer size to use when reading files. Generally this should be left to the default value except for testing. |
+| `content_path` | string | Yes | — | Path on the system where to store the actual content. This is where the bulk of the data will be placed. On service boot this folder will be scanned and all files will be added to the cache (unless `shared_storage` is true). In the event one of the files doesn't match the criteria, the file will be deleted. |
+| `temp_path` | string | Yes | — | A temporary location of where files that are being uploaded or deleted will be placed while the content cannot be guaranteed to be accurate. This location must be on the same block device as `content_path` so atomic moves can happen (i.e. move without copy). All files in this folder will be deleted on every startup (or isolated per instance when `shared_storage` is true). |
+| `read_buffer_size` | integer (uint32) | — | 0 (auto from `filesystem_type`) | Buffer size to use when reading files. When set to `0` (the default), the buffer size is chosen from the active `filesystem_type` profile (32 KiB for local/`tmpfs`, 256 KiB for NFS/SMB, 512 KiB for WEKA/FUSE, and 1 MiB for Lustre/`CephFS`/`GPFS`/`BeeGFS`). |
 | `eviction_policy` | [EvictionPolicy](#evictionpolicy) | — | — | Policy used to evict items out of the store. Failure to set this value will cause items to never be removed from the store causing infinite memory usage. |
 | `block_size` | integer (uint64) | — | 4kb | The block size of the filesystem for the running machine value is used to determine an entry's actual size on disk consumed For a 4KB block size filesystem, a 1B file actually consumes 4KB |
-| `max_concurrent_writes` | integer (uint) | — | unlimited | Maximum number of concurrent write operations allowed. Each write involves streaming data to a temp file and calling `sync_all()`, which can saturate disk I/O when many writes happen simultaneously. Limiting concurrency prevents disk saturation from blocking the async runtime. A value of 0 means unlimited (no concurrency limit). |
+| `max_concurrent_writes` | integer (uint) | — | unlimited | Maximum number of concurrent write operations allowed. Each write involves streaming data to a temp file and syncing it according to `sync_mode`, which can saturate disk I/O when many writes happen simultaneously. Limiting concurrency prevents disk saturation from blocking the async runtime. A value of 0 means unlimited (no concurrency limit). |
 | `evict_page_cache` | boolean | — | false | When true, advise the kernel to drop the page cache for each blob after it is written or read (`posix_fadvise` with `POSIX_FADV_DONTNEED`). On real filesystems this takes a globally serialized, all-CPU kernel path that stalls on many-core hosts, and it evicts the page-cache tier that fast-disk deployments rely on. Leave off unless you specifically want to keep this store's I/O out of the page cache. |
+| `filesystem_type` | [FilesystemType](#filesystemtype) | — | `"auto"` | Filesystem profile controlling default read buffer size, durability sync mode, directory sharding depth, startup metadata scan concurrency, and filesystem-specific quirk handling (such as `.nfs*` silly-rename entries and non-fatal `chmod` errors). |
+| `sync_mode` | [FilesystemSyncMode](#filesystemsyncmode) | — | `"auto"` | Durability sync strategy used before publishing a newly written blob. |
+| `directory_sharding_depth` | integer (uint8) | — | derived from `filesystem_type` | Number of two-hex-character hash-prefix directory levels under the content directory (`0`, `1`, or `2`). |
+| `shared_storage` | boolean | — | false | Enable multi-node shared-mount mode for parallel or network filesystems (such as Lustre, NFS/EFS, `CephFS`, `GPFS`, `BeeGFS`, or WEKA) mounted concurrently by multiple `NativeLink` CAS servers or workers. |
 
 ## RefSpec
 
@@ -1246,6 +1250,37 @@ Configuration for an individual shard of the store.
 | --- | --- | --- | --- | --- |
 | `store` | [NamedStoreConfig](#namedstoreconfig) | Yes | — | Store to shard the data to. |
 | `weight` | integer (uint32) | — | 1 | The weight of the store. This is used to determine how much data should be sent to the store. The actual percentage is the sum of all the store's weights divided by the individual store's weight. |
+
+## FilesystemType
+
+Filesystem profile controlling default I/O sizing, durability, directory
+sharding, and metadata-quirk handling for [`FilesystemSpec`].
+
+| Value | Description |
+| --- | --- |
+| `"auto"` | Detect the backing filesystem at startup using OS probes (`statfs(2)` on Linux and macOS, path inspection on Windows) and select matching I/O, durability, and sharding defaults. |
+| `"local"` | Local block-backed filesystem (`ext4`, `XFS`, `Btrfs`, `ZFS`, `APFS`, `NTFS`). |
+| `"tmpfs"` | In-memory filesystem (`tmpfs`, `ramfs`). Skips no-op `fsync` calls while keeping a flat directory layout. |
+| `"lustre"` | Lustre parallel filesystem (Amazon `FSx` for Lustre, Azure Managed Lustre, GCP Managed Lustre, or on-prem Lustre). Enables hash-prefix sharding, 1 MiB streaming buffers, `fdatasync` durability, bounded startup scans, and non-fatal `chmod` handling. |
+| `"nfs"` | NFS (`NFSv3`/`NFSv4`, Amazon EFS, GCP Filestore, Azure Files NFS). Enables hash-prefix sharding, 256 KiB streaming buffers, skips redundant `fsync` calls, ignores `.nfs*` silly-rename artifacts, and uses non-fatal `chmod` handling. |
+| `"cephfs"` | `CephFS` distributed filesystem. Enables hash-prefix sharding, 1 MiB streaming buffers, `fdatasync` durability, and bounded metadata scans. |
+| `"gpfs"` | IBM Storage Scale (`GPFS`). Enables hash-prefix sharding, 1 MiB streaming buffers, `fdatasync` durability, and bounded metadata scans. |
+| `"beegfs"` | `BeeGFS` parallel filesystem. Enables hash-prefix sharding, 1 MiB streaming buffers, `fdatasync` durability, and bounded metadata scans. |
+| `"weka"` | WEKA (`WekaFS`) parallel filesystem. Enables hash-prefix sharding, 512 KiB streaming buffers, `fdatasync` durability, and higher metadata scan concurrency. |
+| `"fuse"` | FUSE, `virtiofs`, or `9p` mount (for example `JuiceFS`, `s3fs`, `gcsfuse`). Enables hash-prefix sharding, 512 KiB streaming buffers, `fdatasync` durability, and conservative metadata scan concurrency. |
+| `"smb"` | SMB / CIFS network share. Enables hash-prefix sharding, 256 KiB streaming buffers, `fdatasync` durability, and conservative metadata scan concurrency. |
+
+## FilesystemSyncMode
+
+Durability sync strategy used before publishing a newly written blob in
+[`FilesystemSpec`].
+
+| Value | Description |
+| --- | --- |
+| `"auto"` | Choose durability semantics from the active `filesystem_type` profile (`full` for local block storage, `data` for parallel and distributed filesystems, `none` for `tmpfs` and NFS). |
+| `"full"` | Flush both file data and metadata (`sync_all` or coalesced `F_FULLFSYNC` on macOS) before publishing a blob. |
+| `"data"` | Flush file data only (`sync_data` / `fdatasync`) before publishing a blob. Avoids metadata-server sync storms on parallel filesystems such as Lustre, `CephFS`, `GPFS`, and `BeeGFS`. |
+| `"none"` | Skip `fsync` / `fdatasync` entirely and rely on close-to-open consistency (NFS) or ephemeral memory (`tmpfs`). |
 
 ## GrpcEndpoint
 

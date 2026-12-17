@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ffi::CString;
 use std::fs::Permissions;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
@@ -171,4 +173,45 @@ pub const fn relink_cloned_code_files(
 /// Makes `dst` a new file with `src`'s bytes and its own inode by copying.
 pub(crate) fn clone_file_blocking(src: &Path, dst: &Path) -> io::Result<()> {
     crate::fs::copy_to_new_file(src, dst)
+}
+
+fn positive_u64<T: TryInto<u64>>(value: T) -> Option<u64> {
+    value.try_into().ok().filter(|&v| v > 0)
+}
+
+/// Probes the filesystem backing `path` using Linux `statfs(2)` and `stat(2)`.
+pub(crate) fn probe_filesystem_sync(path: &Path) -> io::Result<crate::fs::FilesystemInfo> {
+    let path_c = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path contains interior NUL byte: {}", path.display()),
+        )
+    })?;
+    let mut stat = core::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `path_c` is a NUL-terminated C string and `stat` points to a
+    // valid writable `libc::statfs` buffer.
+    let rc = unsafe { libc::statfs(path_c.as_ptr(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `statfs` returned 0 and initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    // Linux kernel `kstatfs.f_type` is a 32-bit magic stored in a word-sized
+    // field (`c_long` on glibc, `c_ulong` on musl).
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::unnecessary_cast,
+        trivial_numeric_casts
+    )]
+    let fs_magic = u64::from(stat.f_type as u32);
+    let optimal_io_size = positive_u64(stat.f_bsize);
+    let block_size = positive_u64(stat.f_frsize).or(optimal_io_size);
+    let device_id = std::fs::metadata(path).ok().map(|meta| meta.dev());
+    Ok(crate::fs::FilesystemInfo {
+        kind: crate::fs::classify_linux_fs_magic(fs_magic),
+        fs_magic: Some(fs_magic),
+        block_size,
+        optimal_io_size,
+        device_id,
+    })
 }
