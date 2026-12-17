@@ -57,9 +57,13 @@ use crate::resource_sketch::{
 use crate::worker_affinity::WorkerAffinity;
 
 /// The prefix the sketch snapshots are written under in `snapshot_store`,
-/// one key per scheduler replica; see [`snapshot_key`].
-pub const SNAPSHOT_KEY_PREFIX: &str = "historical_resource_sketch/";
-const SNAPSHOT_KEY_PREFIX_END: &str = "historical_resource_sketch0";
+/// one key per scheduler replica; see [`snapshot_key`]. It holds no path
+/// separator: the filesystem store keeps a string key as one file name in one
+/// directory, so a key with a `/` names a directory it never creates and every
+/// write fails.
+pub const SNAPSHOT_KEY_PREFIX: &str = "historical_resource_sketch_";
+/// The first key past the prefix: `` ` `` follows `_`.
+const SNAPSHOT_KEY_PREFIX_END: &str = "historical_resource_sketch`";
 const MAX_SNAPSHOT_CANDIDATES: usize = 128;
 const MAX_REPLICA_ID_BYTES: usize = 256;
 
@@ -998,6 +1002,11 @@ impl HistoricalResourceScheduler {
         if spec.replica_id.len() > MAX_REPLICA_ID_BYTES {
             return Err(make_input_err!(
                 "historical_resource.replica_id must be at most {MAX_REPLICA_ID_BYTES} bytes"
+            ));
+        }
+        if spec.replica_id.contains(['/', '\\']) {
+            return Err(make_input_err!(
+                "historical_resource.replica_id must not contain '/' or '\\': it is part of a store key, which the filesystem store keeps as a file name"
             ));
         }
         let known = |name: &str| spec.classes.iter().any(|class| class.name == name);

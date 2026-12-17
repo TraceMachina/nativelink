@@ -1016,7 +1016,7 @@ pub struct HistoricalResourceSpec {
     /// scheduler process's own top-level `stores`, not in another CAS process.
     /// A missing name or failed startup probe logs a warning and disables
     /// persistence until restart; scheduling and in-memory learning continue.
-    /// Each replica prefers its own key (`historical_resource_sketch/<replica_id>`).
+    /// Each replica prefers its own key (`historical_resource_sketch_<replica_id>`).
     /// When that key is missing, it restores the newest compatible snapshot
     /// under the prefix if the store supports listing. Only one history is
     /// restored, never merged. Use a separate store prefix for each logical
@@ -1032,7 +1032,8 @@ pub struct HistoricalResourceSpec {
     /// Stable snapshot identity, unique among concurrent writers sharing the
     /// snapshot store. Empty uses `HOSTNAME`, or a random ID if unset. A stable
     /// identity avoids snapshot discovery on restart; Deployment pods whose
-    /// names change can use the newest-snapshot fallback. Maximum: 256 bytes.
+    /// names change can use the newest-snapshot fallback. Maximum: 256 bytes,
+    /// with no `/` or `\`.
     #[serde(default, deserialize_with = "convert_string_with_shellexpand")]
     pub replica_id: String,
 
