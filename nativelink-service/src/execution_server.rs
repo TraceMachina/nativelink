@@ -836,11 +836,11 @@ impl Execution for ExecutionServer {
         let digest_function = request.digest_function;
         let result = self
             .inner_execute(request)
-            .instrument(error_span!("execution_server_execute"))
             .with_context(
                 make_ctx_for_hash_func(digest_function)
                     .err_tip(|| "In ExecutionServer::execute")?,
             )
+            .instrument(error_span!("execution_server_execute"))
             .await
             .err_tip(|| "Failed on execute() command")?;
 

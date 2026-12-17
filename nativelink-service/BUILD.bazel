@@ -125,6 +125,8 @@ rust_test_suite(
         "@crates//:tonic-prost",
         "@crates//:tower",
         "@crates//:tracing",
+        "@crates//:tracing-opentelemetry",
+        "@crates//:tracing-subscriber",
         "@crates//:tracing-test",
         "@crates//:zstd",
     ],

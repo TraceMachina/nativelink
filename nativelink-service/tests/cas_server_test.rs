@@ -57,6 +57,8 @@ use prost::Message;
 use prost_types::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tonic::{Code, Request};
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::layer::SubscriberExt;
 
 const INSTANCE_NAME: &str = "foo_instance_name";
 const HASH1: &str = "0123456789abcdef000000000000000000000000000000000123456789abcdef";
@@ -2214,5 +2216,49 @@ async fn chunking_writes_blake3_through_a_hash_verifying_cas()
         .get_part_unchunked(DigestInfo::try_from(spliced_digest)?, 0, None)
         .await?;
     assert_eq!(&spliced_data[..], &blob[..spliced_size]);
+    Ok(())
+}
+
+// Behind a verify store, as the Helm chart renders the CAS, and under the
+// OpenTelemetry layer the server runs with: entering a span makes the span's
+// own context current, so the request's digest function must be set inside it.
+#[nativelink_test]
+async fn batch_update_blobs_verifies_with_the_request_digest_function()
+-> Result<(), Box<dyn core::error::Error>> {
+    for func in [DigestHasherFunc::Sha256, DigestHasherFunc::Blake3] {
+        let store_manager = Arc::new(StoreManager::new());
+        let spec = StoreSpec::Verify(Box::new(VerifySpec {
+            verify_size: true,
+            verify_hash: true,
+            backend: StoreSpec::Memory(MemorySpec::default()),
+        }));
+        store_manager.add_store(
+            "main_cas",
+            store_factory(&spec, &store_manager, None).await?,
+        )?;
+        let cas_server = make_cas_server(&store_manager)?;
+        let data = format!("a blob hashed with {func}").into_bytes();
+        let mut hasher = func.hasher();
+        hasher.update(&data);
+        let request = BatchUpdateBlobsRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            requests: vec![batch_update_blobs_request::Request {
+                digest: Some(hasher.finalize_digest().into()),
+                data: data.into(),
+                compressor: compressor::Value::Identity.into(),
+            }],
+            digest_function: func.proto_digest_func().into(),
+        };
+        let response = cas_server
+            .batch_update_blobs(Request::new(request))
+            .with_subscriber(tracing_subscriber::registry().with(tracing_opentelemetry::layer()))
+            .await?
+            .into_inner();
+        assert_eq!(
+            response.responses[0].status,
+            Some(GrpcStatus::default()),
+            "{func}"
+        );
+    }
     Ok(())
 }

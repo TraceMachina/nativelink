@@ -181,11 +181,11 @@ impl ActionCache for AcServer {
         let digest_function = request.digest_function;
         let result = self
             .inner_get_action_result(request)
-            .instrument(error_span!("ac_server_get_action_result"))
             .with_context(
                 make_ctx_for_hash_func(digest_function)
                     .err_tip(|| "In AcServer::get_action_result")?,
             )
+            .instrument(error_span!("ac_server_get_action_result"))
             .await;
 
         if let Err(ref err) = result
@@ -211,11 +211,11 @@ impl ActionCache for AcServer {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
         self.inner_update_action_result(request)
-            .instrument(error_span!("ac_server_update_action_result"))
             .with_context(
                 make_ctx_for_hash_func(digest_function)
                     .err_tip(|| "In AcServer::update_action_result")?,
             )
+            .instrument(error_span!("ac_server_update_action_result"))
             .await
             .map_err(Into::into)
     }

@@ -34,6 +34,10 @@ use crate::{fs, spawn_blocking};
 static DEFAULT_DIGEST_HASHER_FUNC: OnceLock<DigestHasherFunc> = OnceLock::new();
 
 /// Utility function to make a context with a specific hasher function set.
+///
+/// Attach it inside any span the future is instrumented with: entering a
+/// span makes that span's own context current, and it does not carry this
+/// value.
 pub fn make_ctx_for_hash_func<H>(hasher: H) -> Result<Context, Error>
 where
     H: TryInto<DigestHasherFunc>,

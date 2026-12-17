@@ -1153,11 +1153,11 @@ impl ContentAddressableStorage for CasServer {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
         self.inner_find_missing_blobs(request)
-            .instrument(error_span!("cas_server_find_missing_blobs"))
             .with_context(
                 make_ctx_for_hash_func(digest_function)
                     .err_tip(|| "In CasServer::find_missing_blobs")?,
             )
+            .instrument(error_span!("cas_server_find_missing_blobs"))
             .await
             .err_tip(|| "Failed on find_missing_blobs() command")
             .map_err(Into::into)
@@ -1178,11 +1178,11 @@ impl ContentAddressableStorage for CasServer {
         let digest_function = request.digest_function;
 
         self.inner_batch_update_blobs(request)
-            .instrument(error_span!("cas_server_batch_update_blobs"))
             .with_context(
                 make_ctx_for_hash_func(digest_function)
                     .err_tip(|| "In CasServer::batch_update_blobs")?,
             )
+            .instrument(error_span!("cas_server_batch_update_blobs"))
             .await
             .err_tip(|| "Failed on batch_update_blobs() command")
             .map_err(Into::into)
@@ -1203,11 +1203,11 @@ impl ContentAddressableStorage for CasServer {
         let digest_function = request.digest_function;
 
         self.inner_batch_read_blobs(request)
-            .instrument(error_span!("cas_server_batch_read_blobs"))
             .with_context(
                 make_ctx_for_hash_func(digest_function)
                     .err_tip(|| "In CasServer::batch_read_blobs")?,
             )
+            .instrument(error_span!("cas_server_batch_read_blobs"))
             .await
             .err_tip(|| "Failed on batch_read_blobs() command")
             .map_err(Into::into)
@@ -1228,10 +1228,10 @@ impl ContentAddressableStorage for CasServer {
 
         let resp = self
             .inner_get_tree(request)
-            .instrument(error_span!("cas_server_get_tree"))
             .with_context(
                 make_ctx_for_hash_func(digest_function).err_tip(|| "In CasServer::get_tree")?,
             )
+            .instrument(error_span!("cas_server_get_tree"))
             .await
             .err_tip(|| "Failed on get_tree() command")
             .map(|stream| -> Response<Self::GetTreeStream> { Response::new(Box::pin(stream)) })
@@ -1261,10 +1261,10 @@ impl ContentAddressableStorage for CasServer {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
         self.inner_split_blob(request)
-            .instrument(error_span!("cas_server_split_blob"))
             .with_context(
                 make_ctx_for_hash_func(digest_function).err_tip(|| "In CasServer::split_blob")?,
             )
+            .instrument(error_span!("cas_server_split_blob"))
             .await
             .err_tip(|| "Failed on split_blob() command")
             .map_err(Into::into)
@@ -1289,10 +1289,10 @@ impl ContentAddressableStorage for CasServer {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
         self.inner_splice_blob(request)
-            .instrument(error_span!("cas_server_splice_blob"))
             .with_context(
                 make_ctx_for_hash_func(digest_function).err_tip(|| "In CasServer::splice_blob")?,
             )
+            .instrument(error_span!("cas_server_splice_blob"))
             .await
             .err_tip(|| "Failed on splice_blob() command")
             .map_err(Into::into)
