@@ -28,12 +28,11 @@ where
     T: Send + 'static,
     F: Future<Output = T> + Send + 'static,
 {
-    let future = f.instrument(span);
-    let future = if let Some(ctx) = ctx {
-        future.with_context(ctx)
-    } else {
-        future.with_current_context()
-    };
+    // Entering a span makes the span's own OpenTelemetry context current, so
+    // a context given with it is attached inside the span.
+    let future = f
+        .with_context(ctx.unwrap_or_else(Context::current))
+        .instrument(span);
 
     #[expect(clippy::disallowed_methods, reason = "purpose of the method")]
     tokio::spawn(future)
@@ -44,8 +43,9 @@ where
     T: Send + 'static,
     F: Future<Output = T> + Send + 'static,
 {
-    let current_ctx = Context::current();
-    __spawn_with_span_and_context(f, span, Some(current_ctx))
+    // The span was created under the current context, so it already carries it.
+    #[expect(clippy::disallowed_methods, reason = "purpose of the method")]
+    tokio::spawn(f.instrument(span).with_current_context())
 }
 
 pub fn __spawn_blocking<F, T>(f: F, span: Span) -> JoinHandle<T>
@@ -152,5 +152,31 @@ where
 {
     fn execute(&self, fut: F) {
         background_spawn!("http_executor", fut);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nativelink_macro::nativelink_test;
+    use opentelemetry::Context;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use crate::digest_hasher::{DigestHasherFunc, digest_hasher_func_from_context};
+
+    #[nativelink_test("crate")]
+    async fn spawned_task_keeps_the_context_given_with_its_span() {
+        let hasher = async {
+            let span = tracing::info_span!("task");
+            let ctx = Context::current_with_value(DigestHasherFunc::Blake3);
+            background_spawn!(span: span, ctx: Some(ctx), fut: async {
+                digest_hasher_func_from_context()
+            })
+            .await
+        }
+        .with_subscriber(tracing_subscriber::registry().with(tracing_opentelemetry::layer()))
+        .await
+        .unwrap();
+        assert_eq!(hasher, DigestHasherFunc::Blake3);
     }
 }
