@@ -934,10 +934,14 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 start_action_fut.boxed();
                             let launch = {
                                 let launch_span = action_span.clone();
+                                // Made inside the span, so the action's own
+                                // spans stay its children.
+                                let launch_ctx = launch_span
+                                    .in_scope(|| Context::current_with_value(digest_hasher));
                                 move || {
                                     JoinHandleDropGuard::new(background_spawn!(
                                         span: launch_span,
-                                        ctx: Some(Context::current_with_value(digest_hasher)),
+                                        ctx: Some(launch_ctx),
                                         fut: start_action_fut
                                     ))
                                 }
