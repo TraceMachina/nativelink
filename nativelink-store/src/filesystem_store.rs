@@ -2060,10 +2060,14 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 version,
             }),
         ));
+        // Keep an existing shared entry with the same size so concurrent
+        // discovery/uploads never replace a live entry and spuriously trigger
+        // `ExecutableVariantRemover` on a leased executable digest.
         drop(
             self.evicting_map
                 .insert_if(key.clone().into(), entry.clone(), |present, new| {
-                    present.generation() < new.generation()
+                    present.data_size() != new.data_size()
+                        && present.generation() < new.generation()
                 })
                 .await,
         );
@@ -2615,7 +2619,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 drop(
                     evicting_map
                         .insert_if(key.clone().into(), entry.clone(), |present, new| {
-                            present.generation() < new.generation()
+                            present.data_size() != new.data_size()
+                                && present.generation() < new.generation()
                         })
                         .await,
                 );
@@ -2639,8 +2644,13 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     if err.kind() == std::io::ErrorKind::NotFound
                         && target_version.shard_depth() > 0 =>
                 {
+                    // Check that the source temp file exists rather than whether
+                    // `parent` is still absent: a concurrent writer racing on
+                    // the same cold shard bucket can create `parent` between our
+                    // failed rename and this check, and `create_dir_all` is
+                    // idempotent.
                     if let Some(parent) = Path::new(&final_path).parent()
-                        && fs::metadata(parent).await.is_err()
+                        && fs::metadata(&from_path).await.is_ok()
                     {
                         fs::create_dir_all(parent).await.err_tip(|| {
                             format!(
@@ -2685,7 +2695,16 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             drop(encoded_file_path);
             let (inserted, _) = evicting_map
                 .insert_if(key.clone().into(), entry.clone(), |present, new| {
-                    present.generation() < new.generation()
+                    if shared_storage {
+                        // In shared mode every generation points to the same
+                        // deterministic path; avoid replacing an equal-size
+                        // entry so we never fire remove callbacks (such as
+                        // `ExecutableVariantRemover`) on unchanged blobs.
+                        present.data_size() != new.data_size()
+                            && present.generation() < new.generation()
+                    } else {
+                        present.generation() < new.generation()
+                    }
                 })
                 .await;
             if !inserted {
@@ -2837,7 +2856,10 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                                     .insert_if(
                                         own_keys[idx].clone().into(),
                                         entry,
-                                        |present, new| present.generation() < new.generation(),
+                                        |present, new| {
+                                            present.data_size() != new.data_size()
+                                                && present.generation() < new.generation()
+                                        },
                                     )
                                     .await,
                             );
