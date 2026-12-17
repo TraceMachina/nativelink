@@ -136,11 +136,13 @@ impl Push for PushServer {
     ) -> Result<Response<PushBlobResponse>, Status> {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
+        let span = error_span!("push_push_blob");
         self.inner_push_blob(request)
             .with_context(
-                make_ctx_for_hash_func(digest_function).err_tip(|| "In PushServer::push_blob")?,
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
+                    .err_tip(|| "In PushServer::push_blob")?,
             )
-            .instrument(error_span!("push_push_blob"))
+            .instrument(span)
             .await
             .err_tip(|| "Failed on push_blob() command")
             .map_err(Into::into)

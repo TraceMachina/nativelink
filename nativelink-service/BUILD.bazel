@@ -112,6 +112,7 @@ rust_test_suite(
         "@crates//:hyper-util",
         "@crates//:opentelemetry",
         "@crates//:opentelemetry-semantic-conventions",
+        "@crates//:opentelemetry_sdk",
         "@crates//:parking_lot",
         "@crates//:pretty_assertions",
         "@crates//:prost",

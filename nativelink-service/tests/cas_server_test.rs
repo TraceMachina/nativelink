@@ -45,19 +45,25 @@ use nativelink_store::s3_store::S3Store;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
-use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, make_ctx_for_hash_func};
+use nativelink_util::digest_hasher::{
+    DigestHasher, DigestHasherFunc, digest_hasher_func_from_context, make_ctx_for_hash_func,
+};
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
 use opentelemetry::context::FutureExt;
+use opentelemetry::trace::{SpanContext, TraceContextExt, TracerProvider};
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use pretty_assertions::assert_eq;
 use prost::Message;
 use prost_types::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tonic::{Code, Request};
+use tracing::Instrument;
 use tracing::instrument::WithSubscriber;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::layer::SubscriberExt;
 
 const INSTANCE_NAME: &str = "foo_instance_name";
@@ -2219,11 +2225,84 @@ async fn chunking_writes_blake3_through_a_hash_verifying_cas()
     Ok(())
 }
 
+/// Records the digest function and OpenTelemetry span each write runs under,
+/// and the span tracing says it runs in.
+#[derive(Debug, MetricsComponent)]
+struct ContextProbeStore {
+    inner: Store,
+    seen: Arc<parking_lot::Mutex<Vec<(DigestHasherFunc, SpanContext, SpanContext)>>>,
+}
+
+#[async_trait]
+impl StoreDriver for ContextProbeStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        self.inner.has_with_results(keys, results).await
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        self.seen.lock().push((
+            digest_hasher_func_from_context(),
+            opentelemetry::Context::current()
+                .span()
+                .span_context()
+                .clone(),
+            tracing::Span::current()
+                .context()
+                .span()
+                .span_context()
+                .clone(),
+        ));
+        self.inner.update(key, reader, size_info).await
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.inner.get_part(key, writer, offset, length).await
+    }
+
+    fn inner_store(&self, _digest: Option<StoreKey>) -> &'_ dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(ContextProbeStore);
+
 // Behind a verify store, as the Helm chart renders the CAS, and under the
 // OpenTelemetry layer the server runs with: entering a span makes the span's
-// own context current, so the request's digest function must be set inside it.
+// own context current, so the request's digest function must be set inside it,
+// from the span's context, or spans made in the handler lose their parent.
 #[nativelink_test]
-async fn batch_update_blobs_verifies_with_the_request_digest_function()
+async fn batch_update_blobs_runs_in_its_span_with_the_request_digest_function()
 -> Result<(), Box<dyn core::error::Error>> {
     for func in [DigestHasherFunc::Sha256, DigestHasherFunc::Blake3] {
         let store_manager = Arc::new(StoreManager::new());
@@ -2232,9 +2311,13 @@ async fn batch_update_blobs_verifies_with_the_request_digest_function()
             verify_hash: true,
             backend: StoreSpec::Memory(MemorySpec::default()),
         }));
+        let seen = Arc::default();
         store_manager.add_store(
             "main_cas",
-            store_factory(&spec, &store_manager, None).await?,
+            Store::new(Arc::new(ContextProbeStore {
+                inner: store_factory(&spec, &store_manager, None).await?,
+                seen: Arc::clone(&seen),
+            })),
         )?;
         let cas_server = make_cas_server(&store_manager)?;
         let data = format!("a blob hashed with {func}").into_bytes();
@@ -2249,16 +2332,30 @@ async fn batch_update_blobs_verifies_with_the_request_digest_function()
             }],
             digest_function: func.proto_digest_func().into(),
         };
-        let response = cas_server
-            .batch_update_blobs(Request::new(request))
-            .with_subscriber(tracing_subscriber::registry().with(tracing_opentelemetry::layer()))
-            .await?
-            .into_inner();
+        let tracer = SdkTracerProvider::builder().build().tracer("test");
+        let (response, trace_id) = async {
+            let outer = tracing::info_span!("outer");
+            let trace_id = outer.context().span().span_context().trace_id();
+            let response = cas_server
+                .batch_update_blobs(Request::new(request))
+                .instrument(outer)
+                .await;
+            (response, trace_id)
+        }
+        .with_subscriber(
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer)),
+        )
+        .await;
         assert_eq!(
-            response.responses[0].status,
+            response?.into_inner().responses[0].status,
             Some(GrpcStatus::default()),
             "{func}"
         );
+        let (seen_func, otel_span, tracing_span) =
+            seen.lock().pop().expect("the store saw the write");
+        assert_eq!(seen_func, func);
+        assert_eq!(otel_span, tracing_span, "{func}");
+        assert_eq!(otel_span.trace_id(), trace_id, "{func}");
     }
     Ok(())
 }

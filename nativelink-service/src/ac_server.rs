@@ -179,13 +179,14 @@ impl ActionCache for AcServer {
     ) -> Result<Response<ActionResult>, Status> {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
+        let span = error_span!("ac_server_get_action_result");
         let result = self
             .inner_get_action_result(request)
             .with_context(
-                make_ctx_for_hash_func(digest_function)
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
                     .err_tip(|| "In AcServer::get_action_result")?,
             )
-            .instrument(error_span!("ac_server_get_action_result"))
+            .instrument(span)
             .await;
 
         if let Err(ref err) = result
@@ -210,12 +211,13 @@ impl ActionCache for AcServer {
     ) -> Result<Response<ActionResult>, Status> {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
+        let span = error_span!("ac_server_update_action_result");
         self.inner_update_action_result(request)
             .with_context(
-                make_ctx_for_hash_func(digest_function)
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
                     .err_tip(|| "In AcServer::update_action_result")?,
             )
-            .instrument(error_span!("ac_server_update_action_result"))
+            .instrument(span)
             .await
             .map_err(Into::into)
     }

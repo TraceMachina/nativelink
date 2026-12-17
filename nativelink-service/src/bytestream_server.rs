@@ -1746,12 +1746,13 @@ impl ByteStream for ByteStreamServer {
 
         let resp = if wire_compressor == compressor::Value::Identity {
             // Uncompressed path — use the existing streaming read.
+            let span = error_span!("bytestream_read");
             self.inner_read(instance, digest, read_request)
                 .with_context(
-                    make_ctx_for_hash_func(digest_function)
+                    span.in_scope(|| make_ctx_for_hash_func(digest_function))
                         .err_tip(|| "In BytestreamServer::read")?,
                 )
-                .instrument(error_span!("bytestream_read"))
+                .instrument(span)
                 .await
                 .err_tip(|| "In ByteStreamServer::read")
                 .map(|stream| -> Response<Self::ReadStream> {
@@ -1759,12 +1760,13 @@ impl ByteStream for ByteStreamServer {
                 })
         } else {
             // Compressed path — stream the requested raw range through zstd.
+            let span = error_span!("bytestream_read_compressed");
             self.inner_read_compressed(instance, digest, wire_compressor, read_request)
                 .with_context(
-                    make_ctx_for_hash_func(digest_function)
+                    span.in_scope(|| make_ctx_for_hash_func(digest_function))
                         .err_tip(|| "In BytestreamServer::read_compressed")?,
                 )
-                .instrument(error_span!("bytestream_read_compressed"))
+                .instrument(span)
                 .await
                 .err_tip(|| "In ByteStreamServer::read_compressed")
                 .map(|stream| -> Response<Self::ReadStream> {

@@ -29,10 +29,9 @@ where
     F: Future<Output = T> + Send + 'static,
 {
     // Entering a span makes the span's own OpenTelemetry context current, so
-    // a context given with it is attached inside the span.
-    let future = f
-        .with_context(ctx.unwrap_or_else(Context::current))
-        .instrument(span);
+    // the context is attached inside the span and must be made inside it.
+    let ctx = ctx.unwrap_or_else(|| span.in_scope(Context::current));
+    let future = f.with_context(ctx).instrument(span);
 
     #[expect(clippy::disallowed_methods, reason = "purpose of the method")]
     tokio::spawn(future)
@@ -159,24 +158,43 @@ where
 mod tests {
     use nativelink_macro::nativelink_test;
     use opentelemetry::Context;
+    use opentelemetry::trace::{SpanContext, TraceContextExt, TracerProvider};
+    use opentelemetry_sdk::trace::SdkTracerProvider;
     use tracing::instrument::WithSubscriber;
+    use tracing_opentelemetry::OpenTelemetrySpanExt;
     use tracing_subscriber::layer::SubscriberExt;
 
     use crate::digest_hasher::{DigestHasherFunc, digest_hasher_func_from_context};
 
+    fn seen() -> (DigestHasherFunc, SpanContext) {
+        (
+            digest_hasher_func_from_context(),
+            Context::current().span().span_context().clone(),
+        )
+    }
+
     #[nativelink_test("crate")]
-    async fn spawned_task_keeps_the_context_given_with_its_span() {
-        let hasher = async {
-            let span = tracing::info_span!("task");
-            let ctx = Context::current_with_value(DigestHasherFunc::Blake3);
-            background_spawn!(span: span, ctx: Some(ctx), fut: async {
-                digest_hasher_func_from_context()
-            })
-            .await
+    async fn spawned_task_runs_in_its_span_with_the_context_given() {
+        let tracer = SdkTracerProvider::builder().build().tracer("test");
+        let ((given, given_span), (not_given, not_given_span)) = async {
+            let span = tracing::info_span!("given");
+            let ctx = span.in_scope(|| Context::current_with_value(DigestHasherFunc::Blake3));
+            let given_span = span.context().span().span_context().clone();
+            let given = background_spawn!(span: span, ctx: Some(ctx), fut: async { seen() });
+
+            let span = tracing::info_span!("not_given");
+            let not_given_span = span.context().span().span_context().clone();
+            let not_given = background_spawn!(span: span, ctx: None, fut: async { seen() });
+            (
+                (given.await.unwrap(), given_span),
+                (not_given.await.unwrap(), not_given_span),
+            )
         }
-        .with_subscriber(tracing_subscriber::registry().with(tracing_opentelemetry::layer()))
-        .await
-        .unwrap();
-        assert_eq!(hasher, DigestHasherFunc::Blake3);
+        .with_subscriber(
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer)),
+        )
+        .await;
+        assert_eq!(given, (DigestHasherFunc::Blake3, given_span));
+        assert_eq!(not_given.1, not_given_span);
     }
 }

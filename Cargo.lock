@@ -3146,6 +3146,7 @@ dependencies = [
  "nativelink-util",
  "opentelemetry",
  "opentelemetry-semantic-conventions",
+ "opentelemetry_sdk",
  "parking_lot",
  "pretty_assertions",
  "prost",

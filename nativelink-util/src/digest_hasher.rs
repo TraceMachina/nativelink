@@ -35,9 +35,11 @@ static DEFAULT_DIGEST_HASHER_FUNC: OnceLock<DigestHasherFunc> = OnceLock::new();
 
 /// Utility function to make a context with a specific hasher function set.
 ///
-/// Attach it inside any span the future is instrumented with: entering a
-/// span makes that span's own context current, and it does not carry this
-/// value.
+/// It extends the current context, so make it inside the span the future is
+/// instrumented with, `span.in_scope(|| make_ctx_for_hash_func(f))`, and
+/// attach it inside that span: entering a span makes the span's own context
+/// current, so a context made or attached outside it loses either the span
+/// or this value.
 pub fn make_ctx_for_hash_func<H>(hasher: H) -> Result<Context, Error>
 where
     H: TryInto<DigestHasherFunc>,
