@@ -821,7 +821,7 @@ impl FastSlowStore {
         // the cache accounting covering the commit.
         let fast_store = self.fast_store.clone();
         let fast_key = key.borrow().into_owned();
-        let commit_handle = tokio::spawn(async move {
+        let commit_handle = background_spawn!("fast_slow_store_commit", async move {
             fast_store
                 .update(fast_key.borrow(), fast_rx, reader_stream_size)
                 .await
