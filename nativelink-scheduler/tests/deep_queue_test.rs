@@ -26,6 +26,10 @@
 //! with a fresh arrival, measures a fixed window after 30 seconds of warmup
 //! (overridden by `NATIVELINK_SCHEDULER_BENCH_WARMUP_SECS`), then stops without
 //! draining. Reported occupancy is simulated service, never worker CPU usage.
+//! `NATIVELINK_SCHEDULER_BENCH_ABANDONED=5000` adds that many actions to the
+//! steady benchmark whose client leaves at once, as a cancelled build's does.
+//! Those still queued after the 60 s client timeout are what matching must
+//! skip cheaply, so seed a queue that takes longer than that to reach them.
 //! `NATIVELINK_SCHEDULER_BENCH_ARRIVAL_CONCURRENCY` bounds concurrent client
 //! submissions (default 32). `NATIVELINK_SCHEDULER_BENCH_CLIENT_PERMITS` sets
 //! the Redis store's permit budget (default 64). Record both when comparing
@@ -269,6 +273,12 @@ impl<A: AwaitedActionDb> AwaitedActionDb for QueueProbe<A> {
     }
 }
 
+/// The client timeout the store is told about. It must be the one the
+/// scheduler applies (its default, 60 s), as in production: told a longer one,
+/// listings take old keepalives for fresh and every live action queued past
+/// the timeout looks abandoned.
+const BENCH_CLIENT_TIMEOUT_S: u64 = 60;
+
 fn benchmark_action(index: usize, now: SystemTime) -> Arc<ActionInfo> {
     let mut hash = [0; 32];
     hash[..8].copy_from_slice(&(index as u64).to_be_bytes());
@@ -447,6 +457,29 @@ async fn check_queue<A: AwaitedActionDb, I: InstantWrapper>(
     // fails or a cursor expires; a one-shot gate would deadlock that retry.
     listing.add_permits(if gate_writes { 1 } else { 1_000_000 });
     if steady {
+        let abandoned = std::env::var("NATIVELINK_SCHEDULER_BENCH_ABANDONED")
+            .map_or(0, |count| count.parse::<usize>().unwrap());
+        let cancelled_builds = scheduler.clone();
+        let _abandoned = nativelink_util::spawn!("deep_queue_abandoned", async move {
+            futures::stream::iter(0..abandoned)
+                .for_each_concurrent(32, |index| {
+                    let scheduler = cancelled_builds.clone();
+                    async move {
+                        // Numbered apart from the live actions. Dropping the
+                        // result is the client going away.
+                        drop(
+                            scheduler
+                                .add_action(
+                                    OperationId::from(format!("abandoned-{index}")),
+                                    benchmark_action(1 << 40 | index, SystemTime::now()),
+                                )
+                                .await
+                                .unwrap(),
+                        );
+                    }
+                })
+                .await;
+        });
         let clients = seeded_clients
             .into_iter()
             .map(|mut subscriber| {
@@ -1137,7 +1170,7 @@ async fn run_real_redis_deep_queue_benchmark() -> Result<(), Error> {
             SystemTime::now,
             OperationId::default,
             60,
-            3600,
+            BENCH_CLIENT_TIMEOUT_S,
             false,
         )
         .await?;
@@ -1178,7 +1211,7 @@ async fn run_real_redis_deep_queue_benchmark() -> Result<(), Error> {
                 SystemTime::now,
                 OperationId::default,
                 60,
-                3600,
+                BENCH_CLIENT_TIMEOUT_S,
                 false,
             )
             .await?;

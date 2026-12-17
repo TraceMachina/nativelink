@@ -113,6 +113,8 @@ pub struct OperationSubscriber<S: SchedulerStore, I: InstantWrapper, NowFn: Fn()
     listed: Option<AwaitedAction>,
     /// `listed` with the client keepalive merged in, filled on first borrow.
     listed_with_keepalive: OnceCell<AwaitedAction>,
+    /// When the listing read `listed` and its keepalive.
+    listed_at: Option<SystemTime>,
     // If the SchedulerSubscriptionManager is not reliable, then this is populated
     // when the state is set to subscribed.  When set it causes the state to be polled
     // as well as listening for the publishing.
@@ -165,6 +167,7 @@ where
             now_fn,
             listed: None,
             listed_with_keepalive: OnceCell::const_new(),
+            listed_at: None,
             maybe_last_stage: None,
             retain_completed_for,
             client_keepalive_ttl,
@@ -178,7 +181,12 @@ where
     }
 
     /// The listing has already fetched this record's separate keepalive.
-    fn listed_with_keepalive(mut self, mut awaited_action: AwaitedAction, ts: Option<u64>) -> Self {
+    fn listed_with_keepalive(
+        mut self,
+        mut awaited_action: AwaitedAction,
+        ts: Option<u64>,
+        listed_at: SystemTime,
+    ) -> Self {
         if let Some(ts) = ts {
             let timestamp = UNIX_EPOCH + Duration::from_secs(ts);
             if timestamp > awaited_action.last_client_keepalive_timestamp() {
@@ -195,6 +203,7 @@ where
         );
         self.listed_with_keepalive = OnceCell::new_with(Some(awaited_action.clone()));
         self.listed = Some(awaited_action);
+        self.listed_at = Some(listed_at);
         self
     }
 
@@ -569,6 +578,10 @@ where
         )
         .await
         .err_tip(|| "In OperationSubscriber::refresh")
+    }
+
+    fn listed_at(&self) -> Option<SystemTime> {
+        self.listed_at
     }
 }
 
@@ -1175,12 +1188,12 @@ where
                                 } else {
                                     None
                                 };
-                                Some(Ok(subscriber.listed_with_keepalive(awaited_action, ts)))
+                                Some(Ok(subscriber.listed_with_keepalive(awaited_action, ts, now)))
                             } else if USE_SEPARATE_CLIENT_KEEPALIVE_KEY {
                                 // Caller opted out of client keepalive reads (e.g.
                                 // executing sweep). Pre-populate `listed_with_keepalive`
                                 // so `borrow()` skips per-row `ck_` reads as well.
-                                Some(Ok(subscriber.listed_with_keepalive(awaited_action, None)))
+                                Some(Ok(subscriber.listed_with_keepalive(awaited_action, None, now)))
                             } else {
                                 Some(Ok(subscriber.listed(awaited_action)))
                             }
