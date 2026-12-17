@@ -3,6 +3,49 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.10.2](https://github.com/TraceMachina/nativelink/compare/v1.10.1..v1.10.2) - 2026-12-17
+
+### Upgrade and rollback
+
+- Existing configs upgrade to v1.10.2 unchanged. It adds no config fields,
+  so rolling back to v1.10.1 needs no config change.
+- On v1.10.0, upgrade straight to v1.10.2. v1.10.1 breaks BLAKE3 remote
+  execution, as below, where v1.10.0 did not; v1.10.2 fixes it.
+- RPC handlers and the worker's action task now keep the request's digest
+  function inside their tracing spans. On v1.10.1, with
+  `--digest_function=blake3`, `BatchUpdateBlobs` into a `verify` store with
+  `verify_hash`, and remote execution on a worker whose store verifies
+  uploads, failed with "Hash verification using SHA256 failed". The AC,
+  Execute, Fetch, Push and ByteStream read handlers now see the request's
+  digest function instead of the server default; SHA256 requests behave as
+  before. A `global.default_digest_hash_function` set to BLAKE3 only to get
+  around this is no longer needed, and it should stay unset on a server with
+  SHA256 clients. Rolling back to v1.10.1 brings the failure back.
+- In sentinel mode the Redis store now asks the sentinels for the master
+  again after its connection drops, instead of reconnecting to the old
+  address, which after a failover can be a replica. Right after a
+  disconnect, if no sentinel answers, operations fail fast and are retried.
+  Standard and cluster modes are unchanged. This narrows the window after a
+  failover rather than closing it: a master pod replaced by hand right after
+  one can still be read for a moment, so leave Redis pods running during a
+  rollback.
+- On macOS the worker's memory figure for an action is now the larger of
+  its footprint and the dirty and swapped pages of its unshared regions, so
+  an action that grows one buffer can no longer pass its memory limit. The
+  walk costs 7 to 25 ms per large process on the sampler's thread. Memory
+  held behind `PROT_NONE` is not counted, and Rosetta processes keep the
+  footprint.
+
+### 🐛 Bug Fixes
+
+- *(store)* ask the Redis sentinels for the master again after its connection drops ([#3462](https://github.com/TraceMachina/nativelink/issues/3462)) - ([e12f166](https://github.com/TraceMachina/nativelink/commit/e12f16605d1169e9ed400dfb09310c44287f07de))
+- *(worker)* count macOS memory an action holds that its footprint does not charge ([#3463](https://github.com/TraceMachina/nativelink/issues/3463)) - ([bac1dbb](https://github.com/TraceMachina/nativelink/commit/bac1dbb22abc12af820dca285a6d6d4b81e253dd))
+- keep the request's digest function inside RPC and worker task spans ([#3461](https://github.com/TraceMachina/nativelink/issues/3461)) - ([7352d0f](https://github.com/TraceMachina/nativelink/commit/7352d0f3ec2cfad8b44cd219a3cbe332db8e1508))
+
+### 🧪 Testing & CI
+
+- skip the PR template check for tracemachina-bot ([#3464](https://github.com/TraceMachina/nativelink/issues/3464)) - ([2f69305](https://github.com/TraceMachina/nativelink/commit/2f69305eac35e4a32540f7e6b965561538280264))
+
 ## [1.10.1](https://github.com/TraceMachina/nativelink/compare/v1.10.0..v1.10.1) - 2026-12-17
 
 ### Upgrade and rollback
