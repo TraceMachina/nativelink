@@ -163,6 +163,7 @@ kubectl
 [Pp]recompute
 [Pp]repend
 [Pp]repending
+[Pp]resign(ed|s)?
 attrs
 Bzlmod
 [Dd]eps

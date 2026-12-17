@@ -29,6 +29,7 @@ use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::create_multipart_upload::CreateMultipartUploadOutput;
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
+use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream; // SdkBody
 use aws_sdk_s3::types::builders::{CompletedMultipartUploadBuilder, CompletedPartBuilder};
 use aws_smithy_runtime_api::client::http::HttpClient as SmithyHttpClient;
@@ -36,7 +37,7 @@ use aws_smithy_types::body::SdkBody;
 use futures::future::FusedFuture;
 use futures::stream::{self, FuturesUnordered, unfold};
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
-use nativelink_config::stores::ExperimentalAwsSpec;
+use nativelink_config::stores::{ExperimentalAwsSpec, ReadProxyFallback};
 // Note: S3 store should be very careful about the error codes it returns
 // when in a retryable wrapper. Always prefer Code::Aborted or another
 // retryable code over Code::InvalidArgument or make_input_err!().
@@ -60,6 +61,7 @@ use tracing::{error, info, warn};
 
 use crate::cas_utils::is_zero_digest;
 use crate::common_s3_utils::{BodyWrapper, TlsClient};
+use crate::http_read_proxy::{HttpReadProxy, PresignedGetUrl};
 
 // S3 object cannot be larger than this number. See:
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html
@@ -106,6 +108,7 @@ pub struct S3Store<NowFn> {
     max_retry_buffer_per_request: usize,
     #[metric(help = "The number of concurrent uploads allowed for multipart uploads")]
     multipart_max_concurrent_uploads: usize,
+    read_proxy: Option<HttpReadProxy>,
     /// Bounds downloads in flight; `None` leaves them unbounded. See
     /// `CommonObjectSpec::max_concurrent_reads`.
     read_permits: Option<Arc<AdaptivePermits>>,
@@ -245,6 +248,12 @@ where
                 .common
                 .multipart_max_concurrent_uploads
                 .unwrap_or(DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS),
+            read_proxy: spec
+                .common
+                .read_proxy
+                .as_ref()
+                .map(|read_proxy| HttpReadProxy::new(read_proxy, &spec.common.retry))
+                .transpose()?,
             // Fixed: this store does not tell throttles apart yet, so
             // `adaptive_read_concurrency` does not move it.
             read_permits: (max_concurrent_reads > 0).then(|| {
@@ -337,6 +346,33 @@ where
                 }
             }))
             .await
+    }
+}
+
+#[async_trait]
+impl<I, NowFn> PresignedGetUrl for S3Store<NowFn>
+where
+    I: InstantWrapper,
+    NowFn: Fn() -> I + Send + Sync + Unpin + 'static,
+{
+    async fn presigned_get_url(
+        &self,
+        key: &StoreKey<'_>,
+        expires_in: Duration,
+    ) -> Result<String, Error> {
+        let config = PresigningConfig::expires_in(expires_in)
+            .map_err(|e| Error::from_std_err(Code::InvalidArgument, &e))?;
+        let request = self
+            .s3_client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(self.make_s3_path(key))
+            .presigned(config)
+            .await
+            .map_err(|e| {
+                Error::from_std_err(Code::Internal, &e).append("Failed to presign S3 GetObject")
+            })?;
+        Ok(request.uri().to_string())
     }
 }
 
@@ -698,13 +734,33 @@ where
             return Ok(());
         }
 
+        // A store above may have sent the first bytes already; a retry skips
+        // only what this read sent. Taken before the proxy, so a direct read
+        // after a proxy failure resumes past the bytes the proxy delivered.
+        let sent_before = writer.get_bytes_written();
+
+        if let Some(read_proxy) = self.read_proxy.as_ref().filter(|p| p.should_proxy(&key)) {
+            match read_proxy
+                .get_part(self.get_ref(), &key, writer, offset, length)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                // The direct read below resumes past the bytes the proxy
+                // already delivered (see `sent_before`).
+                Err(e)
+                    if e.code != Code::NotFound
+                        && read_proxy.fallback() == ReadProxyFallback::Direct =>
+                {
+                    warn!(key = %key.as_str(), ?e, "Read proxy failed, reading from S3 directly");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
         let s3_path = &self.make_s3_path(&key);
         let end_read_byte = length
             .map_or(Some(None), |length| Some(offset.checked_add(length - 1)))
             .err_tip(|| "Integer overflow protection triggered")?;
-        // A store above may have sent the first bytes already; a retry skips
-        // only what this read sent.
-        let sent_before = writer.get_bytes_written();
         let key = &key;
 
         self.retrier
