@@ -738,15 +738,25 @@ impl FastSlowStore {
                     if let Some(activity) = &data_stream_activity {
                         activity.transfer_complete.store(true, Ordering::Release);
                     }
-                    // Write out our EOF.
-                    // We are dropped as soon as we send_eof to writer_pin, so
-                    // we wait until we've finished all of our joins to do that.
                     let fast_res = if fast_gone {
                         Ok(())
                     } else {
                         fast_tx.send_eof()
                     };
-                    return Ok::<_, Error>((fast_res, maybe_writer_pin));
+                    // The slow tier delivered every byte and its size checked
+                    // out, so the reader is owed its EOF now: what the fast
+                    // tier does with the backfill commit cannot change what
+                    // the reader receives. With no inactivity bound
+                    // configured (the default), a commit that never lands
+                    // would otherwise hold the read open until the client's
+                    // own deadline. The fill still awaits that commit below,
+                    // so its dedup entry and the cache accounting still cover
+                    // it.
+                    let writer_res = match maybe_writer_pin.take() {
+                        Some(mut writer_pin) => writer_pin.send_eof(),
+                        None => Ok(()),
+                    };
+                    return Ok::<_, Error>(writer_res.merge(fast_res));
                 }
 
                 if !counted_hit {
@@ -804,9 +814,23 @@ impl FastSlowStore {
         };
 
         let slow_store_fut = self.slow_store.get(key.borrow(), slow_tx);
-        let fast_store_fut = self
-            .fast_store
-            .update(key.borrow(), fast_rx, reader_stream_size);
+        // The backfill commit runs in a task of its own. Once the reader has
+        // its EOF, `bytestream_server` drops this future, so a commit owned by
+        // it would be cancelled mid-flight and the fill would be lost. The
+        // fill still awaits the task, which is what keeps the dedup entry and
+        // the cache accounting covering the commit.
+        let fast_store = self.fast_store.clone();
+        let fast_key = key.borrow().into_owned();
+        let commit_handle = tokio::spawn(async move {
+            fast_store
+                .update(fast_key.borrow(), fast_rx, reader_stream_size)
+                .await
+        });
+        let fast_store_fut = async move {
+            commit_handle.await.map_err(|err| {
+                make_err!(Code::Internal, "Fast store commit task failed: {err:?}")
+            })?
+        };
 
         // The fill fails once no byte has moved for the inactivity timeout:
         // dropping the joined future tears down all three sides at once, so
@@ -881,18 +905,9 @@ impl FastSlowStore {
             fast_res.map(|_| ())
         };
         match data_stream_res {
-            Ok((fast_eof_res, maybe_writer_pin)) =>
-            // Sending the EOF will drop us almost immediately in bytestream_server
-            // so we perform it as the very last action in this method.
-            {
-                fast_eof_res.merge(fast_res).merge(slow_res).merge(
-                    if let Some(mut writer_pin) = maybe_writer_pin {
-                        writer_pin.send_eof()
-                    } else {
-                        Ok(())
-                    },
-                )
-            }
+            // The reader's EOF went out with the transfer (see
+            // `data_stream_fut`); what is left here is the fast tier's commit.
+            Ok(writer_res) => writer_res.merge(fast_res).merge(slow_res),
             Err(err) if err.code == Code::DataLoss => Err(err),
             Err(err) => match slow_res {
                 // The slow store lost the blob under the read (an evicting
