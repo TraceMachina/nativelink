@@ -331,6 +331,7 @@ struct FileHints {
     path: String,
     classes: Vec<SizeClassSpec>,
     reserved: Reserved,
+    mnemonic_fallback: bool,
     hints: Mutex<HashMap<HintKey, Numbers>>,
 }
 
@@ -392,6 +393,7 @@ impl FileHints {
             path: spec.hints_file.clone(),
             classes: spec.classes.clone(),
             reserved: Reserved::from_spec(spec),
+            mnemonic_fallback: spec.mnemonic_fallback,
             hints: Mutex::new(HashMap::new()),
         });
         if this.path.is_empty() {
@@ -442,10 +444,12 @@ impl FileHints {
                 command_digest: Some(action.command_digest.to_string()),
                 ..HintKey::default()
             }),
-            mnemonic.map(|m| HintKey {
-                action_mnemonic: Some(m.clone()),
-                ..HintKey::default()
-            }),
+            mnemonic
+                .filter(|_| self.mnemonic_fallback)
+                .map(|m| HintKey {
+                    action_mnemonic: Some(m.clone()),
+                    ..HintKey::default()
+                }),
         ];
         let hints = self.hints.lock();
         keys.iter()
@@ -468,6 +472,8 @@ pub struct HistoricalResourceScheduler {
     scheduler: Option<Arc<dyn KnownPlatformPropertyProvider>>,
     known_properties: Mutex<HashMap<String, Vec<String>>>,
     sketch: Arc<ResourceSketch>,
+    /// Whether the mnemonic alone is the last step of the key ladder.
+    mnemonic_fallback: bool,
     file_hints: Option<Arc<FileHints>>,
 }
 
@@ -550,6 +556,7 @@ impl HistoricalResourceScheduler {
             scheduler: Some(scheduler),
             known_properties: Mutex::new(HashMap::new()),
             sketch,
+            mnemonic_fallback: spec.mnemonic_fallback,
             file_hints: (!spec.learn_from_workers).then(|| FileHints::new(spec)),
         };
         if spec.learn_from_workers && !spec.hints_file.is_empty() {
@@ -860,7 +867,8 @@ impl HistoricalResourceScheduler {
     }
 
     /// The key ladder, most specific first: `(target, mnemonic)`, then
-    /// `target` alone, then the command digest, then the mnemonic alone.
+    /// `target` alone, then the command digest, then the mnemonic alone
+    /// unless `mnemonic_fallback` is off.
     /// The command digest is what reaches clients that send no
     /// `RequestMetadata`, and the same command regardless of who runs it.
     fn hint_for_action(
@@ -893,9 +901,11 @@ impl HistoricalResourceScheduler {
                 "command_digest",
             ),
             (
-                action_mnemonic.map(|mnemonic| SketchKey::Mnemonic {
-                    mnemonic: Arc::from(mnemonic.as_str()),
-                }),
+                action_mnemonic
+                    .filter(|_| self.mnemonic_fallback)
+                    .map(|mnemonic| SketchKey::Mnemonic {
+                        mnemonic: Arc::from(mnemonic.as_str()),
+                    }),
                 "mnemonic",
             ),
         ];
