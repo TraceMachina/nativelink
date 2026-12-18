@@ -11531,25 +11531,26 @@ done
 
     #[nativelink_test]
     #[cfg(target_family = "unix")]
-    async fn persistent_worker_tool_that_hangs_is_retried_one_shot()
+    async fn persistent_worker_timeout_does_not_demote_the_tool()
     -> Result<(), Box<dyn core::error::Error>> {
         let harness = PersistentWorkerHarness::new().await?;
-        // Started as a worker, it waits on stdin forever: the first action
-        // runs out of time. Its retry must not wait on a new process again.
+        // Started as a worker, it waits on stdin until the deadline. That is
+        // not proof it is not a worker, so the retry tries the pool again
+        // and also runs out of time, instead of being forced one-shot.
         let hangs = COUNTING_WORKER
             .replace("PERSISTENT_EXIT", "exec sleep 600")
             .leak();
         let timeout = Some(Duration::from_secs(1));
-        let first = harness
-            .run_with_timeout(hangs, &WORKER_PROPERTIES, timeout)
-            .await;
-        assert!(first.is_err(), "{first:?}");
-        assert_eq!(
-            harness
+        for _ in 0..2 {
+            let result = harness
                 .run_with_timeout(hangs, &WORKER_PROPERTIES, timeout)
-                .await?,
-            ("oneshot".into(), 0)
-        );
+                .await;
+            let err = result.expect_err("a hang should hit the deadline");
+            assert!(
+                err.to_string().contains("did not respond"),
+                "expected a dispatch deadline, got {err:?}"
+            );
+        }
         Ok(())
     }
 

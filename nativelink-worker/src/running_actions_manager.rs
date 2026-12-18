@@ -4410,18 +4410,13 @@ impl RunningActionImpl {
                                         break 'persistent;
                                     }
                                     Some(Err(err)) => {
-                                        // A first request that ran out of
-                                        // time: the process may be a tool
-                                        // waiting on stdin rather than a
-                                        // worker. This action's time is
-                                        // spent, so it fails; its retry, and
-                                        // later actions for the tool, run
-                                        // one-shot rather than hang again.
-                                        if lease.worker().request_count() == 0 {
-                                            self.running_actions_manager
-                                                .persistent_worker_pool
-                                                .mark_non_worker(&key);
-                                        }
+                                        // A first request that ran out of time.
+                                        // NativeLink killed the process, so this
+                                        // is not evidence the tool is not a
+                                        // worker: a cold JavaBuilder looks the
+                                        // same as a program sitting on stdin.
+                                        // This attempt fails. The retry is
+                                        // allowed to pool again.
                                         lease.release(false).await;
                                         return Err(err).err_tip(|| {
                                             format!(
