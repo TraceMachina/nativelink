@@ -644,6 +644,73 @@ pub fn make_temp_key(key: &StoreKey) -> StoreKey<'static> {
 }
 
 #[cfg(unix)]
+fn remove_dir_all_collect_first(path: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if !meta.file_type().is_dir() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        };
+    }
+
+    // Collect all directory entries and close the directory stream BEFORE
+    // unlinking or rmdir'ing children. On NFSv4.1 filesystems such as Amazon
+    // EFS, deleting >128 entries while iterating an open `readdir()` cursor
+    // can invalidate the server's READDIR cookie and cause `std::fs::remove_dir_all`
+    // to leave behind entries and fail with ENOTEMPTY.
+    let mut children = Vec::new();
+    let read_dir = match std::fs::read_dir(path) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in read_dir {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        children.push((entry.path(), is_dir));
+    }
+
+    for (child_path, is_dir) in children {
+        if is_dir {
+            remove_dir_all_collect_first(&child_path)?;
+        } else {
+            match std::fs::remove_file(&child_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    match std::fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn remove_dir_all_nfs_safe(path: &Path) -> std::io::Result<()> {
+    for attempt in 0..8 {
+        match remove_dir_all_collect_first(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < 7 && err.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn prepare_executable_dir(exec_root: &str, clear_existing: bool) -> Result<bool, Error> {
     fn is_non_writable_error(err: &std::io::Error) -> bool {
         matches!(
@@ -659,7 +726,7 @@ async fn prepare_executable_dir(exec_root: &str, clear_existing: bool) -> Result
     }
     spawn_blocking!("filesystem_store_prepare_executable_dir", move || {
         if clear_existing {
-            match std::fs::remove_dir_all(&executable_dir) {
+            match remove_dir_all_nfs_safe(Path::new(&executable_dir)) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 // A read-only cache must remain available for ordinary reads. Do
@@ -1385,44 +1452,54 @@ async fn add_files_to_cache<Fe: FileEntry>(
 async fn prune_temp_path(temp_path: &str, ignore_nfs_silly_renames: bool) -> Result<(), Error> {
     async fn prune_dir_files(
         dir_path: String,
-        descend_hex_shards: bool,
+        remaining_shard_depth: u8,
         ignore_nfs_silly_renames: bool,
     ) -> Result<(), Error> {
-        let (_permit, dir_handle) = match fs::read_dir(&dir_path).await {
-            Ok(dir_handle) => dir_handle.into_inner(),
-            Err(err) if err.code == Code::NotFound => return Ok(()),
-            Err(err) => {
-                return Err(err).err_tip(|| {
-                    "Failed opening temp directory to prune partial downloads in filesystem store"
-                });
-            }
-        };
-
         let mut shard_subdirs = Vec::new();
-        let mut read_dir_stream = ReadDirStream::new(dir_handle);
-        while let Some(dir_entry) = read_dir_stream.next().await {
-            let dir_entry = match dir_entry {
-                Ok(entry) => entry,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err.into()),
+        let mut files_to_remove = Vec::new();
+        // Finish reading and close the directory stream BEFORE unlinking any
+        // entries: on NFSv4.1 (e.g. Amazon EFS), unlinking >128 files during an
+        // open `readdir()` stream invalidates the READDIR cookie and skips files.
+        {
+            let (_permit, dir_handle) = match fs::read_dir(&dir_path).await {
+                Ok(dir_handle) => dir_handle.into_inner(),
+                Err(err) if err.code == Code::NotFound => return Ok(()),
+                Err(err) => {
+                    return Err(err).err_tip(|| {
+                        "Failed opening temp directory to prune partial downloads in filesystem store"
+                    });
+                }
             };
-            let path = dir_entry.path();
-            if let Ok(name) = dir_entry.file_name().into_string() {
-                if is_ignored_special_entry(&name, ignore_nfs_silly_renames) {
-                    debug!(
-                        ?path,
-                        "Skipping filesystem-internal entry during temp prune"
-                    );
-                    continue;
+
+            let mut read_dir_stream = ReadDirStream::new(dir_handle);
+            while let Some(dir_entry) = read_dir_stream.next().await {
+                let dir_entry = match dir_entry {
+                    Ok(entry) => entry,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                let path = dir_entry.path();
+                if let Ok(name) = dir_entry.file_name().into_string() {
+                    if is_ignored_special_entry(&name, ignore_nfs_silly_renames) {
+                        debug!(
+                            ?path,
+                            "Skipping filesystem-internal entry during temp prune"
+                        );
+                        continue;
+                    }
+                    if remaining_shard_depth > 0
+                        && is_hex_shard_dir(&name)
+                        && dir_entry.metadata().await.is_ok_and(|meta| meta.is_dir())
+                    {
+                        shard_subdirs.push(format!("{dir_path}/{name}"));
+                        continue;
+                    }
                 }
-                if descend_hex_shards
-                    && is_hex_shard_dir(&name)
-                    && dir_entry.metadata().await.is_ok_and(|meta| meta.is_dir())
-                {
-                    shard_subdirs.push(format!("{dir_path}/{name}"));
-                    continue;
-                }
+                files_to_remove.push(path);
             }
+        }
+
+        for path in files_to_remove {
             match fs::remove_file(&path).await {
                 Ok(()) => {}
                 Err(err) if err.code == Code::NotFound => {}
@@ -1431,7 +1508,12 @@ async fn prune_temp_path(temp_path: &str, ignore_nfs_silly_renames: bool) -> Res
         }
 
         for subdir in shard_subdirs {
-            Box::pin(prune_dir_files(subdir, false, ignore_nfs_silly_renames)).await?;
+            Box::pin(prune_dir_files(
+                subdir,
+                remaining_shard_depth.saturating_sub(1),
+                ignore_nfs_silly_renames,
+            ))
+            .await?;
         }
         Ok(())
     }
@@ -1442,12 +1524,7 @@ async fn prune_temp_path(temp_path: &str, ignore_nfs_silly_renames: bool) -> Res
         STR_FOLDER_V1,
         DIGEST_FOLDER_V1,
     ] {
-        prune_dir_files(
-            format!("{temp_path}/{folder}"),
-            true,
-            ignore_nfs_silly_renames,
-        )
-        .await?;
+        prune_dir_files(format!("{temp_path}/{folder}"), 2, ignore_nfs_silly_renames).await?;
     }
     Ok(())
 }

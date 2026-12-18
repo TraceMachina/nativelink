@@ -150,14 +150,67 @@ impl ScopedStoreDirs {
     }
 }
 
+/// Collects directory entries before unlinking/rmdir'ing children so removal
+/// succeeds cleanly on NFSv4.1 / Amazon EFS mounts with >128 shard subdirs,
+/// where `std::fs::remove_dir_all` can fail with `ENOTEMPTY` due to READDIR
+/// cookie invalidation during in-place deletion.
+fn remove_dir_all_nfs_safe(path: &Path) {
+    fn remove_collect_first(path: &Path) -> std::io::Result<()> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        if !meta.file_type().is_dir() {
+            return match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            };
+        }
+        let mut children = Vec::new();
+        let read_dir = match std::fs::read_dir(path) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        for entry in read_dir {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+            children.push((entry.path(), is_dir));
+        }
+        for (child, is_dir) in children {
+            if is_dir {
+                remove_collect_first(&child)?;
+            } else if let Err(err) = std::fs::remove_file(&child)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(err);
+            }
+        }
+        match std::fs::remove_dir(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    for _ in 0..8 {
+        if remove_collect_first(path).is_ok() || !path.exists() {
+            break;
+        }
+    }
+}
+
 impl Drop for ScopedStoreDirs {
     fn drop(&mut self) {
-        drop(std::fs::remove_dir_all(&self.content_path));
-        drop(std::fs::remove_dir_all(&self.temp_path));
-        drop(std::fs::remove_dir_all(format!(
-            "{}.exec",
-            self.content_path
-        )));
+        remove_dir_all_nfs_safe(Path::new(&self.content_path));
+        remove_dir_all_nfs_safe(Path::new(&self.temp_path));
+        remove_dir_all_nfs_safe(Path::new(&format!("{}.exec", self.content_path)));
         drop(std::fs::remove_file(format!(
             "{}.flush_sentinel",
             self.content_path
