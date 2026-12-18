@@ -145,7 +145,7 @@ reached entirely from the action's own platform properties:
 | Property | Values | Effect |
 | --- | --- | --- |
 | `persistentWorkerKey` | Bazel's hash of the tool's files, startup arguments and environment | The trigger. An action carrying it runs on a pooled process; the value is part of the pool's key, so a changed tool gets a new process |
-| `supports-workers` | anything but `1` opts out | Not a trigger on its own: set on a whole execution platform it reaches genrules and tests too |
+| `supports-workers` | anything but `1` opts out | Not a trigger on its own: set on a whole execution platform it reaches genrule actions and tests too |
 | `requires-worker-protocol` | `proto` (default) or `json` | Wire format. Any other value, or a tool that fails before its first response, makes the worker log and fall back to ordinary one-shot execution of the action |
 
 Bazel adds `persistentWorkerKey` with `--experimental_remote_mark_tool_inputs`,

@@ -35,9 +35,8 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_util::{background_spawn, spawn_blocking};

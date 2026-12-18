@@ -85,7 +85,7 @@ says.
 <SourceLink file="nativelink-worker/src/running_actions_manager.rs" symbol="action_supports_persistent_workers" />
 
 Most rules that have a worker already declare it. rules_java's `Javac` and
-`Turbine` and rules_kotlin's `KotlinCompile` carry `supports-workers=1` and
+`Turbine` and `rules_kotlin`'s `KotlinCompile` carry `supports-workers=1` and
 `requires-worker-protocol=proto` in their execution requirements, so with the
 flag on they take the pool and nothing else does. Your own rules opt in the
 same way:
@@ -129,7 +129,7 @@ ordinary one-shot execution.
 <Callout type="warn" title="Do not set `supports-workers` on the execution platform">
   Bazel copies an execution platform's `exec_properties` into every action's
   execution requirements, so `supports-workers=1` there tells Bazel that
-  genrules, tests, `ijar` and everything else support workers. With
+  genrule actions, tests, `ijar` and everything else support workers. With
   `--experimental_remote_mark_tool_inputs`, Bazel then fails any such action
   that has tools but no `@flagfile` on the client (`Worker strategy cannot
   execute this Genrule action, because the command-line arguments do not
@@ -316,7 +316,7 @@ compiler binary does not become one by being declared as one.
 **Build with `--experimental_remote_mark_tool_inputs`**, and declare the
 execution requirements on your own worker rules, with an `@argfile` holding
 everything that varies per action so that the pooling key stays stable. Rules
-from rules_java and rules_kotlin already declare theirs.
+from `rules_java` and `rules_kotlin` already declare theirs.
 
 </li>
 
