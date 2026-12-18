@@ -2918,6 +2918,12 @@ where
     access().await
 }
 
+/// Uploads the directory at `full_dir_path` and everything below it.
+///
+/// Returns the directory's own `Directory` and every directory below it, in
+/// post-order (a subdirectory after its own subdirectories, siblings in name
+/// order). The directory itself is never in that list, so a caller can use it
+/// as `REv2` `Tree.children` as is.
 fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
     cas_store: Pin<&'a impl StoreLike>,
     full_dir_path: P,
@@ -2966,7 +2972,7 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                             uploads.clone(),
                             deadline,
                         )
-                        .and_then(move |(dir, all_dirs)| async move {
+                        .and_then(move |(dir, mut all_dirs)| async move {
                             let directory_name = full_path
                                 .file_name()
                                 .err_tip(|| {
@@ -2985,6 +2991,8 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                             let digest = upload_message(&dir, cas_store, hasher, deadline)
                                 .await
                                 .err_tip(|| format!("for {}", full_path.display()))?;
+                            // The subdirectory follows its own subdirectories.
+                            all_dirs.push_back(dir);
 
                             Result::<(DirectoryNode, VecDeque<Directory>), Error>::Ok((
                                 DirectoryNode {
@@ -3031,10 +3039,15 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
         // The stream bound keeps the fan-out in check at each level; the
         // files open at once are bounded by `uploads`, which every level
         // shares, since per-level bounds would multiply.
-        let dir_entries = futures::stream::iter(dir_futures)
+        let mut dir_entries = futures::stream::iter(dir_futures)
             .buffer_unordered(UPLOAD_CONCURRENCY)
             .try_collect::<Vec<(DirectoryNode, VecDeque<Directory>)>>()
             .await?;
+        // `buffer_unordered` yields in completion order. Sort by name (unique
+        // within a directory) before flattening, so the child list, and with
+        // it the Tree digest, is the same on every run. REv2 `Tree.children`:
+        // "Servers SHOULD ensure that these are ordered consistently".
+        dir_entries.sort_unstable_by(|(a, _), (b, _)| a.name.cmp(&b.name));
         let (mut file_nodes, mut symlinks) = try_join(
             futures::stream::iter(file_futures)
                 .buffer_unordered(UPLOAD_CONCURRENCY)
@@ -3067,10 +3080,20 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
             symlinks,
             node_properties: None, // We don't support file properties.
         };
-        all_child_directories.push_back(directory.clone());
 
         Ok((directory, all_child_directories))
     })
+}
+
+/// Builds the `Tree` for an output directory from `upload_directory`'s
+/// result: its root and the directories below it, which never include the
+/// root. `REv2` `Tree.children`: "the directories referred to by the root and,
+/// recursively, all its children".
+fn output_tree(root: Directory, children: VecDeque<Directory>) -> ProtoTree {
+    ProtoTree {
+        root: Some(root),
+        children: children.into(),
+    }
 }
 
 async fn process_side_channel_file(
@@ -5044,10 +5067,7 @@ impl RunningActionImpl {
                                 deadline,
                             )
                             .and_then(|(root_dir, children)| async move {
-                                let tree = ProtoTree {
-                                    root: Some(root_dir),
-                                    children: children.into(),
-                                };
+                                let tree = output_tree(root_dir, children);
                                 let tree_digest =
                                     upload_message(&tree, cas_store.as_pin(), hasher, deadline)
                                         .await
@@ -5089,10 +5109,7 @@ impl RunningActionImpl {
                                                 deadline,
                                             )
                                             .and_then(|(root_dir, children)| async move {
-                                                let tree = ProtoTree {
-                                                    root: Some(root_dir),
-                                                    children: children.into(),
-                                                };
+                                                let tree = output_tree(root_dir, children);
                                                 let tree_digest = upload_message(
                                                     &tree,
                                                     cas_store.as_pin(),
