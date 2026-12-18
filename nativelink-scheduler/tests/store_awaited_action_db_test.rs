@@ -772,6 +772,10 @@ struct ListingStore {
     keepalive: Option<u64>,
     fail_keepalive: AtomicBool,
     corrupt_keepalive: AtomicBool,
+    /// The client checks in again right after the listing's batch read.
+    reconnects_after_batch: AtomicBool,
+    /// How many of the next writes fail.
+    failing_updates: AtomicUsize,
 }
 
 impl ListingStore {
@@ -794,6 +798,8 @@ impl ListingStore {
             keepalive: None,
             fail_keepalive: AtomicBool::new(false),
             corrupt_keepalive: AtomicBool::new(false),
+            reconnects_after_batch: AtomicBool::new(false),
+            failing_updates: AtomicUsize::new(0),
         }
     }
 }
@@ -818,8 +824,21 @@ impl SchedulerStore for ListingStore {
             + SchedulerCurrentVersionProvider
             + Send,
     {
-        self.updates_written.fetch_add(1, Ordering::Relaxed);
-        std::future::ready(Ok(Some(1)))
+        let failing = self
+            .failing_updates
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        std::future::ready(if failing {
+            Err(nativelink_error::make_err!(
+                Code::Unavailable,
+                "injected write failure"
+            ))
+        } else {
+            self.updates_written.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(1))
+        })
     }
 
     fn search_by_index_prefix<K>(
@@ -895,6 +914,9 @@ impl SchedulerStore for ListingStore {
         K::DecodeOutput: Send,
     {
         self.batch_sizes.lock().await.push(keys.len());
+        if self.reconnects_after_batch.load(Ordering::Acquire) {
+            return keys.iter().map(|_| Ok(None)).collect();
+        }
         let mut results = Vec::with_capacity(keys.len());
         for key in keys {
             results.push(self.get_and_decode(key).await);
@@ -1237,12 +1259,11 @@ async fn listing_fetches_near_expiry_keepalive_and_refresh_bypasses_cache() -> R
 /// A queued row whose embedded timestamp was still outside the listing's
 /// keepalive margin when its 128-row batch was built may cross
 /// `client_action_timeout` before the timeout check runs on a fresh clock.
-/// Both `filter_operations` and `sweep_abandoned_queued_actions` must refresh
-/// the record and its `ck_` keepalive key before retiring it, propagate the
-/// refreshed snapshot to callers, and surface transient read errors without
-/// retiring the action.
+/// The listing judges it as of when it was read, so it keeps the row without
+/// another read. `sweep_abandoned_queued_actions` must refresh the record and
+/// its `ck_` keepalive key before retiring it, and leave it on a read error.
 #[nativelink_test]
-async fn filter_and_sweep_refresh_live_keepalive_past_listing_timeout() -> Result<(), Error> {
+async fn a_live_row_past_the_listing_timeout_is_neither_skipped_nor_retired() -> Result<(), Error> {
     // At t = 10_045 with ttl = 60s and margin = 10s, embedded_ts = 10_000 has
     // deadline 10_060 > 10_055, so the listing batch skips reading `ck_`.
     MockClock::set_time(Duration::from_secs(10_045));
@@ -1302,43 +1323,17 @@ async fn filter_and_sweep_refresh_live_keepalive_past_listing_timeout() -> Resul
     );
 
     // The clock crosses `embedded_ts + 60s` before the second row is checked.
+    // A read would fail, and none is made.
+    store.fail_keepalive.store(true, Ordering::Release);
     MockClock::set_time(Duration::from_secs(10_065));
     let second = stream.next().await.expect("second row must stay live");
     assert_eq!(second.as_state().await?.0.stage, ActionStage::Queued);
-    assert_eq!(
-        second.client_last_seen().await?,
-        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(live_keepalive_secs)),
-        "matching must receive the refreshed keepalive timestamp, not the stale listing snapshot"
-    );
+    assert!(stream.next().await.is_none());
     assert_eq!(
         store.updates_written.load(Ordering::Relaxed),
         0,
         "live action must not be retired as abandoned"
     );
-
-    // A transient keepalive read failure during refresh skips the row and
-    // marks the listing incomplete rather than retiring the row or failing
-    // the whole matching pass.
-    MockClock::set_time(Duration::from_secs(10_045));
-    let (mut err_stream, completeness) = state_manager
-        .filter_operations_tracked(OperationFilter {
-            stages: OperationStageFlags::Queued,
-            order_by_priority_direction: Some(OrderDirection::Desc),
-            ..Default::default()
-        })
-        .await?;
-    drop(err_stream.next().await.expect("first row"));
-    store.fail_keepalive.store(true, Ordering::Release);
-    MockClock::set_time(Duration::from_secs(10_065));
-    assert!(
-        err_stream.next().await.is_none(),
-        "refresh failure during a listing pass must skip the row without failing the pass"
-    );
-    assert!(
-        !completeness.is_complete(),
-        "skipping a row on refresh error must mark the listing incomplete"
-    );
-    assert_eq!(store.updates_written.load(Ordering::Relaxed), 0);
 
     // The abandoned-action sweep also skips transient keepalive errors and
     // refreshes live keepalives before retiring.
@@ -1349,6 +1344,130 @@ async fn filter_and_sweep_refresh_live_keepalive_past_listing_timeout() -> Resul
     MockClock::set_time(Duration::from_secs(10_065));
     assert_eq!(state_manager.sweep_abandoned_queued_actions().await?, 0);
     assert_eq!(store.updates_written.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+type ListingStateManager = SimpleSchedulerStateManager<
+    StoreAwaitedActionDb<
+        ListingStore,
+        fn() -> OperationId,
+        MockInstantWrapped,
+        fn() -> MockInstantWrapped,
+    >,
+    MockInstantWrapped,
+    fn() -> MockInstantWrapped,
+>;
+
+/// `count` queued actions last heard from 100 s ago, with a 60 s client
+/// timeout.
+async fn silent_clients(
+    count: usize,
+    keepalive: Option<u64>,
+) -> Result<(Arc<ListingStore>, Arc<ListingStateManager>), Error> {
+    MockClock::set_time(Duration::from_secs(10_100));
+    let actions: Vec<_> = (0..count)
+        .map(|index| {
+            AwaitedAction::new(
+                OperationId::from(format!("silent-{index}")),
+                make_cacheable_action_info(),
+                SystemTime::UNIX_EPOCH + Duration::from_secs(10_000),
+            )
+        })
+        .collect();
+    let mut store = ListingStore::new(&actions);
+    store.keepalive = keepalive;
+    let store = Arc::new(store);
+    let now_fn: fn() -> MockInstantWrapped = MockInstantWrapped::default;
+    let new_operation_id: fn() -> OperationId = OperationId::default;
+    let db = StoreAwaitedActionDb::new(
+        store.clone(),
+        Arc::new(Notify::new()),
+        now_fn,
+        new_operation_id,
+        60,
+        60,
+        false,
+    )
+    .await?;
+    let state_manager = SimpleSchedulerStateManager::new(
+        0,
+        Duration::from_mins(10),
+        Duration::from_mins(1),
+        Duration::ZERO,
+        db,
+        now_fn,
+        None,
+    );
+    Ok((store, state_manager))
+}
+
+/// The matching pass leaves out actions nobody waits for without a read or a
+/// write for any of them, and still counts its listing as complete.
+#[nativelink_test]
+async fn a_listing_skips_abandoned_actions_without_store_calls() -> Result<(), Error> {
+    let (store, state_manager) = silent_clients(200, None).await?;
+    let (stream, completeness) = state_manager
+        .filter_operations_tracked(OperationFilter {
+            stages: OperationStageFlags::Queued,
+            order_by_priority_direction: Some(OrderDirection::Desc),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(stream.count().await, 0);
+    assert_eq!(completeness.abandoned(), 200);
+    assert!(completeness.is_complete());
+    assert_eq!(store.updates_written.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        store.reads_by_prefix.lock().await.get("aa"),
+        None,
+        "no record is read again"
+    );
+    assert_eq!(
+        *store.batch_sizes.lock().await,
+        vec![128, 72],
+        "keepalives are read only in the listing's batches"
+    );
+    Ok(())
+}
+
+/// A client that checks in between the sweep's listing and its write keeps
+/// its action.
+#[nativelink_test]
+async fn the_sweep_keeps_the_action_of_a_client_that_reconnects() -> Result<(), Error> {
+    let (store, state_manager) = silent_clients(40, Some(10_099)).await?;
+    store.reconnects_after_batch.store(true, Ordering::Release);
+    assert_eq!(state_manager.sweep_abandoned_queued_actions().await?, 0);
+    assert_eq!(store.updates_written.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        store.reads_by_prefix.lock().await.get("aa"),
+        Some(&40),
+        "each one looked abandoned and was read again"
+    );
+    Ok(())
+}
+
+/// One write that fails is reported, and the actions behind it still go. A
+/// store that refuses every write is given up on.
+#[nativelink_test]
+async fn the_sweep_goes_on_past_a_failed_write() -> Result<(), Error> {
+    let (store, state_manager) = silent_clients(100, None).await?;
+    store.failing_updates.store(1, Ordering::Relaxed);
+    let err = state_manager
+        .sweep_abandoned_queued_actions()
+        .await
+        .expect_err("the failed write is reported");
+    assert_eq!(err.code, Code::Unavailable);
+    assert_eq!(store.updates_written.load(Ordering::Relaxed), 99);
+
+    store.failing_updates.store(1_000, Ordering::Relaxed);
+    state_manager
+        .sweep_abandoned_queued_actions()
+        .await
+        .expect_err("no write succeeds");
+    assert!(
+        store.failing_updates.load(Ordering::Relaxed) > 900,
+        "a store that is down is not asked about every action"
+    );
     Ok(())
 }
 

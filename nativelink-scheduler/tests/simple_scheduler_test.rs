@@ -3960,6 +3960,57 @@ async fn a_passive_wait_execution_keeps_its_action_and_an_abandoned_one_goes() -
     Ok(())
 }
 
+/// A worker with room is never given an action whose client has gone, even
+/// before the sweep has retired it, and is given the live one behind it.
+#[nativelink_test]
+async fn an_abandoned_action_is_never_sent_to_a_worker() -> Result<(), Error> {
+    const TIMEOUT_S: u64 = 30;
+    for backend in Backend::ALL {
+        MockClock::set_time(Duration::from_secs(NOW_TIME));
+        let BackendScheduler { scheduler, .. } = scheduler_on(
+            backend,
+            &SimpleSpec {
+                client_action_timeout_s: TIMEOUT_S,
+                ..Default::default()
+            },
+        )
+        .await?;
+        drop(
+            setup_action(
+                &scheduler,
+                DigestInfo::new([94u8; 32], 512),
+                HashMap::new(),
+                make_system_time(1),
+            )
+            .await?,
+        );
+        // In steps, so the clock does not look like it jumped.
+        for _ in 0..=TIMEOUT_S {
+            MockClock::advance(Duration::from_secs(1));
+            scheduler.do_try_match_for_test().await?;
+        }
+        let live_digest = DigestInfo::new([95u8; 32], 512);
+        let _live =
+            setup_action(&scheduler, live_digest, HashMap::new(), make_system_time(2)).await?;
+        let mut rx_from_worker = setup_new_worker(
+            &scheduler,
+            WorkerId("worker_id".to_string()),
+            PlatformProperties::default(),
+        )
+        .await?;
+        scheduler.do_try_match_for_test().await?;
+
+        let mut started = Vec::new();
+        while let Ok(update) = rx_from_worker.try_recv() {
+            if let Some(update_for_worker::Update::StartAction(start)) = update.update {
+                started.push(start.execute_request.unwrap().action_digest.unwrap());
+            }
+        }
+        assert_eq!(started, vec![live_digest.into()], "{backend:?}");
+    }
+    Ok(())
+}
+
 /// The scheduler's own readers (queued listings, matching passes, the
 /// abandoned-queue sweep) never refresh a client's keepalive. An abandoned
 /// action is retired at the same second however often they read it, and on

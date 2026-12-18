@@ -16,6 +16,7 @@ use core::cmp;
 use core::ops::Bound;
 use core::time::Duration;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 pub use awaited_action::{AwaitedAction, AwaitedActionSortKey, PersistedSortKey};
 use futures::{Future, Stream};
@@ -158,6 +159,14 @@ pub trait AwaitedActionSubscriber: Send + Sync + Sized + 'static {
     /// `borrow`.
     fn refresh(&self) -> impl Future<Output = Result<AwaitedAction, Error>> + Send {
         self.borrow()
+    }
+
+    /// When the listing that returned this subscriber read its record, for
+    /// implementations that serve `borrow` from that read. How long a client
+    /// has been silent is measured to this time, since the record says
+    /// nothing about what the client did after it.
+    fn listed_at(&self) -> Option<SystemTime> {
+        None
     }
 }
 

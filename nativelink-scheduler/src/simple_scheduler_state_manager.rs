@@ -125,6 +125,12 @@ impl core::fmt::Display for TimeoutCause {
 /// can fail before giving up.
 const MAX_UPDATE_RETRIES: usize = 5;
 
+/// How many abandoned queued actions the sweep retires at once. Each costs
+/// two reads and a write, on the Redis connection that dispatch also uses, so
+/// this stays below the matching pass's own limit: 64 reads at once broke
+/// that connection (#3021).
+const ABANDONED_SWEEP_CONCURRENCY: usize = 16;
+
 /// Requeues the same action asking for more: the next dispatch carries the
 /// raised reservation and the worker holds it to that. The last step also
 /// asks for the worker's whole CPU, so it runs alone.
@@ -721,12 +727,12 @@ where
     /// A queued action has no worker, so neither of the other two timeout
     /// paths can reach it. `MatchingEngineActionStateResult::changed` skips
     /// the `Queued` stage outright, and `should_timeout_operation` only
-    /// considers `Executing`. That leaves the matching pass as the only
-    /// thing that retires them, and it only does so for actions it happens
-    /// to visit.
+    /// considers `Executing`. Listings, the matching pass's among them, leave
+    /// them out but do not retire them. That leaves this sweep, and a lookup
+    /// of the action by its id.
     ///
-    /// When it does not, they accumulate with no expiry and are handed to
-    /// the matcher again on every pass. Every pass reads the whole queued
+    /// Without it they accumulate with no expiry and are read again on every
+    /// pass. Every pass reads the whole queued
     /// set, so enough of them make each read slow and each pass cost more
     /// than it places: workers sit idle, nothing executes or completes, and
     /// clients eventually report a remote execution failure.
@@ -977,110 +983,30 @@ where
             )
             .await
             .err_tip(|| "In sweep_abandoned_queued_actions")?;
-        tokio::pin!(stream);
+        let mut outcomes = core::pin::pin!(
+            stream
+                .map(|listed| self.retire_if_abandoned(listed, now, may_judge_elapsed))
+                .buffer_unordered(ABANDONED_SWEEP_CONCURRENCY)
+        );
 
         let mut retired = 0u64;
-        while let Some(subscriber) = stream.next().await {
-            // The queue listed it but the record is gone (evicted) or cannot
-            // be decoded. One such entry must not stop the sweep from
-            // retiring everything behind it, which is how a pile of
-            // abandoned actions becomes permanent. Anything else, such as
-            // the listing's next page failing to load, is a failed sweep:
-            // the entries it did not reach are still there.
-            let (subscriber, awaited_action) = match subscriber {
-                Ok(subscriber) => match subscriber.borrow().await {
-                    Ok(awaited_action) => (subscriber, awaited_action),
-                    Err(err) if is_lost_record(&err) => {
-                        warn!(
-                            ?err,
-                            "Queued operation listed but its record cannot be read; skipping"
-                        );
-                        record_awaited_action_orphan("sweep");
-                        continue;
+        let mut failures = 0usize;
+        let mut result = Ok(());
+        while let Some(outcome) = outcomes.next().await {
+            match outcome {
+                Ok(true) => retired += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    // One action that will not go must not keep the rest. A
+                    // store that fails for all of them is given up on, and
+                    // the next sweep starts over.
+                    failures += 1;
+                    if result.is_ok() {
+                        result = Err(err);
                     }
-                    Err(err) => return Err(err).err_tip(|| "In sweep_abandoned_queued_actions"),
-                },
-                Err(err) if is_lost_record(&err) => {
-                    warn!(
-                        ?err,
-                        "Queued operation listed but its record cannot be read; skipping"
-                    );
-                    record_awaited_action_orphan("sweep");
-                    continue;
-                }
-                Err(err) => return Err(err).err_tip(|| "In sweep_abandoned_queued_actions"),
-            };
-
-            // Only queued actions belong to this sweep, and only once the
-            // client has been gone longer than it is allowed to be.
-            if !matches!(awaited_action.state().stage, ActionStage::Queued) {
-                continue;
-            }
-            if !may_judge_elapsed
-                || awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout
-                    >= now
-            {
-                continue;
-            }
-
-            // Re-read the action and its separate keepalive key directly from
-            // the database before retiring it, so a row whose keepalive was
-            // skipped or refreshed after the listing batch is never retired as
-            // abandoned.
-            let fresh = match subscriber.refresh().await {
-                Ok(action) => action,
-                Err(err) if is_lost_record(&err) => {
-                    warn!(
-                        ?err,
-                        "Queued operation disappeared while refreshing before retirement; skipping"
-                    );
-                    record_awaited_action_orphan("sweep");
-                    continue;
-                }
-                Err(err) => {
-                    warn!(
-                        operation_id = %awaited_action.operation_id(),
-                        ?err,
-                        "Could not refresh queued operation before retirement; skipping for this sweep"
-                    );
-                    continue;
-                }
-            };
-            let check_now = (self.now_fn)().now();
-            if !matches!(fresh.state().stage, ActionStage::Queued)
-                || fresh.last_client_keepalive_timestamp() + self.client_action_timeout >= check_now
-            {
-                continue;
-            }
-
-            let mut state = fresh.state().as_ref().clone();
-            state.stage = ActionStage::Completed(ActionResult {
-                error: Some(make_err!(
-                    Code::DeadlineExceeded,
-                    "Operation timed out {} seconds of having no more clients listening",
-                    self.client_action_timeout.as_secs_f32(),
-                )),
-                ..ActionResult::default()
-            });
-            state.last_transition_timestamp = check_now;
-
-            let mut new_awaited_action = fresh;
-            new_awaited_action.worker_set_state(Arc::new(state), check_now);
-            // A conflict means something else is already changing this
-            // action, which is the outcome this sweep wants anyway. Leave it
-            // for the next pass rather than fighting for it.
-            match self
-                .action_db
-                .update_awaited_action(new_awaited_action.clone())
-                .await
-            {
-                Ok(()) => {
-                    record_execution_metrics(&new_awaited_action, false);
-                    retired += 1;
-                }
-                Err(err) if err.code == Code::Aborted => {}
-                Err(err) => {
-                    return Err(err).err_tip(|| "In sweep_abandoned_queued_actions");
+                    if failures >= ABANDONED_SWEEP_CONCURRENCY {
+                        break;
+                    }
                 }
             }
         }
@@ -1093,7 +1019,116 @@ where
             );
         }
         record_queue_retired(retired);
-        Ok(retired)
+        result.map(|()| retired)
+    }
+
+    /// One listed row of `sweep_abandoned_queued_actions`: whether it was
+    /// abandoned and this call retired it.
+    async fn retire_if_abandoned(
+        &self,
+        listed: Result<T::Subscriber, Error>,
+        now: SystemTime,
+        may_judge_elapsed: bool,
+    ) -> Result<bool, Error> {
+        // The queue listed it but the record is gone (evicted) or cannot
+        // be decoded. One such entry must not stop the sweep from
+        // retiring everything behind it, which is how a pile of
+        // abandoned actions becomes permanent. Anything else, such as
+        // the listing's next page failing to load, is a failed sweep:
+        // the entries it did not reach are still there.
+        let (subscriber, awaited_action) = match listed {
+            Ok(subscriber) => match subscriber.borrow().await {
+                Ok(awaited_action) => (subscriber, awaited_action),
+                Err(err) if is_lost_record(&err) => {
+                    warn!(
+                        ?err,
+                        "Queued operation listed but its record cannot be read; skipping"
+                    );
+                    record_awaited_action_orphan("sweep");
+                    return Ok(false);
+                }
+                Err(err) => return Err(err).err_tip(|| "In sweep_abandoned_queued_actions"),
+            },
+            Err(err) if is_lost_record(&err) => {
+                warn!(
+                    ?err,
+                    "Queued operation listed but its record cannot be read; skipping"
+                );
+                record_awaited_action_orphan("sweep");
+                return Ok(false);
+            }
+            Err(err) => return Err(err).err_tip(|| "In sweep_abandoned_queued_actions"),
+        };
+
+        // Only queued actions belong to this sweep, and only once the
+        // client has been gone longer than it is allowed to be.
+        if !matches!(awaited_action.state().stage, ActionStage::Queued) {
+            return Ok(false);
+        }
+        if !may_judge_elapsed
+            || awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout >= now
+        {
+            return Ok(false);
+        }
+
+        // Re-read the action and its separate keepalive key directly from
+        // the database before retiring it, so a row whose keepalive was
+        // skipped or refreshed after the listing batch is never retired as
+        // abandoned.
+        let fresh = match subscriber.refresh().await {
+            Ok(action) => action,
+            Err(err) if is_lost_record(&err) => {
+                warn!(
+                    ?err,
+                    "Queued operation disappeared while refreshing before retirement; skipping"
+                );
+                record_awaited_action_orphan("sweep");
+                return Ok(false);
+            }
+            Err(err) => {
+                warn!(
+                    operation_id = %awaited_action.operation_id(),
+                    ?err,
+                    "Could not refresh queued operation before retirement; skipping for this sweep"
+                );
+                return Ok(false);
+            }
+        };
+        let check_now = (self.now_fn)().now();
+        if !matches!(fresh.state().stage, ActionStage::Queued)
+            || fresh.last_client_keepalive_timestamp() + self.client_action_timeout >= check_now
+        {
+            return Ok(false);
+        }
+
+        let mut state = fresh.state().as_ref().clone();
+        state.stage = ActionStage::Completed(ActionResult {
+            error: Some(make_err!(
+                Code::DeadlineExceeded,
+                "Operation timed out {} seconds of having no more clients listening",
+                self.client_action_timeout.as_secs_f32(),
+            )),
+            ..ActionResult::default()
+        });
+        state.last_transition_timestamp = check_now;
+
+        let mut new_awaited_action = fresh;
+        new_awaited_action.worker_set_state(Arc::new(state), check_now);
+        // A conflict means something else is already changing this
+        // action, which is the outcome this sweep wants anyway. Leave it
+        // for the next pass rather than fighting for it.
+        match self
+            .action_db
+            .update_awaited_action(new_awaited_action.clone())
+            .await
+        {
+            Ok(()) => {
+                record_execution_metrics(&new_awaited_action, false);
+                Ok(true)
+            }
+            Err(err) if err.code == Code::Aborted => Ok(false),
+            Err(err) => Err(err).err_tip(|| "In sweep_abandoned_queued_actions"),
+        }
     }
 
     /// See `AwaitedActionDb::exchange_fleet_capabilities`.
@@ -1316,8 +1351,26 @@ where
 
         let now = (self.now_fn)().now();
 
-        // Check if client has timed out
-        if awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout < now
+        // A listing leaves out a queued action whose client has gone and does
+        // nothing else about it: `sweep_abandoned_queued_actions` retires it.
+        // Retiring it here took two reads and a write before the listing
+        // could yield its next row, so a matching pass that met a cancelled
+        // build stopped assigning work until it had retired every action of
+        // it. Judged as of when the row was read, so a pass that runs long
+        // does not take a live client for a gone one.
+        if let Some(completeness) = completeness
+            && matches!(awaited_action.state().stage, ActionStage::Queued)
+        {
+            let judged_at = subscriber.listed_at().unwrap_or(now);
+            if awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout
+                < judged_at
+                && self.may_judge_elapsed(now)
+            {
+                completeness.add_abandoned();
+                return Ok(None);
+            }
+        } else if awaited_action.last_client_keepalive_timestamp() + self.client_action_timeout
+            < now
             && self.may_judge_elapsed(now)
         {
             // This may change if the version is out of date or a separate

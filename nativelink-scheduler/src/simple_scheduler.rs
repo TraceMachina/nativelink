@@ -1037,6 +1037,20 @@ impl SimpleScheduler {
             result
         }
 
+        /// Where a pass spent its time, for the slow-cycle warning.
+        #[derive(Default)]
+        struct PassTimes {
+            /// Waiting for the listing's next row.
+            listing: Duration,
+            /// Waiting for a dispatch to finish: for a free slot, and for the
+            /// last ones at the end.
+            dispatch: Duration,
+            /// Finding and reserving workers for the rows read.
+            matching: Duration,
+            /// Offering room that opened mid-pass to parked actions.
+            parked: Duration,
+        }
+
         let mut result = Ok(());
 
         let start = Instant::now();
@@ -1099,17 +1113,27 @@ impl SimpleScheduler {
         // it, requeues included: the pass already reads every queued action,
         // so the ages cost nothing more from the store.
         let mut queued_ages = AgeBuckets::default();
+        let mut times = PassTimes::default();
         loop {
-            let action_state_result = tokio::select! {
+            let wait_started = Instant::now();
+            let slots_full = dispatches.pending.len() >= MAX_DISPATCHES;
+            let next_row = tokio::select! {
                 biased;
                 completed = dispatches.next(), if !dispatches.pending.is_empty() => {
                     result = result.merge(completed);
-                    continue;
+                    None
                 }
-                listed = stream.next(), if dispatches.pending.len() < MAX_DISPATCHES => {
-                    let Some(listed) = listed else { break; };
-                    listed
-                }
+                listed = stream.next(), if !slots_full => Some(listed),
+            };
+            if slots_full {
+                times.dispatch += wait_started.elapsed();
+            } else {
+                times.listing += wait_started.elapsed();
+            }
+            let action_state_result = match next_row {
+                Some(Some(listed)) => listed,
+                Some(None) => break,
+                None => continue,
             };
             queued_seen += 1;
             let (loaded, completed) = dispatches
@@ -1147,6 +1171,7 @@ impl SimpleScheduler {
                 record_matching_first_attempt(start.elapsed().as_secs_f64());
             }
             let (outcome, reservation) = loop {
+                let match_started = Instant::now();
                 let ((outcome, generation, reservation), completed) = dispatches
                     .while_waiting(workers.reserve_worker_for_action(
                         &loaded.action_info.platform_properties,
@@ -1165,6 +1190,7 @@ impl SimpleScheduler {
                         }),
                     ))
                     .await;
+                times.matching += match_started.elapsed();
                 result = result.merge(completed);
                 if generation == capacity_seen || parked.is_empty() {
                     capacity_seen = generation;
@@ -1173,6 +1199,7 @@ impl SimpleScheduler {
                 // Offer newly freed room to older parked actions first.
                 drop(reservation);
                 capacity_seen = workers.capacity_generation();
+                let parked_started = Instant::now();
                 result = result.merge(
                     place_parked(
                         &mut parked,
@@ -1187,6 +1214,7 @@ impl SimpleScheduler {
                     )
                     .await,
                 );
+                times.parked += parked_started.elapsed();
             };
 
             match outcome {
@@ -1254,9 +1282,12 @@ impl SimpleScheduler {
                 }
             }
         }
+        let drain_started = Instant::now();
         result = result.merge(dispatches.drain().await);
+        times.dispatch += drain_started.elapsed();
         // Room that opened after the last action was read.
         if !parked.is_empty() && workers.capacity_generation() != capacity_seen {
+            let parked_started = Instant::now();
             result = result.merge(
                 place_parked(
                     &mut parked,
@@ -1271,8 +1302,11 @@ impl SimpleScheduler {
                 )
                 .await,
             );
+            times.parked += parked_started.elapsed();
         }
+        let drain_started = Instant::now();
         result = result.merge(dispatches.drain().await);
+        times.dispatch += drain_started.elapsed();
         let placement = &dispatches.placement;
         // An action left waiting because only workers it failed on were
         // free here goes to one of them once it has waited
@@ -1376,6 +1410,13 @@ impl SimpleScheduler {
             warn!(
                 total_ms = total_elapsed.as_millis(),
                 query_ms = query_elapsed.as_millis(),
+                listing_ms = times.listing.as_millis(),
+                dispatch_ms = times.dispatch.as_millis(),
+                matching_ms = times.matching.as_millis(),
+                parked_ms = times.parked.as_millis(),
+                queued_seen,
+                dispatched = dispatches.dispatched,
+                abandoned_skipped = listing_completeness.abandoned(),
                 "Slow do_try_match cycle"
             );
         }

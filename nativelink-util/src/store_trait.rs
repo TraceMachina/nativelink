@@ -20,7 +20,7 @@ use core::hash::{Hash, Hasher};
 use core::ops::{Bound, RangeBounds};
 use core::pin::Pin;
 use core::ptr::addr_eq;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher as StdHasher;
@@ -986,20 +986,40 @@ pub trait SchedulerSubscriptionManager: Send + Sync {
 /// row (for example a `RediSearch` deferred-`LOAD` row rewritten mid-cursor),
 /// stops short of a capped window, encounters a cursor or stream error, or
 /// skips a row due to a transient keepalive or retirement error.
+///
+/// It also counts the rows left out because no client waits for them any
+/// more. Those do not make a listing incomplete: leaving them out is what
+/// the reader wants.
 #[derive(Clone, Debug, Default)]
-pub struct ListingCompleteness(Arc<AtomicBool>);
+pub struct ListingCompleteness(Arc<ListingProgress>);
+
+#[derive(Debug, Default)]
+struct ListingProgress {
+    incomplete: AtomicBool,
+    abandoned: AtomicU64,
+}
 
 impl ListingCompleteness {
     pub fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self::default()
     }
 
     pub fn mark_incomplete(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.incomplete.store(true, Ordering::Release);
     }
 
     pub fn is_complete(&self) -> bool {
-        !self.0.load(Ordering::Acquire)
+        !self.0.incomplete.load(Ordering::Acquire)
+    }
+
+    /// Counts a row left out because its client has gone.
+    pub fn add_abandoned(&self) {
+        self.0.abandoned.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many rows this listing has left out because their client has gone.
+    pub fn abandoned(&self) -> u64 {
+        self.0.abandoned.load(Ordering::Relaxed)
     }
 }
 
