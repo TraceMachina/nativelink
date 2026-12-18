@@ -3908,7 +3908,7 @@ async fn all_supported_filesystem_types_round_trip_and_pass_health() -> Result<(
             ResolvedFilesystemType::Nfs,
             ResolvedSyncMode::None,
             1,
-            256 * 1024,
+            1024 * 1024,
         ),
         (
             FilesystemType::CephFs,

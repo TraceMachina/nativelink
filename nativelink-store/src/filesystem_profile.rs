@@ -193,7 +193,7 @@ const fn defaults_for(kind: ResolvedFilesystemType) -> ProfileDefaults {
         },
         ResolvedFilesystemType::Nfs => ProfileDefaults {
             sync_mode: ResolvedSyncMode::None,
-            read_buffer_size: 256 * 1024,
+            read_buffer_size: 1024 * 1024,
             directory_sharding_depth: 1,
             metadata_scan_concurrency: 64,
             health_check_timeout: Duration::from_secs(5),
@@ -381,7 +381,7 @@ mod tests {
         let nfs = resolve_filesystem_profile(&spec, Some(probed(DetectedFilesystem::Nfs))).unwrap();
         assert_eq!(nfs.effective_type, ResolvedFilesystemType::Nfs);
         assert_eq!(nfs.sync_mode, ResolvedSyncMode::None);
-        assert_eq!(nfs.read_buffer_size, 256 * 1024);
+        assert_eq!(nfs.read_buffer_size, 1024 * 1024);
         assert_eq!(nfs.directory_sharding_depth, 1);
         assert!(nfs.ignore_nfs_silly_renames);
         assert!(nfs.tolerant_chmod);

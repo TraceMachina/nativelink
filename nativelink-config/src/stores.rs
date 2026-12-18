@@ -894,7 +894,7 @@ pub enum FilesystemType {
     /// and non-fatal `chmod` handling.
     Lustre,
     /// NFS (`NFSv3`/`NFSv4`, Amazon EFS, GCP Filestore, Azure Files NFS).
-    /// Enables hash-prefix sharding, 256 KiB streaming buffers, skips redundant
+    /// Enables hash-prefix sharding, 1 MiB streaming buffers, skips redundant
     /// `fsync` calls, ignores `.nfs*` silly-rename artifacts, and uses
     /// non-fatal `chmod` handling.
     Nfs,
@@ -969,8 +969,8 @@ pub struct FilesystemSpec {
 
     /// Buffer size to use when reading files. When set to `0` (the default),
     /// the buffer size is chosen from the active `filesystem_type` profile
-    /// (32 KiB for local/`tmpfs`, 256 KiB for NFS/SMB, 512 KiB for WEKA/FUSE,
-    /// and 1 MiB for Lustre/`CephFS`/`GPFS`/`BeeGFS`).
+    /// (32 KiB for local/`tmpfs`, 256 KiB for SMB, 512 KiB for WEKA/FUSE,
+    /// and 1 MiB for NFS/Lustre/`CephFS`/`GPFS`/`BeeGFS`).
     /// Default: 0 (auto from `filesystem_type`).
     #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
     pub read_buffer_size: u32,

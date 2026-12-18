@@ -1483,7 +1483,7 @@ async fn loadtest_04_nfs_shared_close_to_open_and_silly_rename_storm() -> Result
             ResolvedFilesystemType::Nfs,
             ResolvedSyncMode::None,
             1,
-            256 * 1024,
+            1024 * 1024,
             true,
         );
         assert!(store.profile().ignore_nfs_silly_renames);
@@ -3148,7 +3148,7 @@ const ALL_10_PROFILES: [ProfileCase; 10] = [
         expected_sync: ResolvedSyncMode::None,
         shard_depth: None,
         expected_depth: 1,
-        expected_read_buf: 256 * 1024,
+        expected_read_buf: 1024 * 1024,
         shared_storage: true,
         node_count: 4,
     },

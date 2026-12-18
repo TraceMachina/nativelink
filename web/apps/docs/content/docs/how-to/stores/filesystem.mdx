@@ -121,8 +121,8 @@ busy shared CAS, set this to something bounded (a few dozen) rather than
 leaving it open.
 
 **`read_buffer_size`** (default `0`, chosen by `filesystem_type`: 32 KiB for
-local disk and `tmpfs`, 256 KiB for NFS and SMB, 512 KiB for WEKA and FUSE,
-1 MiB for Lustre, CephFS, GPFS, and BeeGFS). Leave it at `0` unless you are
+local disk and `tmpfs`, 256 KiB for SMB, 512 KiB for WEKA and FUSE, 1 MiB for
+NFS, Lustre, CephFS, GPFS, and BeeGFS). Leave it at `0` unless you are
 benchmarking.
 
 **`sync_mode`** (default `"auto"`). Controls durability before a blob is
@@ -156,7 +156,7 @@ detection on Windows) and applies a profile matched to the mount.
 | `local` | `full` | 32 KiB | `0` (flat) | Standard local disk (`ext4`, `XFS`, `Btrfs`, `ZFS`, `APFS`, `NTFS`) |
 | `tmpfs` | `none` | 32 KiB | `0` (flat) | Skips no-op `fsync` calls |
 | `lustre` | `data` | 1 MiB | `1` (256 buckets) | Bounded startup scan (32), tolerant `chmod`, skips `.lustre` |
-| `nfs` | `none` | 256 KiB | `1` (256 buckets) | Ignores `.nfs*` silly-renames, tolerant `chmod` |
+| `nfs` | `none` | 1 MiB | `1` (256 buckets) | Ignores `.nfs*` silly-renames, tolerant `chmod` |
 | `cephfs`, `gpfs`, `beegfs` | `data` | 1 MiB | `1` (256 buckets) | Bounded startup scan (64), tolerant `chmod` |
 | `weka` | `data` | 512 KiB | `1` (256 buckets) | Higher scan concurrency (128), tolerant `chmod` |
 | `fuse` | `data` | 512 KiB | `1` (256 buckets) | Conservative scan concurrency (32), tolerant `chmod` |
