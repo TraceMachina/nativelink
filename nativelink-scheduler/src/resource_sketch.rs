@@ -29,12 +29,14 @@ use core::hash::{BuildHasher, BuildHasherDefault};
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::hash::DefaultHasher;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use lru::LruCache;
 use nativelink_config::schedulers::SizeClassSpec;
 use nativelink_error::{Code, Error, make_err};
 use parking_lot::Mutex;
+
+use crate::worker_affinity::WorkerAffinity;
 
 /// Buckets of the log2 histograms, the rollup's `hist_bucket`: bucket 0 for
 /// values under 1000, bucket `i` for `1000 * 2^(i-1) <= v < 1000 * 2^i`.
@@ -426,6 +428,9 @@ pub struct ResourceSketch {
     policy: Policy,
     window: Duration,
     budget: Budget,
+    /// Where each key with large inputs ran, when `worker_affinity` is
+    /// configured; set once, before the worker scheduler reads it.
+    worker_affinity: OnceLock<Arc<WorkerAffinity>>,
 }
 
 impl core::fmt::Debug for ResourceSketch {
@@ -488,7 +493,19 @@ impl ResourceSketch {
             policy,
             window,
             budget,
+            worker_affinity: OnceLock::new(),
         }
+    }
+
+    /// Attaches worker affinity, which learns from the same usage reports
+    /// the sketch does. A second call keeps the first.
+    pub fn set_worker_affinity(&self, affinity: Arc<WorkerAffinity>) {
+        drop(self.worker_affinity.set(affinity));
+    }
+
+    /// The worker affinity attached to this sketch, if any.
+    pub fn worker_affinity(&self) -> Option<&Arc<WorkerAffinity>> {
+        self.worker_affinity.get()
     }
 
     fn shard(&self, key: &SketchKey) -> &Mutex<Inner> {

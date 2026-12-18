@@ -14,6 +14,7 @@
 
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -42,13 +43,17 @@ use nativelink_store::store_manager::StoreManager;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::channel_body_for_tests::ChannelBody;
 use nativelink_util::common::{DigestInfo, encode_stream_proto};
-use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
+use nativelink_util::digest_hasher::{
+    DigestHasher, DigestHasherFunc, digest_hasher_func_from_context,
+};
 use nativelink_util::health_utils::HealthStatusIndicator;
 use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, default_health_status_indicator, spawn};
+use opentelemetry::trace::{TraceContextExt, TraceId, TracerProvider};
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use pretty_assertions::assert_eq;
 use sha2::{Digest as ShaDigest, Sha256};
 use tokio::io::DuplexStream;
@@ -62,6 +67,10 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Streaming, async_trait};
 use tonic_prost::ProstCodec;
 use tower::service_fn;
+use tracing::Instrument;
+use tracing::instrument::WithSubscriber;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing_subscriber::layer::SubscriberExt;
 
 const INSTANCE_NAME: &str = "foo_instance_name";
 const HASH1: &str = "0123456789abcdef000000000000000000000000000000000123456789abcdef";
@@ -150,15 +159,15 @@ fn make_bytestream_server_with_remote_cache_compression(
     remote_cache_compression_enabled: bool,
 ) -> Result<ByteStreamServer, Error> {
     let config = config.unwrap_or_else(|| {
-        vec![WithInstanceName {
-            instance_name: "foo_instance_name".to_string(),
-            config: ByteStreamConfig {
+        vec![WithInstanceName::new(
+            "foo_instance_name".to_string(),
+            ByteStreamConfig {
                 cas_store: "main_cas".to_string(),
                 persist_stream_on_disconnect_timeout_s: 0,
                 max_bytes_per_stream: 1024,
                 ..Default::default()
             },
-        }]
+        )]
     });
     let remote_cache_compression_instances = if remote_cache_compression_enabled {
         RemoteCacheCompressionInstances::from_enabled_instance_names([
@@ -200,6 +209,58 @@ fn make_resource_name(data_len: impl core::fmt::Display) -> String {
         HASH1,
         data_len,
     )
+}
+
+async fn query_write_status(
+    bs_server: &ByteStreamServer,
+    resource_name: &str,
+) -> Result<QueryWriteStatusResponse, tonic::Status> {
+    Ok(bs_server
+        .query_write_status(Request::new(QueryWriteStatusRequest {
+            resource_name: resource_name.to_string(),
+        }))
+        .await?
+        .into_inner())
+}
+
+/// An empty copy under the digest, as a failed upload leaves, is not the
+/// blob: `QueryWriteStatus` does not call the write complete, and a resume
+/// that reaches a pod with no state for its upload is told to restart
+/// instead of being told the blob is stored.
+#[nativelink_test]
+async fn query_write_status_reports_a_copy_of_another_length_incomplete()
+-> Result<(), Box<dyn core::error::Error>> {
+    const DATA: &[u8] = b"0123456789";
+    let resource_name = make_resource_name(DATA.len());
+    let store_manager = make_store_manager().await?;
+    let bs_server = Arc::new(make_bytestream_server(store_manager.as_ref(), None)?);
+    let store = store_manager.get_store("main_cas").unwrap();
+    store
+        .update_oneshot(DigestInfo::try_new(HASH1, DATA.len())?, Bytes::new())
+        .await?;
+
+    assert_eq!(
+        query_write_status(&bs_server, &resource_name).await?,
+        QueryWriteStatusResponse {
+            committed_size: 0,
+            complete: false,
+        }
+    );
+
+    let (tx, join) = make_stream_and_writer_spawn(bs_server, None);
+    tx.send(Frame::data(encode_stream_proto(&WriteRequest {
+        resource_name,
+        write_offset: 5,
+        finish_write: true,
+        data: DATA[5..].into(),
+    })?))
+    .await?;
+    let status = join
+        .await
+        .expect("task panicked")
+        .expect_err("the resume must restart");
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    Ok(())
 }
 
 fn make_compressed_resource_name(
@@ -1555,14 +1616,14 @@ pub async fn zstd_read_chunks_compressed_wire_bytes_by_configured_stream_size()
     let bs_server = Arc::new(
         make_bytestream_server_with_remote_cache_compression(
             store_manager.as_ref(),
-            Some(vec![WithInstanceName {
-                instance_name: INSTANCE_NAME.to_string(),
-                config: ByteStreamConfig {
+            Some(vec![WithInstanceName::new(
+                INSTANCE_NAME.to_string(),
+                ByteStreamConfig {
                     cas_store: "main_cas".to_string(),
                     max_bytes_per_stream: MAX_BYTES_PER_STREAM,
                     ..Default::default()
                 },
-            }]),
+            )]),
             true,
         )
         .expect("Failed to make server"),
@@ -1924,13 +1985,13 @@ pub async fn max_decoding_message_size_test() -> Result<(), Box<dyn core::error:
     const WRITE_REQUEST_MSG_WRAPPER_SIZE: usize = 150;
 
     let store_manager = make_store_manager().await?;
-    let config = vec![WithInstanceName {
-        instance_name: INSTANCE_NAME.to_string(),
-        config: ByteStreamConfig {
+    let config = vec![WithInstanceName::new(
+        INSTANCE_NAME.to_string(),
+        ByteStreamConfig {
             cas_store: "main_cas".to_string(),
             ..Default::default()
         },
-    }];
+    )];
     let bs_server = make_bytestream_server(store_manager.as_ref(), Some(config))
         .expect("Failed to make server");
     let (server_join_handle, mut bs_client) = server_and_client_stub(
@@ -2062,7 +2123,7 @@ async fn uuid_collision_does_not_deadlock() -> Result<(), Box<dyn core::error::E
     std::thread::spawn({
         let done = done.clone();
         move || {
-            std::thread::sleep(core::time::Duration::from_secs(5));
+            std::thread::sleep(Duration::from_secs(5));
             if !done.load(Ordering::SeqCst) {
                 eprintln!("watchdog: timed out — UUID collision deadlock still present");
                 std::process::exit(2);
@@ -2085,7 +2146,7 @@ async fn uuid_collision_does_not_deadlock() -> Result<(), Box<dyn core::error::E
         data: DATA[..5].into(),
     })?))
     .await?;
-    tokio::time::sleep(core::time::Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Write 2: same UUID while write 1 is active — triggers Case 3.
     let (tx2, join2) = make_stream_and_writer_spawn(bs_server.clone(), None);
@@ -2135,7 +2196,7 @@ async fn resume_while_previous_stream_still_active() -> Result<(), Box<dyn core:
         data: DATA[..SPLIT].into(),
     })?))
     .await?;
-    tokio::time::sleep(core::time::Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // The client thinks writer 1 is dead and asks where to resume.
     let status = bs_server
@@ -2161,7 +2222,7 @@ async fn resume_while_previous_stream_still_active() -> Result<(), Box<dyn core:
     .await?;
     drop(tx2);
 
-    let result = tokio::time::timeout(core::time::Duration::from_secs(5), join2)
+    let result = tokio::time::timeout(Duration::from_secs(5), join2)
         .await
         .expect("resume hung")
         .expect("task panicked");
@@ -2218,6 +2279,10 @@ struct GatedStore {
     gate: Arc<tokio::sync::Notify>,
     eof_received: Arc<AtomicBool>,
     fail_after_eof: bool,
+    /// How long a read waits before it starts.
+    read_delay: Duration,
+    /// Whether a read sends its first 64 KiB, then waits for the gate.
+    pause_mid_read: bool,
 }
 
 #[async_trait]
@@ -2258,6 +2323,14 @@ impl StoreDriver for GatedStore {
         offset: u64,
         length: Option<u64>,
     ) -> Result<(), Error> {
+        tokio::time::sleep(self.read_delay).await;
+        if self.pause_mid_read {
+            let data = self.inner.get_part_unchunked(key, offset, length).await?;
+            writer.send(data.slice(..64 * 1024)).await?;
+            self.gate.notified().await;
+            writer.send(data.slice(64 * 1024..)).await?;
+            return writer.send_eof();
+        }
         self.inner.get_part(key, writer, offset, length).await
     }
 
@@ -2302,6 +2375,8 @@ async fn upload_abandoned_after_its_last_byte_still_commits()
         gate: gate.clone(),
         eof_received: eof_received.clone(),
         fail_after_eof: false,
+        read_delay: Duration::ZERO,
+        pause_mid_read: false,
     }));
     let store_manager = Arc::new(StoreManager::new());
     store_manager.add_store("main_cas", store)?;
@@ -2320,7 +2395,7 @@ async fn upload_abandoned_after_its_last_byte_still_commits()
         if eof_received.load(Ordering::Acquire) {
             break;
         }
-        tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
         eof_received.load(Ordering::Acquire),
@@ -2331,7 +2406,7 @@ async fn upload_abandoned_after_its_last_byte_still_commits()
     // mid-commit, which parks the stream.
     drop(join_handle);
     drop(tx);
-    tokio::time::sleep(core::time::Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // The queue moves on. Before the fix the parked future was never
     // polled again, so the store never got past the gate.
@@ -2343,7 +2418,7 @@ async fn upload_abandoned_after_its_last_byte_still_commits()
         if committed.is_some() {
             break;
         }
-        tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(
         committed,
@@ -2377,6 +2452,8 @@ async fn make_gated_server(
         gate: gate.clone(),
         eof_received: eof_received.clone(),
         fail_after_eof,
+        read_delay: Duration::ZERO,
+        pause_mid_read: false,
     }));
     let store_manager = Arc::new(StoreManager::new());
     store_manager.add_store("main_cas", store)?;
@@ -2440,7 +2517,7 @@ async fn resume_after_a_background_commit_reports_the_full_size()
         if eof_received.load(Ordering::Acquire) {
             break;
         }
-        tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
         eof_received.load(Ordering::Acquire),
@@ -2448,7 +2525,7 @@ async fn resume_after_a_background_commit_reports_the_full_size()
     );
     drop(join_handle);
     drop(tx);
-    tokio::time::sleep(core::time::Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
     gate.notify_one();
     let digest = DigestInfo::try_new(HASH1, WRITE_DATA.len())?;
@@ -2458,7 +2535,7 @@ async fn resume_after_a_background_commit_reports_the_full_size()
         if committed.is_some() {
             break;
         }
-        tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(committed, Some(WRITE_DATA.len() as u64));
 
@@ -2470,7 +2547,7 @@ async fn resume_after_a_background_commit_reports_the_full_size()
         data: Bytes::new(),
     })?))
     .await?;
-    let response = tokio::time::timeout(core::time::Duration::from_secs(5), join_handle)
+    let response = tokio::time::timeout(Duration::from_secs(5), join_handle)
         .await
         .expect("resume hung")
         .expect("task panicked")?
@@ -2502,7 +2579,7 @@ async fn retry_that_sees_the_commit_finish_and_then_disconnects_is_not_parked()
         if eof_received.load(Ordering::Acquire) {
             break;
         }
-        tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
         eof_received.load(Ordering::Acquire),
@@ -2510,7 +2587,7 @@ async fn retry_that_sees_the_commit_finish_and_then_disconnects_is_not_parked()
     );
     drop(join_handle);
     drop(tx);
-    tokio::time::sleep(core::time::Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // A retry resends a prefix and waits, so it is mid-stream when the
     // commit finishes.
@@ -2522,7 +2599,7 @@ async fn retry_that_sees_the_commit_finish_and_then_disconnects_is_not_parked()
         data: WRITE_DATA[..5].into(),
     })?))
     .await?;
-    tokio::time::sleep(core::time::Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     gate.notify_one();
     let digest = DigestInfo::try_new(HASH1, WRITE_DATA.len())?;
     let mut committed = None;
@@ -2531,14 +2608,14 @@ async fn retry_that_sees_the_commit_finish_and_then_disconnects_is_not_parked()
         if committed.is_some() {
             break;
         }
-        tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(committed, Some(WRITE_DATA.len() as u64));
-    tokio::time::sleep(core::time::Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     // Then that client goes away too.
     drop(tx);
     drop(join_handle.await.expect("task panicked"));
-    tokio::time::sleep(core::time::Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
     let (tx, join_handle) = make_stream_and_writer_spawn(bs_server.clone(), None);
     tx.send(Frame::data(encode_stream_proto(&WriteRequest {
@@ -2548,7 +2625,7 @@ async fn retry_that_sees_the_commit_finish_and_then_disconnects_is_not_parked()
         data: Bytes::new(),
     })?))
     .await?;
-    let response = tokio::time::timeout(core::time::Duration::from_secs(5), join_handle)
+    let response = tokio::time::timeout(Duration::from_secs(5), join_handle)
         .await
         .expect("resume hung")
         .expect("task panicked")?
@@ -2583,7 +2660,7 @@ async fn unknown_uuid_resume_restarts_when_blob_is_missing()
     })?))
     .await?;
 
-    let status_code = tokio::time::timeout(core::time::Duration::from_secs(5), join)
+    let status_code = tokio::time::timeout(Duration::from_secs(5), join)
         .await
         .expect("resume hung")
         .expect("task panicked")
@@ -2625,7 +2702,7 @@ async fn unknown_uuid_resume_completes_when_blob_exists() -> Result<(), Box<dyn 
     })?))
     .await?;
 
-    let response = tokio::time::timeout(core::time::Duration::from_secs(5), join)
+    let response = tokio::time::timeout(Duration::from_secs(5), join)
         .await
         .expect("resume hung")
         .expect("task panicked")?
@@ -2636,5 +2713,338 @@ async fn unknown_uuid_resume_completes_when_blob_exists() -> Result<(), Box<dyn 
         "An already-stored blob answers the resume as complete"
     );
     drop(tx);
+    Ok(())
+}
+
+const MIB: usize = 1024 * 1024;
+
+/// A gated store over memory holding a 1 MiB blob under `HASH1`, whose
+/// reads start after `read_delay`; with `pause_mid_read` every read sends
+/// 64 KiB and then waits for the returned gate.
+async fn gated_read_server(
+    read_delay: Duration,
+    pause_mid_read: bool,
+) -> Result<(ByteStreamServer, Arc<tokio::sync::Notify>), Box<dyn core::error::Error>> {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let inner = store_factory(
+        &StoreSpec::Memory(MemorySpec::default()),
+        &Arc::new(StoreManager::new()),
+        None,
+    )
+    .await?;
+    inner
+        .update_oneshot(DigestInfo::try_new(HASH1, MIB)?, vec![7u8; MIB].into())
+        .await?;
+    let store_manager = StoreManager::new();
+    store_manager.add_store(
+        "main_cas",
+        Store::new(Arc::new(GatedStore {
+            inner,
+            gate: Arc::clone(&gate),
+            eof_received: Arc::new(AtomicBool::new(false)),
+            fail_after_eof: false,
+            read_delay,
+            pause_mid_read,
+        })),
+    )?;
+    Ok((make_bytestream_server(&store_manager, None)?, gate))
+}
+
+fn read_of_the_blob() -> ReadRequest {
+    ReadRequest {
+        resource_name: format!("{INSTANCE_NAME}/blobs/{HASH1}/{MIB}"),
+        read_offset: 0,
+        read_limit: 0,
+    }
+}
+
+async fn write_status(
+    bs_server: &ByteStreamServer,
+    resource_name: &str,
+) -> Result<QueryWriteStatusResponse, tonic::Status> {
+    Ok(bs_server
+        .query_write_status(Request::new(QueryWriteStatusRequest {
+            resource_name: resource_name.to_string(),
+        }))
+        .await?
+        .into_inner())
+}
+
+/// Sends the first `sent` bytes of `data` and leaves the client stream open,
+/// returning once the server has taken them.
+async fn start_upload(
+    bs_server: &Arc<ByteStreamServer>,
+    resource_name: &str,
+    data: &[u8],
+    sent: usize,
+) -> Result<(mpsc::Sender<Frame<Bytes>>, JoinHandle), Error> {
+    let frame = encode_stream_proto(&WriteRequest {
+        resource_name: resource_name.to_string(),
+        write_offset: 0,
+        finish_write: false,
+        data: Bytes::copy_from_slice(&data[..sent]),
+    })
+    .map_err(|err| make_err!(Code::Internal, "{err}"))?;
+    let (tx, join_handle) = make_stream_and_writer_spawn(bs_server.clone(), None);
+    tx.send(Frame::data(frame))
+        .await
+        .map_err(|err| make_err!(Code::Internal, "{err}"))?;
+    let sent = i64::try_from(sent)?;
+    while write_status(bs_server, resource_name).await?.committed_size != sent {
+        yield_now().await;
+    }
+    Ok((tx, join_handle))
+}
+
+/// A read whose client stops asking for messages is dropped after 3 min,
+/// and the client is told so if it asks again.
+#[nativelink_test(start_paused = true)]
+async fn a_read_left_unread_is_dropped() -> Result<(), Box<dyn core::error::Error>> {
+    let (bs_server, _gate) = gated_read_server(Duration::ZERO, false).await?;
+    let mut stream = bs_server
+        .read(Request::new(read_of_the_blob()))
+        .await?
+        .into_inner();
+    assert!(!stream.next().await.unwrap()?.data.is_empty());
+    tokio::time::sleep(Duration::from_secs(181)).await;
+    let status = stream.next().await.unwrap().unwrap_err();
+    assert_eq!(status.code(), Code::DeadlineExceeded);
+    assert!(stream.next().await.is_none());
+    Ok(())
+}
+
+/// A client waiting on a slow store is not idle: the read is kept.
+#[nativelink_test(start_paused = true)]
+async fn a_read_waiting_on_a_slow_store_is_kept() -> Result<(), Box<dyn core::error::Error>> {
+    let (bs_server, _gate) = gated_read_server(Duration::from_mins(4), false).await?;
+    let data = tokio::time::timeout(
+        Duration::from_mins(5),
+        read_all_bytes(&bs_server, read_of_the_blob()),
+    )
+    .await
+    .expect("the read was dropped under its waiting client")?;
+    assert_eq!(data.len(), MIB);
+    Ok(())
+}
+
+/// An upload whose client stops sending fails after 3 min, and stays parked
+/// for a resume.
+#[nativelink_test(start_paused = true)]
+async fn an_idle_upload_fails_and_is_kept_for_a_resume() -> Result<(), Box<dyn core::error::Error>>
+{
+    let store_manager = make_store_manager().await?;
+    let bs_server = Arc::new(make_bytestream_server(store_manager.as_ref(), None)?);
+    let data = vec![7u8; 2 * MIB];
+    let resource_name = make_resource_name(data.len());
+    let (_tx, join_handle) = start_upload(&bs_server, &resource_name, &data, MIB).await?;
+    let status = tokio::time::timeout(Duration::from_mins(5), join_handle)
+        .await
+        .expect("the idle upload was kept open")
+        .expect("task panicked")
+        .unwrap_err();
+    assert_eq!(status.code(), Code::DeadlineExceeded);
+    assert_eq!(
+        write_status(&bs_server, &resource_name)
+            .await?
+            .committed_size,
+        i64::try_from(MIB)?,
+        "parked for a resume"
+    );
+    Ok(())
+}
+
+/// A client that pauses for two minutes, as a stream stalled behind a
+/// sibling on its HTTP/2 connection does, is not taken for an idle one:
+/// neither its upload nor its read is cut.
+#[nativelink_test(start_paused = true)]
+async fn a_client_paused_for_two_minutes_is_not_cut() -> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = make_store_manager().await?;
+    let bs_server = Arc::new(make_bytestream_server(store_manager.as_ref(), None)?);
+    let data = vec![7u8; 2 * MIB];
+    let resource_name = make_resource_name(data.len());
+    let (tx, join_handle) = start_upload(&bs_server, &resource_name, &data, MIB).await?;
+    tokio::time::sleep(Duration::from_mins(2)).await;
+    let rest = encode_stream_proto(&WriteRequest {
+        resource_name: resource_name.clone(),
+        write_offset: i64::try_from(MIB)?,
+        finish_write: true,
+        data: Bytes::copy_from_slice(&data[MIB..]),
+    })
+    .map_err(|err| make_err!(Code::Internal, "{err}"))?;
+    tx.send(Frame::data(rest))
+        .await
+        .map_err(|err| make_err!(Code::Internal, "{err}"))?;
+    let response = join_handle.await.expect("task panicked")?.into_inner();
+    assert_eq!(response.committed_size, i64::try_from(2 * MIB)?);
+
+    let (bs_server, _gate) = gated_read_server(Duration::ZERO, false).await?;
+    let mut stream = bs_server
+        .read(Request::new(read_of_the_blob()))
+        .await?
+        .into_inner();
+    let mut read = stream.next().await.unwrap()?.data.len();
+    tokio::time::sleep(Duration::from_mins(2)).await;
+    while let Some(message) = stream.next().await {
+        read += message?.data.len();
+    }
+    assert_eq!(read, MIB);
+    Ok(())
+}
+
+/// tonic polls a read again after a message under its yield threshold; when
+/// that poll waits on the store, the bytes go to hyper, which waits on flow
+/// control and polls no more. The store then wakes the read, and the client
+/// never asks again: the read is still dropped.
+#[nativelink_test(start_paused = true)]
+async fn a_read_woken_after_its_client_stopped_is_dropped()
+-> Result<(), Box<dyn core::error::Error>> {
+    let (bs_server, gate) = gated_read_server(Duration::ZERO, true).await?;
+    let mut stream = bs_server
+        .read(Request::new(read_of_the_blob()))
+        .await?
+        .into_inner();
+    let mut got = 0;
+    while got < 63 * 1024 {
+        got += stream.next().await.unwrap()?.data.len();
+    }
+    {
+        let next = stream.next();
+        tokio::pin!(next);
+        assert!(poll!(&mut next).is_pending(), "the store is paused");
+    }
+    gate.notify_one();
+    tokio::time::sleep(Duration::from_mins(5)).await;
+    let status = stream.next().await.unwrap().unwrap_err();
+    assert_eq!(status.code(), Code::DeadlineExceeded);
+    Ok(())
+}
+
+/// Records the digest function and OpenTelemetry trace each read runs under.
+#[derive(Debug, MetricsComponent)]
+struct ContextProbeStore {
+    inner: Store,
+    seen: Arc<parking_lot::Mutex<Vec<(DigestHasherFunc, TraceId)>>>,
+}
+
+#[async_trait]
+impl StoreDriver for ContextProbeStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        self.inner.has_with_results(keys, results).await
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        self.inner.update(key, reader, size_info).await
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.seen.lock().push((
+            digest_hasher_func_from_context(),
+            opentelemetry::Context::current()
+                .span()
+                .span_context()
+                .trace_id(),
+        ));
+        self.inner.get_part(key, writer, offset, length).await
+    }
+
+    fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(ContextProbeStore);
+
+// Tonic polls a read's stream after the handler returns, outside its span, so
+// the stream has to carry the request's digest function and trace itself.
+#[nativelink_test]
+async fn read_streams_keep_the_request_digest_function() -> Result<(), Box<dyn core::error::Error>>
+{
+    let data = Bytes::from("read with BLAKE3 ".repeat(256));
+    let mut hasher = DigestHasherFunc::Blake3.hasher();
+    hasher.update(&data);
+    let digest = hasher.finalize_digest();
+    let inner = store_factory(
+        &StoreSpec::Memory(MemorySpec::default()),
+        &Arc::new(StoreManager::new()),
+        None,
+    )
+    .await?;
+    inner.update_oneshot(digest, data.clone()).await?;
+    let seen = Arc::default();
+    let store_manager = StoreManager::new();
+    store_manager.add_store(
+        "main_cas",
+        Store::new(Arc::new(ContextProbeStore {
+            inner,
+            seen: Arc::clone(&seen),
+        })),
+    )?;
+    let bs_server =
+        make_bytestream_server_with_remote_cache_compression(&store_manager, None, true)?;
+
+    for blobs in ["blobs", "compressed-blobs/zstd"] {
+        let tracer = SdkTracerProvider::builder().build().tracer("test");
+        let (read, trace_id) = async {
+            let outer = tracing::info_span!("outer");
+            let trace_id = outer.context().span().span_context().trace_id();
+            let mut stream = bs_server
+                .read(Request::new(ReadRequest {
+                    resource_name: format!(
+                        "{INSTANCE_NAME}/{blobs}/blake3/{}/{}",
+                        digest.packed_hash(),
+                        data.len()
+                    ),
+                    read_offset: 0,
+                    read_limit: 0,
+                }))
+                .instrument(outer)
+                .await?
+                .into_inner();
+            let mut read = 0;
+            while let Some(response) = stream.next().await {
+                read += response?.data.len();
+            }
+            Ok::<_, Box<dyn core::error::Error>>((read, trace_id))
+        }
+        .with_subscriber(
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer)),
+        )
+        .await?;
+        assert!(read > 0, "{blobs}");
+        let (func, seen_trace_id) = seen.lock().pop().expect("the store saw the read");
+        assert_eq!(func, DigestHasherFunc::Blake3, "{blobs}");
+        assert_eq!(seen_trace_id, trace_id, "{blobs}");
+    }
     Ok(())
 }

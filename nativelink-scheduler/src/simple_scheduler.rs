@@ -42,7 +42,9 @@ use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, MatchingEngineStateManager,
     OperationFilter, OperationStageFlags, OrderDirection, UpdateOperationType,
 };
-use nativelink_util::origin_event::{OriginMetadata, get_node_id};
+use nativelink_util::origin_event::{
+    KIND_SCHEDULER_START_EXECUTE, OriginMetadata, get_node_id, reserve_origin_event,
+};
 use nativelink_util::platform_properties::PlatformProperties;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::spawn;
@@ -63,12 +65,13 @@ use crate::awaited_action_db::{AwaitedActionDb, CLIENT_KEEPALIVE_DURATION, PeerS
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
 use crate::match_outcome::{MatchOutcome, PropertyShape, UnsatisfiableReason};
 use crate::platform_property_manager::PlatformPropertyManager;
-use crate::resource_sketch::ResourceSketch;
+use crate::resource_sketch::{ResourceSketch, SketchKey};
 use crate::simple_scheduler_state_manager::{
     RetryLimits, SimpleSchedulerStateManager, is_lost_record,
 };
 use crate::unsatisfiable_tracker::UnsatisfiableTracker;
 use crate::worker::{ActionInfoWithProps, DispatchReservation, Worker, WorkerTimestamp};
+use crate::worker_affinity;
 use crate::worker_registry::{SharedWorkerRegistry, WorkerRegistry};
 use crate::worker_scheduler::{WorkerScheduler, WorkerSummary};
 
@@ -235,8 +238,10 @@ pub struct SimpleScheduler {
 
     /// When the earliest action the last pass left waiting, because only
     /// workers it failed on were free here, may be offered to one of them:
-    /// `AVOID_FALLBACK_AFTER` after its requeue. The matching task wakes
-    /// for it, so that fallback does not wait on some other event.
+    /// `AVOID_FALLBACK_AFTER` after its requeue; or, under worker affinity,
+    /// when the earliest action waiting for a worker that holds its inputs
+    /// may go to any worker. The matching task wakes for it, so that
+    /// fallback does not wait on some other event.
     avoid_fallback_due: Mutex<Option<SystemTime>>,
 
     /// Typed platform properties by the hash of the raw ones. Typing is a
@@ -337,36 +342,6 @@ impl SimpleScheduler {
         }
     }
 
-    async fn publish_scheduler_start_execute(
-        maybe_origin_event_tx: Option<&mpsc::Sender<OriginEvent>>,
-        origin_metadata: &OriginMetadata,
-        event_id: String,
-        event: Event,
-    ) {
-        let Some(origin_event_tx) = maybe_origin_event_tx else {
-            return;
-        };
-
-        let origin_event = OriginEvent {
-            version: 0,
-            event_id,
-            parent_event_id: String::new(),
-            bazel_request_metadata: origin_metadata.bazel_metadata.clone(),
-            identity: origin_metadata.identity.clone(),
-            event: Some(event),
-        };
-
-        // Awaited send (not try_send): backpressure rather than drop, so the
-        // start-execute event that later resource-usage events reference as
-        // their parent isn't silently lost when the queue is full.
-        if let Err(err) = origin_event_tx.send(origin_event).await {
-            warn!(
-                ?err,
-                "Failed to publish scheduler start execute origin event"
-            );
-        }
-    }
-
     /// Attempts to find a worker to execute an action and begins executing it.
     /// If an action is already running that is cacheable it may merge this
     /// action with the results and state changes of the already running
@@ -460,6 +435,12 @@ impl SimpleScheduler {
     /// The workers held for a queued action right now.
     pub async fn held_workers_for_test(&self) -> Vec<WorkerId> {
         self.worker_scheduler.held_workers_for_test().await
+    }
+
+    /// The actions the last pass left waiting their turn, by how long they
+    /// have waited since they were last queued.
+    pub async fn waiting_turn_for_test(&self) -> AgeBuckets {
+        self.worker_scheduler.waiting_turn_for_test().await
     }
 
     /// Number of actions successfully sent to workers.
@@ -639,6 +620,8 @@ impl SimpleScheduler {
             avoid_nodes: Vec<String>,
             /// When the action was last queued.
             queued_since: SystemTime,
+            /// The action's worker affinity key, when affinity is on.
+            affinity_key: Option<SketchKey>,
         }
 
         /// Reads what matching needs of a listed action. `None` when the
@@ -651,6 +634,7 @@ impl SimpleScheduler {
             action_state_result: Box<dyn ActionStateResult>,
             platform_property_manager: &PlatformPropertyManager,
             typed_properties: &Mutex<HashMap<u64, PlatformProperties>>,
+            worker_affinity: bool,
         ) -> Result<Option<Loaded>, Error> {
             let (action_info, maybe_origin_metadata) =
                 match action_state_result.as_action_info().await {
@@ -692,18 +676,21 @@ impl SimpleScheduler {
                 .await
                 .unwrap_or_default();
             let queued_since = facts.queued_since.unwrap_or(action_info.insert_timestamp);
+            let action_info = ActionInfoWithProps {
+                inner: action_info,
+                platform_properties,
+                origin_metadata: maybe_origin_metadata.unwrap_or_default(),
+                scheduler_start_execute_event_id: None,
+            };
+            let affinity_key = worker_affinity.then(|| worker_affinity::key_for(&action_info));
             Ok(Some(Loaded {
                 operation_id: facts.operation_id,
                 action_state_result,
-                action_info: ActionInfoWithProps {
-                    inner: action_info,
-                    platform_properties,
-                    origin_metadata: maybe_origin_metadata.unwrap_or_default(),
-                    scheduler_start_execute_event_id: None,
-                },
+                action_info,
                 avoid: facts.avoid_worker_ids,
                 avoid_nodes: facts.avoid_node_names,
                 queued_since,
+                affinity_key,
             }))
         }
 
@@ -767,16 +754,22 @@ impl SimpleScheduler {
                 }
 
                 let mut action_info = action_info;
-                let scheduler_start_execute_event = maybe_origin_event_tx.map(|_| {
-                    let event = SimpleScheduler::scheduler_start_execute_event(
-                        &worker_id,
-                        &operation_id,
-                        &action_info,
-                    );
-                    let event_id = SimpleScheduler::origin_event_id(&event);
-                    action_info.scheduler_start_execute_event_id = Some(event_id.clone());
-                    (event_id, event)
-                });
+                // The start event's place in the queue is taken before the
+                // worker is told. Later events of this attempt name the
+                // start event as their parent, so its id is only given out
+                // once it is known that the event will not be dropped.
+                let scheduler_start_execute_event = maybe_origin_event_tx
+                    .and_then(|tx| reserve_origin_event(tx, KIND_SCHEDULER_START_EXECUTE))
+                    .map(|place| {
+                        let event = SimpleScheduler::scheduler_start_execute_event(
+                            &worker_id,
+                            &operation_id,
+                            &action_info,
+                        );
+                        let event_id = SimpleScheduler::origin_event_id(&event);
+                        action_info.scheduler_start_execute_event_id = Some(event_id.clone());
+                        (place, event_id, event)
+                    });
 
                 debug!(%worker_id, %operation_id, ?action_info, "Notifying worker of operation");
                 let dispatched_at = now_fn()
@@ -793,14 +786,17 @@ impl SimpleScheduler {
                     return Ok(Dispatch::NotSent);
                 }
 
-                if let Some((event_id, event)) = scheduler_start_execute_event {
-                    SimpleScheduler::publish_scheduler_start_execute(
-                        maybe_origin_event_tx,
-                        &event_origin_metadata,
+                // Only once the worker was told; an early return above gives
+                // the place back with nothing published.
+                if let Some((place, event_id, event)) = scheduler_start_execute_event {
+                    place.send(OriginEvent {
+                        version: 0,
                         event_id,
-                        event,
-                    )
-                    .await;
+                        parent_event_id: String::new(),
+                        bazel_request_metadata: event_origin_metadata.bazel_metadata.clone(),
+                        identity: event_origin_metadata.identity.clone(),
+                        event: Some(event),
+                    });
                 }
 
                 Ok(Dispatch::Sent)
@@ -832,6 +828,11 @@ impl SimpleScheduler {
             queue: VecDeque<(PropertyShape, Loaded)>,
             /// Actions that were not parked because the list was full.
             cap_dropped: u64,
+            /// The earliest time an action this pass left waiting for a
+            /// worker that holds its inputs (worker affinity) stops
+            /// waiting. Kept even for an action the cap did not park, so
+            /// the wake-up that ends its wait is never lost.
+            affinity_due: Option<SystemTime>,
         }
 
         /// Past this many parked actions a pass stops parking, so a newer
@@ -848,6 +849,13 @@ impl SimpleScheduler {
                 }
                 let shape = PropertyShape::from(&loaded.action_info.platform_properties);
                 self.queue.push_back((shape, loaded));
+            }
+
+            /// Parks an action waiting, until `until`, for a worker that
+            /// holds its inputs.
+            fn park_awaiting_preferred(&mut self, loaded: Loaded, until: SystemTime) {
+                self.affinity_due = Some(self.affinity_due.map_or(until, |due| due.min(until)));
+                self.park(loaded);
             }
 
             fn is_empty(&self) -> bool {
@@ -962,6 +970,7 @@ impl SimpleScheduler {
             full_worker_logging: bool,
             now: SystemTime,
             now_fn: &'a (dyn Fn() -> SystemTime + Send + Sync),
+            hold_pass: u64,
         ) -> Result<(), Error> {
             let mut result = Ok(());
             let mut blocked: HashSet<PropertyShape> = HashSet::new();
@@ -980,19 +989,30 @@ impl SimpleScheduler {
                             unique_qualifier: &loaded.action_info.inner.unique_qualifier,
                             operation_id: loaded.operation_id.as_ref(),
                             insert_timestamp: loaded.action_info.inner.insert_timestamp,
+                            priority: loaded.action_info.inner.priority,
                             avoid: &loaded.avoid,
                             avoid_nodes: &loaded.avoid_nodes,
                             queued_since: loaded.queued_since,
+                            pass: hold_pass,
+                            affinity_key: loaded.affinity_key.as_ref(),
                         }),
                     ))
                     .await;
                 result = result.merge(completed);
-                let (MatchOutcome::Matched(worker_id), Some(reservation)) = (outcome, reservation)
+                let (MatchOutcome::Matched(worker_id), Some(reservation)) = (&outcome, reservation)
                 else {
-                    still_parked.push_back((shape.clone(), loaded));
-                    blocked.insert(shape);
+                    // An action waiting for a worker that holds its inputs
+                    // says nothing about room for the rest of its shape.
+                    if let MatchOutcome::AwaitingPreferredWorker { until } = outcome {
+                        parked.affinity_due =
+                            Some(parked.affinity_due.map_or(until, |due| due.min(until)));
+                    } else {
+                        blocked.insert(shape.clone());
+                    }
+                    still_parked.push_back((shape, loaded));
                     continue;
                 };
+                let worker_id = worker_id.clone();
                 dispatches.push(
                     async move {
                         dispatch_to_worker(
@@ -1064,6 +1084,7 @@ impl SimpleScheduler {
         }
 
         let workers = self.worker_scheduler.as_ref();
+        let worker_affinity = workers.worker_affinity_enabled();
         let matching_engine_state_manager = self.matching_engine_state_manager.as_ref();
         let maybe_origin_event_tx = self.maybe_origin_event_tx.as_ref();
         let mut parked = Parked::default();
@@ -1096,6 +1117,7 @@ impl SimpleScheduler {
                     action_state_result,
                     self.platform_property_manager.as_ref(),
                     &self.typed_properties,
+                    worker_affinity,
                 ))
                 .await;
             result = result.merge(completed);
@@ -1134,9 +1156,12 @@ impl SimpleScheduler {
                             unique_qualifier: &loaded.action_info.inner.unique_qualifier,
                             operation_id: loaded.operation_id.as_ref(),
                             insert_timestamp: loaded.action_info.inner.insert_timestamp,
+                            priority: loaded.action_info.inner.priority,
                             avoid: &loaded.avoid,
                             avoid_nodes: &loaded.avoid_nodes,
                             queued_since: loaded.queued_since,
+                            pass: hold_pass,
+                            affinity_key: loaded.affinity_key.as_ref(),
                         }),
                     ))
                     .await;
@@ -1158,6 +1183,7 @@ impl SimpleScheduler {
                         full_worker_logging,
                         unsatisfiable_pass.now,
                         self.now_fn.as_ref(),
+                        hold_pass,
                     )
                     .await,
                 );
@@ -1187,6 +1213,12 @@ impl SimpleScheduler {
                 // considered holding a worker for it (`reservation_hold`).
                 MatchOutcome::WaitingForCapacity => {
                     parked.park(loaded);
+                }
+                // A worker is free but the action waits for one that holds
+                // its inputs (worker affinity); the pass wakes when it may
+                // stop waiting.
+                MatchOutcome::AwaitingPreferredWorker { until } => {
+                    parked.park_awaiting_preferred(loaded, until);
                 }
                 // Nothing to wait for; a worker connecting starts a new pass,
                 // unless the no-worker clock is running.
@@ -1235,6 +1267,7 @@ impl SimpleScheduler {
                     full_worker_logging,
                     unsatisfiable_pass.now,
                     self.now_fn.as_ref(),
+                    hold_pass,
                 )
                 .await,
             );
@@ -1245,11 +1278,15 @@ impl SimpleScheduler {
         // free here goes to one of them once it has waited
         // AVOID_FALLBACK_AFTER (RFC-0017). Nothing else need happen by
         // then, so the pass arranges the wake-up for the earliest one.
+        // An action left waiting for a worker that holds its inputs (worker
+        // affinity) may go to any worker once its wait is over; the same
+        // wake-up serves it.
         *self.avoid_fallback_due.lock() = parked
             .queue
             .iter()
             .filter(|(_, loaded)| !loaded.avoid.is_empty() || !loaded.avoid_nodes.is_empty())
             .filter_map(|(_, loaded)| loaded.queued_since.checked_add(AVOID_FALLBACK_AFTER))
+            .chain(parked.affinity_due)
             .min();
         // If the listing read the whole queue without dropping rows or
         // erroring, any held action the pass did not meet is gone and its hold
@@ -1786,60 +1823,69 @@ impl SimpleScheduler {
                             Some(scheduler) => scheduler.next_wake((scheduler.now_fn)()),
                             None => return,
                         };
-                        let last_full_fleet = last_full_fleet_pass;
-                        let task_change_fut = async {
-                            task_change_notify.notified().await;
-                            if let Some(last_full) = last_full_fleet
-                                && let Some(scheduler) = weak_inner.upgrade()
-                                && !scheduler
-                                    .worker_scheduler
-                                    .any_worker_can_accept_work()
-                                    .await
-                            {
-                                let remaining = FULL_FLEET_TASK_COALESCE.saturating_sub(
-                                    (scheduler.now_fn)()
-                                        .duration_since(last_full)
-                                        .unwrap_or_default(),
-                                );
-                                if !remaining.is_zero() {
-                                    tokio::time::sleep(remaining).await;
+                        // The wait is a scope of its own so that its futures are
+                        // dropped before the pass starts. `task_change_fut` can be
+                        // left waiting for the worker-pool mutex when the other arm
+                        // wins; alive but never polled again, it keeps its place in
+                        // the mutex's wait queue, takes the wake-up meant for the
+                        // next waiter, and the pass below then waits for that mutex
+                        // behind it for good.
+                        {
+                            let last_full_fleet = last_full_fleet_pass;
+                            let task_change_fut = async {
+                                task_change_notify.notified().await;
+                                if let Some(last_full) = last_full_fleet
+                                    && let Some(scheduler) = weak_inner.upgrade()
+                                    && !scheduler
+                                        .worker_scheduler
+                                        .any_worker_can_accept_work()
+                                        .await
+                                {
+                                    let remaining = FULL_FLEET_TASK_COALESCE.saturating_sub(
+                                        (scheduler.now_fn)()
+                                            .duration_since(last_full)
+                                            .unwrap_or_default(),
+                                    );
+                                    if !remaining.is_zero() {
+                                        tokio::time::sleep(remaining).await;
+                                    }
                                 }
+                            };
+                            let worker_change_fut = worker_change_notify.notified();
+                            tokio::pin!(task_change_fut);
+                            tokio::pin!(worker_change_fut);
+                            // Wait for either of these futures to be ready.
+                            let state_changed = future::select(task_change_fut, worker_change_fut);
+                            let max_wait = if last_match_successful {
+                                // Even on success, periodically re-run the match as a
+                                // fallback for missed notifications and eventually
+                                // consistent backends (e.g. a re-queued operation that
+                                // was not yet visible to the search triggered by its
+                                // own notification). Without this, such an operation
+                                // can stay queued until an unrelated event triggers
+                                // another matching pass.
+                                fallback_match_interval
+                            } else {
+                                // If the last match failed, then run again after a short sleep.
+                                // This resolves issues where we tried to re-schedule a job to
+                                // a disconnected worker.  The sleep ensures we don't enter a
+                                // hard loop if there's something wrong inside do_try_match.
+                                Some(Duration::from_millis(100))
+                            };
+                            // Wake in time to fail actions no worker can run,
+                            // and to offer an action back to the workers it
+                            // failed on, even when nothing else triggers a pass.
+                            let max_wait = match (max_wait, next_wake) {
+                                (Some(max_wait), Some(deadline)) => Some(max_wait.min(deadline)),
+                                (max_wait, deadline) => max_wait.or(deadline),
+                            };
+                            if let Some(max_wait) = max_wait {
+                                let sleep_fut = tokio::time::sleep(max_wait);
+                                tokio::pin!(sleep_fut);
+                                let _ = future::select(state_changed, sleep_fut).await;
+                            } else {
+                                let _ = state_changed.await;
                             }
-                        };
-                        let worker_change_fut = worker_change_notify.notified();
-                        tokio::pin!(task_change_fut);
-                        tokio::pin!(worker_change_fut);
-                        // Wait for either of these futures to be ready.
-                        let state_changed = future::select(task_change_fut, worker_change_fut);
-                        let max_wait = if last_match_successful {
-                            // Even on success, periodically re-run the match as a
-                            // fallback for missed notifications and eventually
-                            // consistent backends (e.g. a re-queued operation that
-                            // was not yet visible to the search triggered by its
-                            // own notification). Without this, such an operation
-                            // can stay queued until an unrelated event triggers
-                            // another matching pass.
-                            fallback_match_interval
-                        } else {
-                            // If the last match failed, then run again after a short sleep.
-                            // This resolves issues where we tried to re-schedule a job to
-                            // a disconnected worker.  The sleep ensures we don't enter a
-                            // hard loop if there's something wrong inside do_try_match.
-                            Some(Duration::from_millis(100))
-                        };
-                        // Wake in time to fail actions no worker can run,
-                        // and to offer an action back to the workers it
-                        // failed on, even when nothing else triggers a pass.
-                        let max_wait = match (max_wait, next_wake) {
-                            (Some(max_wait), Some(deadline)) => Some(max_wait.min(deadline)),
-                            (max_wait, deadline) => max_wait.or(deadline),
-                        };
-                        if let Some(max_wait) = max_wait {
-                            let sleep_fut = tokio::time::sleep(max_wait);
-                            tokio::pin!(sleep_fut);
-                            let _ = future::select(state_changed, sleep_fut).await;
-                        } else {
-                            let _ = state_changed.await;
                         }
 
                         let (result, full_fleet_now) = match weak_inner.upgrade() {

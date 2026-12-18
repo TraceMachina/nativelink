@@ -102,7 +102,7 @@
         src = pkgs.lib.cleanSourceWith {
           src = (craneLibFor pkgs).path ./.;
           filter = path: type:
-            (builtins.match "^.*(tests/.+\.json5|examples/.+\.json5|data/.+|nativelink-config/README\.md|nativelink-store/aws_lc_musl_shims\.c)" path != null)
+            (builtins.match "^.*(tests/.+\.json5|examples/.+\.json5|data/.+|nativelink-config/README\.md|nativelink-error/aws_lc_musl_shims\.c)" path != null)
             || ((craneLibFor pkgs).filterCargoSources path type);
         };
 
@@ -257,11 +257,6 @@
 
         generate-toolchains = pkgs.callPackage ./tools/generate-toolchains.nix {};
 
-        build-chromium-tests =
-          pkgs.writeShellScriptBin
-          "build-chromium-tests"
-          ./deploy/chromium-example/build_chromium_tests.sh;
-
         docs = pkgs.callPackage ./tools/docs.nix {rust = pkgs.lre.stable-rust;};
 
         bazel = pkgs.writeShellScriptBin "bazel" ''
@@ -395,6 +390,9 @@
               #                    Our regular builds also have this issue, but we
               #                    should investigate further.
               hardeningDisable = ["fortify"];
+              # Coverage builds every test binary under the release profile;
+              # full LTO across them OOM-kills CI runners.
+              CARGO_PROFILE_RELEASE_LTO = "false";
             };
           cargoExtraArgs = builtins.concatStringsSep " " [
             "--workspace"
@@ -511,12 +509,6 @@
             buck2-with-nativelink-test = pkgs.callPackage integration_tests/buck2/buck2-with-nativelink-test.nix {
               inherit nativelink buck2;
             };
-            update-module-hashes = pkgs.callPackage tools/updaters/rewrite-module.nix {
-              python-with-requests = pkgs.python3.withPackages (ps:
-                with ps; [
-                  ps.requests
-                ]);
-            };
             generate-bazel-rc = pkgs.callPackage tools/generate-bazel-rc/build.nix {craneLib = craneLibFor pkgs;};
             generate-stores-config = pkgs.callPackage nativelink-config/generate-stores-config/build.nix {craneLib = craneLibFor pkgs;};
           }
@@ -590,7 +582,6 @@
               pkgs.pre-commit
               pkgs.git-cliff
               pkgs.buck2
-              packages.update-module-hashes
               pkgs.python3
 
               # Rust
@@ -607,19 +598,9 @@
               pkgs.dive
               pkgs.cosign
               pkgs.kubectl
-              pkgs.kubernetes-helm
-              pkgs.cilium-cli
               pkgs.vale
               pkgs.trivy
               pkgs.docker-client
-              pkgs.kind
-              pkgs.tektoncd-cli
-              pkgs.pulumi
-              pkgs.pulumiPackages.pulumi-go
-              pkgs.fluxcd
-              pkgs.go
-              pkgs.kustomize
-              pkgs.kubectx
 
               # Web
               pkgs.pnpm
@@ -629,7 +610,6 @@
               pkgs.playwright-test
 
               # Additional tools from within our development environment.
-              build-chromium-tests
               docs
               generate-toolchains
               pkgs.lre.clang
@@ -658,6 +638,18 @@
               # to NativeLink's read-only cache.
               ${config.nativelink.installationScript}
 
+              # Tag an engineer's own builds core-eng-individual. CI also enters
+              # this shell but tags its builds itself (tools/ci/ci_stage.py),
+              # so it gets no file.
+              if NL_GIT_WC=$(${pkgs.git}/bin/git rev-parse --show-toplevel 2> /dev/null); then
+                if [ -z "''${CI:-}''${BUILDKITE:-}''${GITHUB_ACTIONS:-}" ]; then
+                  echo 'build --build_metadata=pipeline=core-eng-individual' > "$NL_GIT_WC/local-metadata.bazelrc"
+                else
+                  rm -f "$NL_GIT_WC/local-metadata.bazelrc"
+                fi
+              fi
+              unset NL_GIT_WC
+
               # If on NixOS, generate nixos.bazelrc, which adds the required
               # NixOS binary paths to the bazel environment.
               ${config.nixos.installationScript}
@@ -672,7 +664,6 @@
               #                    this toolchain via nix for bitwise identical
               #                    binaries across machines.
               export CC=clang
-              export PULUMI_K8S_AWAIT_ALL=true
               export PLAYWRIGHT_BROWSERS_PATH=${pkgs.playwright-driver.browsers}
               export PLAYWRIGHT_NODEJS_PATH=${pkgs.nodejs}
             ''

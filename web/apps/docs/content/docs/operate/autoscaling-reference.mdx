@@ -41,7 +41,7 @@ the same collector. Neither has anything to do with your workers.
 Everything on this page is written by these docs against the shipped
 configuration schema and the shipped recording rules. It is a worked reference,
 not a file you can point `kubectl apply` at from a checkout. Treat the YAML as
-a starting shape you adapt, and read the [prerequisites](#five-gaps-you-close-first)
+a starting shape you adapt, and read the [prerequisites](#the-health-endpoint-does-less-than-you-expect)
 section before you assume any of it drops onto the shipped manifests unchanged.
 
 <Callout type="warn" title="Read the reaction-time budget before you tune thresholds">
@@ -94,22 +94,6 @@ and is not worth chasing; it overlaps the scrape interval anyway.
   signal you are going to smooth with a stabilization window regardless. Fifteen
   seconds is a good default and the point of diminishing returns for most pools.
 </Callout>
-
-## Five gaps you close first [#five-gaps-you-close-first]
-
-The shipped Kubernetes manifests cannot support an HPA as they stand. Not
-because of anything subtle, but because of five specific absences. Each one is a
-short fix and all five are prerequisites.
-
-| Gap | Where | Why it blocks autoscaling |
-| --- | --- | --- |
-| No `resources:` block on the worker container | `kubernetes/components/worker/worker.yaml` | A `Resource`-type HPA metric cannot compute utilization without requests. Scheduling is also unbounded. |
-| `servers: []` in every worker config | `kubernetes/components/worker/worker.json5`, both compose worker configs | A worker process listens on nothing, so there is no port and no path for a readiness or liveness probe. |
-| No `admin: {}` in any `kubernetes/` config | `kubernetes/nativelink/nativelink-config.json5` | The drain endpoint is never registered. Scale-in has no graceful path. |
-| No probes on any NativeLink pod | all shipped manifests | Traffic reaches a CAS that is still doing its startup scan, and rollouts have nothing to gate on. |
-| No PDB, `preStop`, or `terminationGracePeriodSeconds` | all shipped manifests | A scale-in or node drain kills workers mid-action on the default 30-second grace. |
-
-<SourceLink file="nativelink-config/src/cas_server.rs" symbol="AdminConfig" />
 
 ## The health endpoint does less than you expect [#the-health-endpoint-does-less-than-you-expect]
 
@@ -342,8 +326,7 @@ harder to diagnose than an occasional noisy neighbour.
 
 <li>
 
-**Enable the admin service on the scheduler.** It is a service entry, and it is
-absent from every `kubernetes/` config. Put it on the worker-API server block,
+**Enable the admin service on the scheduler.** It is a service entry. Put it on the worker-API server block,
 which is already on its own port and its own permission boundary.
 
 ```json5

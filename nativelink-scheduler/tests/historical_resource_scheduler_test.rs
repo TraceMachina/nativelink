@@ -77,6 +77,7 @@ fn base_spec(hints_file: String, cold_start: Option<ColdStartSpec>) -> Historica
         hints_file,
         refresh_interval_s: 0,
         learn_from_workers: true,
+        mnemonic_fallback: true,
         // No headroom, so a seeded number comes back as stated.
         headroom_percent: 0,
         window_days: 7,
@@ -94,6 +95,7 @@ fn base_spec(hints_file: String, cold_start: Option<ColdStartSpec>) -> Historica
         class_by_mnemonic: HashMap::new(),
         class_by_timeout: vec![],
         cold_start,
+        worker_affinity: None,
         scheduler: Box::new(SchedulerSpec::Simple(SimpleSpec::default())),
     }
 }
@@ -290,6 +292,82 @@ async fn a_new_target_is_sized_from_its_mnemonic() -> Result<(), Error> {
     // exact maximum.
     assert_eq!(properties["memory_kb"], "3000000");
     drop(fs::remove_file(hints_file));
+    Ok(())
+}
+
+/// With the fallback off, a target the sketch has never seen takes the
+/// default class whatever its mnemonic's other targets used, and a measured
+/// target is still sized from its own samples.
+#[nativelink_test]
+async fn a_new_target_skips_its_mnemonic_when_the_fallback_is_off() -> Result<(), Error> {
+    let mut spec = base_spec(String::new(), None);
+    spec.mnemonic_fallback = false;
+    spec.classes = vec![
+        class("s", 0, 4_000_000, 0),
+        class("m", 0, 9_000_000, 0),
+        class("xl", 0, 40_000_000, 0),
+    ];
+    spec.default_class = Some("s".to_string());
+    let (mock_scheduler, scheduler) = make_scheduler_with_spec(&spec);
+    let base = make_base_action_info(UNIX_EPOCH, DigestInfo::zero_digest());
+    for (target, peak) in [("//t:heavy", 35_000_000u64), ("//t:seen", 5_000_000)] {
+        scheduler.sketch().observe(
+            SketchKey::for_attempt(Some(target), Some("TestRunner"), "unused"),
+            &Observation {
+                peak_memory_kb: peak,
+                now_s: now_s(),
+                ..Observation::default()
+            },
+        );
+    }
+    for (target, memory_kb) in [
+        ("//t:never-seen", "4000000"),
+        ("//t:seen", "9000000"),
+        ("//t:heavy", "40000000"),
+        // No target: the mnemonic is all there is, and it is not used.
+        ("", "4000000"),
+    ] {
+        let properties = properties_after_add(
+            &scheduler,
+            &mock_scheduler,
+            base.clone(),
+            Some((target, "TestRunner")),
+        )
+        .await?;
+        assert_eq!(properties["memory_kb"], memory_kb, "{target:?}");
+    }
+    Ok(())
+}
+
+/// The hints file follows the same switch: its mnemonic-only entry is used
+/// by default and skipped with the fallback off.
+#[nativelink_test]
+async fn a_file_hint_by_mnemonic_alone_follows_the_fallback() -> Result<(), Error> {
+    let path = write_hints_file(
+        r#"[ { "action_mnemonic": "TestRunner", "memory_kb": 9000000 },
+             { "target_id": "//t:seen", "action_mnemonic": "TestRunner", "memory_kb": 5000000 } ]"#,
+    );
+    for (fallback, new_target) in [(true, "9000000"), (false, "1000000")] {
+        let cold_start = ColdStartSpec {
+            memory_kb: 1_000_000,
+            ..ColdStartSpec::default()
+        };
+        let mut spec = base_spec(path.clone(), Some(cold_start));
+        spec.learn_from_workers = false;
+        spec.mnemonic_fallback = fallback;
+        let (mock_scheduler, scheduler) = make_scheduler_with_spec(&spec);
+        for (target, memory_kb) in [("//t:never-seen", new_target), ("//t:seen", "5000000")] {
+            let properties = properties_after_add(
+                &scheduler,
+                &mock_scheduler,
+                make_base_action_info(UNIX_EPOCH, DigestInfo::zero_digest()),
+                Some((target, "TestRunner")),
+            )
+            .await?;
+            assert_eq!(properties["memory_kb"], memory_kb, "{target} {fallback}");
+        }
+    }
+    fs::remove_file(path)?;
     Ok(())
 }
 
@@ -827,6 +905,7 @@ fn existing_configuration_does_not_enable_learning() {
     }))
     .unwrap();
     assert!(!spec.learn_from_workers);
+    assert!(spec.mnemonic_fallback);
     assert_eq!(spec.refresh_interval_s, 30);
     let empty = HistoricalResourceScheduler::sketch_from_spec(&spec);
     assert!(

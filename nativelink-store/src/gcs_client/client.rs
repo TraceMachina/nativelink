@@ -14,6 +14,7 @@
 
 use core::fmt::{Debug, Formatter};
 use core::future::Future;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -44,6 +45,9 @@ use crate::gcs_client::types::{
 
 /// A trait that defines the required GCS operations.
 /// This abstraction allows for easier testing by mocking GCS responses.
+/// Concurrent requests Google allows on one HTTP/2 connection.
+const MAX_STREAMS_PER_CONNECTION: usize = 100;
+
 pub trait GcsOperations: Send + Sync + Debug {
     /// Read metadata for a GCS object
     fn read_object_metadata(
@@ -103,7 +107,12 @@ pub trait GcsOperations: Send + Sync + Debug {
 
 /// Main client for interacting with Google Cloud Storage
 pub struct GcsClient {
-    client: Client,
+    // Several clients (each with its own connection pool) that requests rotate
+    // over. GCS allows about `MAX_STREAMS_PER_CONNECTION` requests in flight per
+    // HTTP/2 connection, so one client would cap throughput at that divided by
+    // the request latency however many permits there are.
+    clients: Vec<Client>,
+    next_client: AtomicUsize,
     resumable_chunk_size: usize,
     semaphore: Arc<Semaphore>,
 }
@@ -135,8 +144,8 @@ impl GcsClient {
         Ok(client_config)
     }
 
-    /// Create a new GCS client from the provided spec
-    pub async fn new(spec: &ExperimentalGcsSpec) -> Result<Self, Error> {
+    /// Create one authenticated client with its own connection pool.
+    async fn build_client(spec: &ExperimentalGcsSpec) -> Result<Client, Error> {
         // Attempt to get the authentication from a file with the environment
         // variable GOOGLE_APPLICATION_CREDENTIALS or directly from the
         // environment in variable GOOGLE_APPLICATION_CREDENTIALS_JSON.  If that
@@ -163,7 +172,11 @@ impl GcsClient {
         };
 
         // Creating client with the configured authentication
-        let client = Client::new(client_config);
+        Ok(Client::new(client_config))
+    }
+
+    /// Create a new GCS client from the provided spec
+    pub async fn new(spec: &ExperimentalGcsSpec) -> Result<Self, Error> {
         let resumable_chunk_size = spec.resumable_chunk_size.unwrap_or(CHUNK_SIZE);
 
         // Get max connections from config
@@ -172,8 +185,15 @@ impl GcsClient {
             .multipart_max_concurrent_uploads
             .unwrap_or(DEFAULT_CONCURRENT_UPLOADS);
 
+        // Enough clients that the permits can all be in flight at once.
+        let mut clients = Vec::new();
+        for _ in 0..max_connections.div_ceil(MAX_STREAMS_PER_CONNECTION).max(1) {
+            clients.push(Self::build_client(spec).await?);
+        }
+
         Ok(Self {
-            client,
+            clients,
+            next_client: AtomicUsize::new(0),
             resumable_chunk_size,
             semaphore: Arc::new(Semaphore::new(max_connections)),
         })
@@ -192,10 +212,17 @@ impl GcsClient {
             .unwrap_or(DEFAULT_CONCURRENT_UPLOADS);
 
         Ok(Self {
-            client,
+            clients: vec![client],
+            next_client: AtomicUsize::new(0),
             resumable_chunk_size,
             semaphore: Arc::new(Semaphore::new(max_connections)),
         })
+    }
+
+    /// The next client in rotation.
+    fn client(&self) -> &Client {
+        let index = self.next_client.fetch_add(1, Ordering::Relaxed) % self.clients.len();
+        &self.clients[index]
     }
 
     /// Generic method to execute operations with connection limiting
@@ -314,7 +341,7 @@ impl GcsClient {
 
             // Prepare resumable upload
             let uploader = self
-                .client
+                .client()
                 .prepare_resumable_upload(&request, &upload_type)
                 .await
                 .map_err(|e| Self::handle_gcs_error(&e))?;
@@ -401,7 +428,7 @@ impl GcsOperations for GcsClient {
                 ..Default::default()
             };
 
-            match self.client.get_object(&request).await {
+            match self.client().get_object(&request).await {
                 Ok(obj) => Ok(Some(self.convert_to_gcs_object(obj))),
                 Err(err) => {
                     if let GcsError::Response(resp) = &err
@@ -470,7 +497,7 @@ impl GcsOperations for GcsClient {
 
         // Download the object
         let stream = self
-            .client
+            .client()
             .download_streamed_object(&request, &range)
             .await
             .map_err(|e| Self::handle_gcs_error(&e))?;
@@ -491,7 +518,7 @@ impl GcsOperations for GcsClient {
             let media = Media::new(object_path.path.clone());
             let upload_type = UploadType::Simple(media);
 
-            self.client
+            self.client()
                 .upload_object(&request, content, &upload_type)
                 .await
                 .map_err(|e| Self::handle_gcs_error(&e))?;
@@ -516,7 +543,7 @@ impl GcsOperations for GcsClient {
 
             // Start resumable upload session
             let uploader = self
-                .client
+                .client()
                 .prepare_resumable_upload(&request, &upload_type)
                 .await
                 .map_err(|e| Self::handle_gcs_error(&e))?;
@@ -536,7 +563,7 @@ impl GcsOperations for GcsClient {
         total_size: Option<u64>,
     ) -> Result<(), Error> {
         self.with_connection(|| async {
-            let uploader = self.client.get_resumable_upload(upload_url.to_string());
+            let uploader = self.client().get_resumable_upload(upload_url.to_string());
 
             let last_byte = if end_offset == 0 { 0 } else { end_offset - 1 };
             let chunk_def = ChunkSize::new(offset, last_byte, total_size);

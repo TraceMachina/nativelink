@@ -13,13 +13,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# This file is used to run tests under ThreadSanitizer. Generally it should
-# be invoked under bazel using `bazel run --config tsan //{target_here}`.
 set -euo pipefail
+
+sanitizer=$1
+shift
+
+if [[ $OSTYPE == darwin* ]]; then
+    shopt -s failglob
+    runtime=("${TEST_SRCDIR:-$0.runfiles}"/*/rustc/*/lib/rustlib/*/lib/librustc-nightly_rt."$sanitizer".dylib)
+    export DYLD_LIBRARY_PATH="${runtime[0]%/*}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+fi
+
+if [[ $sanitizer == asan ]]; then
+    exec "$@"
+fi
 
 export TMPDIR="${TEST_TMPDIR:-${TMPDIR:-/tmp}}"
 tsan_suppressions_file=$(mktemp -t tsan_suppressions.XXXXXX)
-trap 'rm -f $tsan_suppressions_file' EXIT
+trap 'rm -f "$tsan_suppressions_file"' EXIT
 
 cat << EOF > "$tsan_suppressions_file"
 race:std::rt::lang_start_internal

@@ -1,0 +1,13 @@
+---
+# nativelink-deploy with DEPLOY=llms: Docs / Regenerate llms. Post-merge
+# triggers it when a push changes a source of the llms files; weekly too.
+agents:
+  queue: deploy
+
+steps:
+  - label: ":robot_face: Regenerate llms"
+    key: docs-llms
+    command: .buildkite/docs-pr.sh llms
+    concurrency_group: nativelink-docs-llms
+    concurrency: 1
+    timeout_in_minutes: 30

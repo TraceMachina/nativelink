@@ -380,7 +380,7 @@ export function metricsToMdx(inventory, opts) {
     "",
     "Where a name in the **Prometheus series** column is unmarked, it is not a",
     "prediction: it is the name that actually appears in the shipped rules,",
-    "dashboards and alerts under `deployment-examples/metrics/` and `kubernetes/`.",
+    "dashboards and alerts under `deployment-examples/metrics/`.",
     "A name marked _(unreferenced)_ is derived from the two rules above, because no",
     "shipped artifact mentions that metric at all: nothing has ever queried it, so",
     "nothing has confirmed the exporter's spelling of it.",

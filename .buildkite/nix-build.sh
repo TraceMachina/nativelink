@@ -17,7 +17,7 @@ if [[ $BUILDKITE_PIPELINE_SLUG == *-forks ]]; then
     exit 0
 fi
 
-# The rbe steps import this closure, in the format .github/scripts/nix_ci.py
+# The rbe steps import this closure, in the format tools/ci/nix_ci.py
 # reads, instead of rebuilding NativeLink on their own agents.
 echo "--- :nix: Exporting the package closure for the rbe steps"
 work=$(mktemp -d)
@@ -56,7 +56,13 @@ else
         key: ("rbe-" + .),
         command: (".buildkite/rbe-toolchain.sh " + .),
         timeout_in_minutes: 45,
-        retry: {automatic: [{exit_status: -1, limit: 2}]}
+        retry: {automatic: [
+            {exit_status: -1, signal_reason: "none", limit: 2},
+            {exit_status: "*", signal_reason: "agent_stop", limit: 2},
+            {exit_status: "*", signal_reason: "agent_refused", limit: 2},
+            {exit_status: "*", signal_reason: "process_run_error", limit: 2},
+            {exit_status: "*", signal_reason: "stack_error", limit: 2}
+        ]}
     }]}' <<< "$commands" | buildkite-agent pipeline upload --no-interpolation
     buildkite-agent meta-data set rbe-steps-uploaded true
 fi

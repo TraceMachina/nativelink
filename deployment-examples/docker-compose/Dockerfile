@@ -67,8 +67,10 @@ ARG ADDITIONAL_BAZEL_FLAGS
 # A separate --output_base makes rustc load one rlib through
 # `/tmp/bazel_output/execroot/...` and another through `bazel-out/...`.
 # It then rejects them as two versions of the same crate.
+# CI's API key, read by .buildkite/docker-build-credentials.sh; optional, like the others.
 RUN --mount=type=secret,id=nativelink-bazelrc,target=/root/nativelink/user.bazelrc \
     --mount=type=secret,id=ci-metadata,target=/root/nativelink/ci-metadata.bazelrc \
+    --mount=type=secret,id=nativelink-api-key \
     bazel-retry \
     --batch \
     build -c ${OPT_LEVEL} ${ADDITIONAL_BAZEL_FLAGS} nativelink && \

@@ -151,11 +151,7 @@ Being direct, because this is the part most likely to be assumed:
 
 **The repository contains no autoscaling manifests for NativeLink.** The Helm
 charts for Kubernetes ship with [NativeLink Enterprise](https://enterprise.nativelink.com),
-not with this repository. The Kustomize building blocks under `kubernetes/`
-set fixed replica counts. No HorizontalPodAutoscaler for workers, no KEDA `ScaledObject`,
-no cluster-autoscaler or Karpenter configuration, and no node pools or
-tolerations for build workers. The one HPA in the tree scales the OpenTelemetry
-collector, not NativeLink.
+not with this repository.
 
 What the repository does give you is the harder half: a worker that is safe to
 kill, a scheduler that requeues what it loses, a drain hook for planned
@@ -169,9 +165,7 @@ concepts, which is the point: nothing here needs a bespoke controller.
 
 <Callout type="info" title="Where the manifests are">
   Kubernetes deployments, including the Helm charts, are part of
-  [NativeLink Enterprise](https://enterprise.nativelink.com). This repository ships
-  only the Kustomize building blocks under `kubernetes/` that its own examples
-  use, and no KEDA adapter.
+  [NativeLink Enterprise](https://enterprise.nativelink.com).
 </Callout>
 
 ## What "no human in the loop" actually means [#what-no-human-in-the-loop-actually-means]

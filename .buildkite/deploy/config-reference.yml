@@ -1,0 +1,13 @@
+---
+# nativelink-deploy with DEPLOY=config-reference: Docs / Regenerate config.
+# NL_TAG names the release; blank, as on the weekly schedule, regenerates all.
+agents:
+  queue: deploy
+
+steps:
+  - label: ":books: Regenerate the config reference"
+    key: docs-config-reference
+    command: .buildkite/docs-pr.sh config-reference
+    concurrency_group: nativelink-docs-config-reference
+    concurrency: 1
+    timeout_in_minutes: 60

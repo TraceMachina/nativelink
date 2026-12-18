@@ -55,4 +55,4 @@ jobs:
       - name: Label by lines changed
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 .github/scripts/ci_pr_size.py
+        run: python3 tools/ci/ci_pr_size.py

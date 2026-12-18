@@ -36,7 +36,7 @@ use nativelink_util::digest_hasher::{
     DigestHasher, DigestHasherFunc, DigestHasherImpl, default_digest_hasher_func,
     digest_hasher_func_from_context, make_ctx_for_hash_func,
 };
-use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo};
+use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo, blob_presence};
 use opentelemetry::context::FutureExt;
 use prost::Message;
 use reqwest::{Client, NoProxy, Proxy};
@@ -460,12 +460,8 @@ impl FetchServer {
                     let Some(blob) = asset_response.blob_digest.as_ref() else {
                         continue;
                     };
-                    if downloader
-                        .cas
-                        .has(DigestInfo::try_from(blob)?)
-                        .await?
-                        .is_none()
-                    {
+                    let blob = DigestInfo::try_from(blob)?;
+                    if blob_presence(&blob, downloader.cas.has(blob).await?).is_none() {
                         continue;
                     }
                 }
@@ -623,11 +619,13 @@ impl Fetch for FetchServer {
     ) -> Result<Response<FetchBlobResponse>, Status> {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
+        let span = error_span!("fetch_server_fetch_blob");
         self.inner_fetch_blob(request)
-            .instrument(error_span!("fetch_server_fetch_blob"))
             .with_context(
-                make_ctx_for_hash_func(digest_function).err_tip(|| "In FetchServer::fetch_blob")?,
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
+                    .err_tip(|| "In FetchServer::fetch_blob")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on fetch_blob() command")
             .map_err(Into::into)

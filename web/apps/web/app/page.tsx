@@ -1,12 +1,12 @@
 import { ArchitectureDiagram } from "@/components/architecture-diagram";
 import { CtaButton } from "@/components/cta-button";
 import {
+  AlibabaLogo,
   CitrixLogo,
   MenloSecurityLogo,
   MetaLogo,
   SamsungLogo,
   TeslaLogo,
-  ThirdWaveLogo,
 } from "@/components/customer-logos";
 import { McpDemo } from "@/components/mcp-demo";
 import { CLAIMS } from "@/lib/copy";
@@ -75,10 +75,10 @@ const customerLogos = [
     className: "h-6 md:h-7",
   },
   {
-    name: "Third Wave",
-    href: "https://thirdwave.ai/",
-    Logo: ThirdWaveLogo,
-    className: "h-10 md:h-11",
+    name: "Alibaba",
+    href: "https://www.alibaba.com/",
+    Logo: AlibabaLogo,
+    className: "h-6 md:h-7",
   },
 ];
 

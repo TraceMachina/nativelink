@@ -299,5 +299,3 @@ For production deployments:
 3. Use external storage (NFS, S3, etc.) for CAS
 4. Monitor worker metrics
 5. Set up log aggregation
-
-See [Kubernetes deployment](../kubernetes/) for production-grade configurations.
