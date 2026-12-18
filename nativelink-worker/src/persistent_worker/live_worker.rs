@@ -30,18 +30,29 @@
 //! concurrent acquires of the same worker via its data structure.
 
 use core::time::Duration;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::BytesMut;
 use nativelink_error::{Code, Error, ResultExt, make_err};
+use nativelink_util::background_spawn;
+use parking_lot::Mutex;
 use prost::Message as ProstMessage;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tracing::{debug, warn};
 
+use super::exec_root::ExecRoot;
 use super::protocol::{WireFormat, WorkRequest, WorkResponse};
+
+/// How much of a worker process's stderr is kept, from the end. It is quoted
+/// in the error when the process dies or answers garbage, which is the only
+/// place a tool that fails to start (a jar it cannot find, a flag it does not
+/// know) says why.
+const STDERR_TAIL_BYTES: usize = 4096;
 
 /// Default time we wait for a single `WorkResponse` after writing a request.
 /// Beyond this we kill the worker and surface a `DeadlineExceeded` error.
@@ -64,10 +75,13 @@ pub struct LiveWorker {
     request_count: u64,
     /// When the last `dispatch` finished. Used by the pool's idle eviction.
     last_used: Instant,
-    /// Working directory the child runs in. Stored so the pool can reuse it
-    /// across requests for the same `WorkerKey` until per-request sandboxing
-    /// arrives in v2.
+    /// Working directory the child runs in.
     working_dir: PathBuf,
+    /// The exec root the pool made for this process, when it made one; it
+    /// is removed with the worker.
+    exec_root: Option<ExecRoot>,
+    /// The last `STDERR_TAIL_BYTES` the process wrote to stderr.
+    stderr_tail: Arc<Mutex<VecDeque<u8>>>,
 }
 
 impl LiveWorker {
@@ -97,8 +111,9 @@ impl LiveWorker {
             .stdout(Stdio::piped())
             // WorkResponse.output carries per-action diagnostics. The child
             // stderr stream is process-lifetime data and cannot be attributed
-            // safely to a single request.
-            .stderr(Stdio::null())
+            // safely to a single request; only its tail is kept, for the
+            // error when the process fails.
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         // Its own process group, so the resource sampler can attribute the
         // process and its children to the request being served.
@@ -149,6 +164,23 @@ impl LiveWorker {
             .stdout
             .take()
             .ok_or_else(|| make_err!(Code::Internal, "Persistent worker child has no stdout"))?;
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_BYTES)));
+        if let Some(mut stderr) = child.stderr.take() {
+            let tail = stderr_tail.clone();
+            // Ends when the process closes stderr, which it does by exiting.
+            drop(background_spawn!("persistent_worker_stderr", async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut tail = tail.lock();
+                    tail.extend(&buf[..n]);
+                    let excess = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+                    tail.drain(..excess);
+                }
+            }));
+        }
 
         Ok(Self {
             child,
@@ -159,7 +191,29 @@ impl LiveWorker {
             request_count: 0,
             last_used: Instant::now(),
             working_dir: working_dir.to_path_buf(),
+            exec_root: None,
+            stderr_tail,
         })
+    }
+
+    /// Give the worker the exec root it was spawned in, to stage requests
+    /// into and to remove with it.
+    pub(crate) fn attach_exec_root(&mut self, exec_root: ExecRoot) {
+        self.exec_root = Some(exec_root);
+    }
+
+    pub(crate) const fn exec_root(&self) -> Option<&ExecRoot> {
+        self.exec_root.as_ref()
+    }
+
+    /// What the process last wrote to stderr, lossily decoded.
+    pub fn stderr_tail(&self) -> String {
+        let tail = self.stderr_tail.lock();
+        let (a, b) = tail.as_slices();
+        let mut bytes = Vec::with_capacity(a.len() + b.len());
+        bytes.extend_from_slice(a);
+        bytes.extend_from_slice(b);
+        String::from_utf8_lossy(&bytes).trim().to_string()
     }
 
     pub const fn wire_format(&self) -> WireFormat {
@@ -181,6 +235,26 @@ impl LiveWorker {
 
     pub fn working_dir(&self) -> &Path {
         &self.working_dir
+    }
+
+    /// Whether the process was ended by a signal (the OOM killer, a node
+    /// draining, anything outside it), as opposed to exiting on its own or
+    /// still running. Waits up to `wait` for it to be reaped, since the
+    /// pipes close a moment before the exit is reported.
+    pub async fn ended_by_signal(&mut self, wait: Duration) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            matches!(
+                tokio::time::timeout(wait, self.child.wait()).await,
+                Ok(Ok(status)) if status.signal().is_some()
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = wait;
+            false
+        }
     }
 
     /// Returns true if the child process has already exited.
@@ -210,18 +284,39 @@ impl LiveWorker {
         }
 
         let bytes = request.encode_framed(self.wire_format)?;
-        self.stdin
-            .write_all(&bytes)
-            .await
-            .err_tip(|| "Writing WorkRequest to persistent worker stdin")?;
-        self.stdin
-            .flush()
-            .await
-            .err_tip(|| "Flushing persistent worker stdin")?;
+        let written = match self.stdin.write_all(&bytes).await {
+            Ok(()) => self.stdin.flush().await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = written {
+            // Most often the process already exited: say why.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let tail = self.stderr_tail();
+            let err = Error::from_std_err(Code::Aborted, &err)
+                .append("Writing WorkRequest to persistent worker stdin");
+            return Err(if tail.is_empty() {
+                err
+            } else {
+                err.append(format!("Persistent worker stderr (last bytes): {tail}"))
+            });
+        }
 
         let read_fut = read_response(&mut self.stdout, self.wire_format);
         let response = if let Ok(result) = tokio::time::timeout(timeout, read_fut).await {
-            result?
+            match result {
+                Ok(response) => response,
+                Err(err) => {
+                    // The process is gone or out of step. Its stderr says
+                    // why, once the pipe has drained.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let tail = self.stderr_tail();
+                    return Err(if tail.is_empty() {
+                        err
+                    } else {
+                        err.append(format!("Persistent worker stderr (last bytes): {tail}"))
+                    });
+                }
+            }
         } else {
             warn!(
                 ?timeout,

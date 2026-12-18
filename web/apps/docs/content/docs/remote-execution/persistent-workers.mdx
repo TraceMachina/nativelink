@@ -44,15 +44,16 @@ alive between them.
 
 ## Two things to know before you start [#two-things-to-know-before-you-start]
 
-**Little needs configuring in NativeLink.** The pool is on by default and
-the protocol is chosen by two platform properties on each action. The
-worker's `persistent_workers` block (v1.7.3 and later) sizes it: how many
-processes per key, how long an idle one lives, how many requests one serves,
-how long an action at the cap waits for a process to come back, and
-`enabled: false` to run every such action one-shot.
-The one thing NativeLink does need from you is on the scheduler: those two
-keys must be listed in `supported_platform_properties`, because a scheduler
-older than v1.6.6 rejects an action that carries a key it does not know.
+**Little needs configuring in NativeLink, and one flag in Bazel.** The pool is
+on by default. An action uses it when it carries `persistentWorkerKey`, which
+Bazel adds with `--experimental_remote_mark_tool_inputs` to exactly the actions
+whose rules declare worker support (`Javac`, `Turbine`, `KotlinCompile` and
+the like). The worker's `persistent_workers` block (v1.7.3 and later) sizes the
+pool: how many processes per key, how long an idle one lives, how many requests
+one serves, how long an action at the cap waits for a process to come back,
+and `enabled: false` to run every action one-shot. A scheduler older than
+v1.6.6 also needs the platform keys listed in `supported_platform_properties`,
+because it rejects an action that carries a key it does not know.
 
 **The module is licensed separately.** Most of the repository is
 `FSL-1.1-Apache-2.0`. Every file under `nativelink-worker/src/persistent_worker/`
@@ -67,34 +68,27 @@ you build on this.
 
 ## Opt an action in [#opt-an-action-in]
 
-The worker looks at two of the action's platform properties (the REAPI
-`Platform` on the `Action`): `supports-workers` must be exactly `1`, and
-`requires-worker-protocol` picks the wire format. Nothing on the worker's own
-`platform_properties` is involved.
+Build with Bazel's `--experimental_remote_mark_tool_inputs`:
+
+```text
+build --experimental_remote_mark_tool_inputs
+```
+
+With it, Bazel looks at each remote action's own execution requirements, and
+for one that says `supports-workers=1` it adds `persistentWorkerKey` to the
+action's remote `Platform`: a hash of the tool's files (by content), its startup
+arguments and its environment. It also marks the tool's files in the input tree.
+That key is what the worker acts on. An action that carries it runs through the
+pool; every other action runs once, the ordinary way, whatever else its platform
+says.
 
 <SourceLink file="nativelink-worker/src/running_actions_manager.rs" symbol="action_supports_persistent_workers" />
 
-Because the scheduler fails to match any action carrying a platform property
-key it has not been told about (`Unknown platform property`), declare both keys
-on the scheduler. `ignore` lets actions request a key without any worker having
-to advertise it:
-
-```json5
-schedulers: [{
-  name: "MAIN_SCHEDULER",
-  simple: {
-    supported_platform_properties: {
-      cpu_count: "minimum",
-      "supports-workers": "ignore",
-      "requires-worker-protocol": "ignore",
-    },
-  },
-}]
-```
-
-Then put the two keys on the action. The rule sketches in
-`deployment-examples/persistent-workers/` (Java, Kotlin and TypeScript) show
-them as `execution_requirements`:
+Most rules that have a worker already declare it. rules_java's `Javac` and
+`Turbine` and rules_kotlin's `KotlinCompile` carry `supports-workers=1` and
+`requires-worker-protocol=proto` in their execution requirements, so with the
+flag on they take the pool and nothing else does. Your own rules opt in the
+same way:
 
 ```starlark
 def _javac_worker_impl(ctx):
@@ -114,54 +108,87 @@ def _javac_worker_impl(ctx):
     )
 ```
 
-Kotlin is identical in shape. TypeScript wrappers conventionally use the JSON
-framing instead:
+**The wire format comes from the platform.** Bazel does not copy
+`requires-worker-protocol` from execution requirements into the remote
+`Platform`, so the worker takes the platform's value, or `proto` when there is
+none. `proto` is right for Java and Kotlin. A tool that speaks JSON (most
+TypeScript wrappers) needs the property on its target:
 
 ```starlark
-execution_requirements = {
-    "supports-workers": "1",
-    "requires-worker-protocol": "json",
-}
+ts_project(
+    name = "app",
+    # ...
+    exec_properties = {"requires-worker-protocol": "json"},
+)
 ```
 
-<Callout type="warn" title="The keys have to reach the remote Platform">
-  The worker reads the `Platform` proto, not Bazel's execution info. Bazel
-  builds the remote `Platform` from `exec_properties` (on the target or the
-  execution platform) and `--remote_default_exec_properties`; it does not copy
-  `execution_requirements` into it. If your actions never take the persistent
-  path, set the same two keys as `exec_properties` on the target, or pass
-  `--remote_default_exec_properties=supports-workers=1` for a whole build, and
-  check the worker log for `Spawned new persistent worker`.
+`proto` is length-delimited protobuf; `json` is newline-delimited JSON with
+camelCase field names. Any other value is logged and the action falls back to
+ordinary one-shot execution.
+
+<Callout type="warn" title="Do not set `supports-workers` on the execution platform">
+  Bazel copies an execution platform's `exec_properties` into every action's
+  execution requirements, so `supports-workers=1` there tells Bazel that
+  genrules, tests, `ijar` and everything else support workers. With
+  `--experimental_remote_mark_tool_inputs`, Bazel then fails any such action
+  that has tools but no `@flagfile` on the client (`Worker strategy cannot
+  execute this Genrule action, because the command-line arguments do not
+  contain exactly one @flagfile`). It is not needed: the rules that have
+  workers declare it themselves. Before v1.10.3, NativeLink acted on
+  `supports-workers=1` alone, and a platform-wide value sent `/bin/bash -c ...`
+  to the pool, where it failed. Now an action without `persistentWorkerKey`
+  runs one-shot, and a tool that has the key but is not a worker (it exits or
+  answers garbage before its first response) is run one-shot too, along with
+  later actions for the same tool.
 </Callout>
 
-Both wire formats are fully implemented. `proto` is length-delimited protobuf;
-`json` is newline-delimited JSON with camelCase field names, where a request's
-input digests are base64. `proto` is the default when the property is absent.
-Any other value is logged and the action falls back to ordinary one-shot
-execution.
+On a scheduler older than v1.6.6, declare the keys as `ignore` so an action
+carrying them is not refused. `ignore` lets actions request a key without any
+worker having to advertise it, and `persistentWorkerKey` is different for every
+tool, so never declare it `exact`:
+
+```json5
+schedulers: [{
+  name: "MAIN_SCHEDULER",
+  simple: {
+    supported_platform_properties: {
+      cpu_count: "minimum",
+      "supports-workers": "ignore",
+      "requires-worker-protocol": "ignore",
+      persistentWorkerKey: "ignore",
+    },
+  },
+}]
+```
 
 The decision is made on the worker, per action, at the moment it is about to
-execute. The scheduler only needs to know the keys exist; it does not treat
-these actions differently.
+execute. The scheduler does not treat these actions differently.
 
 ## What makes two actions share a process [#what-makes-two-actions-share-a-process]
 
-Actions are pooled by a key derived from the command line:
+Actions are pooled by a key with five parts:
+
+The **tool**: the action's `persistentWorkerKey`, Bazel's hash of the tool's
+files by content. A new compiler, a `rules_kotlin` upgrade or an edited worker
+wrapper changes it even when every path stays the same, so the new tool gets a
+new process. A process never serves an action built against a different tool.
 
 The **executable**: the first argument.
 
-The **startup arguments**: every argument after the executable *up to the
-first one beginning with `@`*, which is Bazel's response-file convention.
-Everything from that `@` onward is per-request payload, sent in the
-`WorkRequest` rather than used for pooling.
+The **startup arguments**: every argument after the executable that is not a
+flagfile (`@file`, `--flagfile=file` or `-flagfile=file`), split the way Bazel
+splits a local worker's command line. The flagfiles are the per-request part.
+
+The **environment** of the action.
 
 The **wire format** from `requires-worker-protocol`.
 
-Two actions with the same three share a process; anything else gets its own.
-This is why the argfile convention matters more than it looks: an action with
-**no** `@argfile` puts its entire command line into the key, so every action
-with different arguments becomes its own worker and you get no reuse at all
-while everything still appears to work.
+Bazel refuses to run a worker action whose command line has no flagfile, and so
+does NativeLink: such an action runs one-shot.
+
+**The request carries the flagfile's contents.** Each `@file` is replaced in the
+`WorkRequest` by the file's lines, recursively, as Bazel does for a local worker.
+`--flagfile=` arguments are passed as they are.
 
 <Callout type="warn" title="`entrypoint` shifts the key">
   If the worker has an `entrypoint` configured, it is prepended to the command
@@ -190,13 +217,17 @@ actions that differ in it never share a process. `additional_environment` on
 the config, the side-channel sources and the per-action `TMPDIR` are not
 applied: they are per action, and the process is not.
 
-**A shared, long-lived working directory.** The process's own working directory
-is the worker's root action directory, not the per-action one; it has to be,
-because per-action directories are deleted when their action finishes. The
-per-action directory is instead handed to the tool as `sandbox_dir` on each
-request, and **it is the tool's job to honor it**. A worker that writes relative
-to its own cwd will scribble into a directory shared with every other action it
-ever serves.
+**An exec root of its own.** Each worker process runs in a directory of its own
+under the worker's root action directory (`.persistent-workers/`), as Bazel runs
+a local worker in its exec root. Before each request that directory is made to
+hold exactly the action's inputs, as hard links (no data is copied), so the
+tool's relative paths, like the jar on `java -jar external/.../JavaBuilder_deploy.jar`,
+resolve as they would locally. Afterwards whatever the tool wrote to the
+action's declared outputs is moved into the action's directory and uploaded from
+there. The tool's own files keep their inodes from request to request. The
+action's directory is also handed to the tool as `sandbox_dir`, for tools that
+resolve paths against it. Files a tool writes outside its outputs are removed
+when the next request is staged; memory it keeps between requests is not.
 
 **No input digests.** The request carries an empty input list, so a tool cannot
 use it to validate or invalidate its own cached state. Anything the tool caches
@@ -248,6 +279,12 @@ state, and it means a long build will restart workers periodically by design.
 that has served nothing for `idle_timeout_s`, so a pool of JVMs left over from
 one build does not hold the worker's memory through the next.
 
+**A process that fails before its first response is not a worker.** It is
+started in its own exec root, so it touched nothing of the action's; the action
+runs one-shot, and so does every action for the same tool for the next fifteen
+minutes. The worker logs `Not a persistent worker`, with the process's last
+stderr in the error.
+
 **Dead workers are noticed on the next acquire**, not proactively. A JVM that
 OOMs while idle is discovered when the next action asks for it, and that action
 starts a replacement.
@@ -276,16 +313,17 @@ compiler binary does not become one by being declared as one.
 
 <li>
 
-**Declare the execution requirements** on the action, with an `@argfile` holding
-everything that varies per action so that the pooling key stays stable.
+**Build with `--experimental_remote_mark_tool_inputs`**, and declare the
+execution requirements on your own worker rules, with an `@argfile` holding
+everything that varies per action so that the pooling key stays stable. Rules
+from rules_java and rules_kotlin already declare theirs.
 
 </li>
 
 <li>
 
 **Audit the tool for cross-request state.** Anything cached in memory between
-requests must be keyed on inputs the request actually carries. Anything written
-to disk must go under `sandbox_dir`.
+requests must be keyed on inputs the request actually carries.
 
 </li>
 
@@ -326,13 +364,23 @@ rest should drop sharply.
 
 <Accordion title="Nothing changes: actions still start a process each time" id="nothing-changes--actions-still-start-a-process-each-time">
 
-Either the properties are not reaching the action's `Platform`, or every action
-is getting its own key. Check `supports-workers` is exactly `"1"` and is sent as
-a platform property (see the callout above), and that the scheduler declares
-both keys; an undeclared key leaves the action queued forever. Then check the
-command line has an `@argfile`: without one, every distinct command line is a
-distinct key, and you get a warm process per action, which is no process reuse
-at all.
+The action has no `persistentWorkerKey`. Check that the build passes
+`--experimental_remote_mark_tool_inputs` and that the action's own execution
+requirements say `supports-workers=1` (`bazel aquery` shows them as
+`ExecutionInfo`). `supports-workers` set as an `exec_property` is not enough.
+Then check the command line has a flagfile: without one, the action runs
+one-shot.
+
+</Accordion>
+
+<Accordion title="`Not a persistent worker` in the worker log" id="not-a-persistent-worker-in-the-worker-log">
+
+A tool was marked as supporting workers but exited, or wrote something other
+than a `WorkResponse`, before answering its first request. Usually that means
+`supports-workers=1` is on the execution platform and reached a tool that is
+not a worker; remove it from the platform. The action ran one-shot and
+succeeded. If the tool is a real worker, the stderr quoted in the log says
+why it did not start.
 
 </Accordion>
 
@@ -360,11 +408,11 @@ earlier requests left resident.
 
 <Accordion title="The tool can't find its inputs" id="the-tool-cant-find-its-inputs">
 
-It is resolving paths relative to its own working directory, which is the
-worker's root directory rather than the action's. Every path must be resolved
-against the `sandbox_dir` the request carries. Tools written for local Bazel
-workers usually get this right; wrappers written in-house usually do not, at
-first.
+The tool's working directory is its exec root, which holds the current
+action's inputs at the same relative paths as the action's directory, so a path
+that resolves locally resolves here. If one does not, the input is probably
+missing from the action itself: a file the tool reads that the rule does not
+declare. The error quotes the process's last stderr.
 
 </Accordion>
 
@@ -377,12 +425,12 @@ the action falls back to one-shot execution.
 
 <Accordion title="Where did the tool's output go?" id="where-did-the-tools-output-go">
 
-A persistent worker's stderr is discarded, because it belongs to the process
-rather than to any one action and cannot be attributed safely. What surfaces as
-the action's stderr is the `output` field of the `WorkResponse`, and the
-action's stdout is always empty. If a tool reports errors on its real stderr
-instead of in the response, those errors are invisible; that is a bug in the
-worker wrapper.
+A persistent worker's stderr belongs to the process rather than to any one
+action, so it is not the action's stderr. What surfaces as the action's stderr
+is the `output` field of the `WorkResponse`, and the action's stdout is always
+empty. The last 4 KiB of the process's stderr is kept and quoted in the error
+when the process dies or breaks the protocol, which is where a tool that cannot
+start says why.
 
 </Accordion>
 
