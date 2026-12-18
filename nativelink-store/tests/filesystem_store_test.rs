@@ -1323,6 +1323,83 @@ async fn deleted_file_removed_from_store() -> Result<(), Error> {
     Ok(())
 }
 
+/// A string key may hold a path separator, as `historical_resource`'s
+/// `historical_resource_sketch/<replica>` does. Its file still lands directly
+/// in the string folder: nothing creates a subdirectory for it.
+#[nativelink_test]
+async fn str_key_with_slash_round_trips() -> Result<(), Error> {
+    const KEY: &str = "historical_resource_sketch/replica-0";
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+
+    store
+        .update_oneshot(StoreKey::new_str(KEY), VALUE1.into())
+        .await?;
+
+    assert_eq!(
+        store
+            .get_part_unchunked(StoreKey::new_str(KEY), 0, None)
+            .await?,
+        VALUE1.as_bytes()
+    );
+    let names = list_file_names(&format!("{content_path}/{STR_FOLDER_V2}")).await?;
+    assert_eq!(names.len(), 1, "one file for the key, found {names:?}");
+    assert!(
+        names[0].starts_with("historical_resource_sketch%2Freplica-0-"),
+        "the separator is escaped in the file name, found {names:?}"
+    );
+    Ok(())
+}
+
+/// A restart reloads a string key holding a path separator or a `%` under
+/// its own name, and an escape sequence written as part of a key stays the
+/// key's own text.
+#[nativelink_test]
+async fn str_key_with_slash_survives_restart() -> Result<(), Error> {
+    const ENTRIES: [(&str, &str); 3] = [
+        ("historical_resource_sketch/replica-0", VALUE1),
+        ("historical_resource_sketch%2Freplica-0", VALUE2),
+        ("a\\b%", "backslash and percent"),
+    ];
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    {
+        let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: temp_path.clone(),
+            ..Default::default()
+        })
+        .await?;
+        for (key, value) in ENTRIES {
+            store
+                .update_oneshot(StoreKey::new_str(key), value.into())
+                .await?;
+        }
+    }
+
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path,
+        temp_path,
+        ..Default::default()
+    })
+    .await?;
+    for (key, value) in ENTRIES {
+        assert_eq!(
+            store
+                .get_part_unchunked(StoreKey::new_str(key), 0, None)
+                .await?,
+            value.as_bytes(),
+            "string key {key} should reload with its own contents"
+        );
+    }
+    Ok(())
+}
+
 // Ensure that get_file_size() returns the correct number
 // ceil(content length / block_size) * block_size
 // assume block size 4K
