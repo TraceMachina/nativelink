@@ -93,8 +93,8 @@ use uuid::Uuid;
 use crate::buck2_file_capture::Buck2FileCapture;
 use crate::input_mounts::InputMounts;
 use crate::persistent_worker::{
-    Input as PersistentWorkerInput, PersistentWorkerPool, PoolConfig, WireFormat, WorkRequest,
-    WorkerKey,
+    EXEC_ROOTS_DIR, Input as PersistentWorkerInput, PersistentWorkerPool, PoolConfig, WireFormat,
+    WorkRequest, WorkerKey, is_flagfile_arg,
 };
 use crate::process_table::{
     EXACT_MEMORY_READ_WALKS_PAGES, ProcessTableCache, live_process_table, process_exists,
@@ -108,6 +108,13 @@ const EXIT_CODE_FOR_SIGNAL: i32 = 9;
 
 const SUPPORTS_WORKERS_PROPERTY: &str = "supports-workers";
 const REQUIRES_WORKER_PROTOCOL_PROPERTY: &str = "requires-worker-protocol";
+/// What Bazel (`--experimental_remote_mark_tool_inputs`) puts on the
+/// platform of a spawn that supports workers, and only on such a spawn: a
+/// hash of the tool's files, startup arguments and environment.
+const PERSISTENT_WORKER_KEY_PROPERTY: &str = "persistentWorkerKey";
+/// How deep `@flagfile` lines may name further flagfiles; Bazel has no
+/// limit, but a file that names itself must not hang the worker.
+const MAX_FLAGFILE_DEPTH: usize = 16;
 
 /// Default strategy for uploading historical results.
 /// Note: If this value changes the config documentation
@@ -1145,22 +1152,61 @@ struct SideChannelReport {
     peak_gpu_memory_kb: u64,
 }
 
+/// The persistent-worker request an action makes, read from its platform.
+#[derive(Debug)]
+struct PersistentWorkerRequest {
+    wire_format: WireFormat,
+    /// The action's `persistentWorkerKey`, part of the pooling key.
+    tool_key: String,
+}
+
+/// Whether an action runs on a persistent worker, and how.
+///
+/// Only an action carrying `persistentWorkerKey` does. Bazel adds that key
+/// to a spawn's platform only when the spawn's own execution requirements
+/// say it supports workers, so it is what tells a worker action from any
+/// other: `supports-workers=1` is commonly set on a whole execution platform,
+/// where it reaches genrules, tests and every other action that does not
+/// speak the worker protocol. `supports-workers` stated as anything but `1`
+/// still opts an action out.
 fn action_supports_persistent_workers(
     action_info: &ActionInfo,
-) -> Option<Result<WireFormat, Error>> {
-    if action_info
-        .platform_properties
+) -> Option<Result<PersistentWorkerRequest, Error>> {
+    let properties = &action_info.platform_properties;
+    if properties
         .get(SUPPORTS_WORKERS_PROPERTY)
-        .is_none_or(|value| value != "1")
+        .is_some_and(|value| value != "1")
     {
         return None;
     }
+    let tool_key = properties
+        .get(PERSISTENT_WORKER_KEY_PROPERTY)
+        .filter(|value| !value.is_empty())?;
 
-    let protocol = action_info
-        .platform_properties
+    let protocol = properties
         .get(REQUIRES_WORKER_PROTOCOL_PROPERTY)
         .map_or("proto", String::as_str);
-    Some(WireFormat::parse(protocol))
+    Some(
+        WireFormat::parse(protocol).map(|wire_format| PersistentWorkerRequest {
+            wire_format,
+            tool_key: tool_key.clone(),
+        }),
+    )
+}
+
+/// The paths a command declares as outputs, relative to its directory:
+/// `output_paths`, or the older files and directories when it has none.
+fn command_output_paths(command: &ProtoCommand) -> Vec<String> {
+    if command.output_paths.is_empty() {
+        command
+            .output_files
+            .iter()
+            .chain(&command.output_directories)
+            .cloned()
+            .collect()
+    } else {
+        command.output_paths.clone()
+    }
 }
 
 fn os_args_to_strings(args: &[&OsStr]) -> Result<Vec<String>, Error> {
@@ -1176,12 +1222,58 @@ fn os_args_to_strings(args: &[&OsStr]) -> Result<Vec<String>, Error> {
         .collect()
 }
 
-fn persistent_worker_request_arguments(argv: &[String]) -> Vec<String> {
-    argv.iter()
+/// The `WorkRequest` arguments of a worker command: its flagfiles, each
+/// `@file` replaced by the file's lines, recursively, as Bazel's
+/// `WorkerSpawnRunner::expandArgument` does locally. Tools written as Bazel
+/// workers expect the expanded arguments and cannot resolve the flagfile
+/// themselves: the path is relative to the action's directory, not the
+/// process's. `--flagfile=` arguments, `@@` escapes and external repository
+/// labels pass through as they are, as in Bazel.
+async fn persistent_worker_request_arguments(
+    argv: &[String],
+    action_directory: &Path,
+) -> Result<Vec<String>, Error> {
+    fn expands(arg: &str) -> bool {
+        // `@repo//pkg:target` is a label, not a file (Bazel's
+        // `isExternalRepositoryLabel`).
+        arg.starts_with('@') && !arg.starts_with("@@") && !arg.contains("//") && arg.len() > 1
+    }
+    let mut arguments = Vec::new();
+    // Depth-first, in order: (argument, depth).
+    let mut pending: Vec<(String, usize)> = argv
+        .iter()
         .skip(1)
-        .skip_while(|arg| !arg.starts_with('@'))
-        .cloned()
-        .collect()
+        .filter(|arg| is_flagfile_arg(arg))
+        .rev()
+        .map(|arg| (arg.clone(), 0))
+        .collect();
+    while let Some((arg, depth)) = pending.pop() {
+        if !expands(&arg) {
+            arguments.push(arg);
+            continue;
+        }
+        if depth >= MAX_FLAGFILE_DEPTH {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "Persistent worker flagfiles nest deeper than {MAX_FLAGFILE_DEPTH} at {arg}"
+            ));
+        }
+        let path = action_directory.join(&arg[1..]);
+        let contents = fs::read(&path)
+            .await
+            .err_tip(|| format!("Reading persistent worker flagfile {}", path.display()))?;
+        let contents = String::from_utf8(contents).map_err(|err| {
+            make_err!(
+                Code::InvalidArgument,
+                "Persistent worker flagfile {} is not UTF-8: {err}",
+                path.display()
+            )
+        })?;
+        for line in contents.lines().rev() {
+            pending.push((line.to_string(), depth + 1));
+        }
+    }
+    Ok(arguments)
 }
 /// Maximum number of file-materialization (hardlink) or subdirectory
 /// recursion futures polled concurrently per directory level. Higher values
@@ -4095,204 +4187,335 @@ impl RunningActionImpl {
             .execution_configuration
             .persistent_workers
             .enabled
-            && let Some(wire_format_result) = action_supports_persistent_workers(&self.action_info)
+            && let Some(worker_request) = action_supports_persistent_workers(&self.action_info)
         {
-            match wire_format_result {
-                Ok(wire_format) => {
+            // The key and the request, or why this action runs one-shot.
+            let prepared = match worker_request {
+                // The process's working directory is its exec root for its
+                // whole life; Bazel never sets one, and an action that does
+                // cannot share a process with others.
+                Ok(_) if !command_proto.working_directory.is_empty() => Err(make_err!(
+                    Code::InvalidArgument,
+                    "A persistent worker action cannot set a working directory ({})",
+                    command_proto.working_directory
+                )),
+                Ok(worker_request) => {
                     let command_argv = os_args_to_strings(&args)?;
-                    // What a one-shot action gets, but for the sources that
-                    // belong to one action: a process that serves many
-                    // cannot carry a timeout, a side channel file or an
-                    // action directory.
-                    let env = self.action_environment(&command_proto, requested_timeout, None);
-                    let key = WorkerKey::from_argv(&command_argv, wire_format)?
-                        .with_env(env.into_iter().collect());
-                    let request = WorkRequest {
-                        arguments: persistent_worker_request_arguments(&command_argv),
-                        inputs: Vec::<PersistentWorkerInput>::new(),
-                        request_id: 0,
-                        cancel: false,
-                        verbosity: 0,
-                        sandbox_dir: command_directory.clone(),
-                    };
-                    let worker_cwd =
-                        PathBuf::from(&self.running_actions_manager.root_action_directory);
-
-                    // The wait for a process is bounded by the action's own
-                    // timeout as well as the pool's, and raced against the
-                    // kill: a cancelled action must not hold a slot, and a
-                    // short action cannot wait longer than it may run.
-                    let acquire_started = Instant::now();
-                    let acquire_bound = self
-                        .running_actions_manager
-                        .persistent_worker_pool
-                        .acquire_timeout()
-                        .min(self.timeout);
-                    let acquired = {
-                        let acquire_fut = self
-                            .running_actions_manager
-                            .persistent_worker_pool
-                            .acquire(key.clone(), &program, &worker_cwd);
-                        tokio::pin!(acquire_fut);
-                        tokio::select! {
-                            result = &mut acquire_fut => Some(result),
-                            _ = &mut kill_channel_rx => None,
-                            () = tokio::time::sleep(acquire_bound) => Some(Err(make_err!(
-                                Code::DeadlineExceeded,
-                                "No persistent worker came back within the action's remaining time ({acquire_bound:?})"
-                            ))),
-                        }
-                    };
-                    let Some(acquired) = acquired else {
-                        let command = args.join(OsStr::new(" ")).to_string_lossy().into_owned();
-                        self.record_persistent_worker_kill(command_proto, &command);
-                        return Ok(self);
-                    };
-                    match acquired {
-                        Ok(mut lease) => {
-                            self.metrics().persistent_worker_dispatches.inc();
-                            let timer = self.metrics().child_process.begin_timer();
-                            let execution_started = Instant::now();
-                            // What the pooled process and its children use
-                            // while they serve this request. The process is
-                            // shared, so nothing here is enforced against
-                            // the action's reservation; it is measured so
-                            // the sizing loop learns what the tool needs.
-                            // CPU is what the process spent from here on;
-                            // peak memory is the whole process, which holds
-                            // what earlier requests left in it.
-                            let sampler = lease.worker().pid().map(|pgid| {
-                                start_action_resource_usage_sampler(
-                                    pgid,
-                                    Ceilings {
-                                        memory_limit_kb: None,
-                                        disk_limit_kb: None,
-                                        over_limit_tx: None,
-                                        // A detached watch: the process
-                                        // outlives this action and serves
-                                        // others, so it is never a pressure
-                                        // kill's victim.
-                                        watch: Arc::new(ActionMemoryWatch::default()),
-                                        pod_near_limit: None,
-                                    },
-                                    // Its outcome is classified against no limit.
-                                    None,
-                                    None,
-                                    self.running_actions_manager.process_table.clone(),
-                                )
-                            });
-                            let dispatch_result = {
-                                let remaining =
-                                    self.timeout.saturating_sub(acquire_started.elapsed());
-                                let dispatch_fut =
-                                    lease.worker().dispatch_with_timeout(&request, remaining);
-                                tokio::pin!(dispatch_fut);
-                                tokio::select! {
-                                    result = &mut dispatch_fut => Some(result),
-                                    _ = &mut kill_channel_rx => None,
-                                }
-                            };
-                            let sampled_usage = match sampler {
-                                Some(sampler) => finish_action_resource_usage_sampler(sampler)
-                                    .await
-                                    .unwrap_or_default(),
-                                None => SampledResourceUsage::default(),
-                            };
-                            let response = match dispatch_result {
-                                Some(Ok(response)) => {
-                                    lease.release(true).await;
-                                    response
-                                }
-                                Some(Err(err)) => {
-                                    lease.release(false).await;
-                                    return Err(err).err_tip(|| {
-                                        format!("Dispatching action to persistent worker {key:?}")
-                                    });
-                                }
-                                None => {
-                                    drop(timer);
-                                    lease.release(false).await;
-                                    let command =
-                                        args.join(OsStr::new(" ")).to_string_lossy().into_owned();
-                                    self.record_persistent_worker_kill(command_proto, &command);
-                                    return Ok(self);
-                                }
-                            };
-                            timer.measure();
-
-                            if response.exit_code == 0 {
-                                self.metrics().child_process_success_error_code.inc();
-                            } else {
-                                self.metrics().child_process_failure_error_code.inc();
-                            }
-                            info!(?args, ?key, "Persistent worker command complete");
-                            let (memory_property, disk_property) = self
-                                .running_actions_manager
-                                .execution_configuration
-                                .resource_enforcement
-                                .as_ref()
-                                .map_or((None, None), |e| {
-                                    (
-                                        e.memory.as_ref().map(|m| m.property_name.as_str()),
-                                        e.disk_property_name.as_deref(),
-                                    )
-                                });
-                            let (outcome, enforced) =
-                                classify_outcome(None, None, sampled_usage.last_memory_kb, None);
-                            let fetched_input = self.state.lock().input_bytes;
-                            let resource_usage = Some(ActionResourceUsage {
-                                peak_memory_kb: sampled_usage.peak_memory_kb,
-                                cpu_time_ms: sampled_usage.cpu_time_ms,
-                                sampled: sampled_usage.peak_memory_kb > 0
-                                    || sampled_usage.cpu_time_ms > 0,
-                                operation_id: String::new(),
-                                worker_id: String::new(),
-                                wall_time_ms: u64::try_from(
-                                    execution_started.elapsed().as_millis(),
-                                )
-                                .unwrap_or(u64::MAX),
-                                peak_disk_kb: 0,
-                                outcome: outcome.into(),
-                                enforced,
-                                reserved: reservation_of(
-                                    &self.action_info.platform_properties,
-                                    memory_property,
-                                    disk_property,
-                                ),
-                                input_bytes: fetched_input.0,
-                                input_cached_bytes: fetched_input.1,
-                                ..Default::default()
-                            });
-                            {
-                                let mut state = self.state.lock();
-                                state.command_proto = Some(command_proto);
-                                state.execution_result = Some(RunningActionImplExecutionResult {
-                                    stdout: Bytes::new().into(),
-                                    stderr: Bytes::from(response.output).into(),
-                                    exit_code: response.exit_code,
-                                    resource_usage,
-                                });
-                                state.execution_metadata.execution_completed_timestamp =
-                                    (self.running_actions_manager.callbacks.now_fn)();
-                            }
-                            return Ok(self);
-                        }
-                        Err(err) => {
-                            self.metrics().persistent_worker_fallbacks.inc();
-                            info!(
-                                ?err,
-                                ?key,
-                                "Falling back to one-shot execution; persistent worker unavailable"
-                            );
-                        }
+                    match WorkerKey::from_argv(
+                        &command_argv,
+                        worker_request.wire_format,
+                        &worker_request.tool_key,
+                    ) {
+                        Ok(key) => Box::pin(persistent_worker_request_arguments(
+                            &command_argv,
+                            Path::new(&command_directory),
+                        ))
+                        .await
+                        .map(|arguments| (key, arguments)),
+                        Err(err) => Err(err),
                     }
                 }
-                Err(err) => {
-                    self.metrics().persistent_worker_fallbacks.inc();
-                    info!(
-                        ?err,
-                        "Falling back to one-shot execution; unsupported persistent worker protocol"
-                    );
+                Err(err) => Err(err),
+            };
+            // Left early (`break 'persistent`) when the action runs one-shot
+            // after all.
+            'persistent: {
+                match prepared {
+                    Ok((key, arguments)) => {
+                        // What a one-shot action gets, but for the sources that
+                        // belong to one action: a process that serves many
+                        // cannot carry a timeout, a side channel file or an
+                        // action directory.
+                        let env = self.action_environment(&command_proto, requested_timeout, None);
+                        let key = key.with_env(env.into_iter().collect());
+                        if self
+                            .running_actions_manager
+                            .persistent_worker_pool
+                            .is_known_non_worker(&key)
+                        {
+                            self.metrics().persistent_worker_fallbacks.inc();
+                            debug!(
+                                ?key,
+                                "Running one-shot; this tool did not start as a persistent worker before"
+                            );
+                            break 'persistent;
+                        }
+                        let request = WorkRequest {
+                            arguments,
+                            inputs: Vec::<PersistentWorkerInput>::new(),
+                            request_id: 0,
+                            cancel: false,
+                            verbosity: 0,
+                            sandbox_dir: command_directory.clone(),
+                        };
+                        let root_action_directory =
+                            PathBuf::from(&self.running_actions_manager.root_action_directory);
+                        let action_directory = PathBuf::from(&self.work_directory);
+
+                        // The wait for a process is bounded by the action's own
+                        // timeout as well as the pool's, and raced against the
+                        // kill: a cancelled action must not hold a slot, and a
+                        // short action cannot wait longer than it may run.
+                        let acquire_started = Instant::now();
+                        let acquire_bound = self
+                            .running_actions_manager
+                            .persistent_worker_pool
+                            .acquire_timeout()
+                            .min(self.timeout);
+                        let acquired = {
+                            // Boxed, as is everything awaited on this
+                            // path: inline, these futures would grow every
+                            // action's future, persistent or not.
+                            let mut acquire_fut = Box::pin(
+                                self.running_actions_manager.persistent_worker_pool.acquire(
+                                    key.clone(),
+                                    &root_action_directory,
+                                    &action_directory,
+                                ),
+                            );
+                            tokio::select! {
+                                result = &mut acquire_fut => Some(result),
+                                _ = &mut kill_channel_rx => None,
+                                () = tokio::time::sleep(acquire_bound) => Some(Err(make_err!(
+                                    Code::DeadlineExceeded,
+                                    "No persistent worker came back within the action's remaining time ({acquire_bound:?})"
+                                ))),
+                            }
+                        };
+                        let Some(acquired) = acquired else {
+                            let command = args.join(OsStr::new(" ")).to_string_lossy().into_owned();
+                            self.record_persistent_worker_kill(command_proto, &command);
+                            return Ok(self);
+                        };
+                        match acquired {
+                            Ok(mut lease) => {
+                                self.metrics().persistent_worker_dispatches.inc();
+                                let timer = self.metrics().child_process.begin_timer();
+                                let execution_started = Instant::now();
+                                // What the pooled process and its children use
+                                // while they serve this request. The process is
+                                // shared, so nothing here is enforced against
+                                // the action's reservation; it is measured so
+                                // the sizing loop learns what the tool needs.
+                                // CPU is what the process spent from here on;
+                                // peak memory is the whole process, which holds
+                                // what earlier requests left in it.
+                                let sampler = lease.worker().pid().map(|pgid| {
+                                    start_action_resource_usage_sampler(
+                                        pgid,
+                                        Ceilings {
+                                            memory_limit_kb: None,
+                                            disk_limit_kb: None,
+                                            over_limit_tx: None,
+                                            // A detached watch: the process
+                                            // outlives this action and serves
+                                            // others, so it is never a pressure
+                                            // kill's victim.
+                                            watch: Arc::new(ActionMemoryWatch::default()),
+                                            pod_near_limit: None,
+                                        },
+                                        // Its outcome is classified against no limit.
+                                        None,
+                                        None,
+                                        self.running_actions_manager.process_table.clone(),
+                                    )
+                                });
+                                let dispatch_result = {
+                                    let remaining =
+                                        self.timeout.saturating_sub(acquire_started.elapsed());
+                                    let mut dispatch_fut = Box::pin(
+                                        lease.worker().dispatch_with_timeout(&request, remaining),
+                                    );
+                                    tokio::select! {
+                                        result = &mut dispatch_fut => Some(result),
+                                        _ = &mut kill_channel_rx => None,
+                                    }
+                                };
+                                let sampled_usage = match sampler {
+                                    Some(sampler) => finish_action_resource_usage_sampler(sampler)
+                                        .await
+                                        .unwrap_or_default(),
+                                    None => SampledResourceUsage::default(),
+                                };
+                                let response = match dispatch_result {
+                                    Some(Ok(response)) => {
+                                        // What the tool wrote under its exec
+                                        // root goes where the results are
+                                        // uploaded from.
+                                        let collected = match lease.worker().exec_root() {
+                                            Some(exec_root) => {
+                                                Box::pin(exec_root.collect_outputs(
+                                                    &action_directory,
+                                                    &command_output_paths(&command_proto),
+                                                ))
+                                                .await
+                                            }
+                                            None => Ok(()),
+                                        };
+                                        if let Err(err) = collected {
+                                            lease.release(false).await;
+                                            return Err(err);
+                                        }
+                                        lease.release(true).await;
+                                        response
+                                    }
+                                    // A process that failed before its first
+                                    // response. It ran in its own exec root,
+                                    // so it touched nothing of the action's,
+                                    // and the action runs one-shot. One that
+                                    // exited on its own or answered garbage is
+                                    // not a persistent worker (a tool marked
+                                    // worker-capable because the execution
+                                    // platform says so for every action), and
+                                    // later actions for it run one-shot too.
+                                    // One ended by a signal crashed (the OOM
+                                    // killer) and is not judged. One that ran
+                                    // out of time is handled below.
+                                    Some(Err(err))
+                                        if lease.worker().request_count() == 0
+                                            && err.code != Code::DeadlineExceeded =>
+                                    {
+                                        drop(timer);
+                                        // Its exec root removed under it is
+                                        // no verdict on the tool either.
+                                        let exec_root_gone = lease
+                                            .worker()
+                                            .exec_root()
+                                            .is_some_and(|root| !root.path().is_dir());
+                                        let crashed = exec_root_gone
+                                            || Box::pin(
+                                                lease
+                                                    .worker()
+                                                    .ended_by_signal(Duration::from_millis(200)),
+                                            )
+                                            .await;
+                                        if crashed {
+                                            warn!(
+                                                ?key,
+                                                ?err,
+                                                "Persistent worker was killed before its first response; running this action one-shot"
+                                            );
+                                        } else {
+                                            self.running_actions_manager
+                                                .persistent_worker_pool
+                                                .mark_non_worker(&key);
+                                            warn!(
+                                                ?key,
+                                                ?err,
+                                                "Not a persistent worker: the process failed before its first response. Running this action, and later ones for this tool, one-shot"
+                                            );
+                                        }
+                                        lease.release(false).await;
+                                        self.metrics().persistent_worker_fallbacks.inc();
+                                        break 'persistent;
+                                    }
+                                    Some(Err(err)) => {
+                                        // A first request that ran out of time.
+                                        // NativeLink killed the process, so this
+                                        // is not evidence the tool is not a
+                                        // worker: a cold JavaBuilder looks the
+                                        // same as a program sitting on stdin.
+                                        // This attempt fails. The retry is
+                                        // allowed to pool again.
+                                        lease.release(false).await;
+                                        return Err(err).err_tip(|| {
+                                            format!(
+                                                "Dispatching action to persistent worker {key:?}"
+                                            )
+                                        });
+                                    }
+                                    None => {
+                                        drop(timer);
+                                        lease.release(false).await;
+                                        let command = args
+                                            .join(OsStr::new(" "))
+                                            .to_string_lossy()
+                                            .into_owned();
+                                        self.record_persistent_worker_kill(command_proto, &command);
+                                        return Ok(self);
+                                    }
+                                };
+                                timer.measure();
+
+                                if response.exit_code == 0 {
+                                    self.metrics().child_process_success_error_code.inc();
+                                } else {
+                                    self.metrics().child_process_failure_error_code.inc();
+                                }
+                                info!(?args, ?key, "Persistent worker command complete");
+                                let (memory_property, disk_property) = self
+                                    .running_actions_manager
+                                    .execution_configuration
+                                    .resource_enforcement
+                                    .as_ref()
+                                    .map_or((None, None), |e| {
+                                        (
+                                            e.memory.as_ref().map(|m| m.property_name.as_str()),
+                                            e.disk_property_name.as_deref(),
+                                        )
+                                    });
+                                let (outcome, enforced) = classify_outcome(
+                                    None,
+                                    None,
+                                    sampled_usage.last_memory_kb,
+                                    None,
+                                );
+                                let fetched_input = self.state.lock().input_bytes;
+                                let resource_usage = Some(ActionResourceUsage {
+                                    peak_memory_kb: sampled_usage.peak_memory_kb,
+                                    cpu_time_ms: sampled_usage.cpu_time_ms,
+                                    sampled: sampled_usage.peak_memory_kb > 0
+                                        || sampled_usage.cpu_time_ms > 0,
+                                    operation_id: String::new(),
+                                    worker_id: String::new(),
+                                    wall_time_ms: u64::try_from(
+                                        execution_started.elapsed().as_millis(),
+                                    )
+                                    .unwrap_or(u64::MAX),
+                                    peak_disk_kb: 0,
+                                    outcome: outcome.into(),
+                                    enforced,
+                                    reserved: reservation_of(
+                                        &self.action_info.platform_properties,
+                                        memory_property,
+                                        disk_property,
+                                    ),
+                                    input_bytes: fetched_input.0,
+                                    input_cached_bytes: fetched_input.1,
+                                    ..Default::default()
+                                });
+                                {
+                                    let mut state = self.state.lock();
+                                    state.command_proto = Some(command_proto);
+                                    state.execution_result =
+                                        Some(RunningActionImplExecutionResult {
+                                            stdout: Bytes::new().into(),
+                                            stderr: Bytes::from(response.output).into(),
+                                            exit_code: response.exit_code,
+                                            resource_usage,
+                                        });
+                                    state.execution_metadata.execution_completed_timestamp =
+                                        (self.running_actions_manager.callbacks.now_fn)();
+                                }
+                                return Ok(self);
+                            }
+                            Err(err) => {
+                                self.metrics().persistent_worker_fallbacks.inc();
+                                info!(
+                                    ?err,
+                                    ?key,
+                                    "Falling back to one-shot execution; persistent worker unavailable"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.metrics().persistent_worker_fallbacks.inc();
+                        info!(
+                            ?err,
+                            "Falling back to one-shot execution; not a persistent worker request this worker can serve"
+                        );
+                    }
                 }
             }
         }
@@ -6311,6 +6534,13 @@ impl RunningActionsManagerImpl {
             .get_arc()
             .err_tip(|| "FilesystemStore's internal Arc was lost")?;
         let (action_done_tx, _) = watch::channel(());
+        // Exec roots a previous process left: none of their workers runs.
+        let stale_exec_roots = Path::new(&args.root_action_directory).join(EXEC_ROOTS_DIR);
+        if let Err(err) = std::fs::remove_dir_all(&stale_exec_roots)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(path = %stale_exec_roots.display(), ?err, "Could not remove stale persistent worker exec roots");
+        }
         let persistent_worker_pool =
             PersistentWorkerPool::new(args.execution_configuration.persistent_workers.pool);
         let persistent_worker_sweeper = persistent_worker_pool.spawn_sweeper();
@@ -6637,6 +6867,10 @@ impl RunningActionsManagerImpl {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
+            // The persistent worker pool's exec roots, not an action's.
+            if name == EXEC_ROOTS_DIR {
+                continue;
+            }
             // A running action's directory is not the sweep's to touch, and
             // its cleanup waits on the mark, so the mark is taken only for
             // an unowned directory and given back at once if the directory

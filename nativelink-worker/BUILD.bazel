@@ -16,6 +16,7 @@ rust_library(
         "src/input_mounts.rs",
         "src/lib.rs",
         "src/local_worker.rs",
+        "src/persistent_worker/exec_root.rs",
         "src/persistent_worker/live_worker.rs",
         "src/persistent_worker/mod.rs",
         "src/persistent_worker/pool.rs",
