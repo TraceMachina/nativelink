@@ -290,7 +290,10 @@ fleet's size ladder: named points with `cpu_count`, `memory_kb` and
 its numbers on every dimension the class names. An action the sketch has
 nothing for takes the class picked by `class_by_mnemonic`, then
 `class_by_timeout` (Bazel test sizes arrive as timeouts), then
-`default_class`; without classes the raw `cold_start` numbers apply. With
+`default_class`; without classes the raw `cold_start` numbers apply. For a
+broad mnemonic such as `TestRunner`, the size of the mnemonic alone is the
+size of its heaviest targets. `mnemonic_fallback: false` leaves that step
+out, so a new target takes those rules until it has been measured itself. With
 `memory_escalation.ladder_kb` set to the classes' memory values, a memory
 kill steps the reservation to the next class instead of scaling it, and a
 kill at the top class fails the action.
