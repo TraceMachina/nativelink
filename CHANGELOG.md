@@ -3,6 +3,36 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.10.3](https://github.com/TraceMachina/nativelink/compare/v1.10.2..v1.10.3) - 2026-12-18
+
+### Upgrade and rollback
+
+- Existing configs upgrade to v1.10.3 unchanged. `mnemonic_fallback` on the
+  historical resource scheduler is optional and defaults to `true` (today's
+  behaviour); remove `mnemonic_fallback` from your config before rolling back
+  to v1.10.2 because unknown config fields are rejected.
+- `CompressionStore::has_with_results` now reads `Footer.uncompressed_data_size`
+  from the frame footer concurrently (up to 64 in flight) instead of returning
+  `digest.size_bytes()`, fixing `DATA_LOSS` errors when `FastSlowStore` fills a
+  compressed Action Cache entry. Corrupted or unreadable footers now report
+  `None` for that key only rather than failing the whole batch.
+
+### ⛰️  Features
+
+- *(scheduler)* let historical hints skip the mnemonic-alone size ([#3471](https://github.com/TraceMachina/nativelink/issues/3471)) - ([cdd39b3](https://github.com/TraceMachina/nativelink/commit/cdd39b3a8fe9aa47ba6dd5ca8d606e2c719e01c7))
+
+### 🐛 Bug Fixes
+
+- *(store)* report compression-store payload size from the frame footer ([#3230](https://github.com/TraceMachina/nativelink/issues/3230)) - ([0d18eea](https://github.com/TraceMachina/nativelink/commit/0d18eeab379a840528584b3b20f7ad220ec8d41d))
+
+### 🧪 Testing & CI
+
+- Bind test listeners on the socket the OS assigned. ([#3430](https://github.com/TraceMachina/nativelink/issues/3430)) - ([1fc1cde](https://github.com/TraceMachina/nativelink/commit/1fc1cde5737545447b5020b41301ccf90c5060dd))
+
+### ⬆️ Bumps & Version Updates
+
+- *(docker)* refresh Noble curl and ca-certificates package pins ([#3473](https://github.com/TraceMachina/nativelink/issues/3473)) - ([a053fb3](https://github.com/TraceMachina/nativelink/commit/a053fb3e16bb7f69a3a182d245e9e1f59d66be34))
+
 ## [1.10.2](https://github.com/TraceMachina/nativelink/compare/v1.10.1..v1.10.2) - 2026-12-17
 
 ### Upgrade and rollback
