@@ -217,6 +217,9 @@ pub struct Server {
     pub root_futures: Vec<Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>>,
     pub single_use_enabled: bool,
     pub single_use_complete_rx: oneshot::Receiver<()>,
+    /// The address each listener bound, in configuration order. A configured
+    /// port of `0` is the port the OS assigned, and that socket stays open.
+    pub bound_addresses: Vec<SocketAddr>,
     #[cfg(test)]
     action_schedulers: Vec<Weak<dyn KnownPlatformPropertyProvider>>,
 }
@@ -371,6 +374,7 @@ async fn construct_server(
     }
 
     let mut root_futures: Vec<BoxFuture<Result<(), Error>>> = Vec::new();
+    let mut bound_addresses: Vec<SocketAddr> = Vec::new();
     let (single_use_complete_tx, single_use_complete_rx) = oneshot::channel();
     let mut single_use_complete_tx = Some(single_use_complete_tx);
     let single_use_enabled = cfg.workers.as_ref().is_some_and(|workers| {
@@ -817,6 +821,15 @@ async fn construct_server(
             _ => Error::from_std_err(Code::Internal, &e)
                 .append(format!("Failed to bind to socket address '{socket_addr}'")),
         })?;
+        // `socket_addr` is still port 0 when that is what the config asked
+        // for. The assigned port is the one the listener holds.
+        let bound_addr = tcp_listener.local_addr().err_tip(|| {
+            format!(
+                "Getting the address bound for '{}'",
+                http_config.socket_address
+            )
+        })?;
+        bound_addresses.push(bound_addr);
         let mut http = auto::Builder::new(TaskExecutor::default());
         http.http2().timer(TokioTimer::new());
 
@@ -864,7 +877,7 @@ async fn construct_server(
         if let Some(value) = http_config.experimental_http2_max_header_list_size {
             http.http2().max_header_list_size(value);
         }
-        info!("Ready, listening on {socket_addr}",);
+        info!("Ready, listening on {bound_addr}",);
         // Changed to tell every connection to go away; closed once all of
         // them have ended.
         let (go_away_tx, go_away_rx) = watch::channel(());
@@ -889,7 +902,7 @@ async fn construct_server(
                                 info!(
                                     target: "nativelink::services",
                                     ?remote_addr,
-                                    ?socket_addr,
+                                    ?bound_addr,
                                     "Client connected"
                                 );
 
@@ -903,7 +916,7 @@ async fn construct_server(
                                     fut: error_span!(
                                         "http_connection",
                                         remote_addr = %remote_addr,
-                                        socket_addr = %socket_addr,
+                                        socket_addr = %bound_addr,
                                     ).in_scope(|| async move {
                                         let connected_at = std::time::Instant::now();
                                         let go_away = async { drop(go_away_rx.changed().await) };
@@ -976,7 +989,7 @@ async fn construct_server(
                                     }),
                                     target: "nativelink::services",
                                     ?remote_addr,
-                                    ?socket_addr,
+                                    ?bound_addr,
                                 );
                             },
                             Err(err) => {
@@ -991,9 +1004,9 @@ async fn construct_server(
             drop(tcp_listener);
             go_away_tx.send_replace(());
             drop(go_away_rx);
-            info!(%socket_addr, "Stopped listening for shutdown, draining connections");
+            info!(%bound_addr, "Stopped listening for shutdown, draining connections");
             if timeout(drain_timeout, go_away_tx.closed()).await.is_err() {
-                warn!(%socket_addr, ?drain_timeout, "Connections still open at the shutdown drain deadline");
+                warn!(%bound_addr, ?drain_timeout, "Connections still open at the shutdown drain deadline");
             }
             drop(shutdown_guard);
             // The exit ends this, not a return: with every root future done,
@@ -1110,6 +1123,7 @@ async fn construct_server(
         root_futures,
         single_use_enabled,
         single_use_complete_rx,
+        bound_addresses,
         #[cfg(test)]
         action_schedulers: action_scheduler_refs,
     })
@@ -1161,6 +1175,10 @@ mod tests {
     }
 
     /// Ask the OS for a currently-free TCP port.
+    ///
+    /// The socket is closed before this returns, so the port may be taken
+    /// before a later bind. A test that starts a listener configures port `0`
+    /// and reads [`Server::bound_addresses`].
     fn get_ephemeral_port() -> Result<u16, Error> {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
             .err_tip(|| "Binding an ephemeral port for test server")?;
@@ -1200,24 +1218,24 @@ mod tests {
     async fn build_server_boots() -> Result<(), Error> {
         let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
         let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
-        let port = get_ephemeral_port()?;
-        let config = CasConfig::try_from_json5_str(&format!(
-            r#"{{ stores: [], servers: [
-        {{
+        let config = CasConfig::try_from_json5_str(
+            r#"{ stores: [], servers: [
+        {
             name: "test_server",
-            listener: {{
-                http: {{
-                    socket_address: "0.0.0.0:{port}",
-                }},
-            }},
-            services: {{
-                health: {{}},
-            }},
-        }},
-        ] }}"#
-        ))
+            listener: {
+                http: {
+                    socket_address: "0.0.0.0:0",
+                },
+            },
+            services: {
+                health: {},
+            },
+        },
+        ] }"#,
+        )
         .unwrap();
         let server = build_server(config, shutdown_tx, scheduler_shutdown_tx).await?;
+        let port = server.bound_addresses[0].port();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
             .build()?;
@@ -1235,20 +1253,21 @@ mod tests {
         Ok(())
     }
 
-    /// A CAS serving `ByteStream` on `port` in the background, its connections
-    /// drained for at most `drain_s` seconds at shutdown.
+    /// A CAS serving `ByteStream` in the background, its connections drained
+    /// for at most `drain_s` seconds at shutdown. The port is the one the
+    /// listener bound.
     async fn serve_bytestream(
-        port: u16,
         drain_s: u64,
         shutdown_tx: &broadcast::Sender<ShutdownGuard>,
-    ) -> Result<ByteStreamClient<tonic::transport::Channel>, Box<dyn core::error::Error>> {
+    ) -> Result<(u16, ByteStreamClient<tonic::transport::Channel>), Box<dyn core::error::Error>>
+    {
         let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
         let config = CasConfig::try_from_json5_str(&format!(
             r#"{{
                 stores: [ {{ name: "CAS", memory: {{}} }} ],
                 servers: [{{
                     listener: {{ http: {{
-                        socket_address: "127.0.0.1:{port}",
+                        socket_address: "127.0.0.1:0",
                         shutdown_drain_timeout_s: {drain_s},
                     }} }},
                     services: {{ bytestream: [ {{ instance_name: "", cas_store: "CAS" }} ] }},
@@ -1256,6 +1275,7 @@ mod tests {
             }}"#
         ))?;
         let server = build_server(config, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
+        let port = server.bound_addresses[0].port();
         drop(background_spawn!(
             "server",
             try_join_all(server.root_futures)
@@ -1263,7 +1283,7 @@ mod tests {
         let channel = tonic::transport::Endpoint::try_from(format!("http://127.0.0.1:{port}"))?
             .connect()
             .await?;
-        Ok(ByteStreamClient::new(channel))
+        Ok((port, ByteStreamClient::new(channel)))
     }
 
     /// Waits until a connection to `port` is refused.
@@ -1336,8 +1356,7 @@ mod tests {
         const SIZE: usize = 16 * 1024 * 1024;
         const WRITE_SIZE: usize = 1024 * 1024;
         let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
-        let port = get_ephemeral_port()?;
-        let mut client = serve_bytestream(port, 60, &shutdown_tx).await?;
+        let (port, mut client) = serve_bytestream(60, &shutdown_tx).await?;
 
         let stored = format!("blobs/{}/{SIZE}", "bb".repeat(32));
         let upload_name = format!("uploads/5c3d4e6f-1389-4ab5-b188-4a59f22ceb4b/{stored}");
@@ -1404,8 +1423,7 @@ mod tests {
     async fn shutdown_waits_no_longer_than_the_drain_deadline()
     -> Result<(), Box<dyn core::error::Error>> {
         let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
-        let port = get_ephemeral_port()?;
-        let client = serve_bytestream(port, 1, &shutdown_tx).await?;
+        let (_port, client) = serve_bytestream(1, &shutdown_tx).await?;
         let upload = format!(
             "uploads/4dcec57e-1389-4ab5-b188-4a59f22ceb4b/blobs/{}/1024",
             "aa".repeat(32)
@@ -1431,8 +1449,7 @@ mod tests {
     async fn shutdown_does_not_wait_with_a_drain_timeout_of_0()
     -> Result<(), Box<dyn core::error::Error>> {
         let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
-        let port = get_ephemeral_port()?;
-        let client = serve_bytestream(port, 0, &shutdown_tx).await?;
+        let (_port, client) = serve_bytestream(0, &shutdown_tx).await?;
         let upload = format!(
             "uploads/4dcec57e-1389-4ab5-b188-4a59f22ceb4b/blobs/{}/1024",
             "aa".repeat(32)
@@ -1454,24 +1471,28 @@ mod tests {
     -> Result<(), Box<dyn core::error::Error>> {
         let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
         let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
-        let (workers, cas) = (get_ephemeral_port()?, get_ephemeral_port()?);
-        let config = CasConfig::try_from_json5_str(&format!(
-            r#"{{
-                stores: [ {{ name: "CAS", memory: {{}} }} ],
-                schedulers: [ {{ name: "MAIN", simple: {{}} }} ],
+        let config = CasConfig::try_from_json5_str(
+            r#"{
+                stores: [ { name: "CAS", memory: {} } ],
+                schedulers: [ { name: "MAIN", simple: {} } ],
                 servers: [
-                    {{
-                        listener: {{ http: {{ socket_address: "127.0.0.1:{workers}" }} }},
-                        services: {{ worker_api: {{ scheduler: "MAIN" }} }},
-                    }},
-                    {{
-                        listener: {{ http: {{ socket_address: "127.0.0.1:{cas}" }} }},
-                        services: {{ bytestream: [ {{ instance_name: "", cas_store: "CAS" }} ] }},
-                    }},
+                    {
+                        listener: { http: { socket_address: "127.0.0.1:0" } },
+                        services: { worker_api: { scheduler: "MAIN" } },
+                    },
+                    {
+                        listener: { http: { socket_address: "127.0.0.1:0" } },
+                        services: { bytestream: [ { instance_name: "", cas_store: "CAS" } ] },
+                    },
                 ],
-            }}"#
-        ))?;
+            }"#,
+        )?;
         let server = build_server(config, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
+        let [workers, cas] = server.bound_addresses.as_slice() else {
+            return Err("expected a worker listener and a CAS listener".into());
+        };
+        let workers = *workers;
+        let cas = cas.port();
         drop(background_spawn!(
             "server",
             try_join_all(server.root_futures)
@@ -1479,7 +1500,7 @@ mod tests {
 
         shutdown_tx.send(ShutdownGuard::default())?;
         refused(cas).await?;
-        TcpStream::connect(("127.0.0.1", workers)).await?;
+        TcpStream::connect(workers).await?;
         Ok(())
     }
 
@@ -2029,14 +2050,13 @@ mod tests {
                         self.write("workers.crl", &pem("X509 CRL", crl))
                     )
                 });
-                let port = get_ephemeral_port()?;
                 let (cert, key) = server;
                 let config = CasConfig::try_from_json5_str(&format!(
                     r#"{{
                         stores: [],
                         servers: [{{
                             listener: {{ http: {{
-                                socket_address: "127.0.0.1:{port}",
+                                socket_address: "127.0.0.1:0",
                                 tls: {{
                                     cert_file: {cert:?},
                                     key_file: {key:?},
@@ -2051,6 +2071,7 @@ mod tests {
                 let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
                 let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
                 let server = build_server(config, shutdown_tx, scheduler_shutdown_tx).await?;
+                let port = server.bound_addresses[0].port();
                 Ok((
                     port,
                     spawn!("mtls_test_server", try_join_all(server.root_futures)),
