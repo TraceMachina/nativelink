@@ -4206,10 +4206,10 @@ impl RunningActionImpl {
                         worker_request.wire_format,
                         &worker_request.tool_key,
                     ) {
-                        Ok(key) => persistent_worker_request_arguments(
+                        Ok(key) => Box::pin(persistent_worker_request_arguments(
                             &command_argv,
                             Path::new(&command_directory),
-                        )
+                        ))
                         .await
                         .map(|arguments| (key, arguments)),
                         Err(err) => Err(err),
@@ -4263,11 +4263,16 @@ impl RunningActionImpl {
                             .acquire_timeout()
                             .min(self.timeout);
                         let acquired = {
-                            let acquire_fut = self
-                                .running_actions_manager
-                                .persistent_worker_pool
-                                .acquire(key.clone(), &root_action_directory, &action_directory);
-                            tokio::pin!(acquire_fut);
+                            // Boxed, as is everything awaited on this
+                            // path: inline, these futures would grow every
+                            // action's future, persistent or not.
+                            let mut acquire_fut = Box::pin(
+                                self.running_actions_manager.persistent_worker_pool.acquire(
+                                    key.clone(),
+                                    &root_action_directory,
+                                    &action_directory,
+                                ),
+                            );
                             tokio::select! {
                                 result = &mut acquire_fut => Some(result),
                                 _ = &mut kill_channel_rx => None,
@@ -4318,9 +4323,9 @@ impl RunningActionImpl {
                                 let dispatch_result = {
                                     let remaining =
                                         self.timeout.saturating_sub(acquire_started.elapsed());
-                                    let dispatch_fut =
-                                        lease.worker().dispatch_with_timeout(&request, remaining);
-                                    tokio::pin!(dispatch_fut);
+                                    let mut dispatch_fut = Box::pin(
+                                        lease.worker().dispatch_with_timeout(&request, remaining),
+                                    );
                                     tokio::select! {
                                         result = &mut dispatch_fut => Some(result),
                                         _ = &mut kill_channel_rx => None,
@@ -4339,12 +4344,11 @@ impl RunningActionImpl {
                                         // uploaded from.
                                         let collected = match lease.worker().exec_root() {
                                             Some(exec_root) => {
-                                                exec_root
-                                                    .collect_outputs(
-                                                        &action_directory,
-                                                        &command_output_paths(&command_proto),
-                                                    )
-                                                    .await
+                                                Box::pin(exec_root.collect_outputs(
+                                                    &action_directory,
+                                                    &command_output_paths(&command_proto),
+                                                ))
+                                                .await
                                             }
                                             None => Ok(()),
                                         };
@@ -4379,10 +4383,12 @@ impl RunningActionImpl {
                                             .exec_root()
                                             .is_some_and(|root| !root.path().is_dir());
                                         let crashed = exec_root_gone
-                                            || lease
-                                                .worker()
-                                                .ended_by_signal(Duration::from_millis(200))
-                                                .await;
+                                            || Box::pin(
+                                                lease
+                                                    .worker()
+                                                    .ended_by_signal(Duration::from_millis(200)),
+                                            )
+                                            .await;
                                         if crashed {
                                             warn!(
                                                 ?key,

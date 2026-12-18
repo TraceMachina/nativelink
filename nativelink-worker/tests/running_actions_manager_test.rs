@@ -11296,6 +11296,17 @@ done
             properties: &[(&str, &str)],
             timeout: Option<Duration>,
         ) -> Result<(String, i32), Error> {
+            // Boxed: an action's future is large, and a test that awaits
+            // several inline holds them on the test thread's stack.
+            Box::pin(self.run_boxed(worker, properties, timeout)).await
+        }
+
+        async fn run_boxed(
+            &self,
+            worker: &'static str,
+            properties: &[(&str, &str)],
+            timeout: Option<Duration>,
+        ) -> Result<(String, i32), Error> {
             let platform = Platform {
                 properties: properties
                     .iter()
