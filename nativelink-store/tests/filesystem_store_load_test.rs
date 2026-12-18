@@ -56,6 +56,10 @@
 //! 11. All 10   — Head-to-head standardized mixed-RBE throughput & latency
 //!     benchmark across all 10 filesystem profiles with SHA-256 verification on
 //!     every read.
+//! 12. All 10   — Large-blob (`20 MiB`) sustained streaming benchmark across
+//!     all 10 profiles with immediate per-profile directory deletion.
+//! 13. All 10   — Small-blob (`4 KiB`) high-IOPS + 256-key `FindMissingBlobs`
+//!     benchmark across all 10 profiles with immediate per-profile deletion.
 //!
 //! Set `NL_LOADTEST_SCALE=<N>` (default `1`, max `100`; e.g. `20` for 20x soak)
 //! to multiply workload volume.
@@ -3018,6 +3022,151 @@ async fn loadtest_10_smb_shared_multinode_ac_cas_remove_and_restart_churn() -> R
     Ok(())
 }
 
+/// Fast deterministic generator for multi-MiB blobs: seeds a 64 KiB block with
+/// `SmallRng` and stamps each 64 KiB page with `(id, page_idx)` before hashing.
+fn make_large_blob(seed: u64, id: u64, len: usize) -> (DigestInfo, Bytes) {
+    const PAGE: usize = 64 * 1024;
+    let mut rng = SmallRng::seed_from_u64(seed ^ id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut template = vec![0u8; PAGE];
+    rng.fill(&mut template[..]);
+    let mut data = vec![0u8; len];
+    for (page_idx, chunk) in data.chunks_mut(PAGE).enumerate() {
+        chunk.copy_from_slice(&template[..chunk.len()]);
+        if chunk.len() >= 16 {
+            chunk[0..8].copy_from_slice(&id.to_le_bytes());
+            chunk[8..16].copy_from_slice(&(page_idx as u64).to_le_bytes());
+        }
+    }
+    let hash: [u8; 32] = Sha256::digest(&data).into();
+    let digest = DigestInfo::new(hash, len as u64);
+    (digest, Bytes::from(data))
+}
+
+struct ProfileCase {
+    label: &'static str,
+    fs_type: FilesystemType,
+    expected_type: ResolvedFilesystemType,
+    expected_sync: ResolvedSyncMode,
+    shard_depth: Option<u8>,
+    expected_depth: u8,
+    expected_read_buf: usize,
+    shared_storage: bool,
+    node_count: usize,
+}
+
+const ALL_10_PROFILES: [ProfileCase; 10] = [
+    ProfileCase {
+        label: "local",
+        fs_type: FilesystemType::Local,
+        expected_type: ResolvedFilesystemType::Local,
+        expected_sync: ResolvedSyncMode::Full,
+        shard_depth: None,
+        expected_depth: 0,
+        expected_read_buf: 32 * 1024,
+        shared_storage: false,
+        node_count: 1,
+    },
+    ProfileCase {
+        label: "tmpfs",
+        fs_type: FilesystemType::Tmpfs,
+        expected_type: ResolvedFilesystemType::Tmpfs,
+        expected_sync: ResolvedSyncMode::None,
+        shard_depth: None,
+        expected_depth: 0,
+        expected_read_buf: 32 * 1024,
+        shared_storage: false,
+        node_count: 1,
+    },
+    ProfileCase {
+        label: "lustre",
+        fs_type: FilesystemType::Lustre,
+        expected_type: ResolvedFilesystemType::Lustre,
+        expected_sync: ResolvedSyncMode::Data,
+        shard_depth: None,
+        expected_depth: 1,
+        expected_read_buf: 1024 * 1024,
+        shared_storage: true,
+        node_count: 4,
+    },
+    ProfileCase {
+        label: "nfs",
+        fs_type: FilesystemType::Nfs,
+        expected_type: ResolvedFilesystemType::Nfs,
+        expected_sync: ResolvedSyncMode::None,
+        shard_depth: None,
+        expected_depth: 1,
+        expected_read_buf: 256 * 1024,
+        shared_storage: true,
+        node_count: 4,
+    },
+    ProfileCase {
+        label: "cephfs",
+        fs_type: FilesystemType::CephFs,
+        expected_type: ResolvedFilesystemType::CephFs,
+        expected_sync: ResolvedSyncMode::Data,
+        shard_depth: Some(2),
+        expected_depth: 2,
+        expected_read_buf: 1024 * 1024,
+        shared_storage: true,
+        node_count: 4,
+    },
+    ProfileCase {
+        label: "gpfs",
+        fs_type: FilesystemType::Gpfs,
+        expected_type: ResolvedFilesystemType::Gpfs,
+        expected_sync: ResolvedSyncMode::Data,
+        shard_depth: None,
+        expected_depth: 1,
+        expected_read_buf: 1024 * 1024,
+        shared_storage: true,
+        node_count: 4,
+    },
+    ProfileCase {
+        label: "beegfs",
+        fs_type: FilesystemType::BeeGfs,
+        expected_type: ResolvedFilesystemType::BeeGfs,
+        expected_sync: ResolvedSyncMode::Data,
+        shard_depth: None,
+        expected_depth: 1,
+        expected_read_buf: 1024 * 1024,
+        shared_storage: true,
+        node_count: 4,
+    },
+    ProfileCase {
+        label: "weka",
+        fs_type: FilesystemType::Weka,
+        expected_type: ResolvedFilesystemType::Weka,
+        expected_sync: ResolvedSyncMode::Data,
+        shard_depth: None,
+        expected_depth: 1,
+        expected_read_buf: 512 * 1024,
+        shared_storage: true,
+        node_count: 4,
+    },
+    ProfileCase {
+        label: "fuse",
+        fs_type: FilesystemType::Fuse,
+        expected_type: ResolvedFilesystemType::Fuse,
+        expected_sync: ResolvedSyncMode::Data,
+        shard_depth: None,
+        expected_depth: 1,
+        expected_read_buf: 512 * 1024,
+        shared_storage: true,
+        node_count: 4,
+    },
+    ProfileCase {
+        label: "smb",
+        fs_type: FilesystemType::Smb,
+        expected_type: ResolvedFilesystemType::Smb,
+        expected_sync: ResolvedSyncMode::Data,
+        shard_depth: None,
+        expected_depth: 1,
+        expected_read_buf: 256 * 1024,
+        shared_storage: true,
+        node_count: 4,
+    },
+];
+
 /// Scenario 11 (All 10 profiles head-to-head): Runs the exact same mixed RBE
 /// workload (small 4 KiB + medium 64 KiB + large 1 MiB blobs + cross-node
 /// `has_with_results` + SHA-256 verified reads + `check_health()`) sequentially
@@ -3025,18 +3174,6 @@ async fn loadtest_10_smb_shared_multinode_ac_cas_remove_and_restart_churn() -> R
 /// `nfs`, `cephfs`, `gpfs`, `beegfs`, `weka`, `fuse`, `smb`).
 #[nativelink_test(flavor = "multi_thread", worker_threads = 8)]
 async fn loadtest_11_comparative_all_10_filesystem_profiles() -> Result<(), Error> {
-    struct ProfileCase {
-        label: &'static str,
-        fs_type: FilesystemType,
-        expected_type: ResolvedFilesystemType,
-        expected_sync: ResolvedSyncMode,
-        shard_depth: Option<u8>,
-        expected_depth: u8,
-        expected_read_buf: usize,
-        shared_storage: bool,
-        node_count: usize,
-    }
-
     ensure_open_file_limit();
     let scale = load_scale();
     let baseline_fds = fs::get_open_files_for_test();
@@ -3066,120 +3203,7 @@ async fn loadtest_11_comparative_all_10_filesystem_profiles() -> Result<(), Erro
             .collect(),
     );
 
-    let profiles = [
-        ProfileCase {
-            label: "local",
-            fs_type: FilesystemType::Local,
-            expected_type: ResolvedFilesystemType::Local,
-            expected_sync: ResolvedSyncMode::Full,
-            shard_depth: None,
-            expected_depth: 0,
-            expected_read_buf: 32 * 1024,
-            shared_storage: false,
-            node_count: 1,
-        },
-        ProfileCase {
-            label: "tmpfs",
-            fs_type: FilesystemType::Tmpfs,
-            expected_type: ResolvedFilesystemType::Tmpfs,
-            expected_sync: ResolvedSyncMode::None,
-            shard_depth: None,
-            expected_depth: 0,
-            expected_read_buf: 32 * 1024,
-            shared_storage: false,
-            node_count: 1,
-        },
-        ProfileCase {
-            label: "lustre",
-            fs_type: FilesystemType::Lustre,
-            expected_type: ResolvedFilesystemType::Lustre,
-            expected_sync: ResolvedSyncMode::Data,
-            shard_depth: None,
-            expected_depth: 1,
-            expected_read_buf: 1024 * 1024,
-            shared_storage: true,
-            node_count: 4,
-        },
-        ProfileCase {
-            label: "nfs",
-            fs_type: FilesystemType::Nfs,
-            expected_type: ResolvedFilesystemType::Nfs,
-            expected_sync: ResolvedSyncMode::None,
-            shard_depth: None,
-            expected_depth: 1,
-            expected_read_buf: 256 * 1024,
-            shared_storage: true,
-            node_count: 4,
-        },
-        ProfileCase {
-            label: "cephfs",
-            fs_type: FilesystemType::CephFs,
-            expected_type: ResolvedFilesystemType::CephFs,
-            expected_sync: ResolvedSyncMode::Data,
-            shard_depth: Some(2),
-            expected_depth: 2,
-            expected_read_buf: 1024 * 1024,
-            shared_storage: true,
-            node_count: 4,
-        },
-        ProfileCase {
-            label: "gpfs",
-            fs_type: FilesystemType::Gpfs,
-            expected_type: ResolvedFilesystemType::Gpfs,
-            expected_sync: ResolvedSyncMode::Data,
-            shard_depth: None,
-            expected_depth: 1,
-            expected_read_buf: 1024 * 1024,
-            shared_storage: true,
-            node_count: 4,
-        },
-        ProfileCase {
-            label: "beegfs",
-            fs_type: FilesystemType::BeeGfs,
-            expected_type: ResolvedFilesystemType::BeeGfs,
-            expected_sync: ResolvedSyncMode::Data,
-            shard_depth: None,
-            expected_depth: 1,
-            expected_read_buf: 1024 * 1024,
-            shared_storage: true,
-            node_count: 4,
-        },
-        ProfileCase {
-            label: "weka",
-            fs_type: FilesystemType::Weka,
-            expected_type: ResolvedFilesystemType::Weka,
-            expected_sync: ResolvedSyncMode::Data,
-            shard_depth: None,
-            expected_depth: 1,
-            expected_read_buf: 512 * 1024,
-            shared_storage: true,
-            node_count: 4,
-        },
-        ProfileCase {
-            label: "fuse",
-            fs_type: FilesystemType::Fuse,
-            expected_type: ResolvedFilesystemType::Fuse,
-            expected_sync: ResolvedSyncMode::Data,
-            shard_depth: None,
-            expected_depth: 1,
-            expected_read_buf: 512 * 1024,
-            shared_storage: true,
-            node_count: 4,
-        },
-        ProfileCase {
-            label: "smb",
-            fs_type: FilesystemType::Smb,
-            expected_type: ResolvedFilesystemType::Smb,
-            expected_sync: ResolvedSyncMode::Data,
-            shard_depth: None,
-            expected_depth: 1,
-            expected_read_buf: 256 * 1024,
-            shared_storage: true,
-            node_count: 4,
-        },
-    ];
-
-    for case in &profiles {
+    for case in &ALL_10_PROFILES {
         // ScopedStoreDirs drops and cleans up disk immediately at the end of
         // every iteration so 20x across all 10 profiles never fills disk!
         let dirs = ScopedStoreDirs::new(&format!("bench_{}", case.label));
@@ -3320,6 +3344,358 @@ async fn loadtest_11_comparative_all_10_filesystem_profiles() -> Result<(), Erro
 
         drop(stores);
         drop(dirs);
+    }
+
+    wait_for_open_files(baseline_fds).await;
+    Ok(())
+}
+
+/// Scenario 12 (Large 20 MiB blobs across all 10 profiles): Stresses sustained
+/// streaming write & read bandwidth (read buffer sizing: 32 KiB vs 256 KiB vs
+/// 512 KiB vs 1 MiB) using 20 MiB blobs (linked binaries, fat JARs, `.a`
+/// archives, ML/sim assets). Deletes every profile's directory immediately
+/// after verifying it so peak disk footprint stays bounded to a single profile.
+///
+/// Control blob count with `NL_LARGE_BLOB_COUNT` (default `1` at `scale=1`,
+/// or `scale.min(12)` at higher scales, e.g. `12 x 20 MiB = 240 MiB` at 20x).
+#[nativelink_test(flavor = "multi_thread", worker_threads = 8)]
+async fn loadtest_12_large_20mib_all_10_profiles() -> Result<(), Error> {
+    const BLOB_SIZE: usize = 20 * 1024 * 1024;
+    const WORKERS: usize = 4;
+
+    ensure_open_file_limit();
+    let scale = load_scale();
+    let baseline_fds = fs::get_open_files_for_test();
+    let blob_count = std::env::var("NL_LARGE_BLOB_COUNT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or_else(
+            || if scale == 1 { 1 } else { scale.min(12) },
+            |v| v.clamp(1, 64),
+        );
+
+    let blobs: Arc<Vec<(DigestInfo, Bytes)>> = Arc::new(
+        (0..blob_count)
+            .map(|i| make_large_blob(0x2020_0001, i as u64, BLOB_SIZE))
+            .collect(),
+    );
+    let all_keys: Arc<Vec<StoreKey<'static>>> =
+        Arc::new(blobs.iter().map(|(d, _)| (*d).into()).collect());
+
+    for case in &ALL_10_PROFILES {
+        let dirs = ScopedStoreDirs::new(&format!("large20m_{}", case.label));
+        let content_path = dirs.content_path.clone();
+        let temp_path = dirs.temp_path.clone();
+        let spec = FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: temp_path.clone(),
+            filesystem_type: case.fs_type,
+            directory_sharding_depth: case.shard_depth,
+            shared_storage: case.shared_storage,
+            ..Default::default()
+        };
+
+        let mut stores = Vec::with_capacity(case.node_count);
+        for _ in 0..case.node_count {
+            let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+            assert_profile(
+                &store,
+                case.expected_type,
+                case.expected_sync,
+                case.expected_depth,
+                case.expected_read_buf,
+                case.shared_storage,
+            );
+            stores.push(store);
+        }
+        let stores = Arc::new(stores);
+
+        let write_rec = Arc::new(LatencyRecorder::default());
+        let read_rec = Arc::new(LatencyRecorder::default());
+        let has_rec = Arc::new(LatencyRecorder::default());
+
+        // Phase A: Concurrent 1 MiB-chunked streaming writes of 20 MiB blobs.
+        let write_start = Instant::now();
+        let mut wset = JoinSet::new();
+        for worker in 0..WORKERS {
+            let stores = stores.clone();
+            let blobs = blobs.clone();
+            let write_rec = write_rec.clone();
+            wset.spawn(async move {
+                for (idx, (digest, data)) in blobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| idx % WORKERS == worker)
+                {
+                    let node = &stores[idx % stores.len()];
+                    let t0 = Instant::now();
+                    upload_streamed(node, (*digest).into(), data.clone(), 1024 * 1024).await?;
+                    write_rec.record(t0.elapsed(), data.len() as u64);
+                }
+                Ok::<_, Error>(())
+            });
+        }
+        while let Some(res) = wset.join_next().await {
+            res.expect("large20m write worker panicked")?;
+        }
+        let write_wall = write_start.elapsed();
+
+        // Phase B: Cross-node `has_with_results` check.
+        let has_start = Instant::now();
+        let mut has_results = vec![None; all_keys.len()];
+        stores[stores.len() - 1]
+            .has_with_results(&all_keys, &mut has_results)
+            .await?;
+        has_rec.record(has_start.elapsed(), 0);
+        for ((digest, _), res) in blobs.iter().zip(has_results) {
+            assert_eq!(res, Some(digest.size_bytes()));
+        }
+
+        // Phase C: Concurrent peer reads (pure I/O latency recorded before SHA-256 verify).
+        let read_start = Instant::now();
+        let mut rset = JoinSet::new();
+        for worker in 0..WORKERS {
+            let stores = stores.clone();
+            let blobs = blobs.clone();
+            let read_rec = read_rec.clone();
+            rset.spawn(async move {
+                let mut fetched = Vec::new();
+                for (idx, (digest, _)) in blobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| idx % WORKERS == worker)
+                {
+                    let reader = &stores[(idx + 1) % stores.len()];
+                    let t0 = Instant::now();
+                    let got = reader.get_part_unchunked(*digest, 0, None).await?;
+                    read_rec.record(t0.elapsed(), got.len() as u64);
+                    fetched.push((*digest, got));
+                }
+                Ok::<_, Error>(fetched)
+            });
+        }
+        let mut to_verify = Vec::with_capacity(blob_count);
+        while let Some(res) = rset.join_next().await {
+            to_verify.extend(res.expect("large20m read worker panicked")?);
+        }
+        let read_wall = read_start.elapsed();
+
+        // Verify 100% SHA-256 integrity after timing the pure I/O read phase.
+        for (digest, got) in &to_verify {
+            verify_blob_sha256(digest, got);
+        }
+        drop(to_verify);
+
+        emit_report_line(&format!(
+            "Scenario 12 [20MiB:{}] count={blob_count} sync={} buf_kib={} depth={} shared={} write_ms={} read_ms={} | {} | {} | {}",
+            case.label,
+            case.expected_sync.as_str(),
+            case.expected_read_buf / 1024,
+            case.expected_depth,
+            case.shared_storage,
+            write_wall.as_millis(),
+            read_wall.as_millis(),
+            write_rec.summary("writes", write_wall),
+            read_rec.summary("reads", read_wall),
+            has_rec.summary("has", has_start.elapsed()),
+        ));
+
+        // Immediately drop stores and delete all 20 MiB blobs before the next profile!
+        drop(stores);
+        drop(dirs);
+        assert!(
+            !Path::new(&content_path).exists() && !Path::new(&temp_path).exists(),
+            "20 MiB test directories for {} were not immediately deleted",
+            case.label
+        );
+    }
+
+    wait_for_open_files(baseline_fds).await;
+    Ok(())
+}
+
+/// Scenario 13 (Small 4 KiB blobs across all 10 profiles): Stresses metadata
+/// IOPS, sync overhead (`full` vs `data` vs `none`), sharding (`d0`/`d1`/`d2`),
+/// and 256-key `FindMissingBlobs` batches using 4 KiB blobs (source headers,
+/// Bazel `Action`/`ActionResult`/`Directory` protos, tiny `.o`/`.d` files).
+/// Deletes every profile's directory immediately after verifying it.
+///
+/// Control blob count with `NL_SMALL_BLOB_COUNT` (default `64` at `scale=1`,
+/// or `(200 * scale).min(4000)` at higher scales, e.g. `4,000 x 4 KiB = 16 MiB`).
+#[nativelink_test(flavor = "multi_thread", worker_threads = 8)]
+async fn loadtest_13_small_4kib_all_10_profiles() -> Result<(), Error> {
+    const BLOB_SIZE: usize = 4 * 1024;
+    const WORKERS: usize = 16;
+    const HAS_BATCH_SIZE: usize = 256;
+
+    ensure_open_file_limit();
+    let scale = load_scale();
+    let baseline_fds = fs::get_open_files_for_test();
+    let blob_count = std::env::var("NL_SMALL_BLOB_COUNT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or_else(
+            || {
+                if scale == 1 {
+                    64
+                } else {
+                    (200 * scale).min(4000)
+                }
+            },
+            |v| v.clamp(16, 50_000),
+        );
+
+    let blobs: Arc<Vec<(DigestInfo, Bytes)>> = Arc::new(
+        (0..blob_count)
+            .map(|i| make_blob(0x0400_0001, i as u64, BLOB_SIZE))
+            .collect(),
+    );
+    let all_keys: Arc<Vec<StoreKey<'static>>> =
+        Arc::new(blobs.iter().map(|(d, _)| (*d).into()).collect());
+
+    for case in &ALL_10_PROFILES {
+        let dirs = ScopedStoreDirs::new(&format!("small4k_{}", case.label));
+        let content_path = dirs.content_path.clone();
+        let temp_path = dirs.temp_path.clone();
+        let spec = FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: temp_path.clone(),
+            filesystem_type: case.fs_type,
+            directory_sharding_depth: case.shard_depth,
+            shared_storage: case.shared_storage,
+            ..Default::default()
+        };
+
+        let mut stores = Vec::with_capacity(case.node_count);
+        for _ in 0..case.node_count {
+            let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+            assert_profile(
+                &store,
+                case.expected_type,
+                case.expected_sync,
+                case.expected_depth,
+                case.expected_read_buf,
+                case.shared_storage,
+            );
+            stores.push(store);
+        }
+        let stores = Arc::new(stores);
+
+        let write_rec = Arc::new(LatencyRecorder::default());
+        let read_rec = Arc::new(LatencyRecorder::default());
+        let has_rec = Arc::new(LatencyRecorder::default());
+
+        // Phase A: Concurrent `update_oneshot` writes of 4 KiB blobs.
+        let write_start = Instant::now();
+        let mut wset = JoinSet::new();
+        for worker in 0..WORKERS {
+            let stores = stores.clone();
+            let blobs = blobs.clone();
+            let write_rec = write_rec.clone();
+            wset.spawn(async move {
+                for (idx, (digest, data)) in blobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| idx % WORKERS == worker)
+                {
+                    let node = &stores[idx % stores.len()];
+                    let t0 = Instant::now();
+                    node.update_oneshot(*digest, data.clone()).await?;
+                    write_rec.record(t0.elapsed(), data.len() as u64);
+                }
+                Ok::<_, Error>(())
+            });
+        }
+        while let Some(res) = wset.join_next().await {
+            res.expect("small4k write worker panicked")?;
+        }
+        let write_wall = write_start.elapsed();
+
+        // Phase B: Realistic 256-key `FindMissingBlobs` (`has_with_results`) batches across peers.
+        let has_start = Instant::now();
+        let mut hset = JoinSet::new();
+        let chunks: Vec<Vec<StoreKey<'static>>> = all_keys
+            .chunks(HAS_BATCH_SIZE)
+            .map(<[StoreKey<'static>]>::to_vec)
+            .collect();
+        for (chunk_idx, batch) in chunks.into_iter().enumerate() {
+            let reader = stores[(chunk_idx + 1) % stores.len()].clone();
+            let has_rec = has_rec.clone();
+            let label = case.label;
+            hset.spawn(async move {
+                let mut res = vec![None; batch.len()];
+                let t0 = Instant::now();
+                reader.has_with_results(&batch, &mut res).await?;
+                has_rec.record(t0.elapsed(), 0);
+                assert!(
+                    res.iter().all(|s| *s == Some(BLOB_SIZE as u64)),
+                    "profile {label}: missing or wrong-size 4 KiB blob in has_with_results"
+                );
+                Ok::<_, Error>(())
+            });
+        }
+        while let Some(res) = hset.join_next().await {
+            res.expect("small4k has worker panicked")?;
+        }
+        let has_wall = has_start.elapsed();
+
+        // Phase C: Concurrent peer reads (pure I/O latency recorded before SHA-256 verify).
+        let read_start = Instant::now();
+        let mut rset = JoinSet::new();
+        for worker in 0..WORKERS {
+            let stores = stores.clone();
+            let blobs = blobs.clone();
+            let read_rec = read_rec.clone();
+            rset.spawn(async move {
+                let mut fetched = Vec::new();
+                for (idx, (digest, _)) in blobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| idx % WORKERS == worker)
+                {
+                    let reader = &stores[(idx + 1) % stores.len()];
+                    let t0 = Instant::now();
+                    let got = reader.get_part_unchunked(*digest, 0, None).await?;
+                    read_rec.record(t0.elapsed(), got.len() as u64);
+                    fetched.push((*digest, got));
+                }
+                Ok::<_, Error>(fetched)
+            });
+        }
+        let mut to_verify = Vec::with_capacity(blob_count);
+        while let Some(res) = rset.join_next().await {
+            to_verify.extend(res.expect("small4k read worker panicked")?);
+        }
+        let read_wall = read_start.elapsed();
+
+        for (digest, got) in &to_verify {
+            verify_blob_sha256(digest, got);
+        }
+        drop(to_verify);
+
+        emit_report_line(&format!(
+            "Scenario 13 [4KiB:{}] count={blob_count} sync={} buf_kib={} depth={} shared={} write_ms={} has_ms={} read_ms={} | {} | {} | {}",
+            case.label,
+            case.expected_sync.as_str(),
+            case.expected_read_buf / 1024,
+            case.expected_depth,
+            case.shared_storage,
+            write_wall.as_millis(),
+            has_wall.as_millis(),
+            read_wall.as_millis(),
+            write_rec.summary("writes", write_wall),
+            read_rec.summary("reads", read_wall),
+            has_rec.summary("has_256", has_wall),
+        ));
+
+        // Immediately drop stores and delete all 4 KiB files before the next profile!
+        drop(stores);
+        drop(dirs);
+        assert!(
+            !Path::new(&content_path).exists() && !Path::new(&temp_path).exists(),
+            "4 KiB test directories for {} were not immediately deleted",
+            case.label
+        );
     }
 
     wait_for_open_files(baseline_fds).await;
