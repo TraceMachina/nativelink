@@ -11272,8 +11272,8 @@ done
             })
         }
 
-        async fn upload(&self, bytes: &'static str) -> Result<DigestInfo, Error> {
-            let bytes = Bytes::from(bytes);
+        async fn upload(&self, bytes: &str) -> Result<DigestInfo, Error> {
+            let bytes = Bytes::copy_from_slice(bytes.as_bytes());
             let digest = compute_buf_digest(&bytes, &mut DigestHasherFunc::Sha256.hasher());
             self.cas_store.update_oneshot(digest, bytes).await?;
             Ok(digest)
@@ -11284,7 +11284,7 @@ done
         /// what it wrote to count.txt and its exit code.
         async fn run(
             &self,
-            worker: &'static str,
+            worker: &str,
             properties: &[(&str, &str)],
         ) -> Result<(String, i32), Error> {
             self.run_with_timeout(worker, properties, None).await
@@ -11292,7 +11292,7 @@ done
 
         async fn run_with_timeout(
             &self,
-            worker: &'static str,
+            worker: &str,
             properties: &[(&str, &str)],
             timeout: Option<Duration>,
         ) -> Result<(String, i32), Error> {
@@ -11303,7 +11303,7 @@ done
 
         async fn run_boxed(
             &self,
-            worker: &'static str,
+            worker: &str,
             properties: &[(&str, &str)],
             timeout: Option<Duration>,
         ) -> Result<(String, i32), Error> {
@@ -11414,16 +11414,16 @@ done
     async fn persistent_worker_reuses_json_worker_between_actions()
     -> Result<(), Box<dyn core::error::Error>> {
         let harness = PersistentWorkerHarness::new().await?;
-        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "").leak();
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
         // The output is written relative to the process's working
         // directory, which is its exec root, and still reaches the action's
         // results; the request carries args.txt's lines, not `@args.txt`.
         assert_eq!(
-            harness.run(worker, &WORKER_PROPERTIES).await?,
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
             ("1".into(), 0)
         );
         assert_eq!(
-            harness.run(worker, &WORKER_PROPERTIES).await?,
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
             ("2".into(), 0),
             "second action must reuse the already-running persistent worker"
         );
@@ -11435,9 +11435,9 @@ done
     async fn persistent_worker_changed_tool_gets_a_new_process()
     -> Result<(), Box<dyn core::error::Error>> {
         let harness = PersistentWorkerHarness::new().await?;
-        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "").leak();
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
         assert_eq!(
-            harness.run(worker, &WORKER_PROPERTIES).await?,
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
             ("1".into(), 0)
         );
         // Same path, same arguments: only Bazel's persistentWorkerKey says
@@ -11447,8 +11447,8 @@ done
             ("requires-worker-protocol", "json"),
             ("persistentWorkerKey", "tool-v2"),
         ];
-        assert_eq!(harness.run(worker, &changed).await?, ("1".into(), 0));
-        assert_eq!(harness.run(worker, &changed).await?, ("2".into(), 0));
+        assert_eq!(harness.run(&worker, &changed).await?, ("1".into(), 0));
+        assert_eq!(harness.run(&worker, &changed).await?, ("2".into(), 0));
         Ok(())
     }
 
@@ -11457,7 +11457,7 @@ done
     async fn persistent_worker_needs_persistent_worker_key()
     -> Result<(), Box<dyn core::error::Error>> {
         let harness = PersistentWorkerHarness::new().await?;
-        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "").leak();
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
         // supports-workers=1 set on a whole execution platform reaches
         // genrules and tests too. Without the key Bazel adds only to worker
         // spawns, the action runs once, the ordinary way.
@@ -11466,7 +11466,7 @@ done
             ("requires-worker-protocol", "proto"),
         ];
         assert_eq!(
-            harness.run(worker, &platform_wide).await?,
+            harness.run(&worker, &platform_wide).await?,
             ("oneshot".into(), 0)
         );
         // An explicit opt-out wins over the key.
@@ -11475,7 +11475,7 @@ done
             ("persistentWorkerKey", "tool-v1"),
         ];
         assert_eq!(
-            harness.run(worker, &opted_out).await?,
+            harness.run(&worker, &opted_out).await?,
             ("oneshot".into(), 0)
         );
         Ok(())
@@ -11486,14 +11486,14 @@ done
     async fn persistent_worker_tool_that_is_not_a_worker_runs_one_shot()
     -> Result<(), Box<dyn core::error::Error>> {
         let harness = PersistentWorkerHarness::new().await?;
-        let not_a_worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "exit 3").leak();
+        let not_a_worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "exit 3");
         // Marked worker-capable (Bazel copies a platform's supports-workers
         // into every action's execution info), but the tool exits when
         // started as a worker. The action still succeeds, one-shot, and so
         // does the next one for the same tool without another try.
         for _ in 0..2 {
             assert_eq!(
-                harness.run(not_a_worker, &WORKER_PROPERTIES).await?,
+                harness.run(&not_a_worker, &WORKER_PROPERTIES).await?,
                 ("oneshot".into(), 0)
             );
         }
@@ -11510,20 +11510,18 @@ done
         // still a worker, so the next action gets a new process.
         let marker = make_temp_path("killed_once");
         fs::create_dir_all(Path::new(&marker).parent().expect("temp path has a parent")).await?;
-        let crashes_once = COUNTING_WORKER
-            .replace(
-                "PERSISTENT_EXIT",
-                &format!(
-                    "if [ ! -e '{marker}' ]; then : > '{marker}'; IFS= read -r request; kill -9 $$; fi"
-                ),
-            )
-            .leak();
+        let crashes_once = COUNTING_WORKER.replace(
+            "PERSISTENT_EXIT",
+            &format!(
+                "if [ ! -e '{marker}' ]; then : > '{marker}'; IFS= read -r request; kill -9 $$; fi"
+            ),
+        );
         assert_eq!(
-            harness.run(crashes_once, &WORKER_PROPERTIES).await?,
+            harness.run(&crashes_once, &WORKER_PROPERTIES).await?,
             ("oneshot".into(), 0)
         );
         assert_eq!(
-            harness.run(crashes_once, &WORKER_PROPERTIES).await?,
+            harness.run(&crashes_once, &WORKER_PROPERTIES).await?,
             ("1".into(), 0)
         );
         Ok(())
@@ -11537,13 +11535,11 @@ done
         // Started as a worker, it waits on stdin until the deadline. That is
         // not proof it is not a worker, so the retry tries the pool again
         // and also runs out of time, instead of being forced one-shot.
-        let hangs = COUNTING_WORKER
-            .replace("PERSISTENT_EXIT", "exec sleep 600")
-            .leak();
+        let hangs = COUNTING_WORKER.replace("PERSISTENT_EXIT", "exec sleep 600");
         let timeout = Some(Duration::from_secs(1));
         for _ in 0..2 {
             let result = harness
-                .run_with_timeout(hangs, &WORKER_PROPERTIES, timeout)
+                .run_with_timeout(&hangs, &WORKER_PROPERTIES, timeout)
                 .await;
             let err = result.expect_err("a hang should hit the deadline");
             assert!(
