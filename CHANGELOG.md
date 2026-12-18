@@ -3,6 +3,92 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.10.2](https://github.com/TraceMachina/nativelink/compare/v1.10.1..v1.10.2) - 2026-12-17
+
+### Upgrade and rollback
+
+- Existing configs upgrade to v1.10.2 unchanged. It adds no config fields,
+  so rolling back to v1.10.1 needs no config change.
+- On v1.10.0, upgrade straight to v1.10.2. v1.10.1 breaks BLAKE3 remote
+  execution, as below, where v1.10.0 did not; v1.10.2 fixes it.
+- RPC handlers and the worker's action task now keep the request's digest
+  function inside their tracing spans. On v1.10.1, with
+  `--digest_function=blake3`, `BatchUpdateBlobs` into a `verify` store with
+  `verify_hash`, and remote execution on a worker whose store verifies
+  uploads, failed with "Hash verification using SHA256 failed". The AC,
+  Execute, Fetch, Push and ByteStream read handlers now see the request's
+  digest function instead of the server default; SHA256 requests behave as
+  before. A `global.default_digest_hash_function` set to BLAKE3 only to get
+  around this is no longer needed, and it should stay unset on a server with
+  SHA256 clients. Rolling back to v1.10.1 brings the failure back.
+- In sentinel mode the Redis store now asks the sentinels for the master
+  again after its connection drops, instead of reconnecting to the old
+  address, which after a failover can be a replica. Right after a
+  disconnect, if no sentinel answers, operations fail fast and are retried.
+  Standard and cluster modes are unchanged. This narrows the window after a
+  failover rather than closing it: a master pod replaced by hand right after
+  one can still be read for a moment, so leave Redis pods running during a
+  rollback.
+- On macOS the worker's memory figure for an action is now the larger of
+  its footprint and the dirty and swapped pages of its unshared regions, so
+  an action that grows one buffer can no longer pass its memory limit. The
+  walk costs 7 to 25 ms per large process on the sampler's thread. Memory
+  held behind `PROT_NONE` is not counted, and Rosetta processes keep the
+  footprint.
+
+### 🐛 Bug Fixes
+
+- *(store)* ask the Redis sentinels for the master again after its connection drops ([#3462](https://github.com/TraceMachina/nativelink/issues/3462)) - ([e12f166](https://github.com/TraceMachina/nativelink/commit/e12f16605d1169e9ed400dfb09310c44287f07de))
+- *(worker)* count macOS memory an action holds that its footprint does not charge ([#3463](https://github.com/TraceMachina/nativelink/issues/3463)) - ([bac1dbb](https://github.com/TraceMachina/nativelink/commit/bac1dbb22abc12af820dca285a6d6d4b81e253dd))
+- keep the request's digest function inside RPC and worker task spans ([#3461](https://github.com/TraceMachina/nativelink/issues/3461)) - ([7352d0f](https://github.com/TraceMachina/nativelink/commit/7352d0f3ec2cfad8b44cd219a3cbe332db8e1508))
+
+### 🧪 Testing & CI
+
+- skip the PR template check for tracemachina-bot ([#3464](https://github.com/TraceMachina/nativelink/issues/3464)) - ([2f69305](https://github.com/TraceMachina/nativelink/commit/2f69305eac35e4a32540f7e6b965561538280264))
+
+## [1.10.1](https://github.com/TraceMachina/nativelink/compare/v1.10.0..v1.10.1) - 2026-12-17
+
+### Upgrade and rollback
+
+- Existing configs upgrade to v1.10.1 unchanged.
+- New optional config field: `lookup_timeout_seconds` on `existence_cache`
+  stores (default 0, off). v1.10.0 rejects it, so roll the binaries before
+  the config, and remove it from the config before rolling back.
+- `SplitBlob` and `SpliceBlob` now write chunks and spliced blobs under the
+  digest function they were checked with. Bazel leaves `digest_function`
+  unset on both, so with `--digest_function=blake3` v1.10.0 wrote them under
+  SHA256, and a CAS behind a `verify` store with `verify_hash` rejected every
+  such write. Rolling back to v1.10.0 brings that failure back.
+- Concurrent existence checks through an `existence_cache` store for the
+  same digests now share one backend lookup, run in chunks of up to 256
+  digests.
+
+### ⛰️  Features
+
+- *(worker)* wrap full action lifecycle in a unified tracing span ([#3433](https://github.com/TraceMachina/nativelink/issues/3433)) - ([8c27727](https://github.com/TraceMachina/nativelink/commit/8c27727cf1e862ea16003d6625a792ce9b7dd439))
+- Coalesce existence checks in ExistenceCacheStore ([#3397](https://github.com/TraceMachina/nativelink/issues/3397)) - ([f1f5b54](https://github.com/TraceMachina/nativelink/commit/f1f5b5460aab2e0316155750d0e2d8bcfcc42100))
+
+### 🐛 Bug Fixes
+
+- *(cas)* write split and spliced blobs under the hash they were checked with ([#3455](https://github.com/TraceMachina/nativelink/issues/3455)) - ([ffea1df](https://github.com/TraceMachina/nativelink/commit/ffea1df02be8e14871c3b8b10c9c2c4796f16bf9))
+
+### 📚 Documentation
+
+- Drop Reviewable from the contribution docs ([#3435](https://github.com/TraceMachina/nativelink/issues/3435)) - ([f030e8e](https://github.com/TraceMachina/nativelink/commit/f030e8e12eb1619ce7357add448d7590f088be67))
+- release on Buildkite ([#3420](https://github.com/TraceMachina/nativelink/issues/3420)) - ([9216801](https://github.com/TraceMachina/nativelink/commit/9216801db0f5fa957fe301314d3cd9d6334b8a37))
+- Point fork contributors to their public Buildkite logs ([#3434](https://github.com/TraceMachina/nativelink/issues/3434)) - ([852ef39](https://github.com/TraceMachina/nativelink/commit/852ef3952436a59a0ee4854a816617bd1b9bd8f2))
+
+### 🧪 Testing & CI
+
+- Run AddressSanitizer on the hosted macOS Buildkite queue. ([#3446](https://github.com/TraceMachina/nativelink/issues/3446)) - ([4defb10](https://github.com/TraceMachina/nativelink/commit/4defb10bad45bfe96672635ce3dcd2c1d9c6fffa))
+- remove screenshot requirement from PR template check ([#3429](https://github.com/TraceMachina/nativelink/issues/3429)) - ([92afaae](https://github.com/TraceMachina/nativelink/commit/92afaaeec9e6780fc3ca15a84245ba9abc37fa98))
+
+### ⬆️ Bumps & Version Updates
+
+- Bump semver in /nativelink-store/tests/azurite_runner ([#3450](https://github.com/TraceMachina/nativelink/issues/3450)) - ([d2ca8d2](https://github.com/TraceMachina/nativelink/commit/d2ca8d2996f32083565c45079b1187c1463b4632))
+- Update dependency semver to v7.8.6 [SECURITY] ([#3448](https://github.com/TraceMachina/nativelink/issues/3448)) - ([d5a5f37](https://github.com/TraceMachina/nativelink/commit/d5a5f3734c02e05155be27b45f2091ad50c516eb))
+- Bump tedious in /nativelink-store/tests/azurite_runner ([#3441](https://github.com/TraceMachina/nativelink/issues/3441)) - ([d908dc5](https://github.com/TraceMachina/nativelink/commit/d908dc544cdf4738390ad93834341a08b4c49fe2))
+
 ## [1.10.0](https://github.com/TraceMachina/nativelink/compare/v1.9.5..v1.10.0) - 2026-12-14
 
 ### Upgrade and rollback

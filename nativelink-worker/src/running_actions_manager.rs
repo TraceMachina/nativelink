@@ -961,22 +961,26 @@ fn sample_process_group(
 /// [`ExactMemoryGate`].
 const EXACT_MEMORY_MAX_AGE: Duration = Duration::from_secs(2);
 
-/// How far, in percent, the members' RSS may move from where it was when
-/// the exact memory figure was read before the sampler reads it again; see
+/// How far, in percent, the members' RSS (their footprint on macOS) may
+/// move from where it was when the exact memory figure was read before the
+/// sampler reads it again; see
 /// [`ExactMemoryGate`].
 const EXACT_MEMORY_MAX_DRIFT_PERCENT: u64 = 10;
 
 /// Decides which samples read the exact memory figure. On Linux that is
 /// `Pss` from `smaps_rollup`, a walk of the page tables that costs several
 /// milliseconds per resident GiB, four times a second for every running
-/// action. The members' RSS is a counter read that `Pss` never exceeds, so
-/// a sample reuses the last exact figure, capped at the RSS, only while:
-/// - the RSS is under 90% of the limit a kill is judged against, so no
-///   ceiling kill and no near-limit OOM classification (see
-///   [`classify_outcome`]) can follow from the figure;
-/// - the RSS is within [`EXACT_MEMORY_MAX_DRIFT_PERCENT`] of where it was
-///   at the last exact read, so an action is read again as it grows, and
-///   one that ends before the next refresh still reports its peak;
+/// action; on macOS a walk of the memory regions. The members' RSS is a
+/// counter read that `Pss` never exceeds, and their footprint one the macOS
+/// figure never falls below, so a sample reuses the last exact figure, held
+/// on the side of the counter it was read on, only while:
+/// - the figure and the counter are under 90% of the limit a kill is
+///   judged against, so no ceiling kill and no near-limit OOM
+///   classification (see [`classify_outcome`]) can follow from the figure;
+/// - the counter is within [`EXACT_MEMORY_MAX_DRIFT_PERCENT`] of where it
+///   was at the last exact read, so an action is read again as it grows,
+///   one that ends before the next refresh still reports its peak, and a
+///   block that leaves the footprint as it moves is found at once;
 /// - that read is under [`EXACT_MEMORY_MAX_AGE`] old. `Pss` can rise while
 ///   the RSS stays flat, when another process sharing the pages exits, so
 ///   this age alone bounds how far the peak and the figure the pressure
@@ -1007,13 +1011,20 @@ impl ExactMemoryGate {
     /// last exact one serves; `None` when the sample must read it.
     pub fn reuse(&self, bound_kb: u64, now: Instant) -> Option<u64> {
         let last = self.last?;
-        let under_ceiling = self
-            .oom_limit_kb
-            .is_none_or(|limit_kb| bound_kb.saturating_mul(10) < limit_kb.saturating_mul(9));
+        // Above the counter on macOS, under it on Linux unless the RSS
+        // lagged, which then only errs high.
+        let memory_kb = if last.exact_kb > last.bound_kb {
+            last.exact_kb.max(bound_kb)
+        } else {
+            last.exact_kb.min(bound_kb)
+        };
+        let under_ceiling = self.oom_limit_kb.is_none_or(|limit_kb| {
+            memory_kb.max(bound_kb).saturating_mul(10) < limit_kb.saturating_mul(9)
+        });
         let fresh = now.saturating_duration_since(last.read_at) < EXACT_MEMORY_MAX_AGE;
         let steady = bound_kb.abs_diff(last.bound_kb).saturating_mul(100)
             <= last.bound_kb.saturating_mul(EXACT_MEMORY_MAX_DRIFT_PERCENT);
-        (under_ceiling && fresh && steady).then(|| last.exact_kb.min(bound_kb))
+        (under_ceiling && fresh && steady).then_some(memory_kb)
     }
 
     pub const fn record(&mut self, bound_kb: u64, exact_kb: u64, now: Instant) {

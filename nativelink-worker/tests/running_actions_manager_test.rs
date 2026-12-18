@@ -12813,6 +12813,39 @@ done
         assert_eq!(unlimited.reuse(50_000, at(250)), Some(40_000));
     }
 
+    /// On macOS the exact figure sits above the footprint it is gated on,
+    /// by the pages the footprint does not charge: a reused figure keeps
+    /// them, never falls below the footprint, and near the ceiling is read
+    /// again though the footprint is far from it.
+    #[test]
+    fn exact_memory_above_its_counter_is_kept_and_judged() {
+        use nativelink_worker::running_actions_manager::ExactMemoryGate;
+        use tokio::time::Instant;
+        let t0 = Instant::now();
+        let at = |millis| t0 + Duration::from_millis(millis);
+
+        let mut gate = ExactMemoryGate::new(Some(10_000));
+        gate.record(1_000, 5_000, at(0));
+        assert_eq!(gate.reuse(1_050, at(250)), Some(5_000));
+        assert_eq!(gate.reuse(800, at(250)), None, "the footprint fell 20%");
+
+        gate.record(5_000, 5_200, at(0));
+        assert_eq!(
+            gate.reuse(5_400, at(250)),
+            Some(5_400),
+            "never below the footprint"
+        );
+
+        gate.record(1_000, 8_950, at(0));
+        assert_eq!(gate.reuse(1_000, at(250)), Some(8_950), "under 90%");
+        gate.record(1_000, 9_000, at(0));
+        assert_eq!(
+            gate.reuse(1_000, at(250)),
+            None,
+            "at 90% of the ceiling though the footprint is at 10%"
+        );
+    }
+
     /// RFC-0018: the peak the keepalive reports only rises; the last figure
     /// follows every sample.
     #[test]

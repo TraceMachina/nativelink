@@ -23,8 +23,8 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --no-instal
     gcc=4:13.2.0-7ubuntu1 \
     g++=4:13.2.0-7ubuntu1 \
     python3=3.12.3-0ubuntu2.1 \
-    curl=8.5.0-2ubuntu10.16 \
-    ca-certificates=20240203 \
+    curl=8.5.0-2ubuntu10.17 \
+    ca-certificates=20261130ubuntu0.24.04.1 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
