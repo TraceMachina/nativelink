@@ -31,7 +31,7 @@ flags=(
     --build_metadata=author="$BUILDKITE_BUILD_CREATOR_EMAIL"
     --build_metadata=job_started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     # Part of every cache key: both lanes must pass the same values.
-    --extra_toolchains=@@rules_python++python+pythons_hub//:all
+    --extra_toolchains=@pythons_hub//:all
     --remote_default_exec_properties=container-image="$worker_image"
     --remote_default_exec_properties=cpu_count=1000
     --remote_default_exec_properties=memory_kb=2000000
