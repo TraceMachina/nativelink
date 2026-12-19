@@ -145,13 +145,7 @@ register_toolchains(
     "@nightly_rust_toolchains//...",
 )
 
-bazel_dep(name = "toolchains_protoc", version = "0.4.3")
-
-protoc = use_extension("@toolchains_protoc//protoc:extensions.bzl", "protoc")
-protoc.toolchain(
-    google_protobuf = "com_google_protobuf",
-    version = "v30.2",
-)
+bazel_dep(name = "protobuf", version = "33.4")
 
 # Local remote execution.
 bazel_dep(name = "local-remote-execution", version = "0.0.0")

@@ -74,15 +74,15 @@ def main():
     parser.add_argument('--rootdir', default=os.getcwd(),
                         help='Module paths will be relative to this path. Default CWD.')
     parser.add_argument('files', nargs='+',
-                        help='pb.rs files used to generate lib.rs')
+                        help='Generated Rust files used to generate lib.rs')
     args = parser.parse_args()
     print(_HEADER)
 
     tree_root = { "children": {}, "filename": None }
     for filepath in args.files:
         filepath = os.path.relpath(os.path.normpath(filepath), args.rootdir)
-        assert filepath.endswith('.pb.rs'), "Expected " + filepath + " to end in '.pb.rs'"
-        package_parts = filepath.split('.')[:-2]  # Remove `.pb.rs'.
+        assert filepath.endswith('.rs'), "Expected " + filepath + " to end in '.rs'"
+        package_parts = filepath.split('.')[:-1]
         assert '.' not in package_parts and '..' not in package_parts, \
             "'%s' is not in proper root directory" % (filepath, )
         cur_node = tree_root
