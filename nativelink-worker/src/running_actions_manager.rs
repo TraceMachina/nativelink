@@ -76,6 +76,7 @@ use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
 use nativelink_util::store_trait::{Store, StoreDriver, StoreLike, UploadSizeInfo, blob_presence};
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn, spawn_blocking};
+use opentelemetry::context::{Context, FutureExt as _};
 use parking_lot::Mutex;
 use prost::Message;
 use relative_path::RelativePath;
@@ -7335,14 +7336,15 @@ impl RunningActionsManager for RunningActionsManagerImpl {
         hasher: DigestHasherFunc,
         do_not_cache: bool,
     ) -> Result<(), Error> {
+        // Stores name the digest function from context, and the caller's
+        // context may not carry this action's.
         self.metrics
             .cache_action_result
-            .wrap(self.upload_action_results.cache_action_result(
-                action_info,
-                action_result,
-                hasher,
-                do_not_cache,
-            ))
+            .wrap(
+                self.upload_action_results
+                    .cache_action_result(action_info, action_result, hasher, do_not_cache)
+                    .with_context(Context::current_with_value(hasher)),
+            )
             .await
     }
 
