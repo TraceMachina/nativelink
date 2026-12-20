@@ -33,7 +33,7 @@ fi
     echo "common --remote_default_exec_properties=cpu_count=1000"
     echo "common --remote_default_exec_properties=memory_kb=2000000"
     echo "common --remote_default_exec_properties=disk_kb=1000000"
-    echo "common --extra_toolchains=@@rules_python++python+pythons_hub//:all"
+    echo "common --extra_toolchains=@pythons_hub//:all"
     echo "common --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1"
     echo "common --remote_upload_local_results=$upload"
     echo "common --credential_helper=ci.nativelink.com=/root/nativelink/.buildkite/docker-build-credentials.sh"
