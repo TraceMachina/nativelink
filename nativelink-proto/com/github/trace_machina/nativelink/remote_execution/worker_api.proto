@@ -268,7 +268,12 @@ message ActionResourceUsage {
     /// that does.
     uint64 peak_gpu_memory_kb = 16;
 
-    reserved 17; // NextId.
+    /// The action ran in a persistent worker process that served others
+    /// before it: `peak_memory_kb` is that whole process, not what this
+    /// action added to it.
+    bool pooled = 17;
+
+    reserved 18; // NextId.
 }
 
 /// Why one attempt at an action ended without the result it was run for.

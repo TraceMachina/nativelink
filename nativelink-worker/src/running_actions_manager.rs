@@ -4281,6 +4281,7 @@ impl RunningActionImpl {
             ),
             input_bytes: fetched_input.0,
             input_cached_bytes: fetched_input.1,
+            pooled: true,
             ..Default::default()
         }
     }

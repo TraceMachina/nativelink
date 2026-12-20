@@ -11809,6 +11809,21 @@ done
         Ok(())
     }
 
+    /// A pooled action's usage says so: its peak is the whole warm
+    /// process. A one-shot run of the same tool's is not marked.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn pooled_usage_is_marked() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        let (_, usage) = Box::pin(harness.run_full(&worker, &WORKER_PROPERTIES, None)).await?;
+        assert!(usage.is_some_and(|usage| usage.pooled));
+        let one_shot = [("supports-workers", "1")];
+        let (_, usage) = Box::pin(harness.run_full(&worker, &one_shot, None)).await?;
+        assert!(usage.is_some_and(|usage| !usage.pooled));
+        Ok(())
+    }
+
     /// A pooled action that runs out of time ends the way a one-shot one
     /// does: a completed attempt that carries `DeadlineExceeded`, which the
     /// scheduler reports instead of retrying. A hang is no proof the tool is
@@ -11837,6 +11852,7 @@ done
                 ResourceOutcome::KilledTimeout as i32,
                 "{usage:?}"
             );
+            assert!(usage.pooled, "{usage:?}");
         }
         Ok(())
     }
