@@ -828,8 +828,9 @@ async fn sample_action_resource_usage(
             }
         };
         tokio::select! {
+            // A dropped sender means the action's task is gone.
             changed = stop_rx.changed() => {
-                if changed.is_ok() && *stop_rx.borrow() {
+                if changed.is_err() || *stop_rx.borrow() {
                     break;
                 }
             }
@@ -3803,7 +3804,7 @@ impl RunningActionImpl {
         if mount_paths.is_empty() {
             return None;
         }
-        let command = if action_supports_persistent_workers(&self.action_info).is_none() {
+        let command = if self.persistent_worker_request().is_none() {
             match self.fetch_command().await {
                 Ok(command) => Some(command),
                 Err(error) => {
@@ -4166,6 +4167,20 @@ impl RunningActionImpl {
             (self.running_actions_manager.callbacks.now_fn)();
     }
 
+    /// The persistent worker request this action makes, when the pool is on.
+    fn persistent_worker_request(&self) -> Option<Result<PersistentWorkerRequest, Error>> {
+        if self
+            .running_actions_manager
+            .execution_configuration
+            .persistent_workers
+            .enabled
+        {
+            action_supports_persistent_workers(&self.action_info)
+        } else {
+            None
+        }
+    }
+
     /// What a pooled action reports: the process's usage while it served
     /// the request, against no limit of its own.
     fn pooled_resource_usage(
@@ -4262,13 +4277,7 @@ impl RunningActionImpl {
         } else {
             self.action_info.timeout
         };
-        if self
-            .running_actions_manager
-            .execution_configuration
-            .persistent_workers
-            .enabled
-            && let Some(worker_request) = action_supports_persistent_workers(&self.action_info)
-        {
+        if let Some(worker_request) = self.persistent_worker_request() {
             // The key and the request, or why this action runs one-shot.
             let prepared = match worker_request {
                 // The process's working directory is its exec root for its
@@ -7948,5 +7957,42 @@ mod tests {
         // The final walk sees the file, so only the cadence kept it unseen.
         assert!(usage.is_some_and(|usage| usage.peak_disk_kb >= 64));
         Ok(())
+    }
+
+    /// A sampler whose action's task was aborted mid-request has its stop
+    /// sender dropped with it, and must end rather than sample in a loop
+    /// for as long as the pooled process lives.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn sampler_ends_when_its_action_is_gone() {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let sampling = background_spawn!(
+            "sampler_test",
+            sample_action_resource_usage(
+                child.id(),
+                stop_rx,
+                Ceilings {
+                    memory_limit_kb: None,
+                    disk_limit_kb: None,
+                    over_limit_tx: None,
+                    watch: Arc::new(ActionMemoryWatch::default()),
+                    pod_near_limit: None,
+                },
+                None,
+                None,
+                Arc::new(ProcessTableCache::new(RESOURCE_USAGE_SAMPLE_INTERVAL)),
+            )
+        );
+        drop(stop_tx);
+        let ended = tokio::time::timeout(Duration::from_secs(5), sampling).await;
+        drop(child.kill());
+        drop(child.wait());
+        assert!(ended.is_ok(), "the sampler outlived its action");
     }
 }
