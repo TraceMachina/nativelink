@@ -6053,6 +6053,12 @@ pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
         Vec::new()
     }
 
+    /// Memory held by idle persistent worker processes, by their last
+    /// sample, in KiB: no action is using it, and ending them gives it back.
+    fn idle_memory_kb(&self) -> u64 {
+        0
+    }
+
     /// Ends the persistent worker processes as the worker shuts down: the
     /// idle ones when it starts draining, and everything, with their exec
     /// roots, when `exiting`.
@@ -7579,6 +7585,10 @@ impl RunningActionsManager for RunningActionsManagerImpl {
     #[inline]
     fn metrics(&self) -> &Arc<Metrics> {
         &self.metrics
+    }
+
+    fn idle_memory_kb(&self) -> u64 {
+        self.persistent_worker_pool.idle_memory_kb()
     }
 
     async fn shutdown_persistent_workers(&self, exiting: bool) {

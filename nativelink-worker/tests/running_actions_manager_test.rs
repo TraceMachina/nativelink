@@ -11809,6 +11809,40 @@ done
         Ok(())
     }
 
+    /// Free memory with idle persistent workers counted as free reads, within
+    /// noise, what the worker reads once they are gone. Only where the
+    /// worker reads free memory at all (Linux).
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn idle_memory_reads_as_free() -> Result<(), Box<dyn core::error::Error>> {
+        const HELD_KB: u64 = 128 * 1024;
+        if nativelink_worker::capacity::free_memory_kb().is_none() {
+            return Ok(());
+        }
+        let harness = PersistentWorkerHarness::new().await?;
+        // Holds 128 MiB for as long as it lives.
+        let worker = COUNTING_WORKER.replace(
+            "PERSISTENT_EXIT",
+            &format!("held=$(head -c {} /dev/zero | tr '\\0' x)", HELD_KB * 1024),
+        );
+        assert_eq!(
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        let idle_kb = harness.manager.idle_memory_kb();
+        assert!(idle_kb >= HELD_KB, "idle process sampled at {idle_kb} KiB");
+        let free_kb = |kb: Option<u64>| i64::try_from(kb.unwrap_or(0)).unwrap_or(i64::MAX);
+        let with_idle = free_kb(nativelink_worker::capacity::free_memory_kb())
+            + i64::try_from(idle_kb).unwrap_or(i64::MAX);
+        harness.manager.shutdown_persistent_workers(false).await;
+        let after = free_kb(nativelink_worker::capacity::free_memory_kb());
+        assert!(
+            (with_idle - after).abs() < i64::try_from(HELD_KB / 2).unwrap_or(i64::MAX),
+            "free with idle counted {with_idle} KiB, after ending them {after} KiB"
+        );
+        Ok(())
+    }
+
     /// A pooled action's usage says so: its peak is the whole warm
     /// process. A one-shot run of the same tool's is not marked.
     #[nativelink_test]
