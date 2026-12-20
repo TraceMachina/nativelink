@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -21,7 +22,7 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{Future, FutureExt, StreamExt, future};
-use nativelink_config::schedulers::SimpleSpec;
+use nativelink_config::schedulers::{ExpiringRequirement, SimpleSpec};
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::{MetricsComponent, RootMetricsComponent};
 use nativelink_proto::com::github::trace_machina::nativelink::events::{
@@ -252,6 +253,9 @@ pub struct SimpleScheduler {
     /// `static_verdicts`.
     typed_properties: Mutex<HashMap<u64, PlatformProperties>>,
 
+    /// Property requirements a queued action drops once it has waited.
+    expiring_requirements: Vec<ExpiringRequirement>,
+
     /// The number of unsatisfiable actions still queued at the end of the last
     /// matching pass, used to size the next pass's per-pass fail cap so a large
     /// burst drains in a few passes. See `unsatisfiable_fail_cap`.
@@ -313,6 +317,35 @@ fn typed_properties_for(
     }
     cache.insert(key, typed.clone());
     Ok(typed)
+}
+
+/// The raw properties a pass matches an action on: a pair an expiring
+/// requirement names is left out once the action has been queued that long.
+/// Also how long until the next pair still in force lapses.
+fn properties_in_force<'a>(
+    raw: &'a HashMap<String, String>,
+    expiring: &[ExpiringRequirement],
+    queued_at: SystemTime,
+    now: SystemTime,
+) -> (Cow<'a, HashMap<String, String>>, Option<Duration>) {
+    let waited = now.duration_since(queued_at).unwrap_or_default();
+    let mut in_force = Cow::Borrowed(raw);
+    let mut lapses_in: Option<Duration> = None;
+    for requirement in expiring {
+        let Some(value) = raw.get(&requirement.name) else {
+            continue;
+        };
+        if requirement.value.as_ref().is_some_and(|only| only != value) {
+            continue;
+        }
+        let left = Duration::from_secs(requirement.after_s).saturating_sub(waited);
+        if left.is_zero() {
+            in_force.to_mut().remove(&requirement.name);
+        } else {
+            lapses_in = Some(lapses_in.map_or(left, |sooner| sooner.min(left)));
+        }
+    }
+    (in_force, lapses_in)
 }
 
 impl SimpleScheduler {
@@ -622,6 +655,9 @@ impl SimpleScheduler {
             queued_since: SystemTime,
             /// The action's worker affinity key, when affinity is on.
             affinity_key: Option<SketchKey>,
+            /// How long until an expiring requirement still in force for
+            /// it lapses.
+            requirement_lapses_in: Option<Duration>,
         }
 
         /// Reads what matching needs of a listed action. `None` when the
@@ -634,6 +670,8 @@ impl SimpleScheduler {
             action_state_result: Box<dyn ActionStateResult>,
             platform_property_manager: &PlatformPropertyManager,
             typed_properties: &Mutex<HashMap<u64, PlatformProperties>>,
+            expiring_requirements: &[ExpiringRequirement],
+            now: SystemTime,
             worker_affinity: bool,
         ) -> Result<Option<Loaded>, Error> {
             let (action_info, maybe_origin_metadata) =
@@ -663,12 +701,17 @@ impl SimpleScheduler {
                     }
                 };
 
-            let platform_properties = typed_properties_for(
-                typed_properties,
-                platform_property_manager,
+            let (in_force, requirement_lapses_in) = properties_in_force(
                 &action_info.platform_properties,
-            )
-            .err_tip(|| "Failed to make platform properties in SimpleScheduler::do_try_match")?;
+                expiring_requirements,
+                action_info.insert_timestamp,
+                now,
+            );
+            let platform_properties =
+                typed_properties_for(typed_properties, platform_property_manager, &in_force)
+                    .err_tip(
+                        || "Failed to make platform properties in SimpleScheduler::do_try_match",
+                    )?;
 
             // One read of the record for what the pass needs of it.
             let facts = action_state_result
@@ -691,6 +734,7 @@ impl SimpleScheduler {
                 avoid_nodes: facts.avoid_node_names,
                 queued_since,
                 affinity_key,
+                requirement_lapses_in,
             }))
         }
 
@@ -1117,6 +1161,8 @@ impl SimpleScheduler {
                     action_state_result,
                     self.platform_property_manager.as_ref(),
                     &self.typed_properties,
+                    &self.expiring_requirements,
+                    unsatisfiable_pass.now,
                     worker_affinity,
                 ))
                 .await;
@@ -1238,6 +1284,8 @@ impl SimpleScheduler {
                         result = result.merge(completed).merge(failed);
                     }
                 }
+                // A worker may take it once its expiring requirements lapse.
+                MatchOutcome::Unsatisfiable(_) if loaded.requirement_lapses_in.is_some() => {}
                 MatchOutcome::Unsatisfiable(reason) => {
                     let (failed, completed) = dispatches
                         .while_waiting(handle_unsatisfiable(
@@ -1960,6 +2008,7 @@ impl SimpleScheduler {
                 task_fleet_exchange_spawn,
                 worker_match_logging_interval,
                 typed_properties: Mutex::new(HashMap::new()),
+                expiring_requirements: spec.expiring_requirements.clone(),
                 unsatisfiable_tracker: Mutex::new(UnsatisfiableTracker::new(
                     unsatisfiable_action_timeout,
                 )),

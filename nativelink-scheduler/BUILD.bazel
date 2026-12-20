@@ -80,6 +80,7 @@ rust_test_suite(
         "tests/deep_queue_test.rs",
         "tests/dispatch_ack_test.rs",
         "tests/escalation_test.rs",
+        "tests/expiring_requirements_test.rs",
         "tests/execution_active_count_test.rs",
         "tests/execution_completed_count_cardinality_test.rs",
         "tests/fleet_capabilities_test.rs",
