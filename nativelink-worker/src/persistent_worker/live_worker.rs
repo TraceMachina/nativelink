@@ -68,8 +68,9 @@ pub struct LiveWorker {
     child: Child,
     /// Registered with the reaper for as long as the child is ours to wait on.
     _owned: crate::reaper::OwnedChild,
-    /// The group the process leads, until the group has been killed.
-    pgid: Option<u32>,
+    /// The process's id, which is also its process group.
+    pid: Option<u32>,
+    group_killed: bool,
     /// Taken to close the pipe on shutdown.
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
@@ -187,7 +188,8 @@ impl LiveWorker {
         }
 
         Ok(Self {
-            pgid: child.id(),
+            pid: child.id(),
+            group_killed: false,
             child,
             _owned: owned,
             stdin: Some(stdin),
@@ -226,8 +228,8 @@ impl LiveWorker {
     }
 
     /// The worker process's id, which is also its process group.
-    pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+    pub const fn pid(&self) -> Option<u32> {
+        self.pid
     }
 
     pub const fn request_count(&self) -> u64 {
@@ -362,13 +364,14 @@ impl LiveWorker {
     }
 
     fn kill_group(&mut self) {
-        let pgid = self.pgid.take();
+        if self.group_killed {
+            return;
+        }
+        self.group_killed = true;
         #[cfg(target_family = "unix")]
-        if let Some(pgid) = pgid {
+        if let Some(pgid) = self.pid {
             crate::running_actions_manager::signal_process_group(pgid, libc::SIGKILL);
         }
-        #[cfg(not(target_family = "unix"))]
-        let _ = pgid;
     }
 
     /// Gracefully drain: close stdin so the worker observes EOF and exits on

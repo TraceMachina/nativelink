@@ -5932,6 +5932,14 @@ pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
     fn memory_peaks(&self) -> Vec<(String, u64)> {
         Vec::new()
     }
+
+    /// Ends the persistent worker processes as the worker shuts down: the
+    /// idle ones when it starts draining, and everything, with their exec
+    /// roots, when `exiting`.
+    fn shutdown_persistent_workers(&self, exiting: bool) -> impl Future<Output = ()> + Send {
+        let _ = exiting;
+        core::future::ready(())
+    }
 }
 
 /// A function to get the current system time, used to allow mocking for tests
@@ -7449,6 +7457,16 @@ impl RunningActionsManager for RunningActionsManagerImpl {
     #[inline]
     fn metrics(&self) -> &Arc<Metrics> {
         &self.metrics
+    }
+
+    async fn shutdown_persistent_workers(&self, exiting: bool) {
+        if exiting {
+            self.persistent_worker_pool
+                .finish_shutdown(Path::new(&self.root_action_directory))
+                .await;
+        } else {
+            self.persistent_worker_pool.shutdown().await;
+        }
     }
 
     fn memory_peaks(&self) -> Vec<(String, u64)> {
