@@ -1660,6 +1660,54 @@ where
         }
     }
 
+    /// A value already in memory is one `SET` and its change notice, in one
+    /// round trip. The temp key in [`Self::update`] keeps a streamed upload
+    /// from being seen half written; a single `SET` is never seen half written
+    /// either, and the five round trips of the streamed path cap a build-event
+    /// stream's acks.
+    async fn update_oneshot(self: Pin<&Self>, key: StoreKey<'_>, data: Bytes) -> Result<(), Error> {
+        if data.is_empty() && is_zero_digest(key.borrow()) {
+            return Ok(());
+        }
+        let final_key = self.encode_key(&key);
+        let mut write = pipe();
+        match self.key_ttl {
+            Some(key_ttl) => write.set_ex(
+                final_key.as_ref(),
+                data.as_ref(),
+                ttl_seconds(key_ttl).unsigned_abs(),
+            ),
+            None => write.set(final_key.as_ref(), data.as_ref()),
+        }
+        .ignore();
+        if let Some(pub_sub_channel) = &self.pub_sub_channel {
+            write.publish(pub_sub_channel, final_key.as_ref()).ignore();
+        }
+        let mut client = self.get_client().await?;
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            match write
+                .query_async::<()>(&mut client.connection_manager)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                // SET replaces the whole value, so sending it again after a
+                // failover is safe; a repeated notice is one consumers handle.
+                Err(err)
+                    if attempt < MAX_REDIS_RETRY_ATTEMPTS && is_retryable_redis_error(&err) =>
+                {
+                    client.reconnect(&self.connection_manager).await?;
+                }
+                Err(err) => {
+                    return Err(Error::from(err).append(format!(
+                        "While writing {final_key} in RedisStore::update_oneshot"
+                    )));
+                }
+            }
+        }
+    }
+
     async fn update(
         self: Pin<&Self>,
         key: StoreKey<'_>,
