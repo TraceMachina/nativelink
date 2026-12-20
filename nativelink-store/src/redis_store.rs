@@ -53,8 +53,8 @@ use redis::cluster::ClusterClient;
 use redis::cluster_async::ClusterConnection;
 use redis::sentinel::{SentinelClient, SentinelNodeConnectionInfo, SentinelServerType};
 use redis::{
-    AsyncCommands, AsyncIter, Client, IntoConnectionInfo, PushInfo, RedisError, ScanOptions,
-    Script, SetExpiry, SetOptions, Value, pipe,
+    AsyncCommands, AsyncIter, Client, IntoConnectionInfo, PushInfo, RedisError, RedisResult,
+    ScanOptions, Script, SetExpiry, SetOptions, Value, pipe,
 };
 use serde::Deserialize;
 use serde::de::IntoDeserializer;
@@ -1665,47 +1665,93 @@ where
     /// from being seen half written; a single `SET` is never seen half written
     /// either, and the five round trips of the streamed path cap a build-event
     /// stream's acks.
+    ///
+    /// The `SET` carries the store's TTL or none, and drops any TTL the key
+    /// had, as the rename of the streamed path does. Sending it again after a
+    /// failover is safe; the notice may then go out twice, and readers key on
+    /// the name, not on the count.
     async fn update_oneshot(self: Pin<&Self>, key: StoreKey<'_>, data: Bytes) -> Result<(), Error> {
         if data.is_empty() && is_zero_digest(key.borrow()) {
             return Ok(());
         }
         let final_key = self.encode_key(&key);
-        let mut write = pipe();
-        match self.key_ttl {
-            Some(key_ttl) => write.set_ex(
-                final_key.as_ref(),
-                data.as_ref(),
-                ttl_seconds(key_ttl).unsigned_abs(),
-            ),
-            None => write.set(final_key.as_ref(), data.as_ref()),
-        }
-        .ignore();
-        if let Some(pub_sub_channel) = &self.pub_sub_channel {
-            write.publish(pub_sub_channel, final_key.as_ref()).ignore();
-        }
+        let write = |notice: Option<&str>| {
+            let mut write = pipe();
+            write.cmd("SET").arg(final_key.as_ref()).arg(data.as_ref());
+            if let Some(key_ttl) = self.key_ttl {
+                write.arg("EX").arg(ttl_seconds(key_ttl));
+            }
+            if let Some(channel) = notice {
+                write.publish(channel, final_key.as_ref());
+            }
+            // Each reply on its own: a refused notice must not fail a SET
+            // that landed.
+            write.ignore_errors();
+            write
+        };
+        let mut notice = self.pub_sub_channel.as_deref();
+        let mut pipeline = write(notice);
         let mut client = self.get_client().await?;
-        let mut attempt: u32 = 0;
-        loop {
-            attempt += 1;
-            match write
-                .query_async::<()>(&mut client.connection_manager)
+        let mut attempt: u32 = 1;
+        let published = loop {
+            let err = match pipeline
+                .query_async::<Vec<RedisResult<()>>>(&mut client.connection_manager)
                 .await
             {
-                Ok(()) => return Ok(()),
-                // SET replaces the whole value, so sending it again after a
-                // failover is safe; a repeated notice is one consumers handle.
-                Err(err)
-                    if attempt < MAX_REDIS_RETRY_ATTEMPTS && is_retryable_redis_error(&err) =>
-                {
-                    client.reconnect(&self.connection_manager).await?;
+                Ok(replies) => {
+                    let mut replies = replies.into_iter();
+                    match replies.next() {
+                        Some(Ok(())) => break replies.next(),
+                        Some(Err(err)) => err,
+                        None => {
+                            return Err(make_err!(
+                                Code::Internal,
+                                "No reply to the SET of {final_key} in RedisStore::update_oneshot"
+                            ));
+                        }
+                    }
                 }
-                Err(err) => {
-                    return Err(Error::from(err).append(format!(
-                        "While writing {final_key} in RedisStore::update_oneshot"
-                    )));
+                // A cluster client routes PUBLISH by its channel as if it
+                // were a key, and refuses a pipeline whose commands map to
+                // two slots before sending it. The notice then follows the
+                // SET on its own.
+                Err(err)
+                    if notice.is_some()
+                        && err.kind()
+                            == redis::ErrorKind::Server(redis::ServerErrorKind::CrossSlot) =>
+                {
+                    notice = None;
+                    pipeline = write(None);
+                    continue;
+                }
+                Err(err) => err,
+            };
+            if attempt < MAX_REDIS_RETRY_ATTEMPTS && is_retryable_redis_error(&err) {
+                client.reconnect(&self.connection_manager).await?;
+                let backoff =
+                    DEFAULT_RETRY_DELAY * 2f32.powi(i32::try_from(attempt).unwrap_or(i32::MAX));
+                sleep(Duration::from_secs_f32(backoff)).await;
+                attempt += 1;
+                continue;
+            }
+            return Err(Error::from(err).append(format!(
+                "While writing {final_key} in RedisStore::update_oneshot"
+            )));
+        };
+        match (published, self.pub_sub_channel.as_deref()) {
+            (Some(Err(err)), _) => warn_publish_failed(&final_key, &err),
+            (None, Some(channel)) => {
+                if let Err(err) = client
+                    .connection_manager
+                    .publish::<_, _, ()>(channel, final_key.as_ref())
+                    .await
+                {
+                    warn_publish_failed(&final_key, &err);
                 }
             }
+            _ => {}
         }
+        Ok(())
     }
 
     async fn update(
@@ -3972,8 +4018,11 @@ mod sentinel_reresolve_tests {
     use std::sync::Arc;
     use std::time::Instant;
 
+    use bytes::Bytes;
     use nativelink_config::stores::{RedisMode, RedisSpec};
+    use nativelink_util::store_trait::StoreLike;
     use redis::AsyncCommands;
+    use redis::aio::ConnectionManager;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{Notify, watch};
@@ -3992,6 +4041,13 @@ mod sentinel_reresolve_tests {
         drop_all: watch::Sender<u32>,
         /// Reads commands but never answers, like a sentinel that is down.
         silent: AtomicBool,
+        /// Refuses SET with READONLY, as a master a failover demoted does.
+        demoted: AtomicBool,
+        /// Applies SET and PUBLISH, then closes the connection before any
+        /// reply, as a failover that cuts the replies off does.
+        drops_replies: AtomicBool,
+        /// Every SET and PUBLISH this node received, refused ones included.
+        writes: parking_lot::Mutex<Vec<String>>,
     }
 
     fn bulk(s: &str) -> String {
@@ -4009,7 +4065,26 @@ mod sentinel_reresolve_tests {
             if node.silent.load(Ordering::Acquire) {
                 continue;
             }
-            let reply = match cmd.first().map(|c| c.to_ascii_uppercase()).as_deref() {
+            let name = cmd.first().map(|c| c.to_ascii_uppercase());
+            if matches!(name.as_deref(), Some("SET" | "PUBLISH")) {
+                node.writes.lock().push(cmd.join(" "));
+                if node.drops_replies.load(Ordering::Acquire) {
+                    if name.as_deref() == Some("PUBLISH") {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            let reply = match name.as_deref() {
+                Some("SET") if node.demoted.load(Ordering::Acquire) => {
+                    "-READONLY You can't write against a read only replica.\r\n".to_string()
+                }
+                Some("PUBLISH") => ":1\r\n".to_string(),
+                Some("PSUBSCRIBE") => format!(
+                    ">3\r\n{}{}:1\r\n",
+                    bulk("psubscribe"),
+                    bulk(cmd.get(1).map_or("", String::as_str))
+                ),
                 Some("HELLO") => "%3\r\n$6\r\nserver\r\n$5\r\nredis\r\n$7\r\nversion\r\n$5\r\n7.4.0\r\n$5\r\nproto\r\n:3\r\n".to_string(),
                 Some("SENTINEL") => format!(
                     "*1\r\n%4\r\n{}{}{}{}{}:{}\r\n{}{}",
@@ -4044,6 +4119,9 @@ mod sentinel_reresolve_tests {
             accepted_notify: Notify::new(),
             drop_all: watch::channel(0).0,
             silent: AtomicBool::new(false),
+            demoted: AtomicBool::new(false),
+            drops_replies: AtomicBool::new(false),
+            writes: parking_lot::Mutex::new(Vec::new()),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -4176,6 +4254,97 @@ mod sentinel_reresolve_tests {
             tokio::time::sleep(RERESOLVE_RETRY_AFTER).await;
             let (mut connection, _) = store.connection_manager.get_connection().await.unwrap();
             assert_eq!(connection.get::<_, String>("key").await.unwrap(), "new");
+        });
+    }
+
+    /// A store on `old` through the sentinel, announcing its writes on `BEP`.
+    async fn store_with_a_channel(
+        sentinel_port: u16,
+    ) -> Arc<RedisStore<ConnectionManager, super::StandardRedisManager<ConnectionManager>>> {
+        RedisStore::new_standard(RedisSpec {
+            addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
+            mode: RedisMode::Sentinel,
+            experimental_pub_sub_channel: Some("BEP".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    fn writes(node: &Node) -> Vec<String> {
+        node.writes.lock().clone()
+    }
+
+    /// The sentinels name a new master and the old one, now a replica,
+    /// refuses the SET. The write lands on the new master with its notice.
+    /// The replica still ran the PUBLISH that rode with the refused SET: a
+    /// notice of a write that did not land there, which readers answer with
+    /// a read that finds nothing.
+    #[test]
+    fn a_oneshot_write_lands_on_the_new_master_after_a_failover() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let master_port = Arc::new(AtomicU16::new(0));
+            let (old, old_port) = start("old", master_port.clone()).await;
+            let (new, new_port) = start("new", master_port.clone()).await;
+            let (_sentinel, sentinel_port) = start("sentinel", master_port.clone()).await;
+            master_port.store(old_port, Ordering::Release);
+            let store = store_with_a_channel(sentinel_port).await;
+
+            store
+                .update_oneshot("k1", Bytes::from_static(b"one"))
+                .await
+                .unwrap();
+            assert_eq!(writes(&old), ["SET k1 one", "PUBLISH BEP k1"]);
+
+            master_port.store(new_port, Ordering::Release);
+            old.demoted.store(true, Ordering::Release);
+            store
+                .update_oneshot("k2", Bytes::from_static(b"two"))
+                .await
+                .unwrap();
+            assert_eq!(
+                writes(&old),
+                [
+                    "SET k1 one",
+                    "PUBLISH BEP k1",
+                    "SET k2 two",
+                    "PUBLISH BEP k2"
+                ]
+            );
+            assert_eq!(writes(&new), ["SET k2 two", "PUBLISH BEP k2"]);
+        });
+    }
+
+    /// The old master applies the SET and the PUBLISH and goes before its
+    /// replies reach the store. The store sends both again to the master the
+    /// sentinels name now: the value is the same bytes, and the notice goes
+    /// out twice.
+    #[test]
+    fn a_oneshot_write_whose_replies_were_lost_is_sent_again() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let master_port = Arc::new(AtomicU16::new(0));
+            let (old, old_port) = start("old", master_port.clone()).await;
+            let (new, new_port) = start("new", master_port.clone()).await;
+            let (_sentinel, sentinel_port) = start("sentinel", master_port.clone()).await;
+            master_port.store(old_port, Ordering::Release);
+            let store = store_with_a_channel(sentinel_port).await;
+
+            master_port.store(new_port, Ordering::Release);
+            old.drops_replies.store(true, Ordering::Release);
+            store
+                .update_oneshot("k1", Bytes::from_static(b"one"))
+                .await
+                .unwrap();
+            assert_eq!(writes(&old), ["SET k1 one", "PUBLISH BEP k1"]);
+            assert_eq!(writes(&new), ["SET k1 one", "PUBLISH BEP k1"]);
         });
     }
 }

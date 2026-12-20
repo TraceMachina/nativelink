@@ -4672,20 +4672,43 @@ async fn make_mock_store_with_channel(
 
 const EVENT_KEY: &str = "BepEvent:be:build:invocation:7";
 
-// A value in memory is one SET and its change notice in one round trip, not
-// the streamed path's temp key, chunk, length check and rename.
+/// `SET` of the whole value, with `EX` when the store has a TTL, and the
+/// change notice behind it when `notice` is set.
+fn set_and_notice(key: &str, data: &[u8], ttl_secs: Option<i64>, notice: bool) -> redis::Pipeline {
+    let mut write = redis::pipe();
+    write.cmd("SET").arg(key).arg(data);
+    if let Some(ttl_secs) = ttl_secs {
+        write.arg("EX").arg(ttl_secs);
+    }
+    if notice {
+        write.cmd("PUBLISH").arg("BEP").arg(key);
+    }
+    write
+}
+
+/// The reply Redis gives a command it refuses.
+fn refused(reply: &str) -> Value {
+    let value = redis::parse_redis_value(format!("-{reply}\r\n").as_bytes()).unwrap();
+    assert!(matches!(value, Value::ServerError(_)), "{value:?}");
+    value
+}
+
+fn connection_reset() -> RedisError {
+    RedisError::from(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "connection reset by peer",
+    ))
+}
+
+// A value in memory is one request: the SET and its change notice, not the
+// streamed path's temp key, chunk, length check and rename. The mock answers
+// exactly the requests listed, so a second one fails the test.
 #[nativelink_test]
 async fn update_oneshot_is_one_set_and_its_notice() -> Result<(), Error> {
     let data = Bytes::from_static(b"event");
     let store = make_mock_store_with_channel(
         vec![MockCmd::with_values(
-            redis::pipe()
-                .cmd("SET")
-                .arg(EVENT_KEY)
-                .arg(data.as_ref())
-                .cmd("PUBLISH")
-                .arg("BEP")
-                .arg(EVENT_KEY),
+            set_and_notice(EVENT_KEY, &data, None, true),
             Ok(vec![Value::Okay, Value::Int(1)]),
         )],
         None,
@@ -4694,19 +4717,14 @@ async fn update_oneshot_is_one_set_and_its_notice() -> Result<(), Error> {
     store.update_oneshot(EVENT_KEY, data).await
 }
 
+// With `key_ttl_s` the SET carries the TTL, counted from the write, as the
+// streamed path's EXPIRE after its rename does.
 #[nativelink_test]
 async fn update_oneshot_sets_the_store_ttl() -> Result<(), Error> {
     let data = Bytes::from_static(b"event");
     let store = make_mock_store_with_channel(
         vec![MockCmd::with_values(
-            redis::pipe()
-                .cmd("SETEX")
-                .arg(EVENT_KEY)
-                .arg(90)
-                .arg(data.as_ref())
-                .cmd("PUBLISH")
-                .arg("BEP")
-                .arg(EVENT_KEY),
+            set_and_notice(EVENT_KEY, &data, Some(90), true),
             Ok(vec![Value::Okay, Value::Int(1)]),
         )],
         Some(Duration::from_secs(90)),
@@ -4715,33 +4733,191 @@ async fn update_oneshot_sets_the_store_ttl() -> Result<(), Error> {
     store.update_oneshot(EVENT_KEY, data).await
 }
 
-// A failover mid-write sends the same SET again on the new connection.
+// Without a channel there is nothing to announce, and the key carries the
+// store's prefix as every other write's does.
 #[nativelink_test]
+async fn update_oneshot_without_a_channel_is_one_set() -> Result<(), Error> {
+    let data = Bytes::from_static(b"value");
+    let store = make_mock_store_with_prefix(
+        vec![MockCmd::with_values(
+            set_and_notice(&format!("prefix:{EVENT_KEY}"), &data, None, false),
+            Ok(vec![Value::Okay]),
+        )],
+        "prefix:".to_string(),
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await
+}
+
+#[nativelink_test]
+async fn update_oneshot_writes_nothing_for_the_empty_digest() -> Result<(), Error> {
+    let store = make_mock_store_with_channel(vec![], None).await;
+    store
+        .update_oneshot(ZERO_BYTE_DIGESTS[0], Bytes::new())
+        .await
+}
+
+// A failover mid-write sends the same SET again on the new connection, after
+// a pause that doubles.
+#[nativelink_test(start_paused = true)]
 async fn update_oneshot_retries_after_a_transient_error() -> Result<(), Error> {
     let data = Bytes::from_static(b"event");
-    let write = || {
-        let mut p = redis::pipe();
-        p.cmd("SET")
-            .arg(EVENT_KEY)
-            .arg(data.as_ref())
-            .cmd("PUBLISH")
-            .arg("BEP")
-            .arg(EVENT_KEY);
-        p
-    };
     let store = make_mock_store_with_channel(
         vec![
             MockCmd::with_values(
-                write(),
-                Err::<Vec<Value>, _>(RedisError::from(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionReset,
-                    "connection reset by peer",
-                ))),
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Err::<Vec<Value>, _>(connection_reset()),
             ),
-            MockCmd::with_values(write(), Ok(vec![Value::Okay, Value::Int(1)])),
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Ok(vec![Value::Okay, Value::Int(1)]),
+            ),
         ],
         None,
     )
     .await;
     store.update_oneshot(EVENT_KEY, data.clone()).await
+}
+
+// A master that was demoted refuses the SET with READONLY; the write is sent
+// again, so its notice goes out twice, once from the replica that refused it.
+#[nativelink_test(start_paused = true)]
+async fn update_oneshot_retries_a_set_a_replica_refused() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Ok(vec![
+                    refused("READONLY You can't write against a read only replica."),
+                    Value::Int(0),
+                ]),
+            ),
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Ok(vec![Value::Okay, Value::Int(1)]),
+            ),
+        ],
+        None,
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await
+}
+
+// Five attempts in all, 0.2 s apart and doubling, then the error. A sixth
+// would succeed, so a loop without its bound fails here.
+#[nativelink_test(start_paused = true)]
+async fn update_oneshot_gives_up_after_five_attempts() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let mut commands: Vec<MockCmd> = (0..5)
+        .map(|_| {
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Err::<Vec<Value>, _>(connection_reset()),
+            )
+        })
+        .collect();
+    commands.push(MockCmd::with_values(
+        set_and_notice(EVENT_KEY, &data, None, true),
+        Ok(vec![Value::Okay, Value::Int(1)]),
+    ));
+    let store = make_mock_store_with_channel(commands, None).await;
+    let start = tokio::time::Instant::now();
+    let err = store
+        .update_oneshot(EVENT_KEY, data)
+        .await
+        .expect_err("five failed attempts must fail the write");
+    assert!(
+        err.to_string().contains(&format!(
+            "While writing {EVENT_KEY} in RedisStore::update_oneshot"
+        )),
+        "{err:?}"
+    );
+    let waited = start.elapsed();
+    assert!(
+        waited >= Duration::from_secs(3) && waited < Duration::from_millis(3_100),
+        "waited {waited:?}"
+    );
+    Ok(())
+}
+
+// A SET Redis refuses for good (here a full Redis with noeviction) fails the
+// write at once; the next request would succeed, so a retry fails the test.
+#[nativelink_test]
+async fn update_oneshot_fails_when_redis_refuses_the_set() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Ok(vec![
+                    refused("OOM command not allowed when used memory > 'maxmemory'."),
+                    Value::Int(1),
+                ]),
+            ),
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Ok(vec![Value::Okay, Value::Int(1)]),
+            ),
+        ],
+        None,
+    )
+    .await;
+    let err = store
+        .update_oneshot(EVENT_KEY, data)
+        .await
+        .expect_err("a refused SET must fail the write");
+    assert!(err.to_string().contains("OOM"), "{err:?}");
+    Ok(())
+}
+
+// A notice Redis refuses does not undo a SET that landed: the write stands
+// and the refusal is logged, as on the streamed path.
+#[nativelink_test]
+async fn update_oneshot_keeps_a_write_whose_notice_was_refused() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![MockCmd::with_values(
+            set_and_notice(EVENT_KEY, &data, None, true),
+            Ok(vec![
+                Value::Okay,
+                refused("NOPERM User has no permissions to access the 'BEP' channel"),
+            ]),
+        )],
+        None,
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await?;
+    assert!(logs_contain("Could not publish a change notice"));
+    Ok(())
+}
+
+// In cluster mode redis-rs refuses the pair before sending it unless the key
+// and the channel hash to one slot. The SET then goes alone and the notice
+// after it, two requests instead of one.
+#[nativelink_test]
+async fn update_oneshot_sends_the_notice_apart_when_cluster_slots_differ() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Err::<Vec<Value>, _>(RedisError::from((
+                    redis::ErrorKind::Server(redis::ServerErrorKind::CrossSlot),
+                    "Received crossed slots in pipeline",
+                ))),
+            ),
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, false),
+                Ok(vec![Value::Okay]),
+            ),
+            MockCmd::new(
+                redis::cmd("PUBLISH").arg("BEP").arg(EVENT_KEY),
+                Ok(Value::Int(1)),
+            ),
+        ],
+        None,
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await
 }
