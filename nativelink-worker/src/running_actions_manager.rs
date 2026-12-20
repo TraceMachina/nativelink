@@ -614,7 +614,7 @@ fn start_disk_sample(
 /// that gives an action its grace, and for the stragglers left once the
 /// action's own process has exited. Returns whether any process got it.
 #[cfg(target_family = "unix")]
-fn signal_process_group(pgid: u32, signal: i32) -> bool {
+pub(crate) fn signal_process_group(pgid: u32, signal: i32) -> bool {
     let Ok(pgid) = i32::try_from(pgid) else {
         return false;
     };

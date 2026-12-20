@@ -22,9 +22,10 @@
 //!
 //! Lifecycle:
 //! - `spawn` → ready, never-used
-//! - `dispatch` flips an in-flight bool, writes the request, reads the response,
-//!   updates `last_used` and `request_count`
-//! - `drop` sends SIGTERM, waits a grace period, then SIGKILL
+//! - `dispatch` writes the request, reads the response, updates `last_used`
+//!   and `request_count`
+//! - `shutdown` closes stdin, waits a grace period, then SIGKILLs the
+//!   process group; a drop SIGKILLs the group at once
 //!
 //! v1 is single-request-per-worker (no multiplex). The pool serializes
 //! concurrent acquires of the same worker via its data structure.
@@ -67,7 +68,10 @@ pub struct LiveWorker {
     child: Child,
     /// Registered with the reaper for as long as the child is ours to wait on.
     _owned: crate::reaper::OwnedChild,
-    stdin: ChildStdin,
+    /// The group the process leads, until the group has been killed.
+    pgid: Option<u32>,
+    /// Taken to close the pipe on shutdown.
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     /// Wire format we negotiated at spawn (immutable for this worker's lifetime).
     wire_format: WireFormat,
@@ -183,9 +187,10 @@ impl LiveWorker {
         }
 
         Ok(Self {
+            pgid: child.id(),
             child,
             _owned: owned,
-            stdin,
+            stdin: Some(stdin),
             stdout: BufReader::new(stdout),
             wire_format,
             request_count: 0,
@@ -284,8 +289,12 @@ impl LiveWorker {
         }
 
         let bytes = request.encode_framed(self.wire_format)?;
-        let written = match self.stdin.write_all(&bytes).await {
-            Ok(()) => self.stdin.flush().await,
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| make_err!(Code::Aborted, "Persistent worker stdin is closed"))?;
+        let written = match stdin.write_all(&bytes).await {
+            Ok(()) => stdin.flush().await,
             Err(err) => Err(err),
         };
         if let Err(err) = written {
@@ -322,7 +331,7 @@ impl LiveWorker {
                 ?timeout,
                 "Persistent worker did not respond before deadline; killing child"
             );
-            drop(self.child.kill().await);
+            self.kill().await;
             return Err(make_err!(
                 Code::DeadlineExceeded,
                 "Persistent worker did not respond within {timeout:?}"
@@ -345,13 +354,30 @@ impl LiveWorker {
         Ok(response)
     }
 
+    /// SIGKILL to the process group, as for a one-shot action, so what the
+    /// tool forked goes with it; then the process itself is reaped.
+    async fn kill(&mut self) {
+        self.kill_group();
+        drop(self.child.kill().await);
+    }
+
+    fn kill_group(&mut self) {
+        let pgid = self.pgid.take();
+        #[cfg(target_family = "unix")]
+        if let Some(pgid) = pgid {
+            crate::running_actions_manager::signal_process_group(pgid, libc::SIGKILL);
+        }
+        #[cfg(not(target_family = "unix"))]
+        let _ = pgid;
+    }
+
     /// Gracefully drain: close stdin so the worker observes EOF and exits on
-    /// its own, then wait up to `grace`, then SIGKILL if still alive. Always
-    /// consumes the worker.
+    /// its own, then wait up to `grace`, then SIGKILL if still alive. Anything
+    /// left in its group after that is killed too. Always consumes the worker.
     pub async fn shutdown(mut self, grace: Duration) {
         // Dropping stdin closes the pipe, which most well-behaved workers
         // interpret as "no more work, please exit".
-        drop(self.stdin);
+        drop(self.stdin.take());
 
         match tokio::time::timeout(grace, self.child.wait()).await {
             Ok(Ok(status)) => debug!(?status, "Persistent worker exited cleanly"),
@@ -361,9 +387,15 @@ impl LiveWorker {
                     ?grace,
                     "Persistent worker did not exit within grace; SIGKILLing"
                 );
-                drop(self.child.kill().await);
             }
         }
+        self.kill().await;
+    }
+}
+
+impl Drop for LiveWorker {
+    fn drop(&mut self) {
+        self.kill_group();
     }
 }
 
@@ -608,6 +640,93 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().code, Code::DeadlineExceeded);
         assert!(worker.is_dead());
+    }
+
+    /// Whether `pid` has exited; a zombie counts, since its parent may be
+    /// slow to reap it.
+    #[cfg(unix)]
+    fn exited(pid: i32) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            return stat
+                .rsplit(')')
+                .next()
+                .is_some_and(|rest| rest.trim_start().starts_with('Z'));
+        }
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid, 0) != 0 }
+    }
+
+    #[cfg(unix)]
+    async fn wait_until_exited(pid: i32) -> bool {
+        for _ in 0..50 {
+            if exited(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// Every way a pooled process is ended takes what it forked into its
+    /// group, as a one-shot action's kill does.
+    #[cfg(unix)]
+    #[nativelink_test]
+    async fn kill_takes_children() {
+        for (how, after_request) in [
+            ("timeout", "exec sleep 60"),
+            ("shutdown", "exec sleep 60"),
+            ("shutdown", "exit 0"),
+            ("drop", "exec sleep 60"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = echo_script(
+                dir.path(),
+                &format!("sleep 60 &\necho $! > helper.pid\nread line\n{after_request}\n"),
+                "",
+            );
+            let mut worker = LiveWorker::spawn(
+                &script.executable,
+                script.startup_args(),
+                WireFormat::Json,
+                dir.path(),
+                &path_env(),
+                false,
+            )
+            .unwrap();
+            let pid_file = dir.path().join("helper.pid");
+            let mut helper = None;
+            for _ in 0..50 {
+                helper = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|pid| pid.trim().parse::<i32>().ok());
+                if helper.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let helper = helper.expect("the tool wrote its helper's pid");
+            match how {
+                "timeout" => {
+                    let err = worker
+                        .dispatch_with_timeout(&WorkRequest::default(), Duration::from_millis(100))
+                        .await
+                        .unwrap_err();
+                    assert_eq!(err.code, Code::DeadlineExceeded);
+                    assert!(
+                        wait_until_exited(helper).await,
+                        "the helper outlived the timeout kill"
+                    );
+                    drop(worker);
+                }
+                "shutdown" => worker.shutdown(Duration::from_millis(200)).await,
+                _ => drop(worker),
+            }
+            assert!(
+                wait_until_exited(helper).await,
+                "the helper outlived {how} ({after_request})"
+            );
+        }
     }
 
     #[nativelink_test]
