@@ -34,8 +34,8 @@ use nativelink_store::cas_utils::ZERO_BYTE_DIGESTS;
 use nativelink_store::existence_cache_store::ExistenceCacheStore;
 use nativelink_store::redis_store::{
     ClusterRedisManager, DEFAULT_MAX_CHUNK_UPLOADS_PER_UPDATE, DEFAULT_MAX_COUNT_PER_CURSOR,
-    LUA_DELETE_IF_NOT_LENGTH_SCRIPT, LUA_VERSION_SET_SCRIPT, RedisStore, RedisSubscriptionManager,
-    decode_key,
+    LUA_DELETE_IF_NOT_LENGTH_SCRIPT, LUA_VERSION_SET_SCRIPT, RedisManager, RedisStore,
+    RedisSubscriptionManager, decode_key,
 };
 use nativelink_store::verify_store::VerifyStore;
 use nativelink_util::buf_channel::make_buf_channel_pair;
@@ -4804,12 +4804,13 @@ async fn update_oneshot_retries_a_set_a_replica_refused() -> Result<(), Error> {
     store.update_oneshot(EVENT_KEY, data).await
 }
 
-// Five attempts in all, 0.2 s apart and doubling, then the error. A sixth
-// would succeed, so a loop without its bound fails here.
+// Attempts 0.2 s apart, doubling up to 2 s, until the deadline (20 s with
+// the default command timeout): thirteen, the last at 19 s. A fourteenth
+// would succeed, so a loop that outlives its deadline fails here.
 #[nativelink_test(start_paused = true)]
-async fn update_oneshot_gives_up_after_five_attempts() -> Result<(), Error> {
+async fn update_oneshot_retries_until_its_deadline() -> Result<(), Error> {
     let data = Bytes::from_static(b"event");
-    let mut commands: Vec<MockCmd> = (0..5)
+    let mut commands: Vec<MockCmd> = (0..13)
         .map(|_| {
             MockCmd::with_values(
                 set_and_notice(EVENT_KEY, &data, None, true),
@@ -4826,16 +4827,96 @@ async fn update_oneshot_gives_up_after_five_attempts() -> Result<(), Error> {
     let err = store
         .update_oneshot(EVENT_KEY, data)
         .await
-        .expect_err("five failed attempts must fail the write");
+        .expect_err("the deadline must end the write");
     assert!(
         err.to_string().contains(&format!(
-            "While writing {EVENT_KEY} in RedisStore::update_oneshot"
+            "While writing {EVENT_KEY} in RedisStore::update_oneshot: no answer within 20s over 13 attempts"
         )),
         "{err:?}"
     );
-    let waited = start.elapsed();
+    assert_eq!(start.elapsed(), Duration::from_secs(20));
+    Ok(())
+}
+
+/// Hands out one mock connection, and refuses to reconnect until `back_at`,
+/// as a Redis whose pod is being replaced does.
+struct ReconnectRefusedUntil {
+    connection: MockRedisConnection,
+    back_at: tokio::time::Instant,
+    script: redis::Script,
+}
+
+impl RedisManager<MockRedisConnection> for ReconnectRefusedUntil {
+    async fn get_connection(&self) -> Result<(MockRedisConnection, uuid::Uuid), Error> {
+        Ok((self.connection.clone(), uuid::Uuid::nil()))
+    }
+
+    async fn reconnect(
+        &self,
+        uuid: uuid::Uuid,
+    ) -> Result<(MockRedisConnection, uuid::Uuid), Error> {
+        if tokio::time::Instant::now() < self.back_at {
+            return Err(make_err!(
+                Code::Unavailable,
+                "Io: Connection refused (os error 111)"
+            ));
+        }
+        Ok((self.connection.clone(), uuid))
+    }
+
+    fn update_script(&self, key: &str) -> redis::ScriptInvocation<'_> {
+        self.script.key(key)
+    }
+
+    async fn psubscribe(&self, _pattern: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+// Redis goes away and comes back after 70 % of the 20 s deadline. Every
+// attempt and every reconnect before that fails; the attempt at 15 s lands.
+#[nativelink_test(start_paused = true)]
+async fn update_oneshot_lands_when_redis_returns_late_in_its_deadline() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let mut commands: Vec<MockCmd> = (0..10)
+        .map(|_| {
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Err::<Vec<Value>, _>(connection_reset()),
+            )
+        })
+        .collect();
+    commands.push(MockCmd::with_values(
+        set_and_notice(EVENT_KEY, &data, None, true),
+        Ok(vec![Value::Okay, Value::Int(1)]),
+    ));
+    let start = tokio::time::Instant::now();
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let store = RedisStore::new_from_builder_and_parts(
+        Some("BEP".to_string()),
+        mock_uuid_generator,
+        String::new(),
+        DEFAULT_READ_CHUNK_SIZE,
+        DEFAULT_MAX_CHUNK_UPLOADS_PER_UPDATE,
+        DEFAULT_SCAN_COUNT,
+        DEFAULT_MAX_PERMITS,
+        DEFAULT_MAX_COUNT_PER_CURSOR,
+        Duration::from_secs(4),
+        None,
+        rx,
+        ReconnectRefusedUntil {
+            connection: MockRedisConnection::new(commands),
+            back_at: start + Duration::from_secs(14),
+            script: redis::Script::new(LUA_VERSION_SET_SCRIPT),
+        },
+    )
+    .await?;
+    let writing = tokio::time::Instant::now();
+    store.update_oneshot(EVENT_KEY, data).await?;
+    // The timer wheel's millisecond ticks add a few milliseconds over ten pauses.
+    let waited = writing.elapsed();
     assert!(
-        waited >= Duration::from_secs(3) && waited < Duration::from_millis(3_100),
+        waited >= Duration::from_secs(15) && waited < Duration::from_millis(15_100),
         "waited {waited:?}"
     );
     Ok(())

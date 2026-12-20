@@ -121,6 +121,17 @@ const fn write_deadline(command_timeout: Duration) -> Duration {
     command_timeout.saturating_mul(2)
 }
 
+/// The longest pause between two attempts of a write.
+const MAX_WRITE_RETRY_PAUSE: Duration = Duration::from_secs(2);
+
+/// The pause after a write's `attempt`: 0.2 s, doubling, at most
+/// [`MAX_WRITE_RETRY_PAUSE`]. A write retries until its deadline, so a Redis
+/// that restarts within it is reached by the next attempt.
+fn retry_pause(attempt: u32) -> Duration {
+    let doubled = DEFAULT_RETRY_DELAY * 2f32.powi(i32::try_from(attempt).unwrap_or(i32::MAX));
+    Duration::from_secs_f32(doubled.min(MAX_WRITE_RETRY_PAUSE.as_secs_f32()))
+}
+
 /// After a failed re-resolve of the master, how long callers get its error
 /// instead of starting another attempt.
 const RERESOLVE_RETRY_AFTER: Duration = Duration::from_secs(1);
@@ -1690,9 +1701,10 @@ where
     /// The `SET` carries the store's TTL or none, and drops any TTL the key
     /// had, as the rename of the streamed path does. Sending it again after a
     /// failover is safe; the notice may then go out twice, and readers key on
-    /// the name, not on the count. Retries stop at the write deadline, so a
-    /// master that never answers fails a write no later than it failed one
-    /// before.
+    /// the name, not on the count. Transient errors, a refused reconnect
+    /// among them, are retried until the write deadline, so a master that
+    /// never answers fails a write no later than it failed one before and a
+    /// Redis that restarts within the deadline takes it.
     async fn update_oneshot(self: Pin<&Self>, key: StoreKey<'_>, data: Bytes) -> Result<(), Error> {
         if data.is_empty() && is_zero_digest(key.borrow()) {
             return Ok(());
@@ -1712,72 +1724,78 @@ where
             write.ignore_errors();
             write
         };
-        let mut client = self.get_client().await?;
         let mut attempt: u32 = 1;
-        // The error that made the last attempt retry, for when the deadline
-        // ends the next one.
-        let mut retried: Option<RedisError> = None;
+        // Why the last attempt failed, for when the deadline ends the next.
+        let mut last: Option<Error> = None;
         let written = timeout(self.write_deadline, async {
+            let mut client = loop {
+                match self.get_client().await {
+                    Ok(client) => break client,
+                    Err(err) => last = Some(err),
+                }
+                sleep(retry_pause(attempt)).await;
+                attempt += 1;
+            };
             let mut notice = self.pub_sub_channel.as_deref();
             let mut pipeline = write(notice);
             loop {
-            let err = match pipeline
-                .query_async::<Vec<RedisResult<()>>>(&mut client.connection_manager)
-                .await
-            {
-                Ok(replies) => {
-                    let mut replies = replies.into_iter();
-                    match replies.next() {
-                        Some(Ok(())) => return Ok(replies.next()),
-                        Some(Err(err)) => err,
-                        None => {
-                            return Err(make_err!(
-                                Code::Internal,
-                                "No reply to the SET of {final_key} in RedisStore::update_oneshot"
-                            ));
+                let err = match pipeline
+                    .query_async::<Vec<RedisResult<()>>>(&mut client.connection_manager)
+                    .await
+                {
+                    Ok(replies) => {
+                        let mut replies = replies.into_iter();
+                        match replies.next() {
+                            Some(Ok(())) => return Ok((client, replies.next())),
+                            Some(Err(err)) => err,
+                            None => {
+                                return Err(make_err!(
+                                    Code::Internal,
+                                    "No reply to the SET of {final_key} in RedisStore::update_oneshot"
+                                ));
+                            }
                         }
                     }
+                    // A cluster client routes PUBLISH by its channel as if it
+                    // were a key, and refuses a pipeline whose commands map
+                    // to two slots before sending it. The notice then follows
+                    // the SET on its own.
+                    Err(err)
+                        if notice.is_some()
+                            && err.kind()
+                                == redis::ErrorKind::Server(redis::ServerErrorKind::CrossSlot) =>
+                    {
+                        notice = None;
+                        pipeline = write(None);
+                        continue;
+                    }
+                    Err(err) => err,
+                };
+                if !is_retryable_redis_error(&err) {
+                    return Err(Error::from(err).append(format!(
+                        "While writing {final_key} in RedisStore::update_oneshot"
+                    )));
                 }
-                // A cluster client routes PUBLISH by its channel as if it
-                // were a key, and refuses a pipeline whose commands map to
-                // two slots before sending it. The notice then follows the
-                // SET on its own.
-                Err(err)
-                    if notice.is_some()
-                        && err.kind()
-                            == redis::ErrorKind::Server(redis::ServerErrorKind::CrossSlot) =>
-                {
-                    notice = None;
-                    pipeline = write(None);
-                    continue;
+                last = Some(Error::from(err));
+                // A Redis that is restarting refuses the reconnect too; the
+                // next attempt tries again.
+                if let Err(err) = client.reconnect(&self.connection_manager).await {
+                    last = Some(err);
                 }
-                Err(err) => err,
-            };
-            if attempt < MAX_REDIS_RETRY_ATTEMPTS && is_retryable_redis_error(&err) {
-                retried = Some(err);
-                client.reconnect(&self.connection_manager).await?;
-                let backoff =
-                    DEFAULT_RETRY_DELAY * 2f32.powi(i32::try_from(attempt).unwrap_or(i32::MAX));
-                sleep(Duration::from_secs_f32(backoff)).await;
+                sleep(retry_pause(attempt)).await;
                 attempt += 1;
-                continue;
-            }
-            return Err(Error::from(err).append(format!(
-                "While writing {final_key} in RedisStore::update_oneshot"
-            )));
             }
         })
         .await;
-        let published = match written {
-            Ok(published) => published?,
+        let (mut client, published) = match written {
+            Ok(written) => written?,
             Err(_elapsed) => {
-                let err = retried.map_or_else(
-                    || make_err!(Code::DeadlineExceeded, "Redis did not answer"),
-                    Error::from,
-                );
+                let err = last
+                    .unwrap_or_else(|| make_err!(Code::DeadlineExceeded, "Redis did not answer"));
+                let deadline = self.write_deadline;
                 return Err(err.append(format!(
-                    "While writing {final_key} in RedisStore::update_oneshot: no answer within {:?} over {attempt} attempts",
-                    self.write_deadline
+                    "While writing {final_key} in RedisStore::update_oneshot: \
+                     no answer within {deadline:?} over {attempt} attempts"
                 )));
             }
         };
