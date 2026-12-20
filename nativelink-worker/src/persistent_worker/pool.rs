@@ -289,6 +289,14 @@ impl Lease {
             .worker
     }
 
+    /// Records the process's memory at the end of the request, its final
+    /// sample, which it holds while idle.
+    pub const fn record_memory(&mut self, memory_kb: u64) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.worker.set_memory_kb(memory_kb);
+        }
+    }
+
     /// Whether this process is the first of its key to be tried: whether
     /// the tool is a persistent worker at all is not known yet.
     pub fn is_probe(&self) -> bool {
@@ -391,6 +399,9 @@ struct PoolState {
     /// Processes across every key, idle, leased or being ended, and slots
     /// reserved for a spawn. Never above `max_processes`.
     total: usize,
+    /// The idle processes' memory by their last sample, in KiB: memory no
+    /// action is using, which ending them gives back.
+    idle_memory_kb: u64,
 }
 
 impl PoolState {
@@ -410,6 +421,7 @@ impl PoolState {
             .min_by_key(|(last_used, _, _)| *last_used)
             .map(|(_, key, index)| (key.clone(), index))?;
         let worker = self.keys.get_mut(&key)?.idle.remove(index);
+        self.idle_memory_kb = self.idle_memory_kb.saturating_sub(worker.memory_kb());
         Some((key, worker))
     }
 }
@@ -467,6 +479,7 @@ impl PoolInner {
         let idle = {
             let mut state = self.state.lock();
             state.shutting_down = true;
+            state.idle_memory_kb = 0;
             state
                 .keys
                 .iter_mut()
@@ -497,6 +510,7 @@ impl PoolInner {
         let worker = {
             let mut state = self.state.lock();
             if healthy && !exceeded_cap && !state.shutting_down {
+                state.idle_memory_kb += worker.memory_kb();
                 let entry = state.keys.entry(key.clone()).or_insert_with(KeyState::new);
                 entry.idle.push(worker);
                 None
@@ -667,10 +681,12 @@ impl PersistentWorkerPool {
                     keys,
                     groups,
                     total,
+                    idle_memory_kb,
                     ..
                 } = &mut *state;
                 let entry = keys.entry(key.clone()).or_insert_with(KeyState::new);
                 while let Some(mut worker) = entry.idle.pop() {
+                    *idle_memory_kb = idle_memory_kb.saturating_sub(worker.memory_kb());
                     if worker.is_dead() {
                         // Process died while idle (e.g. JVM OOM). Drop it.
                         entry.total_count = entry.total_count.saturating_sub(1);
@@ -829,6 +845,23 @@ impl PersistentWorkerPool {
         }))
     }
 
+    /// The idle processes' memory by their last sample, in KiB.
+    pub fn idle_memory_kb(&self) -> u64 {
+        self.inner.state.lock().idle_memory_kb
+    }
+
+    #[cfg(test)]
+    fn idle_sums(&self) -> (u64, u64) {
+        let state = self.inner.state.lock();
+        let actual = state
+            .keys
+            .values()
+            .flat_map(|entry| &entry.idle)
+            .map(LiveWorker::memory_kb)
+            .sum();
+        (state.idle_memory_kb, actual)
+    }
+
     /// How many worker processes the pool holds, idle or leased.
     pub fn live_workers(&self) -> usize {
         self.inner.state.lock().total
@@ -848,10 +881,17 @@ impl PersistentWorkerPool {
         let evicted: Vec<(WorkerKey, LiveWorker)> = {
             let mut state = self.inner.state.lock();
             let mut evicted = Vec::new();
-            for (key, entry) in &mut state.keys {
+            let PoolState {
+                keys,
+                idle_memory_kb,
+                ..
+            } = &mut *state;
+            for (key, entry) in keys {
                 let (keep, drop_): (Vec<_>, Vec<_>) = mem::take(&mut entry.idle)
                     .into_iter()
                     .partition(|w| w.last_used() >= threshold);
+                let dropped_kb: u64 = drop_.iter().map(LiveWorker::memory_kb).sum();
+                *idle_memory_kb = idle_memory_kb.saturating_sub(dropped_kb);
                 entry.idle = keep;
                 evicted.extend(drop_.into_iter().map(|w| (key.clone(), w)));
             }
@@ -1610,6 +1650,50 @@ mod tests {
         }
         assert!(pool.live_workers() <= SLOTS);
         pool.finish_shutdown(dir.path()).await;
+    }
+
+    /// The idle sum equals the sum of the idle processes' last samples
+    /// after every acquire, release, eviction and sweep, in a random order.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn idle_sum_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            max_processes: 3,
+            idle_timeout: Duration::ZERO,
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed >> 33
+        };
+        let mut held = Vec::new();
+        for step in 0..60 {
+            match next() % 4 {
+                0 | 1 if held.len() < 2 => {
+                    let key = tool(&script, &format!("k{}", next() % 4));
+                    let (mut lease, _) = answered(&pool, key, dir.path()).await;
+                    lease.record_memory(next() % 1000 + 1);
+                    held.push(lease);
+                }
+                2 if !held.is_empty() => {
+                    let lease: Lease = held.swap_remove(0);
+                    lease.release(next() % 3 != 0).await;
+                }
+                3 if next() % 3 == 0 => pool.sweep_idle(),
+                _ => {}
+            }
+            let (tracked, actual) = pool.idle_sums();
+            assert_eq!(tracked, actual, "step {step}");
+        }
+        for lease in held {
+            lease.release(false).await;
+        }
     }
 
     /// An evicted process stays counted against its own key until it has

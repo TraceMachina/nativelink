@@ -108,6 +108,8 @@ pub struct LiveWorker {
     request_count: u64,
     /// When the last `dispatch` finished. Used by the pool's idle eviction.
     last_used: Instant,
+    /// The process's memory at the end of its last request, in KiB.
+    memory_kb: u64,
     /// Working directory the child runs in.
     working_dir: PathBuf,
     /// The exec root the pool made for this process, when it made one; it
@@ -225,6 +227,7 @@ impl LiveWorker {
             wire_format,
             request_count: 0,
             last_used: Instant::now(),
+            memory_kb: 0,
             working_dir: working_dir.to_path_buf(),
             exec_root: None,
             stderr_tail,
@@ -266,6 +269,14 @@ impl LiveWorker {
 
     pub const fn last_used(&self) -> Instant {
         self.last_used
+    }
+
+    pub const fn memory_kb(&self) -> u64 {
+        self.memory_kb
+    }
+
+    pub(crate) const fn set_memory_kb(&mut self, memory_kb: u64) {
+        self.memory_kb = memory_kb;
     }
 
     pub fn working_dir(&self) -> &Path {

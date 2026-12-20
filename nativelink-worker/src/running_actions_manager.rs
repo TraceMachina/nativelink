@@ -4501,6 +4501,7 @@ impl RunningActionImpl {
                                             lease.release(false).await;
                                             return Err(err);
                                         }
+                                        lease.record_memory(sampled_usage.last_memory_kb);
                                         lease.release(true).await;
                                         response
                                     }
