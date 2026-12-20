@@ -2369,6 +2369,7 @@ async fn batch_update_blobs_runs_in_its_span_with_the_request_digest_function()
         assert_eq!(otel_span, tracing_span, "{func}");
         assert_eq!(otel_span.trace_id(), trace_id, "{func}");
     }
+    Ok(())
 }
 
 fn make_rep_max_cdc_cas_server(
