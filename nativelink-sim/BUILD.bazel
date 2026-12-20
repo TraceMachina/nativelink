@@ -68,6 +68,7 @@ rust_test_suite(
     name = "integration",
     timeout = "long",
     srcs = [
+        "tests/expiring_requirement_test.rs",
         "tests/fault_policy_test.rs",
         "tests/fleet_test.rs",
         "tests/hold_many_queued_test.rs",
