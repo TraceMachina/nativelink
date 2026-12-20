@@ -30,6 +30,7 @@ use nativelink_util::background_spawn;
 use nativelink_util::task::JoinHandleDropGuard;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use super::exec_root::{EXEC_ROOTS_DIR, ExecRoot};
@@ -252,13 +253,6 @@ impl CountSlotGuard {
         self.active = false;
         self.probe = false;
     }
-
-    fn decrement_now(mut self) {
-        if self.active {
-            self.pool.decrement_count(&self.key);
-            self.active = false;
-        }
-    }
 }
 
 impl Drop for CountSlotGuard {
@@ -304,8 +298,9 @@ impl Lease {
     }
 
     /// Return the worker to the pool. Caller signals whether the worker is
-    /// still healthy. Unhealthy workers are shut down asynchronously and not
-    /// returned to the idle set.
+    /// still healthy. Unhealthy workers, and workers past their request
+    /// cap, are shut down on a task of their own; this does not wait for
+    /// them to exit.
     pub async fn release(mut self, healthy: bool) {
         let Some(inner) = self.inner.take() else {
             return;
@@ -313,10 +308,7 @@ impl Lease {
         if inner.probe {
             inner.pool.probe_ended(&inner.key);
         }
-        inner
-            .pool
-            .return_worker(inner.key, inner.worker, healthy)
-            .await;
+        inner.pool.return_worker(inner.key, inner.worker, healthy);
     }
 }
 
@@ -328,18 +320,11 @@ impl Drop for Lease {
             if inner.probe {
                 inner.pool.probe_ended(&inner.key);
             }
-            let pool = inner.pool.clone();
-            let key = inner.key.clone();
-            let worker = inner.worker;
-            background_spawn!("persistent_worker_lease_drop", async move {
-                let count_slot = CountSlotGuard::new(pool.clone(), key.clone());
-                warn!(
-                    ?key,
-                    "Lease dropped without release; treating worker as unhealthy"
-                );
-                pool.end(worker).await;
-                count_slot.decrement_now();
-            });
+            warn!(
+                key = ?inner.key,
+                "Lease dropped without release; treating worker as unhealthy"
+            );
+            drop(inner.pool.retire(inner.key, inner.worker));
         }
     }
 }
@@ -428,17 +413,18 @@ impl PoolInner {
         self.returned.notify_waiters();
     }
 
-    /// Stops pooling and hands back every idle process, uncounted.
-    fn stop_pooling(&self) -> Vec<LiveWorker> {
+    /// Stops pooling and hands back every idle process, still counted.
+    fn stop_pooling(&self) -> Vec<(WorkerKey, LiveWorker)> {
         let idle = {
             let mut state = self.state.lock();
             state.shutting_down = true;
             state
                 .keys
-                .values_mut()
-                .flat_map(|entry| {
-                    entry.total_count = entry.total_count.saturating_sub(entry.idle.len());
+                .iter_mut()
+                .flat_map(|(key, entry)| {
                     mem::take(&mut entry.idle)
+                        .into_iter()
+                        .map(|worker| (key.clone(), worker))
                 })
                 .collect()
         };
@@ -449,14 +435,13 @@ impl PoolInner {
     /// Shut `worker` down and stop tracking its group.
     async fn end(&self, worker: LiveWorker) {
         let pid = worker.pid();
-        // Boxed: inline, it overflows a debug-built action's stack at release.
-        Box::pin(worker.shutdown(self.config.shutdown_grace)).await;
+        worker.shutdown(self.config.shutdown_grace).await;
         if let Some(pid) = pid {
             self.state.lock().groups.remove(&pid);
         }
     }
 
-    async fn return_worker(self: Arc<Self>, key: WorkerKey, worker: LiveWorker, healthy: bool) {
+    fn return_worker(self: &Arc<Self>, key: WorkerKey, worker: LiveWorker, healthy: bool) {
         let exceeded_cap = worker.request_count() >= self.config.max_requests_per_worker;
         let worker = {
             let mut state = self.state.lock();
@@ -469,18 +454,28 @@ impl PoolInner {
             }
         };
         if let Some(worker) = worker {
-            let count_slot = CountSlotGuard::new(self.clone(), key.clone());
             debug!(
                 ?key,
                 request_count = worker.request_count(),
                 healthy,
                 "Retiring persistent worker"
             );
-            self.end(worker).await;
-            count_slot.decrement_now();
+            drop(self.retire(key, worker));
             return;
         }
         self.returned.notify_waiters();
+    }
+
+    /// Ends `worker` on a task of its own. It keeps its place in the
+    /// count until it has exited, so a cap is never exceeded by a process
+    /// on its way out, and the caller does not wait for it.
+    fn retire(self: &Arc<Self>, key: WorkerKey, worker: LiveWorker) -> JoinHandle<()> {
+        let count_slot = CountSlotGuard::new(self.clone(), key);
+        let pool = self.clone();
+        background_spawn!("persistent_worker_retire", async move {
+            pool.end(worker).await;
+            drop(count_slot);
+        })
     }
 }
 
@@ -713,7 +708,7 @@ impl PersistentWorkerPool {
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
-                Self { inner }.sweep_idle().await;
+                Self { inner }.sweep_idle();
             }
         }))
     }
@@ -731,25 +726,24 @@ impl PersistentWorkerPool {
 
     /// Drop all idle workers whose `last_used` is older than `idle_timeout`.
     /// Intended to be called periodically from a background task.
-    pub async fn sweep_idle(&self) {
+    pub fn sweep_idle(&self) {
         let threshold = std::time::Instant::now()
             .checked_sub(self.inner.config.idle_timeout)
             .unwrap_or_else(std::time::Instant::now);
-        let evicted: Vec<LiveWorker> = {
+        let evicted: Vec<(WorkerKey, LiveWorker)> = {
             let mut state = self.inner.state.lock();
             let mut evicted = Vec::new();
-            for entry in state.keys.values_mut() {
+            for (key, entry) in &mut state.keys {
                 let (keep, drop_): (Vec<_>, Vec<_>) = mem::take(&mut entry.idle)
                     .into_iter()
                     .partition(|w| w.last_used() >= threshold);
-                entry.total_count = entry.total_count.saturating_sub(drop_.len());
                 entry.idle = keep;
-                evicted.extend(drop_);
+                evicted.extend(drop_.into_iter().map(|w| (key.clone(), w)));
             }
             evicted
         };
-        for w in evicted {
-            self.inner.end(w).await;
+        for (key, w) in evicted {
+            drop(self.inner.retire(key, w));
         }
     }
 
@@ -757,8 +751,13 @@ impl PersistentWorkerPool {
     /// idle process is ended. A process serving an action keeps serving it
     /// and is ended when it is released.
     pub async fn shutdown(&self) {
-        let idle = self.inner.stop_pooling();
-        futures::future::join_all(idle.into_iter().map(|worker| self.inner.end(worker))).await;
+        let retiring: Vec<_> = self
+            .inner
+            .stop_pooling()
+            .into_iter()
+            .map(|(key, worker)| self.inner.retire(key, worker))
+            .collect();
+        futures::future::join_all(retiring).await;
     }
 
     /// The worker is exiting, and no destructor runs after this: SIGKILL to
@@ -766,7 +765,12 @@ impl PersistentWorkerPool {
     /// serving or being ended, and every exec root under
     /// `root_action_directory` removed.
     pub async fn finish_shutdown(&self, root_action_directory: &Path) {
-        let idle = self.inner.stop_pooling();
+        let retiring: Vec<_> = self
+            .inner
+            .stop_pooling()
+            .into_iter()
+            .map(|(key, worker)| self.inner.retire(key, worker))
+            .collect();
         let groups = mem::take(&mut self.inner.state.lock().groups);
         #[cfg(target_family = "unix")]
         for pgid in groups {
@@ -774,7 +778,7 @@ impl PersistentWorkerPool {
         }
         #[cfg(not(target_family = "unix"))]
         drop(groups);
-        drop(idle);
+        futures::future::join_all(retiring).await;
         let exec_roots = root_action_directory.join(EXEC_ROOTS_DIR);
         if let Err(err) = nativelink_util::fs::remove_dir_all(&exec_roots).await
             && err.code != Code::NotFound
@@ -978,36 +982,42 @@ mod tests {
         assert_eq!(pool.live_workers(), 0, "the idle worker was not retired");
     }
 
+    /// Retiring a process does not hold the action that released it: the
+    /// release returns at once, and the process keeps its place in the
+    /// count until it has exited.
     #[nativelink_test]
     #[cfg(unix)]
-    async fn dropping_unhealthy_release_frees_pool_slot() {
+    async fn release_does_not_wait_for_exit() {
         let dir = tempfile::tempdir().unwrap();
-        let script = shell_script(dir.path(), "exec sleep 60\n");
+        let script = shell_script(dir.path(), FORKS_A_HELPER);
         let key = shell_worker_key(&script);
         let pool = PersistentWorkerPool::new(PoolConfig {
             max_workers_per_key: 1,
             shutdown_grace: Duration::from_secs(1),
+            acquire_timeout: Duration::from_secs(5),
             ..PoolConfig::default()
         });
-
         let lease = pool
             .acquire(key.clone(), dir.path(), &action_dir(dir.path()))
             .await
             .unwrap();
-        let release_handle =
-            background_spawn!("persistent_worker_release_test", lease.release(false));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        release_handle.abort();
-        assert!(release_handle.await.unwrap_err().is_cancelled());
-
-        let next_lease = tokio::time::timeout(
-            Duration::from_secs(2),
+        let released = std::time::Instant::now();
+        lease.release(false).await;
+        assert!(
+            released.elapsed() < Duration::from_millis(500),
+            "release waited {:?} for the process to exit",
+            released.elapsed()
+        );
+        assert_eq!(pool.live_workers(), 1, "counted until it has exited");
+        let next = tokio::time::timeout(
+            Duration::from_secs(5),
             pool.acquire(key, dir.path(), &action_dir(dir.path())),
         )
         .await
         .unwrap()
         .unwrap();
-        next_lease.release(false).await;
+        assert!(released.elapsed() >= Duration::from_secs(1));
+        next.release(false).await;
     }
 
     #[nativelink_test]
@@ -1145,8 +1155,9 @@ mod tests {
                 .unwrap();
             leases.push(lease);
         }
+        // Ignores its closed stdin, so it would take the whole grace.
         let retiring = leases.pop().unwrap();
-        let retire = background_spawn!("persistent_worker_retire_test", retiring.release(false));
+        retiring.release(false).await;
         let idle = leases.pop().unwrap();
         idle.release(true).await;
         let serving = leases.pop().unwrap();
@@ -1156,11 +1167,6 @@ mod tests {
             assert!(exited(helper).await, "helper {helper} outlived the worker");
         }
         assert!(!dir.path().join(EXEC_ROOTS_DIR).exists());
-        // The retirement was waiting out a 30 s grace; the kill ended it.
-        tokio::time::timeout(Duration::from_secs(5), retire)
-            .await
-            .unwrap()
-            .unwrap();
         drop(serving);
     }
 
