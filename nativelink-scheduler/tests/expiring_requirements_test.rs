@@ -257,7 +257,7 @@ async fn expiry_follows_clock_steps() -> Result<(), Error> {
 
     let mut second = add_worker(&scheduler, "general-2", GENERAL).await?;
     let stepped_forward = add_action(&scheduler, 2, DEDICATED).await?;
-    MockClock::advance(Duration::from_secs(3_600));
+    MockClock::advance(Duration::from_hours(1));
     scheduler.do_try_match_for_test().await?;
     assert_eq!(
         stage_of(stepped_forward.as_ref()).await?,
