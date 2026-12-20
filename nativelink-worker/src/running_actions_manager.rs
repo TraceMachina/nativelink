@@ -6059,6 +6059,13 @@ pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
         0
     }
 
+    /// Ends idle persistent worker processes, least recently used first,
+    /// until `want_kb` of their memory is on its way back; returns how much.
+    fn reclaim_idle_memory(&self, want_kb: u64) -> u64 {
+        let _ = want_kb;
+        0
+    }
+
     /// Ends the persistent worker processes as the worker shuts down: the
     /// idle ones when it starts draining, and everything, with their exec
     /// roots, when `exiting`.
@@ -7589,6 +7596,10 @@ impl RunningActionsManager for RunningActionsManagerImpl {
 
     fn idle_memory_kb(&self) -> u64 {
         self.persistent_worker_pool.idle_memory_kb()
+    }
+
+    fn reclaim_idle_memory(&self, want_kb: u64) -> u64 {
+        self.persistent_worker_pool.reclaim(want_kb).1
     }
 
     async fn shutdown_persistent_workers(&self, exiting: bool) {

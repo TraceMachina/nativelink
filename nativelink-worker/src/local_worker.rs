@@ -258,6 +258,27 @@ impl Refusal {
 /// The memory reservation an action carries under `property`, in KiB, if
 /// it declares one. An empty property name is a scheduler that does not
 /// veto on memory, so nothing is ever read.
+/// The memory side of admission for an action reserving `needed_kb`, with
+/// `free_kb` what the worker reads free. Idle persistent workers hold
+/// memory no action is using: when the action does not fit, they are ended,
+/// least recently used first, before it is refused. Their exits are not
+/// awaited, so the run loop goes on reading the scheduler's stream.
+fn admit_memory(
+    needed_kb: u64,
+    admits_unread: bool,
+    free_kb: Option<u64>,
+    reclaim: impl FnOnce(u64) -> u64,
+) -> Option<Refusal> {
+    let reclaimed_kb = free_kb
+        .filter(|free_kb| *free_kb < needed_kb)
+        .map_or(0, |free_kb| reclaim(needed_kb - free_kb));
+    if admits_unread {
+        return None;
+    }
+    let free_kb = free_kb?.saturating_add(reclaimed_kb);
+    (free_kb < needed_kb).then_some(Refusal::Load { needed_kb, free_kb })
+}
+
 fn memory_reservation_kb(start_execute: &StartExecute, property: &str) -> Option<u64> {
     if property.is_empty() {
         return None;
@@ -385,15 +406,12 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         // runs, and if it truly does not fit, the memory kill escalates or
         // fails it. Without a limit, free memory is the host's, which other
         // processes can give back, so waiting can help and the check stands.
-        if in_flight == 0 && self.memory.admits_when_idle {
-            return None;
-        }
-        if let Some(free_kb) = crate::capacity::free_memory_kb()
-            && free_kb < needed_kb
-        {
-            return Some(Refusal::Load { needed_kb, free_kb });
-        }
-        None
+        admit_memory(
+            needed_kb,
+            in_flight == 0 && self.memory.admits_when_idle,
+            crate::capacity::free_memory_kb(),
+            |want_kb| self.running_actions_manager.reclaim_idle_memory(want_kb),
+        )
     }
 
     /// Tells the scheduler the action is refused; only meaningful when it
@@ -2011,6 +2029,37 @@ mod tests {
     use nativelink_config::cas_server::PersistentWorkersConfig;
 
     use super::*;
+
+    #[test]
+    fn admission_reclaims_before_veto() {
+        // Does not fit in what is free: idle persistent workers are ended
+        // for the difference, and the action is admitted.
+        let mut asked = None;
+        let refusal = admit_memory(1000, false, Some(400), |want_kb| {
+            asked = Some(want_kb);
+            700
+        });
+        assert!(refusal.is_none());
+        assert_eq!(asked, Some(600));
+        // Every idle one is not enough: refused, counting what they gave.
+        assert!(matches!(
+            admit_memory(1000, false, Some(400), |_| 100),
+            Some(Refusal::Load {
+                needed_kb: 1000,
+                free_kb: 500
+            })
+        ));
+        // Fits already: nothing is ended.
+        assert!(admit_memory(300, false, Some(400), |_| unreachable!()).is_none());
+        // Admitted whatever it reads, and still given the room.
+        let mut asked = None;
+        let refusal = admit_memory(1000, true, Some(400), |want_kb| {
+            asked = Some(want_kb);
+            0
+        });
+        assert!(refusal.is_none());
+        assert_eq!(asked, Some(600));
+    }
 
     #[test]
     fn max_processes_default_leaves_room_for_every_slot() {

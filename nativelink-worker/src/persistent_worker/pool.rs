@@ -845,6 +845,28 @@ impl PersistentWorkerPool {
         }))
     }
 
+    /// Ends idle processes, least recently used first, until `want_kb` of
+    /// their memory is on its way back or none is left idle. Each keeps its
+    /// place until it has exited. Returns how many, and their memory.
+    pub fn reclaim(&self, want_kb: u64) -> (usize, u64) {
+        let mut freed_kb = 0;
+        let victims: Vec<_> = {
+            let mut state = self.inner.state.lock();
+            core::iter::from_fn(|| {
+                (freed_kb < want_kb)
+                    .then(|| state.take_lru_idle())
+                    .flatten()
+                    .inspect(|(_, worker)| freed_kb += worker.memory_kb())
+            })
+            .collect()
+        };
+        let ended = victims.len();
+        for (key, worker) in victims {
+            drop(self.inner.retire(key, worker));
+        }
+        (ended, freed_kb)
+    }
+
     /// The idle processes' memory by their last sample, in KiB.
     pub fn idle_memory_kb(&self) -> u64 {
         self.inner.state.lock().idle_memory_kb
@@ -1554,6 +1576,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, Code::ResourceExhausted, "{err}");
+        assert_eq!(pool.reclaim(u64::MAX), (0, 0));
         assert!(!gone(a_pid) && !gone(b_pid));
         a.release(false).await;
         b.release(false).await;
@@ -1686,6 +1709,7 @@ mod tests {
                     lease.release(next() % 3 != 0).await;
                 }
                 3 if next() % 3 == 0 => pool.sweep_idle(),
+                3 => drop(pool.reclaim(next() % 1500)),
                 _ => {}
             }
             let (tracked, actual) = pool.idle_sums();
