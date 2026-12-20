@@ -241,7 +241,8 @@ pub struct SimpleScheduler {
     /// workers it failed on were free here, may be offered to one of them:
     /// `AVOID_FALLBACK_AFTER` after its requeue; or, under worker affinity,
     /// when the earliest action waiting for a worker that holds its inputs
-    /// may go to any worker. The matching task wakes for it, so that
+    /// may go to any worker; or when an expiring requirement of an action
+    /// left queued lapses. The matching task wakes for it, so that
     /// fallback does not wait on some other event.
     avoid_fallback_due: Mutex<Option<SystemTime>>,
 
@@ -509,7 +510,7 @@ impl SimpleScheduler {
 
     /// How long until a pass should run without being told to: for an
     /// unsatisfiable or a no-worker shape, or for an action whose avoidance
-    /// fallback comes due, whichever comes first.
+    /// fallback or expiring requirement comes due, whichever comes first.
     fn next_wake(&self, now: SystemTime) -> Option<Duration> {
         let unsatisfiable = self.unsatisfiable_tracker.lock().next_deadline(now);
         let no_worker = self
@@ -1143,6 +1144,9 @@ impl SimpleScheduler {
         // it, requeues included: the pass already reads every queued action,
         // so the ages cost nothing more from the store.
         let mut queued_ages = AgeBuckets::default();
+        // How long until the first expiring requirement keeping an action
+        // queued lapses.
+        let mut requirement_lapses_in: Option<Duration> = None;
         loop {
             let action_state_result = tokio::select! {
                 biased;
@@ -1235,6 +1239,12 @@ impl SimpleScheduler {
                 );
             };
 
+            if !matches!(outcome, MatchOutcome::Matched(_))
+                && let Some(left) = loaded.requirement_lapses_in
+            {
+                requirement_lapses_in =
+                    Some(requirement_lapses_in.map_or(left, |sooner| sooner.min(left)));
+            }
             match outcome {
                 MatchOutcome::Matched(worker_id) => {
                     let reservation = reservation.expect("a matched worker is reserved");
@@ -1327,14 +1337,16 @@ impl SimpleScheduler {
         // AVOID_FALLBACK_AFTER (RFC-0017). Nothing else need happen by
         // then, so the pass arranges the wake-up for the earliest one.
         // An action left waiting for a worker that holds its inputs (worker
-        // affinity) may go to any worker once its wait is over; the same
-        // wake-up serves it.
+        // affinity) may go to any worker once its wait is over, and so may
+        // an action whose expiring requirement lapses; the same wake-up
+        // serves both.
         *self.avoid_fallback_due.lock() = parked
             .queue
             .iter()
             .filter(|(_, loaded)| !loaded.avoid.is_empty() || !loaded.avoid_nodes.is_empty())
             .filter_map(|(_, loaded)| loaded.queued_since.checked_add(AVOID_FALLBACK_AFTER))
             .chain(parked.affinity_due)
+            .chain(requirement_lapses_in.and_then(|left| unsatisfiable_pass.now.checked_add(left)))
             .min();
         // If the listing read the whole queue without dropping rows or
         // erroring, any held action the pass did not meet is gone and its hold

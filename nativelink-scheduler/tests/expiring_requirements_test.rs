@@ -293,3 +293,19 @@ async fn no_unsatisfiable_from_stamp() -> Result<(), Error> {
     assert_eq!(started(&mut general).len(), 1);
     Ok(())
 }
+
+/// The matching task wakes when a requirement lapses rather than waiting
+/// for some other event to start a pass.
+#[nativelink_test]
+async fn matcher_wakes_when_a_requirement_lapses() -> Result<(), Error> {
+    let scheduler = make_scheduler(&spec(Some(DEDICATED)));
+    let _general = add_worker(&scheduler, "general", GENERAL).await?;
+    let _action = add_action(&scheduler, 1, DEDICATED).await?;
+    MockClock::advance(Duration::from_secs(30));
+    scheduler.do_try_match_for_test().await?;
+    assert_eq!(
+        scheduler.next_wake_for_test(),
+        Some(Duration::from_secs(AFTER_S - 30))
+    );
+    Ok(())
+}
