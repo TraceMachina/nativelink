@@ -57,8 +57,7 @@ if [[ $BUILDKITE_PIPELINE_SLUG == *-forks ]]; then
     else
         echo "No read-only cache key in this cluster: building without a remote cache."
     fi
-    # Set by nix develop's lre.bazelrc on trusted builds, and part of every cache key.
-    flags+=(--action_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1)
+    flags+=(--repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1)
     # The pod requests 2 CPUs on a shared node; sized to the node, local tests
     # starve each other past the 60 s short timeout.
     flags+=(--local_resources=cpu=2)
