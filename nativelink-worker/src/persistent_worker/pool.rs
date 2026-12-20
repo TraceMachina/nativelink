@@ -34,7 +34,7 @@ use tracing::{debug, info, warn};
 
 use super::exec_root::{EXEC_ROOTS_DIR, ExecRoot};
 use super::live_worker::LiveWorker;
-use super::protocol::WireFormat;
+use super::protocol::{WireFormat, WorkRequest, WorkResponse};
 
 /// The program to start for `executable` (an action's `argv[0]`) in
 /// `exec_root`: a relative path with a directory in it names a file in the
@@ -224,6 +224,9 @@ struct LeaseInner {
     worker: LiveWorker,
     pool: Arc<PoolInner>,
     key: WorkerKey,
+    /// This process is the key's probe: no process of the key has answered
+    /// a request yet.
+    probe: bool,
 }
 
 #[derive(Debug)]
@@ -231,6 +234,8 @@ struct CountSlotGuard {
     pool: Arc<PoolInner>,
     key: WorkerKey,
     active: bool,
+    /// Ending the probe it was reserved for, too.
+    probe: bool,
 }
 
 impl CountSlotGuard {
@@ -239,11 +244,13 @@ impl CountSlotGuard {
             pool,
             key,
             active: true,
+            probe: false,
         }
     }
 
     fn disarm(mut self) {
         self.active = false;
+        self.probe = false;
     }
 
     fn decrement_now(mut self) {
@@ -256,6 +263,9 @@ impl CountSlotGuard {
 
 impl Drop for CountSlotGuard {
     fn drop(&mut self) {
+        if self.probe {
+            self.pool.probe_ended(&self.key);
+        }
         if self.active {
             self.pool.decrement_count(&self.key);
         }
@@ -271,6 +281,28 @@ impl Lease {
             .worker
     }
 
+    /// Whether this process is the first of its key to be tried: whether
+    /// the tool is a persistent worker at all is not known yet.
+    pub fn is_probe(&self) -> bool {
+        self.inner.as_ref().is_some_and(|inner| inner.probe)
+    }
+
+    /// Send one request and wait up to `timeout` for its response. Any
+    /// response proves the key's tool is a persistent worker.
+    pub async fn dispatch(
+        &mut self,
+        request: &WorkRequest,
+        timeout: Duration,
+    ) -> Result<WorkResponse, Error> {
+        let inner = self.inner.as_mut().expect("lease used after release");
+        let response = inner.worker.dispatch_with_timeout(request, timeout).await?;
+        if inner.probe {
+            inner.probe = false;
+            inner.pool.prove(&inner.key);
+        }
+        Ok(response)
+    }
+
     /// Return the worker to the pool. Caller signals whether the worker is
     /// still healthy. Unhealthy workers are shut down asynchronously and not
     /// returned to the idle set.
@@ -278,6 +310,9 @@ impl Lease {
         let Some(inner) = self.inner.take() else {
             return;
         };
+        if inner.probe {
+            inner.pool.probe_ended(&inner.key);
+        }
         inner
             .pool
             .return_worker(inner.key, inner.worker, healthy)
@@ -290,6 +325,9 @@ impl Drop for Lease {
         // If the caller forgot to call `release`, treat the worker as
         // unhealthy and shut it down on a detached task.
         if let Some(inner) = self.inner.take() {
+            if inner.probe {
+                inner.pool.probe_ended(&inner.key);
+            }
             let pool = inner.pool.clone();
             let key = inner.key.clone();
             let worker = inner.worker;
@@ -315,6 +353,13 @@ struct KeyState {
     /// Total live workers for this key (idle + leased). Used to enforce
     /// `max_workers_per_key`.
     total_count: usize,
+    /// One of its processes has answered a request: the tool is a
+    /// persistent worker, and a process failing its first request later is
+    /// that process's failure, not the tool's.
+    proven: bool,
+    /// Not proven, and one process is serving the first request. Nothing
+    /// else starts for the key until it answers or ends.
+    probing: bool,
 }
 
 impl KeyState {
@@ -322,6 +367,8 @@ impl KeyState {
         Self {
             idle: Vec::new(),
             total_count: 0,
+            proven: false,
+            probing: false,
         }
     }
 }
@@ -329,6 +376,13 @@ impl KeyState {
 #[derive(Debug, Default)]
 struct PoolState {
     keys: HashMap<WorkerKey, KeyState>,
+    /// Keys whose process failed before its first response, and when:
+    /// tools that are not persistent workers. Forgotten after
+    /// `NON_WORKER_MEMORY`, so a real worker that crashed on its first
+    /// request (an OOM) gets another chance; bounded, and cleared wholesale
+    /// when full, which costs one more failed start per key. A proven key
+    /// is never in it.
+    non_workers: HashMap<WorkerKey, std::time::Instant>,
     /// Set when the worker starts shutting down: nothing is pooled after.
     shutting_down: bool,
     /// The process group of every process started and not yet seen to end,
@@ -340,14 +394,8 @@ struct PoolState {
 struct PoolInner {
     config: PoolConfig,
     state: Mutex<PoolState>,
-    /// Keys whose process failed before its first response, and when:
-    /// tools that are not persistent workers. Forgotten after
-    /// `NON_WORKER_MEMORY`, so a real worker that crashed on its first
-    /// request (an OOM) gets another chance; bounded, and cleared wholesale
-    /// when full, which costs one more failed start per key.
-    non_workers: Mutex<HashMap<WorkerKey, std::time::Instant>>,
-    /// Woken whenever a worker is returned or a slot is freed, for an
-    /// `acquire` waiting on a key at its cap.
+    /// Woken whenever a worker is returned, a slot is freed or a probe
+    /// ends, for an `acquire` waiting on its key.
     returned: Notify,
 }
 
@@ -359,6 +407,23 @@ impl PoolInner {
             if let Some(s) = state.keys.get_mut(key) {
                 s.total_count = s.total_count.saturating_sub(1);
             }
+        }
+        self.returned.notify_waiters();
+    }
+
+    /// A process of `key` answered: the key is proven.
+    fn prove(&self, key: &WorkerKey) {
+        if let Some(entry) = self.state.lock().keys.get_mut(key) {
+            entry.proven = true;
+            entry.probing = false;
+        }
+        self.returned.notify_waiters();
+    }
+
+    /// The probe for `key` ended without an answer; another may start.
+    fn probe_ended(&self, key: &WorkerKey) {
+        if let Some(entry) = self.state.lock().keys.get_mut(key) {
+            entry.probing = false;
         }
         self.returned.notify_waiters();
     }
@@ -419,6 +484,19 @@ impl PoolInner {
     }
 }
 
+/// Whether `key` is remembered as not a persistent worker; a memory past
+/// `NON_WORKER_MEMORY` is forgotten here.
+fn known_non_worker(state: &mut PoolState, key: &WorkerKey) -> bool {
+    match state.non_workers.get(key) {
+        Some(marked) if marked.elapsed() < NON_WORKER_MEMORY => true,
+        Some(_) => {
+            state.non_workers.remove(key);
+            false
+        }
+        None => false,
+    }
+}
+
 /// The pool itself.
 #[derive(Clone, Debug)]
 pub struct PersistentWorkerPool {
@@ -432,26 +510,29 @@ impl Default for PersistentWorkerPool {
 }
 
 impl PersistentWorkerPool {
-    /// Remember that `key`'s tool is not a persistent worker.
-    pub fn mark_non_worker(&self, key: &WorkerKey) {
-        let mut non_workers = self.inner.non_workers.lock();
-        if non_workers.len() >= MAX_REMEMBERED_NON_WORKERS {
-            non_workers.clear();
+    /// Remember that `key`'s tool is not a persistent worker, unless one
+    /// of its processes has answered a request. Actions waiting for the
+    /// verdict run one-shot. Returns whether the key was marked.
+    pub fn mark_non_worker(&self, key: &WorkerKey) -> bool {
+        {
+            let mut state = self.inner.state.lock();
+            if state.keys.get(key).is_some_and(|entry| entry.proven) {
+                return false;
+            }
+            if state.non_workers.len() >= MAX_REMEMBERED_NON_WORKERS {
+                state.non_workers.clear();
+            }
+            state
+                .non_workers
+                .insert(key.clone(), std::time::Instant::now());
         }
-        non_workers.insert(key.clone(), std::time::Instant::now());
+        self.inner.returned.notify_waiters();
+        true
     }
 
     /// Whether `key`'s tool failed to start as a persistent worker before.
     pub fn is_known_non_worker(&self, key: &WorkerKey) -> bool {
-        let mut non_workers = self.inner.non_workers.lock();
-        match non_workers.get(key) {
-            Some(marked) if marked.elapsed() < NON_WORKER_MEMORY => true,
-            Some(_) => {
-                non_workers.remove(key);
-                false
-            }
-            None => false,
-        }
+        known_non_worker(&mut self.inner.state.lock(), key)
     }
 
     /// How long `acquire` waits at the cap before giving up.
@@ -464,7 +545,6 @@ impl PersistentWorkerPool {
             inner: Arc::new(PoolInner {
                 config,
                 state: Mutex::new(PoolState::default()),
-                non_workers: Mutex::new(HashMap::new()),
                 returned: Notify::new(),
             }),
         }
@@ -508,7 +588,7 @@ impl PersistentWorkerPool {
         action_directory: &Path,
     ) -> Result<Lease, Error> {
         let deadline = tokio::time::Instant::now() + self.inner.config.acquire_timeout;
-        loop {
+        let probe = loop {
             // Take an idle worker, or reserve a slot to spawn one, without
             // blocking on the spawn itself.
             let notified = {
@@ -517,6 +597,13 @@ impl PersistentWorkerPool {
                     return Err(make_err!(
                         Code::Unavailable,
                         "The worker is shutting down; not starting a persistent worker for {key:?}"
+                    ));
+                }
+                // The verdict on a probe this acquire was waiting for.
+                if known_non_worker(&mut state, &key) {
+                    return Err(make_err!(
+                        Code::FailedPrecondition,
+                        "{key:?} did not start as a persistent worker"
                     ));
                 }
                 let PoolState { keys, groups, .. } = &mut *state;
@@ -535,18 +622,23 @@ impl PersistentWorkerPool {
                             worker,
                             pool: self.inner.clone(),
                             key,
+                            probe: false,
                         }),
                     });
                 }
-                if entry.total_count < self.inner.config.max_workers_per_key {
+                // An unproven key is tried by one process at a time; the
+                // rest wait for its verdict.
+                if !entry.probing && entry.total_count < self.inner.config.max_workers_per_key {
                     // Reserve a slot before releasing the lock so a concurrent
                     // acquire can't over-commit.
                     entry.total_count += 1;
-                    break;
+                    entry.probing = !entry.proven;
+                    break entry.probing;
                 }
-                // At the cap with nothing idle: wait for a worker to come
-                // back. The waiter is registered under the lock so a return
-                // between the check and the wait is not missed.
+                // At the cap with nothing idle, or a probe running: wait for
+                // a worker to come back or the probe's verdict. The waiter is
+                // registered under the lock so a return between the check
+                // and the wait is not missed.
                 let notified = self.inner.returned.notified();
                 let mut notified = Box::pin(notified);
                 notified.as_mut().enable();
@@ -560,10 +652,11 @@ impl PersistentWorkerPool {
                     self.inner.config.acquire_timeout
                 ));
             }
-        }
+        };
 
         // Lock released; spawn outside the critical section.
-        let count_slot = CountSlotGuard::new(self.inner.clone(), key.clone());
+        let mut count_slot = CountSlotGuard::new(self.inner.clone(), key.clone());
+        count_slot.probe = probe;
         let spawn_result = async {
             let exec_root = ExecRoot::create(root_action_directory)?;
             // Staged before the process starts: a tool reads its own files
@@ -592,12 +685,13 @@ impl PersistentWorkerPool {
             }
         };
         count_slot.disarm();
-        info!(?key, "Spawned new persistent worker");
+        info!(?key, probe, "Spawned new persistent worker");
         Ok(Lease {
             inner: Some(LeaseInner {
                 worker,
                 pool: self.inner.clone(),
                 key,
+                probe,
             }),
         })
     }
@@ -964,9 +1058,10 @@ mod tests {
         panic!("no helper pid in {}", exec_root.display());
     }
 
-    /// A worker that forks a helper into its group and ignores its stdin.
+    /// A JSON worker that forks a helper into its group, answers requests,
+    /// and stays when its stdin closes.
     #[cfg(unix)]
-    const FORKS_A_HELPER: &str = "sleep 60 &\necho $! > helper.pid\nexec sleep 60\n";
+    const FORKS_A_HELPER: &str = "sleep 60 &\necho $! > helper.pid\nwhile IFS= read -r line; do echo '{\"exitCode\":0}'; done\nexec sleep 60\n";
 
     /// Whether `pid` has exited; a zombie counts.
     #[cfg(unix)]
@@ -1010,6 +1105,11 @@ mod tests {
                 .await
                 .unwrap();
             helpers.push(helper_pid(lease.worker().working_dir()).await);
+            // The first answer proves the tool, so the rest may start.
+            lease
+                .dispatch(&WorkRequest::default(), Duration::from_secs(5))
+                .await
+                .unwrap();
             leases.push(lease);
         }
         let retiring = leases.pop().unwrap();
@@ -1029,6 +1129,114 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(serving);
+    }
+
+    /// A JSON worker that answers every request.
+    #[cfg(unix)]
+    const ANSWERS: &str = "while IFS= read -r line; do echo '{\"exitCode\":0}'; done\n";
+
+    /// Six actions arrive at once for a tool never seen: one process is
+    /// tried and the rest wait for its answer, then each gets a process.
+    /// A verdict of "not a worker" sends the waiters away at once.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn one_probe_per_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            max_workers_per_key: 6,
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let waiters = |key: &WorkerKey, count: usize| {
+            (0..count)
+                .map(|_| {
+                    let pool = pool.clone();
+                    let key = key.clone();
+                    let dir = dir.path().to_path_buf();
+                    background_spawn!("persistent_worker_probe_waiter", async move {
+                        pool.acquire(key, &dir, &action_dir(&dir)).await
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let key = shell_worker_key(&script);
+        let mut probe = pool
+            .acquire(key.clone(), dir.path(), &action_dir(dir.path()))
+            .await
+            .unwrap();
+        assert!(probe.is_probe());
+        let waiting = waiters(&key, 5);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(waiting.iter().all(|w| !w.is_finished()));
+        assert_eq!(pool.live_workers(), 1, "one unanswered process per key");
+        probe
+            .dispatch(&WorkRequest::default(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        for waiter in waiting {
+            let lease = tokio::time::timeout(Duration::from_secs(5), waiter)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(!lease.is_probe());
+            lease.release(false).await;
+        }
+        probe.release(false).await;
+
+        let other = WorkerKey {
+            tool_key: "not-a-worker".to_string(),
+            ..key
+        };
+        let probe = pool
+            .acquire(other.clone(), dir.path(), &action_dir(dir.path()))
+            .await
+            .unwrap();
+        let waiting = waiters(&other, 2);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(pool.mark_non_worker(&other));
+        for waiter in waiting {
+            let err = tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .expect("the verdict ends the wait")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.code, Code::FailedPrecondition, "{err}");
+        }
+        probe.release(false).await;
+    }
+
+    /// Once a process of a key has answered, another process failing its
+    /// first request is that process's failure: the tool is not condemned.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn proven_key_is_not_condemned() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let key = shell_worker_key(&script);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let mut first = pool
+            .acquire(key.clone(), dir.path(), &action_dir(dir.path()))
+            .await
+            .unwrap();
+        first
+            .dispatch(&WorkRequest::default(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        let second = pool
+            .acquire(key.clone(), dir.path(), &action_dir(dir.path()))
+            .await
+            .unwrap();
+        assert!(!second.is_probe());
+        assert!(!pool.mark_non_worker(&key));
+        assert!(!pool.is_known_non_worker(&key));
+        second.release(false).await;
+        first.release(false).await;
     }
 
     #[nativelink_test]

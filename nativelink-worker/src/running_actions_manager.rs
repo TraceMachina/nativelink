@@ -4400,9 +4400,8 @@ impl RunningActionImpl {
                                 let dispatch_result = {
                                     let remaining =
                                         self.timeout.saturating_sub(acquire_started.elapsed());
-                                    let mut dispatch_fut = Box::pin(
-                                        lease.worker().dispatch_with_timeout(&request, remaining),
-                                    );
+                                    let mut dispatch_fut =
+                                        Box::pin(lease.dispatch(&request, remaining));
                                     tokio::select! {
                                         result = &mut dispatch_fut => Some(result),
                                         _ = &mut kill_channel_rx => None,
@@ -4444,7 +4443,9 @@ impl RunningActionImpl {
                                     // not a persistent worker (a tool marked
                                     // worker-capable because the execution
                                     // platform says so for every action), and
-                                    // later actions for it run one-shot too.
+                                    // later actions for it run one-shot too,
+                                    // unless another of its processes has
+                                    // answered.
                                     // One ended by a signal crashed (the OOM
                                     // killer) and is not judged. One that ran
                                     // out of time is handled below.
@@ -4472,14 +4473,21 @@ impl RunningActionImpl {
                                                 ?err,
                                                 "Persistent worker was killed before its first response; running this action one-shot"
                                             );
-                                        } else {
-                                            self.running_actions_manager
-                                                .persistent_worker_pool
-                                                .mark_non_worker(&key);
+                                        } else if self
+                                            .running_actions_manager
+                                            .persistent_worker_pool
+                                            .mark_non_worker(&key)
+                                        {
                                             warn!(
                                                 ?key,
                                                 ?err,
                                                 "Not a persistent worker: the process failed before its first response. Running this action, and later ones for this tool, one-shot"
+                                            );
+                                        } else {
+                                            warn!(
+                                                ?key,
+                                                ?err,
+                                                "A persistent worker process failed before its first response; another process of this tool has answered, so only this action runs one-shot"
                                             );
                                         }
                                         lease.release(false).await;
