@@ -5844,7 +5844,7 @@ impl RunningAction for RunningActionImpl {
             .wrap(Self::inner_execute(self))
             .await;
         if let Err(ref e) = res {
-            warn!(?e, "Error during prepare_action");
+            warn!(?e, "Error during execute");
         }
         res
     }
@@ -6948,12 +6948,13 @@ impl RunningActionsManagerImpl {
             )
             .err_tip(|| "Could not create ActionInfo in create_and_add_action()")?;
             // With enforcement on, the scheduler's view of the properties
-            // replaces the client's: a hint or cold-start reservation the
+            // is laid over the client's: a hint or cold-start reservation the
             // scheduler placed this action by only exists there, and what
             // is enforced (and exported to the environment) has to be the
-            // number the ledger charged. Off, the worker keeps reading the
-            // client's copy as it always did, so an upgrade changes no
-            // action's environment on its own.
+            // number the ledger charged. A property only the client sent,
+            // `persistentWorkerKey` among them, is kept. Off, the worker
+            // keeps reading the client's copy as it always did, so an
+            // upgrade changes no action's environment on its own.
             if self.execution_configuration.resource_enforcement.is_some()
                 && let Some(platform) = start_execute.platform
             {
