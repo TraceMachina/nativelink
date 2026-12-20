@@ -1756,9 +1756,9 @@ pub struct PersistentWorkersConfig {
     /// one being shut down until it has exited. An action that needs a new
     /// process when the pool is full first ends the least recently used idle
     /// process of any key; with none idle it waits as at
-    /// `max_workers_per_key`. 0 takes the default.
-    /// Default: `max_inflight_tasks` + `max_workers_per_key`, or 16 when
-    /// `max_inflight_tasks` is 0
+    /// `max_workers_per_key`. 0 takes the default; with `max_inflight_tasks`
+    /// 0 (no limit) that is the larger of 16 and `max_workers_per_key`.
+    /// Default: `max_inflight_tasks + max_workers_per_key`
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub max_processes: usize,
 }
