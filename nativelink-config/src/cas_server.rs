@@ -1751,6 +1751,16 @@ pub struct PersistentWorkersConfig {
     /// Default: 30
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub acquire_timeout_s: u64,
+
+    /// Most worker processes kept across every key, idle and busy, counting
+    /// one being shut down until it has exited. An action that needs a new
+    /// process when the pool is full first ends the least recently used idle
+    /// process of any key; with none idle it waits as at
+    /// `max_workers_per_key`. 0 takes the default.
+    /// Default: `max_inflight_tasks` + `max_workers_per_key`, or 16 when
+    /// `max_inflight_tasks` is 0
+    #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
+    pub max_processes: usize,
 }
 
 /// The same as an absent block: the pool on, every size at its default.
@@ -1763,6 +1773,7 @@ impl Default for PersistentWorkersConfig {
             max_requests_per_worker: 0,
             shutdown_grace_ms: 0,
             acquire_timeout_s: 0,
+            max_processes: 0,
         }
     }
 }

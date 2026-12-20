@@ -67,6 +67,10 @@ const MAX_REMEMBERED_NON_WORKERS: usize = 4096;
 /// How long a key is remembered as not being a persistent worker.
 const NON_WORKER_MEMORY: Duration = Duration::from_mins(15);
 
+/// Default bound on processes across every key when the worker runs any
+/// number of actions at once.
+pub const DEFAULT_MAX_PROCESSES: usize = 16;
+
 /// Default wait for a worker to come back when a key is at its cap.
 pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -181,6 +185,10 @@ impl WorkerKey {
 #[derive(Clone, Copy, Debug)]
 pub struct PoolConfig {
     pub max_workers_per_key: usize,
+    /// Processes across every key, counting one being ended until it has
+    /// exited. At it, a spawn first ends the least recently used idle
+    /// process of any key.
+    pub max_processes: usize,
     pub idle_timeout: Duration,
     pub max_requests_per_worker: u64,
     /// SIGKILL grace when shutting a worker down.
@@ -203,6 +211,7 @@ impl Default for PoolConfig {
     fn default() -> Self {
         Self {
             max_workers_per_key: DEFAULT_MAX_WORKERS_PER_KEY,
+            max_processes: DEFAULT_MAX_PROCESSES,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             max_requests_per_worker: DEFAULT_MAX_REQUESTS_PER_WORKER,
             shutdown_grace: Duration::from_secs(5),
@@ -374,6 +383,30 @@ struct PoolState {
     /// The process group of every process started and not yet seen to end,
     /// for the kill on the worker's way out.
     groups: HashSet<u32>,
+    /// Processes across every key, idle, leased or being ended, and slots
+    /// reserved for a spawn. Never above `max_processes`.
+    total: usize,
+}
+
+impl PoolState {
+    /// Takes the least recently used idle process of any key, leaving every
+    /// count as it is. O(idle processes), at most `max_processes`.
+    fn take_lru_idle(&mut self) -> Option<(WorkerKey, LiveWorker)> {
+        let (key, index) = self
+            .keys
+            .iter()
+            .flat_map(|(key, entry)| {
+                entry
+                    .idle
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, worker)| (worker.last_used(), key, index))
+            })
+            .min_by_key(|(last_used, _, _)| *last_used)
+            .map(|(_, key, index)| (key.clone(), index))?;
+        let worker = self.keys.get_mut(&key)?.idle.remove(index);
+        Some((key, worker))
+    }
 }
 
 #[derive(Debug)]
@@ -393,6 +426,7 @@ impl PoolInner {
             if let Some(s) = state.keys.get_mut(key) {
                 s.total_count = s.total_count.saturating_sub(1);
             }
+            state.total = state.total.saturating_sub(1);
         }
         self.returned.notify_waiters();
     }
@@ -586,7 +620,7 @@ impl PersistentWorkerPool {
         action_directory: &Path,
     ) -> Result<(Lease, bool), Error> {
         let deadline = tokio::time::Instant::now() + self.inner.config.acquire_timeout;
-        let probe = loop {
+        let (probe, victim) = loop {
             // Take an idle worker, or reserve a slot to spawn one, without
             // blocking on the spawn itself.
             let notified = {
@@ -604,12 +638,18 @@ impl PersistentWorkerPool {
                         "{key:?} did not start as a persistent worker"
                     ));
                 }
-                let PoolState { keys, groups, .. } = &mut *state;
+                let PoolState {
+                    keys,
+                    groups,
+                    total,
+                    ..
+                } = &mut *state;
                 let entry = keys.entry(key.clone()).or_insert_with(KeyState::new);
                 while let Some(mut worker) = entry.idle.pop() {
                     if worker.is_dead() {
                         // Process died while idle (e.g. JVM OOM). Drop it.
                         entry.total_count = entry.total_count.saturating_sub(1);
+                        *total = total.saturating_sub(1);
                         if let Some(pid) = worker.pid() {
                             groups.remove(&pid);
                         }
@@ -629,11 +669,28 @@ impl PersistentWorkerPool {
                 // rest wait for its first request to be answered, however
                 // long that request is, up to `acquire_timeout`.
                 if !entry.probing && entry.total_count < self.inner.config.max_workers_per_key {
-                    // Reserve a slot before releasing the lock so a concurrent
-                    // acquire can't over-commit.
-                    entry.total_count += 1;
-                    entry.probing = !entry.proven;
-                    break entry.probing;
+                    // The pool is full: the least recently used idle process
+                    // of another key makes room, and keeps the place counted
+                    // until it has exited.
+                    let room = if *total < self.inner.config.max_processes {
+                        *total += 1;
+                        Some(None)
+                    } else {
+                        state.take_lru_idle().map(Some)
+                    };
+                    if let Some(victim) = room {
+                        if let Some((victim_key, _)) = &victim
+                            && let Some(victim_entry) = state.keys.get_mut(victim_key)
+                        {
+                            victim_entry.total_count = victim_entry.total_count.saturating_sub(1);
+                        }
+                        // Reserve a slot before releasing the lock so a
+                        // concurrent acquire can't over-commit.
+                        let entry = state.keys.entry(key.clone()).or_insert_with(KeyState::new);
+                        entry.total_count += 1;
+                        entry.probing = !entry.proven;
+                        break (entry.probing, victim.map(|(_, worker)| worker));
+                    }
                 }
                 // At the cap with nothing idle, or a probe running: wait for
                 // a worker to come back or the probe's verdict. The waiter is
@@ -647,9 +704,10 @@ impl PersistentWorkerPool {
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return Err(make_err!(
                     Code::ResourceExhausted,
-                    "Persistent worker pool for {key:?} is at capacity ({} workers) and none came back within {:?}",
+                    "No persistent worker for {key:?} came free within {:?} ({} per key, {} in all)",
+                    self.inner.config.acquire_timeout,
                     self.inner.config.max_workers_per_key,
-                    self.inner.config.acquire_timeout
+                    self.inner.config.max_processes
                 ));
             }
         };
@@ -657,6 +715,22 @@ impl PersistentWorkerPool {
         // Lock released; spawn outside the critical section.
         let mut count_slot = CountSlotGuard::new(self.inner.clone(), key.clone());
         count_slot.probe = probe;
+        if let Some(victim) = victim {
+            // The slot goes with the victim's ending and comes back once it
+            // has exited, or is released there if this acquire is dropped.
+            let (slot_tx, slot_rx) = tokio::sync::oneshot::channel();
+            let pool = self.inner.clone();
+            drop(background_spawn!("persistent_worker_evict", async move {
+                pool.end(victim).await;
+                drop(slot_tx.send(count_slot));
+            }));
+            count_slot = slot_rx.await.map_err(|_| {
+                make_err!(
+                    Code::Internal,
+                    "Ending a persistent worker to make room for {key:?} failed"
+                )
+            })?;
+        }
         let spawn_result = async {
             let exec_root = ExecRoot::create(root_action_directory)?;
             // Staged before the process starts: a tool reads its own files
@@ -715,13 +789,12 @@ impl PersistentWorkerPool {
 
     /// How many worker processes the pool holds, idle or leased.
     pub fn live_workers(&self) -> usize {
-        self.inner
-            .state
-            .lock()
-            .keys
-            .values()
-            .map(|entry| entry.total_count)
-            .sum()
+        self.inner.state.lock().total
+    }
+
+    #[cfg(test)]
+    fn key_entries(&self) -> usize {
+        self.inner.state.lock().keys.len()
     }
 
     /// Drop all idle workers whose `last_used` is older than `idle_timeout`.
@@ -740,6 +813,8 @@ impl PersistentWorkerPool {
                 entry.idle = keep;
                 evicted.extend(drop_.into_iter().map(|w| (key.clone(), w)));
             }
+            // Bounds the map by the live keys and one period's worth more.
+            state.keys.retain(|_, entry| entry.total_count > 0);
             evicted
         };
         for (key, w) in evicted {
@@ -1113,18 +1188,22 @@ mod tests {
 
     /// Whether `pid` has exited; a zombie counts.
     #[cfg(unix)]
+    fn gone(pid: i32) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            return stat
+                .rsplit(')')
+                .next()
+                .is_some_and(|rest| rest.trim_start().starts_with('Z'));
+        }
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid, 0) != 0 }
+    }
+
+    #[cfg(unix)]
     async fn exited(pid: i32) -> bool {
         for _ in 0..50 {
-            #[cfg(target_os = "linux")]
-            let gone = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
-                stat.rsplit(')')
-                    .next()
-                    .is_some_and(|rest| rest.trim_start().starts_with('Z'))
-            });
-            // SAFETY: signal 0 only checks that the process exists.
-            #[cfg(not(target_os = "linux"))]
-            let gone = unsafe { libc::kill(pid, 0) != 0 };
-            if gone {
+            if gone(pid) {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1281,6 +1360,185 @@ mod tests {
         assert!(!pool.is_known_non_worker(&key));
         second.release(false).await;
         first.release(false).await;
+    }
+
+    /// A JSON worker that answers requests and stays when its stdin
+    /// closes, so ending it takes the whole grace.
+    #[cfg(unix)]
+    const STAYS: &str =
+        "while IFS= read -r line; do echo '{\"exitCode\":0}'; done\nexec sleep 60\n";
+
+    #[cfg(unix)]
+    fn tool(script: &Path, tool_key: &str) -> WorkerKey {
+        WorkerKey {
+            tool_key: tool_key.to_string(),
+            ..shell_worker_key(script)
+        }
+    }
+
+    /// A process of `key` that has answered a request, so the key is proven.
+    #[cfg(unix)]
+    async fn answered(pool: &PersistentWorkerPool, key: WorkerKey, dir: &Path) -> (Lease, i32) {
+        let mut lease = pool.acquire(key, dir, &action_dir(dir)).await.unwrap();
+        lease
+            .dispatch(&WorkRequest::default(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        let pid = i32::try_from(lease.worker().pid().unwrap()).unwrap();
+        (lease, pid)
+    }
+
+    /// A spawn that finds the pool full ends the least recently used idle
+    /// process, whatever its key.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn lru_victim_across_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            max_processes: 2,
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let (a, a_pid) = answered(&pool, tool(&script, "a"), dir.path()).await;
+        a.release(true).await;
+        let (b, b_pid) = answered(&pool, tool(&script, "b"), dir.path()).await;
+        b.release(true).await;
+        let (c, _) = answered(&pool, tool(&script, "c"), dir.path()).await;
+        assert!(gone(a_pid), "the oldest idle process makes room");
+        assert!(!gone(b_pid));
+        assert_eq!(pool.live_workers(), 2);
+        c.release(false).await;
+    }
+
+    /// Never more processes than `max_processes`, counting one being ended:
+    /// a spawn that takes an idle process's place waits until it has exited.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn total_bound_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), STAYS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            max_processes: 3,
+            shutdown_grace: Duration::from_millis(200),
+            ..PoolConfig::default()
+        });
+        let pids = Arc::new(Mutex::new(HashSet::new()));
+        let tasks: Vec<_> = (0..6)
+            .map(|task| {
+                let pool = pool.clone();
+                let script = script.clone();
+                let dir = dir.path().to_path_buf();
+                let pids = pids.clone();
+                background_spawn!("persistent_worker_bound_test", async move {
+                    for round in 0..4 {
+                        let key = tool(&script, &format!("k{}", (task + round) % 5));
+                        let (lease, pid) = answered(&pool, key, &dir).await;
+                        pids.lock().insert(pid);
+                        lease.release(round % 2 == 0).await;
+                    }
+                })
+            })
+            .collect();
+        while !tasks.iter().all(JoinHandle::is_finished) {
+            let alive = pids.lock().iter().filter(|pid| !gone(**pid)).count();
+            assert!(alive <= 3, "{alive} processes alive");
+            assert!(pool.live_workers() <= 3);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert!(pids.lock().len() > 3, "the bound was reached");
+        pool.finish_shutdown(dir.path()).await;
+    }
+
+    /// A process serving an action is never ended to make room.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn busy_process_is_never_evicted() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            max_processes: 2,
+            acquire_timeout: Duration::from_millis(300),
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let (a, a_pid) = answered(&pool, tool(&script, "a"), dir.path()).await;
+        let (b, b_pid) = answered(&pool, tool(&script, "b"), dir.path()).await;
+        let err = pool
+            .acquire(tool(&script, "c"), dir.path(), &action_dir(dir.path()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Code::ResourceExhausted, "{err}");
+        assert!(!gone(a_pid) && !gone(b_pid));
+        a.release(false).await;
+        b.release(false).await;
+    }
+
+    /// A key with no process left has no map entry after one sweep.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn empty_keys_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        for tool_key in ["a", "b"] {
+            let (lease, _) = answered(&pool, tool(&script, tool_key), dir.path()).await;
+            lease.release(false).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while pool.live_workers() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        pool.sweep_idle();
+        assert_eq!(pool.key_entries(), 0);
+    }
+
+    /// With `max_processes` at the number of slots, an action holding a
+    /// slot always gets a process without waiting on another key's: one is
+    /// idle, or there is room. Random arrival orders over more keys than
+    /// slots.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn slot_holder_always_gets_a_process() {
+        const SLOTS: usize = 4;
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            max_processes: SLOTS,
+            max_workers_per_key: SLOTS,
+            acquire_timeout: Duration::from_millis(500),
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let slots: Vec<_> = (0..SLOTS)
+            .map(|slot| {
+                let pool = pool.clone();
+                let script = script.clone();
+                let dir = dir.path().to_path_buf();
+                background_spawn!("persistent_worker_slot_test", async move {
+                    let mut seed = 0x2545_f491_4f6c_dd1d_u64 ^ slot as u64;
+                    for _ in 0..20 {
+                        seed = seed
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        let key = tool(&script, &format!("k{}", (seed >> 33) % 6));
+                        let (lease, _) = answered(&pool, key, &dir).await;
+                        lease.release(true).await;
+                    }
+                })
+            })
+            .collect();
+        for slot in slots {
+            slot.await.unwrap();
+        }
+        assert!(pool.live_workers() <= SLOTS);
+        pool.finish_shutdown(dir.path()).await;
     }
 
     #[nativelink_test]
