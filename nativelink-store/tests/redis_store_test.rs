@@ -4921,3 +4921,30 @@ async fn update_oneshot_sends_the_notice_apart_when_cluster_slots_differ() -> Re
     .await;
     store.update_oneshot(EVENT_KEY, data).await
 }
+
+// A master that takes the connection and never answers fails the write
+// within twice the command timeout, retries included, as the staged write
+// did: one attempt times out, the next is cut short by the deadline.
+#[nativelink_test]
+async fn update_oneshot_fails_within_its_deadline_when_redis_never_answers() -> Result<(), Error> {
+    let port = make_fake_redis().await;
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{port}/")],
+        command_timeout_ms: 1000,
+        ..Default::default()
+    })
+    .await?;
+    let start = std::time::Instant::now();
+    let err = store
+        .update_oneshot(EVENT_KEY, Bytes::from_static(b"event"))
+        .await
+        .expect_err("a master that never answers must fail the write");
+    let waited = start.elapsed();
+    assert_eq!(err.code, Code::DeadlineExceeded, "{err:?}");
+    assert!(err.to_string().contains("over 2 attempts"), "{err:?}");
+    assert!(
+        waited < Duration::from_millis(2_500),
+        "waited {waited:?} past the 2 s deadline"
+    );
+    Ok(())
+}

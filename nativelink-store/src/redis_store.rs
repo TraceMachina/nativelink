@@ -114,6 +114,13 @@ const DEFAULT_CONNECTION_TIMEOUT_MS: u64 = 3000;
 /// Note: If this changes it should be updated in the config documentation.
 const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 10_000;
 
+/// How long `update_oneshot` may take, its retries included: what the staged
+/// write took to fail against a master that never answers, its first command
+/// and the same command again after a reconnect.
+const fn write_deadline(command_timeout: Duration) -> Duration {
+    command_timeout.saturating_mul(2)
+}
+
 /// After a failed re-resolve of the master, how long callers get its error
 /// instead of starting another attempt.
 const RERESOLVE_RETRY_AFTER: Duration = Duration::from_secs(1);
@@ -548,6 +555,9 @@ where
     /// store wants.
     key_ttl: Option<Duration>,
 
+    /// See [`write_deadline`].
+    write_deadline: Duration,
+
     /// Have we done a subscribe for messages for `remove_callback` subscribes?
     has_remove_callback_subscribe: OnceCell<()>,
 
@@ -691,9 +701,17 @@ where
             index_migration_gate: AsyncMutex::new(()),
             health_check_timeout,
             key_ttl,
+            write_deadline: write_deadline(Duration::from_millis(DEFAULT_COMMAND_TIMEOUT_MS)),
             has_remove_callback_subscribe: OnceCell::const_new(),
             remove_callbacks,
         })
+    }
+
+    /// Bounds a write by the store's command timeout instead of the default.
+    #[must_use]
+    pub const fn with_command_timeout(mut self, command_timeout: Duration) -> Self {
+        self.write_deadline = write_deadline(command_timeout);
+        self
     }
 
     /// Turns on [`RedisSpec::migrate_temporary_indexes`].
@@ -895,6 +913,7 @@ impl RedisStore<ClusterConnection, ClusterRedisManager<ClusterConnection>> {
         )
         .await
         .map(|store| {
+            let store = store.with_command_timeout(command_timeout);
             if migrate_temporary_indexes {
                 store.with_temporary_index_migration()
             } else {
@@ -1022,6 +1041,7 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
 
         let (tx, subscriber_channel) = unbounded_channel();
         let migrate_temporary_indexes = spec.migrate_temporary_indexes;
+        let command_timeout = Duration::from_millis(spec.command_timeout_ms);
 
         Self::new_from_builder_and_parts(
             spec.experimental_pub_sub_channel.clone(),
@@ -1042,6 +1062,7 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
         )
         .await
         .map(|store| {
+            let store = store.with_command_timeout(command_timeout);
             if migrate_temporary_indexes {
                 store.with_temporary_index_migration()
             } else {
@@ -1669,7 +1690,9 @@ where
     /// The `SET` carries the store's TTL or none, and drops any TTL the key
     /// had, as the rename of the streamed path does. Sending it again after a
     /// failover is safe; the notice may then go out twice, and readers key on
-    /// the name, not on the count.
+    /// the name, not on the count. Retries stop at the write deadline, so a
+    /// master that never answers fails a write no later than it failed one
+    /// before.
     async fn update_oneshot(self: Pin<&Self>, key: StoreKey<'_>, data: Bytes) -> Result<(), Error> {
         if data.is_empty() && is_zero_digest(key.borrow()) {
             return Ok(());
@@ -1689,11 +1712,15 @@ where
             write.ignore_errors();
             write
         };
-        let mut notice = self.pub_sub_channel.as_deref();
-        let mut pipeline = write(notice);
         let mut client = self.get_client().await?;
         let mut attempt: u32 = 1;
-        let published = loop {
+        // The error that made the last attempt retry, for when the deadline
+        // ends the next one.
+        let mut retried: Option<RedisError> = None;
+        let written = timeout(self.write_deadline, async {
+            let mut notice = self.pub_sub_channel.as_deref();
+            let mut pipeline = write(notice);
+            loop {
             let err = match pipeline
                 .query_async::<Vec<RedisResult<()>>>(&mut client.connection_manager)
                 .await
@@ -1701,7 +1728,7 @@ where
                 Ok(replies) => {
                     let mut replies = replies.into_iter();
                     match replies.next() {
-                        Some(Ok(())) => break replies.next(),
+                        Some(Ok(())) => return Ok(replies.next()),
                         Some(Err(err)) => err,
                         None => {
                             return Err(make_err!(
@@ -1727,6 +1754,7 @@ where
                 Err(err) => err,
             };
             if attempt < MAX_REDIS_RETRY_ATTEMPTS && is_retryable_redis_error(&err) {
+                retried = Some(err);
                 client.reconnect(&self.connection_manager).await?;
                 let backoff =
                     DEFAULT_RETRY_DELAY * 2f32.powi(i32::try_from(attempt).unwrap_or(i32::MAX));
@@ -1737,6 +1765,21 @@ where
             return Err(Error::from(err).append(format!(
                 "While writing {final_key} in RedisStore::update_oneshot"
             )));
+            }
+        })
+        .await;
+        let published = match written {
+            Ok(published) => published?,
+            Err(_elapsed) => {
+                let err = retried.map_or_else(
+                    || make_err!(Code::DeadlineExceeded, "Redis did not answer"),
+                    Error::from,
+                );
+                return Err(err.append(format!(
+                    "While writing {final_key} in RedisStore::update_oneshot: no answer within {:?} over {attempt} attempts",
+                    self.write_deadline
+                )));
+            }
         };
         match (published, self.pub_sub_channel.as_deref()) {
             (Some(Err(err)), _) => warn_publish_failed(&final_key, &err),
@@ -4316,6 +4359,43 @@ mod sentinel_reresolve_tests {
                 ]
             );
             assert_eq!(writes(&new), ["SET k2 two", "PUBLISH BEP k2"]);
+        });
+    }
+
+    /// The old master stops answering without closing its connections, and
+    /// the sentinels name a new one. The first attempt waits out the command
+    /// timeout; the second, after a re-resolve, lands on the new master inside
+    /// the write deadline, as the staged write's retry did.
+    #[test]
+    fn a_oneshot_write_survives_a_master_that_stops_answering() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let master_port = Arc::new(AtomicU16::new(0));
+            let (old, old_port) = start("old", master_port.clone()).await;
+            let (new, new_port) = start("new", master_port.clone()).await;
+            let (_sentinel, sentinel_port) = start("sentinel", master_port.clone()).await;
+            master_port.store(old_port, Ordering::Release);
+            let store = RedisStore::new_standard(RedisSpec {
+                addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
+                mode: RedisMode::Sentinel,
+                experimental_pub_sub_channel: Some("BEP".to_string()),
+                command_timeout_ms: 500,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+            master_port.store(new_port, Ordering::Release);
+            old.silent.store(true, Ordering::Release);
+            store
+                .update_oneshot("k1", Bytes::from_static(b"one"))
+                .await
+                .unwrap();
+            assert!(writes(&old).is_empty(), "{:?}", writes(&old));
+            assert_eq!(writes(&new), ["SET k1 one", "PUBLISH BEP k1"]);
         });
     }
 
