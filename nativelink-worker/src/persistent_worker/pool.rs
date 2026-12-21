@@ -247,6 +247,8 @@ struct CountSlotGuard {
     active: bool,
     /// Ending the probe it was reserved for, too.
     probe: bool,
+    /// Holding a place in the pool's total as well as the key's count.
+    in_total: bool,
 }
 
 impl CountSlotGuard {
@@ -256,6 +258,7 @@ impl CountSlotGuard {
             key,
             active: true,
             probe: false,
+            in_total: true,
         }
     }
 
@@ -271,7 +274,7 @@ impl Drop for CountSlotGuard {
             self.pool.probe_ended(&self.key);
         }
         if self.active {
-            self.pool.decrement_count(&self.key);
+            self.pool.decrement_count(&self.key, self.in_total);
         }
     }
 }
@@ -419,14 +422,17 @@ struct PoolInner {
 }
 
 impl PoolInner {
-    /// Helper used by Drop on a forgotten Lease.
-    fn decrement_count(&self, key: &WorkerKey) {
+    /// A process of `key` is gone, or a place reserved for one is given
+    /// back; `in_total`: its place in the pool's total too.
+    fn decrement_count(&self, key: &WorkerKey, in_total: bool) {
         {
             let mut state = self.state.lock();
             if let Some(s) = state.keys.get_mut(key) {
                 s.total_count = s.total_count.saturating_sub(1);
             }
-            state.total = state.total.saturating_sub(1);
+            if in_total {
+                state.total = state.total.saturating_sub(1);
+            }
         }
         self.returned.notify_waiters();
     }
@@ -679,17 +685,12 @@ impl PersistentWorkerPool {
                         state.take_lru_idle().map(Some)
                     };
                     if let Some(victim) = room {
-                        if let Some((victim_key, _)) = &victim
-                            && let Some(victim_entry) = state.keys.get_mut(victim_key)
-                        {
-                            victim_entry.total_count = victim_entry.total_count.saturating_sub(1);
-                        }
                         // Reserve a slot before releasing the lock so a
                         // concurrent acquire can't over-commit.
                         let entry = state.keys.entry(key.clone()).or_insert_with(KeyState::new);
                         entry.total_count += 1;
                         entry.probing = !entry.proven;
-                        break (entry.probing, victim.map(|(_, worker)| worker));
+                        break (entry.probing, victim);
                     }
                 }
                 // At the cap with nothing idle, or a probe running: wait for
@@ -715,13 +716,17 @@ impl PersistentWorkerPool {
         // Lock released; spawn outside the critical section.
         let mut count_slot = CountSlotGuard::new(self.inner.clone(), key.clone());
         count_slot.probe = probe;
-        if let Some(victim) = victim {
+        if let Some((victim_key, victim)) = victim {
             // The slot goes with the victim's ending and comes back once it
             // has exited, or is released there if this acquire is dropped.
+            // The victim stays counted against its own key until then.
             let (slot_tx, slot_rx) = tokio::sync::oneshot::channel();
             let pool = self.inner.clone();
+            let mut victim_slot = CountSlotGuard::new(self.inner.clone(), victim_key);
+            victim_slot.in_total = false;
             drop(background_spawn!("persistent_worker_evict", async move {
                 pool.end(victim).await;
+                drop(victim_slot);
                 drop(slot_tx.send(count_slot));
             }));
             count_slot = slot_rx.await.map_err(|_| {
@@ -1539,6 +1544,44 @@ mod tests {
         }
         assert!(pool.live_workers() <= SLOTS);
         pool.finish_shutdown(dir.path()).await;
+    }
+
+    /// An evicted process stays counted against its own key until it has
+    /// exited, so its key never has more live processes than its cap.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn eviction_keeps_the_victim_counted_until_it_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow_dir = tempfile::tempdir().unwrap();
+        let fast = shell_script(dir.path(), ANSWERS);
+        let slow = shell_script(slow_dir.path(), STAYS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            max_workers_per_key: 1,
+            max_processes: 2,
+            shutdown_grace: Duration::from_secs(1),
+            ..PoolConfig::default()
+        });
+        let (a, a_pid) = answered(&pool, tool(&slow, "a"), dir.path()).await;
+        a.release(true).await;
+        let (b, _) = answered(&pool, tool(&fast, "b"), dir.path()).await;
+        b.release(true).await;
+        // Ends `a`, which takes its whole grace.
+        let evicting = {
+            let pool = pool.clone();
+            let key = tool(&fast, "c");
+            let dir = dir.path().to_path_buf();
+            background_spawn!("persistent_worker_evict_test", async move {
+                answered(&pool, key, &dir).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (again, _) = answered(&pool, tool(&slow, "a"), dir.path()).await;
+        assert!(
+            gone(a_pid),
+            "a second process of `a` started while the first lived"
+        );
+        again.release(false).await;
+        evicting.await.unwrap().0.release(false).await;
     }
 
     #[nativelink_test]
