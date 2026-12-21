@@ -423,12 +423,14 @@ impl PoolState {
         dead
     }
 
-    /// Takes the least recently used idle process of any key, leaving every
-    /// count as it is. O(idle processes), at most `max_processes`.
-    fn take_lru_idle(&mut self) -> Option<(WorkerKey, LiveWorker)> {
+    /// Takes the least recently used idle process of any key but those of
+    /// `spare_tool_key`, to be ended, leaving every count as it is.
+    /// O(idle processes), at most `max_processes`.
+    fn take_lru_idle(&mut self, spare_tool_key: Option<&str>) -> Option<(WorkerKey, LiveWorker)> {
         let (key, index) = self
             .keys
             .iter()
+            .filter(|(key, _)| spare_tool_key != Some(key.tool_key.as_str()))
             .flat_map(|(key, entry)| {
                 entry
                     .idle
@@ -547,6 +549,17 @@ impl PoolInner {
             return;
         }
         self.returned.notify_waiters();
+    }
+
+    /// Ends `victims`; each keeps its place until it has exited. Returns how
+    /// many, and their memory.
+    fn retire_all(self: &Arc<Self>, victims: Vec<(WorkerKey, LiveWorker)>) -> (usize, u64) {
+        let freed_kb = victims.iter().map(|(_, worker)| worker.memory_kb()).sum();
+        let ended = victims.len();
+        for (key, worker) in victims {
+            drop(self.retire(key, worker));
+        }
+        (ended, freed_kb)
     }
 
     /// Ends idle processes found dead; each keeps its place until reaped.
@@ -743,7 +756,7 @@ impl PersistentWorkerPool {
                         *total += 1;
                         Some(None)
                     } else {
-                        state.take_lru_idle().map(Some)
+                        state.take_lru_idle(None).map(Some)
                     };
                     if let Some(victim) = room {
                         // Reserve a slot before releasing the lock so a
@@ -872,28 +885,50 @@ impl PersistentWorkerPool {
     }
 
     /// Ends idle processes, least recently used first, until `want_kb` of
-    /// their memory is on its way back or none is left idle. Each keeps its
-    /// place until it has exited. Returns how many, and their memory.
-    pub fn reclaim(&self, want_kb: u64) -> (usize, u64) {
+    /// their memory is on its way back, but only when all of it would cover
+    /// `want_kb`: ending some and still falling short gains nothing. The
+    /// processes of `spare_tool_key`, the tool the memory is wanted for,
+    /// are left alone. Each keeps its place until it has exited. Returns
+    /// how many were ended, and their memory.
+    pub fn reclaim(&self, want_kb: u64, spare_tool_key: Option<&str>) -> (usize, u64) {
         let mut freed_kb = 0;
         let (dead, victims): (_, Vec<_>) = {
             let mut state = self.inner.state.lock();
             let dead = state.take_dead_idle();
-            let victims = core::iter::from_fn(|| {
-                (freed_kb < want_kb)
-                    .then(|| state.take_lru_idle())
-                    .flatten()
-                    .inspect(|(_, worker)| freed_kb += worker.memory_kb())
-            })
-            .collect();
+            let reclaimable_kb: u64 = state
+                .keys
+                .iter()
+                .filter(|(key, _)| spare_tool_key != Some(key.tool_key.as_str()))
+                .flat_map(|(_, entry)| &entry.idle)
+                .map(LiveWorker::memory_kb)
+                .sum();
+            let victims = if reclaimable_kb < want_kb {
+                Vec::new()
+            } else {
+                core::iter::from_fn(|| {
+                    (freed_kb < want_kb)
+                        .then(|| state.take_lru_idle(spare_tool_key))
+                        .flatten()
+                        .inspect(|(_, worker)| freed_kb += worker.memory_kb())
+                })
+                .collect()
+            };
             (dead, victims)
         };
         self.inner.retire_dead(dead);
-        let ended = victims.len();
-        for (key, worker) in victims {
-            drop(self.inner.retire(key, worker));
-        }
-        (ended, freed_kb)
+        self.inner.retire_all(victims)
+    }
+
+    /// Ends every idle process. Returns how many.
+    pub fn end_idle(&self) -> usize {
+        let victims: Vec<_> = {
+            let mut state = self.inner.state.lock();
+            let dead = state.take_dead_idle();
+            core::iter::from_fn(|| state.take_lru_idle(None))
+                .chain(dead)
+                .collect()
+        };
+        self.inner.retire_all(victims).0
     }
 
     /// The idle processes' memory by their last sample, in KiB, after
@@ -1611,7 +1646,8 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, Code::ResourceExhausted, "{err}");
-        assert_eq!(pool.reclaim(u64::MAX), (0, 0));
+        assert_eq!(pool.end_idle(), 0);
+        assert_eq!(pool.reclaim(1, None), (0, 0));
         assert!(!gone(a_pid) && !gone(b_pid));
         a.release(false).await;
         b.release(false).await;
@@ -1744,7 +1780,7 @@ mod tests {
                     lease.release(next() % 3 != 0).await;
                 }
                 3 if next() % 3 == 0 => pool.sweep_idle(),
-                3 => drop(pool.reclaim(next() % 1500)),
+                3 => drop(pool.reclaim(next() % 1500, None)),
                 _ => {}
             }
             let (tracked, actual) = pool.idle_sums();
@@ -1793,6 +1829,36 @@ mod tests {
         evicting.await.unwrap().0.release(false).await;
     }
 
+    /// Reclaim ends idle processes only when all of their memory would cover
+    /// what is wanted, and never those of the tool it is wanted for.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn reclaim_only_when_idle_memory_covers_the_need() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let mut pids = Vec::new();
+        for (tool_key, memory_kb) in [("a", 100), ("b", 60)] {
+            let (mut lease, pid) = answered(&pool, tool(&script, tool_key), dir.path()).await;
+            lease.record_memory(memory_kb);
+            lease.release(true).await;
+            pids.push(pid);
+        }
+        assert_eq!(pool.reclaim(200, None), (0, 0), "160 KiB cannot cover 200");
+        assert_eq!(
+            pool.reclaim(80, Some("a")),
+            (0, 0),
+            "`a` is spared, `b` is short"
+        );
+        assert!(!gone(pids[0]) && !gone(pids[1]));
+        assert_eq!(pool.reclaim(50, Some("a")), (1, 60));
+        assert!(exited(pids[1]).await);
+        assert!(!gone(pids[0]));
+    }
+
     /// An idle process that died (an OOM kill while idle) stops counting as
     /// idle memory at the next read, and is not reclaimed as if it held it.
     #[nativelink_test]
@@ -1815,7 +1881,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(pool.idle_memory_kb(), 0);
-        assert_eq!(pool.reclaim(50), (0, 0));
+        assert_eq!(pool.reclaim(50, None), (0, 0));
     }
 
     #[nativelink_test]

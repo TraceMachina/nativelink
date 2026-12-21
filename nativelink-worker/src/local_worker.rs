@@ -255,14 +255,12 @@ impl Refusal {
     }
 }
 
-/// The memory reservation an action carries under `property`, in KiB, if
-/// it declares one. An empty property name is a scheduler that does not
-/// veto on memory, so nothing is ever read.
 /// The memory side of admission for an action reserving `needed_kb`, with
 /// `free_kb` what the worker reads free. Idle persistent workers hold
-/// memory no action is using: when the action does not fit, they are ended,
-/// least recently used first, before it is refused. Their exits are not
-/// awaited, so the run loop goes on reading the scheduler's stream.
+/// memory no action is using: when the action does not fit, `reclaim` ends
+/// them for the difference if, all together, they would cover it. Their
+/// exits are not awaited, so the run loop goes on reading the scheduler's
+/// stream.
 fn admit_memory(
     needed_kb: u64,
     admits_unread: bool,
@@ -279,6 +277,9 @@ fn admit_memory(
     (free_kb < needed_kb).then_some(Refusal::Load { needed_kb, free_kb })
 }
 
+/// The memory reservation an action carries under `property`, in KiB, if
+/// it declares one. An empty property name is a scheduler that does not
+/// veto on memory, so nothing is ever read.
 fn memory_reservation_kb(start_execute: &StartExecute, property: &str) -> Option<u64> {
     if property.is_empty() {
         return None;
@@ -406,11 +407,22 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         // runs, and if it truly does not fit, the memory kill escalates or
         // fails it. Without a limit, free memory is the host's, which other
         // processes can give back, so waiting can help and the check stands.
+        // Idle processes of the action's own tool are what it will run on.
+        let tool_key = start_execute.platform.as_ref().and_then(|platform| {
+            platform
+                .properties
+                .iter()
+                .find(|p| p.name == crate::running_actions_manager::PERSISTENT_WORKER_KEY_PROPERTY)
+                .map(|p| p.value.as_str())
+        });
         admit_memory(
             needed_kb,
             in_flight == 0 && self.memory.admits_when_idle,
             crate::capacity::free_memory_kb(),
-            |want_kb| self.running_actions_manager.reclaim_idle_memory(want_kb),
+            |want_kb| {
+                self.running_actions_manager
+                    .reclaim_idle_memory(want_kb, tool_key)
+            },
         )
     }
 

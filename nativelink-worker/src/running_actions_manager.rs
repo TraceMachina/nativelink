@@ -114,7 +114,7 @@ const PERSISTENT_WORKER_PROTOCOL_PROPERTY: &str = "persistentWorkerProtocol";
 /// What Bazel (`--experimental_remote_mark_tool_inputs`) puts on the
 /// platform of a spawn that supports workers, and only on such a spawn: a
 /// hash of the tool's files, startup arguments and environment.
-const PERSISTENT_WORKER_KEY_PROPERTY: &str = "persistentWorkerKey";
+pub(crate) const PERSISTENT_WORKER_KEY_PROPERTY: &str = "persistentWorkerKey";
 /// How deep `@flagfile` lines may name further flagfiles; Bazel has no
 /// limit, but a file that names itself must not hang the worker.
 const MAX_FLAGFILE_DEPTH: usize = 16;
@@ -431,10 +431,10 @@ pub fn respond_to_pressure<T>(
     candidates: impl IntoIterator<Item = PressureCandidate<T>>,
     whole_worker_kb: Option<u64>,
 ) -> PressureResponse<T> {
-    match pool.reclaim(u64::MAX) {
-        (0, _) => pick_pressure_victim(candidates, whole_worker_kb)
+    match pool.end_idle() {
+        0 => pick_pressure_victim(candidates, whole_worker_kb)
             .map_or(PressureResponse::Nothing, PressureResponse::Kill),
-        (ended, _) => PressureResponse::EndedIdle(ended),
+        ended => PressureResponse::EndedIdle(ended),
     }
 }
 
@@ -6086,9 +6086,10 @@ pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
     }
 
     /// Ends idle persistent worker processes, least recently used first,
-    /// until `want_kb` of their memory is on its way back; returns how much.
-    fn reclaim_idle_memory(&self, want_kb: u64) -> u64 {
-        let _ = want_kb;
+    /// until `want_kb` of their memory is on its way back, if all of them
+    /// would cover it, sparing those of `spare_tool_key`; returns how much.
+    fn reclaim_idle_memory(&self, want_kb: u64, spare_tool_key: Option<&str>) -> u64 {
+        let _ = (want_kb, spare_tool_key);
         0
     }
 
@@ -7638,8 +7639,10 @@ impl RunningActionsManager for RunningActionsManagerImpl {
         self.persistent_worker_pool.idle_memory_kb()
     }
 
-    fn reclaim_idle_memory(&self, want_kb: u64) -> u64 {
-        self.persistent_worker_pool.reclaim(want_kb).1
+    fn reclaim_idle_memory(&self, want_kb: u64, spare_tool_key: Option<&str>) -> u64 {
+        self.persistent_worker_pool
+            .reclaim(want_kb, spare_tool_key)
+            .1
     }
 
     async fn shutdown_persistent_workers(&self, exiting: bool) {
