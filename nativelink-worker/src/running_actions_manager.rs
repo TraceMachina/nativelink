@@ -404,14 +404,6 @@ pub struct PressureCandidate<T> {
     pub kill_requested: bool,
 }
 
-/// Picks the action a memory pressure kill lands on, among those with a
-/// sample and no kill already asked: the one furthest over its
-/// reservation, or, when none is over, the one whose last sample is
-/// largest. An action that reserves `whole_worker_kb` or more is never
-/// picked: it already has the worker to itself, and a memory kill there
-/// would leave the scheduler nothing larger to requeue it on. `None` when
-/// nothing qualifies, so a worker under pressure from something other than
-/// its actions kills nothing.
 /// What the pressure monitor does once pressure has lasted its window.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PressureResponse<T> {
@@ -421,23 +413,64 @@ pub enum PressureResponse<T> {
     Nothing,
 }
 
-/// Idle persistent workers go first: their memory is no action's, and
-/// ending them may be enough. An action is picked (see
-/// [`pick_pressure_victim`]) only when none was idle; the monitor's window
-/// starts over after a response, so a kill needs the pressure to last
-/// another window.
-pub fn respond_to_pressure<T>(
-    pool: &PersistentWorkerPool,
-    candidates: impl IntoIterator<Item = PressureCandidate<T>>,
-    whole_worker_kb: Option<u64>,
-) -> PressureResponse<T> {
-    match pool.end_idle() {
-        0 => pick_pressure_victim(candidates, whole_worker_kb)
-            .map_or(PressureResponse::Nothing, PressureResponse::Kill),
-        ended => PressureResponse::EndedIdle(ended),
+/// The pressure monitor's judgement from one sample to the next. Once
+/// pressure has lasted the window, idle persistent workers go first: their
+/// memory is no action's, and ending them may be enough. If the pressure is
+/// still there at the next sample, an action is picked (see
+/// [`pick_pressure_victim`]) whatever is idle by then, so warm processes
+/// coming back cannot put the kill off.
+#[derive(Debug, Clone, Copy)]
+pub struct PressureResponder {
+    window: PressureWindow,
+    /// The last response ended idle processes.
+    ended_idle: bool,
+}
+
+impl PressureResponder {
+    pub const fn new(threshold_percent: u64, after: Duration) -> Self {
+        Self {
+            window: PressureWindow::new(threshold_percent, after),
+            ended_idle: false,
+        }
+    }
+
+    /// The response to one sample; `None` while pressure has not lasted
+    /// the window.
+    pub fn observe<T>(
+        &mut self,
+        reading: f64,
+        now: Instant,
+        pool: &PersistentWorkerPool,
+        candidates: impl IntoIterator<Item = PressureCandidate<T>>,
+        whole_worker_kb: Option<u64>,
+    ) -> Option<PressureResponse<T>> {
+        let persists =
+            core::mem::take(&mut self.ended_idle) && reading >= self.window.threshold_percent;
+        if !persists {
+            if !self.window.observe(reading, now) {
+                return None;
+            }
+            let ended = pool.end_idle();
+            if ended > 0 {
+                self.ended_idle = true;
+                return Some(PressureResponse::EndedIdle(ended));
+            }
+        }
+        Some(
+            pick_pressure_victim(candidates, whole_worker_kb)
+                .map_or(PressureResponse::Nothing, PressureResponse::Kill),
+        )
     }
 }
 
+/// Picks the action a memory pressure kill lands on, among those with a
+/// sample and no kill already asked: the one furthest over its
+/// reservation, or, when none is over, the one whose last sample is
+/// largest. An action that reserves `whole_worker_kb` or more is never
+/// picked: it already has the worker to itself, and a memory kill there
+/// would leave the scheduler nothing larger to requeue it on. `None` when
+/// nothing qualifies, so a worker under pressure from something other than
+/// its actions kills nothing.
 pub fn pick_pressure_victim<T>(
     candidates: impl IntoIterator<Item = PressureCandidate<T>>,
     whole_worker_kb: Option<u64>,
@@ -7270,8 +7303,9 @@ impl RunningActionsManagerImpl {
 /// Reads the worker cgroup's `memory.pressure` every few seconds and, once
 /// its `full avg10` has stayed at or above the policy's percent for the
 /// policy's duration, ends the idle persistent workers, or when there are
-/// none asks the running action with the largest last sample to end (see
-/// [`PressureWindow`] and [`respond_to_pressure`]). The kill
+/// none, or the pressure is still there at the next sample, asks the
+/// running action with the largest last sample to end (see
+/// [`PressureResponder`]). The kill
 /// reaches the scheduler as a memory kill, so the action comes back with a
 /// larger reservation instead of thrashing this worker until it is evicted.
 /// On a kernel without PSI it reads `memory.events` instead, and a sample
@@ -7315,7 +7349,7 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
             );
         }
     }
-    let mut window = PressureWindow::new(policy.full_avg10_percent, policy.after);
+    let mut responder = PressureResponder::new(policy.full_avg10_percent, policy.after);
     loop {
         tokio::time::sleep(MEMORY_PRESSURE_SAMPLE_INTERVAL).await;
         let Some(manager) = manager.upgrade() else {
@@ -7342,9 +7376,6 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
                 (if at_limit { 100.0 } else { 0.0 }, pinned_percent)
             }
         };
-        if !window.observe(reading, Instant::now()) {
-            continue;
-        }
         let running: Vec<Arc<RunningActionImpl>> = manager
             .running_actions
             .lock()
@@ -7352,7 +7383,9 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
             .filter_map(Weak::upgrade)
             .collect();
         let without_psi = matches!(source, PressureSource::Events { .. });
-        let victim = match respond_to_pressure(
+        let Some(response) = responder.observe(
+            reading,
+            Instant::now(),
             &manager.persistent_worker_pool,
             running.iter().map(|action| PressureCandidate {
                 item: action,
@@ -7363,7 +7396,10 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
             policy
                 .largest_reservation_kb
                 .or(manager.pod_memory_limit_kb),
-        ) {
+        ) else {
+            continue;
+        };
+        let victim = match response {
             PressureResponse::Kill(victim) => victim,
             PressureResponse::EndedIdle(ended) => {
                 warn!(
@@ -8113,52 +8149,112 @@ mod tests {
         assert!(ended.is_ok(), "the sampler outlived its action");
     }
 
+    /// A pool with an idle process of a worker that answers every request.
+    #[cfg(target_family = "unix")]
+    struct IdleWorkers {
+        dir: tempfile::TempDir,
+        pool: PersistentWorkerPool,
+        key: WorkerKey,
+    }
+
+    #[cfg(target_family = "unix")]
+    impl IdleWorkers {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("worker.sh");
+            std::fs::write(
+                &script,
+                "while IFS= read -r line; do echo '{\"exitCode\":0}'; done\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(dir.path().join("action")).unwrap();
+            let key = WorkerKey {
+                executable: PathBuf::from("/bin/sh"),
+                startup_args: vec![script.display().to_string()],
+                wire_format: WireFormat::Json,
+                env: vec![("PATH".to_string(), env::var("PATH").unwrap_or_default())],
+                tool_key: "tool".to_string(),
+            };
+            let pool = PersistentWorkerPool::new(PoolConfig {
+                shutdown_grace: Duration::from_millis(100),
+                ..PoolConfig::default()
+            });
+            Self { dir, pool, key }
+        }
+
+        /// One more idle process, as a finished pooled action leaves.
+        async fn add(&self) {
+            let mut lease = self
+                .pool
+                .acquire(
+                    self.key.clone(),
+                    self.dir.path(),
+                    &self.dir.path().join("action"),
+                )
+                .await
+                .unwrap();
+            lease
+                .dispatch(&WorkRequest::default(), Duration::from_secs(5))
+                .await
+                .unwrap();
+            lease.release(true).await;
+        }
+    }
+
+    #[cfg(target_family = "unix")]
+    fn large_action() -> [PressureCandidate<&'static str>; 1] {
+        [PressureCandidate {
+            item: "action",
+            last_kb: 8 * 1024 * 1024,
+            reserved_kb: 1024,
+            kill_requested: false,
+        }]
+    }
+
     /// Under sustained pressure the monitor ends idle persistent workers
     /// before it kills any action, and kills one only when none is idle.
     #[cfg(target_family = "unix")]
     #[nativelink_test]
     async fn pressure_ends_idle_before_actions() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("worker.sh");
-        std::fs::write(
-            &script,
-            "while IFS= read -r line; do echo '{\"exitCode\":0}'; done\n",
-        )
-        .unwrap();
-        let action = dir.path().join("action");
-        std::fs::create_dir_all(&action).unwrap();
-        let pool = PersistentWorkerPool::new(PoolConfig {
-            shutdown_grace: Duration::from_millis(100),
-            ..PoolConfig::default()
-        });
-        let key = WorkerKey {
-            executable: PathBuf::from("/bin/sh"),
-            startup_args: vec![script.display().to_string()],
-            wire_format: WireFormat::Json,
-            env: vec![("PATH".to_string(), env::var("PATH").unwrap_or_default())],
-            tool_key: "tool".to_string(),
-        };
-        let mut lease = pool.acquire(key, dir.path(), &action).await.unwrap();
-        lease
-            .dispatch(&WorkRequest::default(), Duration::from_secs(5))
-            .await
-            .unwrap();
-        lease.release(true).await;
-        let action = || {
-            [PressureCandidate {
-                item: "action",
-                last_kb: 8 * 1024 * 1024,
-                reserved_kb: 1024,
-                kill_requested: false,
-            }]
-        };
+        let idle = IdleWorkers::new();
+        idle.add().await;
+        let mut responder = PressureResponder::new(50, Duration::ZERO);
+        let now = Instant::now();
         assert_eq!(
-            respond_to_pressure(&pool, action(), None),
-            PressureResponse::EndedIdle(1)
+            responder.observe(80.0, now, &idle.pool, large_action(), None),
+            Some(PressureResponse::EndedIdle(1))
         );
         assert_eq!(
-            respond_to_pressure(&pool, action(), None),
-            PressureResponse::Kill("action")
+            responder.observe(80.0, now, &idle.pool, large_action(), None),
+            Some(PressureResponse::Kill("action"))
+        );
+    }
+
+    /// Idle workers that come back between samples, as pooled actions
+    /// finish, cannot put the kill off: pressure still there one sample
+    /// after they were ended kills the action.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn pressure_kill_is_not_put_off_by_returning_idle_workers() {
+        const SAMPLE: Duration = Duration::from_secs(2);
+        const WINDOW: Duration = Duration::from_secs(10);
+        let idle = IdleWorkers::new();
+        let mut responder = PressureResponder::new(50, WINDOW);
+        let start = Instant::now();
+        let mut killed_at = None;
+        for sample in 0..20u32 {
+            idle.add().await;
+            let now = start + SAMPLE * sample;
+            if let Some(PressureResponse::Kill(_)) =
+                responder.observe(80.0, now, &idle.pool, large_action(), None)
+            {
+                killed_at = Some(now - start);
+                break;
+            }
+        }
+        assert!(
+            killed_at.is_some_and(|at| at <= WINDOW + SAMPLE),
+            "killed at {killed_at:?}"
         );
     }
 }
