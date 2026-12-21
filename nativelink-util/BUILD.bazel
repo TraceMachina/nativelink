@@ -1,5 +1,6 @@
 load(
     "@rules_rust//rust:defs.bzl",
+    "rust_binary",
     "rust_doc",
     "rust_doc_test",
     "rust_library",
@@ -106,6 +107,19 @@ rust_library(
         "@crates//:walkdir",
         "@crates//:wincode",
         "@crates//:zstd",
+    ],
+)
+
+# Compares the FastCDC 2020 and RepMaxCDC chunking functions:
+#
+#   bazel run -c opt //nativelink-util:cdc-bench -- --help
+rust_binary(
+    name = "cdc-bench",
+    srcs = ["src/bin/cdc_bench.rs"],
+    deps = [
+        ":nativelink-util",
+        "@crates//:blake3",
+        "@crates//:fastcdc",
     ],
 )
 
