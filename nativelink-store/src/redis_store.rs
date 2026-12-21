@@ -761,7 +761,7 @@ where
         }
     }
 
-    async fn get_client(&self) -> Result<ClientWithPermit<C>, Error> {
+    async fn client_permit(&self) -> Result<OwnedSemaphorePermit, Error> {
         let local_client_permits = self.client_permits.clone();
         let remaining = local_client_permits.available_permits();
         // Zero here means every client is busy and this call is about to wait,
@@ -769,6 +769,11 @@ where
         record_connection_acquired("redis", Some(remaining), remaining == 0);
         let semaphore_permit = local_client_permits.acquire_owned().await?;
         trace!(remaining, "Got a client permit");
+        Ok(semaphore_permit)
+    }
+
+    async fn get_client(&self) -> Result<ClientWithPermit<C>, Error> {
+        let semaphore_permit = self.client_permit().await?;
         let (connection_manager, uuid) = self.connection_manager.get_connection().await?;
         Ok(ClientWithPermit {
             connection_manager,
@@ -1724,17 +1729,25 @@ where
             write.ignore_errors();
             write
         };
+        // Waiting for a permit is waiting behind other writes, not on Redis,
+        // so it is outside the deadline, as on the streamed path.
+        let semaphore_permit = self.client_permit().await?;
         let mut attempt: u32 = 1;
         // Why the last attempt failed, for when the deadline ends the next.
         let mut last: Option<Error> = None;
         let written = timeout(self.write_deadline, async {
-            let mut client = loop {
-                match self.get_client().await {
-                    Ok(client) => break client,
+            let (connection_manager, uuid) = loop {
+                match self.connection_manager.get_connection().await {
+                    Ok(connection) => break connection,
                     Err(err) => last = Some(err),
                 }
                 sleep(retry_pause(attempt)).await;
                 attempt += 1;
+            };
+            let mut client = ClientWithPermit {
+                connection_manager,
+                uuid,
+                semaphore_permit,
             };
             let mut notice = self.pub_sub_channel.as_deref();
             let mut pipeline = write(notice);

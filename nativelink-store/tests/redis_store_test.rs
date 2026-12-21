@@ -4922,6 +4922,89 @@ async fn update_oneshot_lands_when_redis_returns_late_in_its_deadline() -> Resul
     Ok(())
 }
 
+/// Hands out one mock connection, except that the first caller waits a
+/// minute for it, as a call stuck on a dead master does.
+struct FirstConnectionHangs {
+    connection: MockRedisConnection,
+    hung: core::sync::atomic::AtomicBool,
+    script: redis::Script,
+}
+
+impl RedisManager<MockRedisConnection> for FirstConnectionHangs {
+    async fn get_connection(&self) -> Result<(MockRedisConnection, uuid::Uuid), Error> {
+        if !self.hung.swap(true, core::sync::atomic::Ordering::SeqCst) {
+            sleep(Duration::from_mins(1)).await;
+        }
+        Ok((self.connection.clone(), uuid::Uuid::nil()))
+    }
+
+    async fn reconnect(
+        &self,
+        uuid: uuid::Uuid,
+    ) -> Result<(MockRedisConnection, uuid::Uuid), Error> {
+        Ok((self.connection.clone(), uuid))
+    }
+
+    fn update_script(&self, key: &str) -> redis::ScriptInvocation<'_> {
+        self.script.key(key)
+    }
+
+    async fn psubscribe(&self, _pattern: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+// With one client permit held by a call stuck on Redis for a minute (here an
+// existence check, which has no deadline), the write queued behind it waits
+// for the permit as long as it takes, then has its whole deadline for Redis:
+// it lands at 60 s instead of failing at 20 s without having sent anything.
+#[nativelink_test(start_paused = true)]
+async fn update_oneshot_deadline_starts_after_the_client_permit() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let store = RedisStore::new_from_builder_and_parts(
+        Some("BEP".to_string()),
+        mock_uuid_generator,
+        String::new(),
+        DEFAULT_READ_CHUNK_SIZE,
+        DEFAULT_MAX_CHUNK_UPLOADS_PER_UPDATE,
+        DEFAULT_SCAN_COUNT,
+        1,
+        DEFAULT_MAX_COUNT_PER_CURSOR,
+        Duration::from_secs(4),
+        None,
+        rx,
+        FirstConnectionHangs {
+            connection: MockRedisConnection::new(vec![
+                MockCmd::with_values(
+                    redis::pipe()
+                        .cmd("STRLEN")
+                        .arg("held")
+                        .cmd("EXISTS")
+                        .arg("held"),
+                    Ok(vec![Value::Int(0), Value::Boolean(false)]),
+                ),
+                MockCmd::with_values(
+                    set_and_notice("queued", &data, None, true),
+                    Ok(vec![Value::Okay, Value::Int(1)]),
+                ),
+            ]),
+            hung: core::sync::atomic::AtomicBool::new(false),
+            script: redis::Script::new(LUA_VERSION_SET_SCRIPT),
+        },
+    )
+    .await?;
+    let start = tokio::time::Instant::now();
+    let (held, queued) = futures::join!(store.has("held"), async {
+        sleep(Duration::from_millis(1)).await;
+        store.update_oneshot("queued", data.clone()).await
+    });
+    assert_eq!(held?, None);
+    queued?;
+    assert!(start.elapsed() >= Duration::from_mins(1));
+    Ok(())
+}
+
 // A SET Redis refuses for good (here a full Redis with noeviction) fails the
 // write at once; the next request would succeed, so a retry fails the test.
 #[nativelink_test]
