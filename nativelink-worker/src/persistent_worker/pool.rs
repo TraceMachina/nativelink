@@ -190,6 +190,9 @@ pub struct PoolConfig {
     /// exited. At it, a spawn first ends the least recently used idle
     /// process of any key. `usize::MAX` is no bound.
     pub max_processes: usize,
+    /// Most memory the idle processes may hold, by their last samples; 0
+    /// is no limit. Above it, idle processes are ended on a release.
+    pub max_idle_memory_kb: u64,
     pub idle_timeout: Duration,
     pub max_requests_per_worker: u64,
     /// SIGKILL grace when shutting a worker down.
@@ -213,6 +216,7 @@ impl Default for PoolConfig {
         Self {
             max_workers_per_key: DEFAULT_MAX_WORKERS_PER_KEY,
             max_processes: usize::MAX,
+            max_idle_memory_kb: 0,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             max_requests_per_worker: DEFAULT_MAX_REQUESTS_PER_WORKER,
             shutdown_grace: Duration::from_secs(5),
@@ -423,6 +427,17 @@ impl PoolState {
         dead
     }
 
+    /// Idle processes to end, least recently used first, until their
+    /// memory is back under `limit_kb`; nothing when it is 0.
+    fn over_idle_memory(&mut self, limit_kb: u64) -> Vec<(WorkerKey, LiveWorker)> {
+        core::iter::from_fn(|| {
+            (limit_kb > 0 && self.idle_memory_kb > limit_kb)
+                .then(|| self.take_lru_idle(|_, _| true))
+                .flatten()
+        })
+        .collect()
+    }
+
     /// The idle processes' memory no admitted action is about to use.
     fn unpromised_idle_kb(&self) -> u64 {
         self.idle_memory_kb.saturating_sub(
@@ -556,17 +571,26 @@ impl PoolInner {
 
     fn return_worker(self: &Arc<Self>, key: WorkerKey, worker: LiveWorker, healthy: bool) {
         let exceeded_cap = worker.request_count() >= self.config.max_requests_per_worker;
-        let worker = {
+        let (worker, over_limit) = {
             let mut state = self.state.lock();
             if healthy && !exceeded_cap && !state.shutting_down {
                 state.idle_memory_kb += worker.memory_kb();
                 let entry = state.keys.entry(key.clone()).or_insert_with(KeyState::new);
                 entry.idle.push(worker);
-                None
+                (None, state.over_idle_memory(self.config.max_idle_memory_kb))
             } else {
-                Some(worker)
+                (Some(worker), Vec::new())
             }
         };
+        for (key, worker) in over_limit {
+            info!(
+                ?key,
+                memory_kb = worker.memory_kb(),
+                limit_kb = self.config.max_idle_memory_kb,
+                "Ending an idle persistent worker: idle workers hold more than max_idle_memory"
+            );
+            drop(self.retire(key, worker));
+        }
         if let Some(worker) = worker {
             debug!(
                 ?key,
@@ -1848,6 +1872,42 @@ mod tests {
         }
     }
 
+    /// Over `max_idle_memory` on a release, idle processes are ended least
+    /// recently used first. A busy process is not counted, however much it
+    /// holds, and a release under the limit ends nothing.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn max_idle_memory_ends_idle_on_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            max_idle_memory_kb: 100,
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let (mut busy, busy_pid) = answered(&pool, tool(&script, "busy"), dir.path()).await;
+        busy.record_memory(500);
+        let (mut a, a_pid) = answered(&pool, tool(&script, "a"), dir.path()).await;
+        a.record_memory(80);
+        a.release(true).await;
+        let (mut b, b_pid) = answered(&pool, tool(&script, "b"), dir.path()).await;
+        b.record_memory(10);
+        b.release(true).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !gone(a_pid) && !gone(b_pid),
+            "90 KiB idle is under the limit"
+        );
+        let (mut c, c_pid) = answered(&pool, tool(&script, "c"), dir.path()).await;
+        c.record_memory(30);
+        c.release(true).await;
+        assert!(exited(a_pid).await, "the oldest idle process goes first");
+        assert!(!gone(b_pid) && !gone(c_pid));
+        assert!(!gone(busy_pid), "a busy process is never ended for it");
+        assert_eq!(pool.idle_memory_kb(), 40);
+        busy.release(false).await;
+    }
+
     /// An evicted process stays counted against its own key until it has
     /// exited, so its key never has more live processes than its cap.
     #[nativelink_test]
@@ -2090,6 +2150,45 @@ mod tests {
         }
         assert_eq!(pool.idle_memory_kb(), 0);
         assert_eq!(pool.reclaim(50, None, false), (0, 0));
+    }
+
+    /// 0 is no limit, as everywhere else in the pool's settings.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn zero_max_idle_memory_is_no_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            max_idle_memory_kb: 0,
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let (mut lease, pid) = answered(&pool, tool(&script, "a"), dir.path()).await;
+        lease.record_memory(1 << 30);
+        lease.release(true).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!gone(pid));
+        assert_eq!(pool.idle_memory_kb(), 1 << 30);
+    }
+
+    /// A limit below one process ends every process on its release: the
+    /// pool runs at one-shot speed, and no action fails for it.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn limit_below_one_process_degrades() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            max_idle_memory_kb: 10,
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        for _ in 0..3 {
+            let (mut lease, pid) = answered(&pool, tool(&script, "a"), dir.path()).await;
+            lease.record_memory(50);
+            lease.release(true).await;
+            assert!(exited(pid).await);
+        }
     }
 
     #[nativelink_test]

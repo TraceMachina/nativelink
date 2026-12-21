@@ -2032,6 +2032,7 @@ fn persistent_worker_settings(
         enabled: config.is_none_or(|c| c.enabled),
         pool: PoolConfig {
             max_processes,
+            max_idle_memory_kb: config.map_or(0, |c| c.max_idle_memory / 1024),
             namespaced,
             ..pool
         },

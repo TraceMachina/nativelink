@@ -1765,6 +1765,17 @@ pub struct PersistentWorkersConfig {
     /// Default: `max_inflight_tasks + max_workers_per_key`
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub max_processes: usize,
+
+    /// Most memory the idle worker processes may hold together, each by its
+    /// memory at the end of its last request. A busy process belongs to an
+    /// action, which reserves its memory, and is not counted. Checked when
+    /// a process is returned: above it, idle processes are ended, least
+    /// recently used first. A size such as `"8GiB"`, or a byte count. 0: no
+    /// limit; idle processes are still ended for an action that needs their
+    /// memory.
+    /// Default: 0
+    #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
+    pub max_idle_memory: u64,
 }
 
 /// The same as an absent block: the pool on, every size at its default.
@@ -1778,6 +1789,7 @@ impl Default for PersistentWorkersConfig {
             shutdown_grace_ms: 0,
             acquire_timeout_s: 0,
             max_processes: 0,
+            max_idle_memory: 0,
         }
     }
 }
