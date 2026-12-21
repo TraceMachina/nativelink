@@ -482,10 +482,11 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                 // actions declared less than they use.
                 // Idle persistent workers count as free: ending them gives
                 // their memory to whatever action needs it.
-                let load = crate::capacity::free_memory_kb().map(|free_kb| WorkerLoad {
-                    free_memory_kb: free_kb
-                        .saturating_add(running_actions_manager.idle_memory_kb()),
-                });
+                let load = crate::capacity::free_memory_with_idle_kb(
+                    crate::capacity::free_memory_kb(),
+                    running_actions_manager.idle_memory_kb(),
+                )
+                .map(|free_memory_kb| WorkerLoad { free_memory_kb });
                 let operation_ids = running_operations.lock().iter().cloned().collect();
                 // Each running action's sampled peak, so a scheduler that
                 // loses this worker can tell which action outgrew its
