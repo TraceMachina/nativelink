@@ -67,10 +67,6 @@ const MAX_REMEMBERED_NON_WORKERS: usize = 4096;
 /// How long a key is remembered as not being a persistent worker.
 const NON_WORKER_MEMORY: Duration = Duration::from_mins(15);
 
-/// Default bound on processes across every key when the worker runs any
-/// number of actions at once.
-pub const DEFAULT_MAX_PROCESSES: usize = 16;
-
 /// Default wait for a worker to come back when a key is at its cap.
 pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -187,7 +183,7 @@ pub struct PoolConfig {
     pub max_workers_per_key: usize,
     /// Processes across every key, counting one being ended until it has
     /// exited. At it, a spawn first ends the least recently used idle
-    /// process of any key.
+    /// process of any key. `usize::MAX` is no bound.
     pub max_processes: usize,
     pub idle_timeout: Duration,
     pub max_requests_per_worker: u64,
@@ -211,7 +207,7 @@ impl Default for PoolConfig {
     fn default() -> Self {
         Self {
             max_workers_per_key: DEFAULT_MAX_WORKERS_PER_KEY,
-            max_processes: DEFAULT_MAX_PROCESSES,
+            max_processes: usize::MAX,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             max_requests_per_worker: DEFAULT_MAX_REQUESTS_PER_WORKER,
             shutdown_grace: Duration::from_secs(5),

@@ -1982,9 +1982,10 @@ fn persistent_worker_settings(
         }
     });
     // Room for one busy process per slot, so an action never waits on
-    // another key's, and one key's worth of idle ones.
+    // another key's, and one key's worth of idle ones. With no slot limit
+    // there is nothing to derive it from, and no bound.
     let max_processes = match config.map_or(0, |c| c.max_processes) {
-        0 if max_inflight_tasks == 0 => defaults.max_processes.max(pool.max_workers_per_key),
+        0 if max_inflight_tasks == 0 => usize::MAX,
         0 => usize::try_from(max_inflight_tasks)
             .unwrap_or(usize::MAX)
             .saturating_add(pool.max_workers_per_key),
@@ -2014,12 +2015,16 @@ mod tests {
                 .max_processes
         };
         assert_eq!(max_processes(None, 24), 28);
-        assert_eq!(max_processes(None, 0), 16);
+        assert_eq!(
+            max_processes(None, 0),
+            usize::MAX,
+            "no slot limit, no bound"
+        );
         let wide = PersistentWorkersConfig {
             max_workers_per_key: 24,
             ..Default::default()
         };
-        assert_eq!(max_processes(Some(&wide), 0), 24);
+        assert_eq!(max_processes(Some(&wide), 0), usize::MAX);
         assert_eq!(max_processes(Some(&wide), 24), 48);
         let set = PersistentWorkersConfig {
             max_processes: 5,
