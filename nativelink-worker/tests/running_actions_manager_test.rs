@@ -11715,6 +11715,32 @@ done
         Ok(())
     }
 
+    /// An action's timeout measures its own request to the worker process:
+    /// waiting for the process another action holds is the worker's time.
+    /// Each request takes 2 s of a 3 s timeout; the second action first
+    /// waits about 2 s for the one process.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn worker_side_wait_is_not_the_actions_time() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::with_pool(PoolConfig {
+            max_workers_per_key: 1,
+            ..PoolConfig::default()
+        })
+        .await?;
+        let worker = COUNTING_WORKER
+            .replace("PERSISTENT_EXIT", "")
+            .replace("count=$((count + 1))", "count=$((count + 1)); sleep 2");
+        let timeout = Some(Duration::from_secs(3));
+        let (first, second) = tokio::join!(
+            harness.run_with_timeout(&worker, &WORKER_PROPERTIES, timeout),
+            harness.run_with_timeout(&worker, &WORKER_PROPERTIES, timeout),
+        );
+        let mut results = vec![first?, second?];
+        results.sort();
+        assert_eq!(results, vec![("1".into(), 0), ("2".into(), 0)]);
+        Ok(())
+    }
+
     /// Bazel 10 names the wire format `persistentWorkerProtocol`, Bazel 9
     /// `requires-worker-protocol`; the newer key wins when both are sent.
     /// The worker speaks JSON only, and every action below is pooled on it.

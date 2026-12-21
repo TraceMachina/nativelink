@@ -67,6 +67,10 @@ const MAX_REMEMBERED_NON_WORKERS: usize = 4096;
 /// How long a key is remembered as not being a persistent worker.
 const NON_WORKER_MEMORY: Duration = Duration::from_mins(15);
 
+/// Most a new process's exec root, its spawn, or an idle process's
+/// restaging may take. Worker-side work: past it the action runs one-shot.
+pub const STARTUP_TIMEOUT: Duration = Duration::from_mins(2);
+
 /// Default wait for a worker to come back when a key is at its cap.
 pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -584,8 +588,10 @@ impl PersistentWorkerPool {
     /// `max_workers_per_key`. At the cap with none idle, it waits up to
     /// `acquire_timeout` for one to come back, then returns
     /// `Err(Code::ResourceExhausted)` and the caller runs the action
-    /// one-shot. Only that wait is bounded here; the spawn and the staging
-    /// are the caller's to bound.
+    /// one-shot. The waits, at a cap and for an evicted process to exit,
+    /// share `acquire_timeout`; a spawn or a restaging is bounded by
+    /// [`STARTUP_TIMEOUT`]. All of it is the worker's time, not the
+    /// action's.
     ///
     /// The worker is handed back with `action_directory` staged into its
     /// exec root (see [`ExecRoot`]): a new process is started in one made
@@ -604,7 +610,16 @@ impl PersistentWorkerPool {
         // A new process was started in an exec root staged for this action.
         // Staging it again would remove what the tool has written since.
         let staged = match lease.worker().exec_root() {
-            Some(exec_root) if !spawned => exec_root.stage(action_directory).await,
+            Some(exec_root) if !spawned => {
+                tokio::time::timeout(STARTUP_TIMEOUT, exec_root.stage(action_directory))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(make_err!(
+                            Code::DeadlineExceeded,
+                            "Restaging a persistent worker took longer than {STARTUP_TIMEOUT:?}"
+                        ))
+                    })
+            }
             _ => Ok(()),
         };
         if let Err(err) = staged {
@@ -725,14 +740,24 @@ impl PersistentWorkerPool {
                 drop(victim_slot);
                 drop(slot_tx.send(count_slot));
             }));
-            count_slot = slot_rx.await.map_err(|_| {
-                make_err!(
-                    Code::Internal,
-                    "Ending a persistent worker to make room for {key:?} failed"
-                )
-            })?;
+            count_slot = match tokio::time::timeout_at(deadline, slot_rx).await {
+                Ok(Ok(count_slot)) => count_slot,
+                Ok(Err(_)) => {
+                    return Err(make_err!(
+                        Code::Internal,
+                        "Ending a persistent worker to make room for {key:?} failed"
+                    ));
+                }
+                Err(_) => {
+                    return Err(make_err!(
+                        Code::ResourceExhausted,
+                        "The persistent worker ended to make room for {key:?} did not exit within {:?}",
+                        self.inner.config.acquire_timeout
+                    ));
+                }
+            };
         }
-        let spawn_result = async {
+        let spawn = async {
             let exec_root = ExecRoot::create(root_action_directory)?;
             // Staged before the process starts: a tool reads its own files
             // (a jar named on its command line) as it starts.
@@ -751,8 +776,15 @@ impl PersistentWorkerPool {
                 self.inner.state.lock().groups.insert(pid);
             }
             Ok::<_, Error>(worker)
-        }
-        .await;
+        };
+        let spawn_result = tokio::time::timeout(STARTUP_TIMEOUT, spawn)
+            .await
+            .unwrap_or_else(|_| {
+                Err(make_err!(
+                    Code::DeadlineExceeded,
+                    "Starting a persistent worker took longer than {STARTUP_TIMEOUT:?}"
+                ))
+            });
         let worker = match spawn_result {
             Ok(w) => w,
             Err(err) => {
