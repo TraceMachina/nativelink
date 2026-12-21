@@ -221,6 +221,30 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[nativelink_test]
     async fn readonly_inputs_reuse_subtrees_and_fall_back_for_outputs() -> Result<(), Error> {
+        readonly_inputs(&[]).await
+    }
+
+    /// A persistent worker tool's action keeps its input mounts when the
+    /// worker does not pool processes; only a pooled run goes without them.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn readonly_inputs_for_a_worker_tool_with_the_pool_off() -> Result<(), Error> {
+        readonly_inputs(&[("persistentWorkerKey", "tool-v1")]).await
+    }
+
+    /// Runs the read-only input mount cases with `properties` on each
+    /// action's platform, and the pool off when there are any.
+    #[cfg(target_os = "linux")]
+    async fn readonly_inputs(properties: &[(&str, &str)]) -> Result<(), Error> {
+        let platform = Platform {
+            properties: properties
+                .iter()
+                .map(|(name, value)| Property {
+                    name: (*name).to_string(),
+                    value: (*value).to_string(),
+                })
+                .collect(),
+        };
         if !namespace_utils::namespaces_supported(true, true) {
             assert!(
                 env::var_os("NATIVELINK_REQUIRE_MOUNT_TESTS").is_none(),
@@ -244,7 +268,13 @@ mod tests {
         );
         let manager = Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
             root_action_directory: root.clone(),
-            execution_configuration: ExecutionConfiguration::default(),
+            execution_configuration: ExecutionConfiguration {
+                persistent_workers: PersistentWorkersSettings {
+                    enabled: properties.is_empty(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
             cas_store: cas.clone(),
             ac_store: None,
             historical_store: Store::new(cas.clone()),
@@ -391,6 +421,7 @@ mod tests {
                 &Action {
                     command_digest: Some(command_digest.into()),
                     input_root_digest: Some(input_digest.into()),
+                    platform: Some(platform.clone()),
                     ..Default::default()
                 },
                 cas.as_pin(),
@@ -407,6 +438,7 @@ mod tests {
                             ..Default::default()
                         }),
                         operation_id: OperationId::default().to_string(),
+                        platform: Some(platform.clone()),
                         ..Default::default()
                     },
                 )
