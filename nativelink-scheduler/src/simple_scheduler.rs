@@ -349,6 +349,15 @@ fn properties_in_force<'a>(
     (in_force, lapses_in)
 }
 
+/// When to wake for a requirement that lapses `left` after `now`: the next
+/// whole second, so that the lapses of a burst queued over a minute cost a
+/// pass a second rather than one each.
+fn lapse_wake(now: SystemTime, left: Duration) -> Option<SystemTime> {
+    let due = now.checked_add(left)?.duration_since(UNIX_EPOCH).ok()?;
+    let secs = due.as_secs() + u64::from(due.subsec_nanos() > 0);
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
 impl SimpleScheduler {
     fn origin_event_id(event: &Event) -> String {
         Uuid::now_v6(&get_node_id(Some(event)))
@@ -1239,8 +1248,10 @@ impl SimpleScheduler {
                 );
             };
 
-            if !matches!(outcome, MatchOutcome::Matched(_))
-                && let Some(left) = loaded.requirement_lapses_in
+            if !matches!(
+                outcome,
+                MatchOutcome::Matched(_) | MatchOutcome::NoWorkersConnected
+            ) && let Some(left) = loaded.requirement_lapses_in
             {
                 requirement_lapses_in =
                     Some(requirement_lapses_in.map_or(left, |sooner| sooner.min(left)));
@@ -1346,7 +1357,7 @@ impl SimpleScheduler {
             .filter(|(_, loaded)| !loaded.avoid.is_empty() || !loaded.avoid_nodes.is_empty())
             .filter_map(|(_, loaded)| loaded.queued_since.checked_add(AVOID_FALLBACK_AFTER))
             .chain(parked.affinity_due)
-            .chain(requirement_lapses_in.and_then(|left| unsatisfiable_pass.now.checked_add(left)))
+            .chain(requirement_lapses_in.and_then(|left| lapse_wake(unsatisfiable_pass.now, left)))
             .min();
         // If the listing read the whole queue without dropping rows or
         // erroring, any held action the pass did not meet is gone and its hold

@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use core::time::Duration;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
@@ -81,11 +80,26 @@ async fn add_worker(
     name: &str,
     role: &str,
 ) -> Result<mpsc::Receiver<UpdateForWorker>, Error> {
+    add_worker_with(scheduler, name, &[(ROLE, role)]).await
+}
+
+async fn add_worker_with(
+    scheduler: &SimpleScheduler,
+    name: &str,
+    properties: &[(&str, &str)],
+) -> Result<mpsc::Receiver<UpdateForWorker>, Error> {
     let (tx, mut rx) = mpsc::channel(64);
-    let properties = PlatformProperties::new(HashMap::from([(
-        ROLE.to_string(),
-        PlatformPropertyValue::Unknown(role.to_string()),
-    )]));
+    let properties = PlatformProperties::new(
+        properties
+            .iter()
+            .map(|(name, value)| {
+                (
+                    (*name).to_string(),
+                    PlatformPropertyValue::Unknown((*value).to_string()),
+                )
+            })
+            .collect(),
+    );
     let worker = Worker::new(WorkerId(name.to_string()), properties, tx, NOW_TIME, 1);
     scheduler
         .add_worker(worker)
@@ -99,14 +113,25 @@ async fn add_worker(
 
 async fn add_action(
     scheduler: &SimpleScheduler,
-    digest_byte: u8,
+    seed: u32,
     role: &str,
 ) -> Result<Box<dyn ActionStateResult>, Error> {
+    add_action_with(scheduler, seed, &[(ROLE, role)]).await
+}
+
+async fn add_action_with(
+    scheduler: &SimpleScheduler,
+    seed: u32,
+    properties: &[(&str, &str)],
+) -> Result<Box<dyn ActionStateResult>, Error> {
     let insert_timestamp = UNIX_EPOCH + MockClock::time();
-    let mut action_info =
-        make_base_action_info(insert_timestamp, DigestInfo::new([digest_byte; 32], 512));
-    Arc::make_mut(&mut action_info).platform_properties =
-        HashMap::from([(ROLE.to_string(), role.to_string())]);
+    let mut hash = [0u8; 32];
+    hash[..4].copy_from_slice(&seed.to_le_bytes());
+    let mut action_info = make_base_action_info(insert_timestamp, DigestInfo::new(hash, 512));
+    Arc::make_mut(&mut action_info).platform_properties = properties
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+        .collect();
     let result = scheduler
         .add_action(OperationId::default(), action_info)
         .await;
@@ -307,5 +332,55 @@ async fn matcher_wakes_when_a_requirement_lapses() -> Result<(), Error> {
         scheduler.next_wake_for_test(),
         Some(Duration::from_secs(AFTER_S - 30))
     );
+    Ok(())
+}
+
+/// A burst queued over a minute against busy pools lapses over a minute
+/// too. The matcher wakes for those lapses at most once a second, not once
+/// for each action.
+#[nativelink_test]
+async fn lapse_wakes_are_coalesced() -> Result<(), Error> {
+    const ACTIONS: u32 = 5_000;
+    const EVERY: Duration = Duration::from_millis(12);
+    let scheduler = make_scheduler(&spec(Some(DEDICATED)));
+    let _dedicated = add_worker(&scheduler, "dedicated", DEDICATED).await?;
+    let _general = add_worker(&scheduler, "general", GENERAL).await?;
+    let mut listeners = vec![
+        add_action(&scheduler, 1, DEDICATED).await?,
+        add_action(&scheduler, 2, GENERAL).await?,
+    ];
+    scheduler.do_try_match_quietly_for_test().await?;
+    let first = MockClock::time();
+    for seed in 0..ACTIONS {
+        MockClock::advance(EVERY);
+        listeners.push(add_action(&scheduler, 10 + seed, DEDICATED).await?);
+    }
+    let last_lapse = MockClock::time() + Duration::from_secs(AFTER_S);
+
+    MockClock::set_time(first + Duration::from_secs(AFTER_S));
+    scheduler.do_try_match_quietly_for_test().await?;
+    let mut passes = 0;
+    while MockClock::time() < last_lapse && passes <= 200 {
+        let wait = scheduler
+            .next_wake_for_test()
+            .expect("a lapse is still to come");
+        MockClock::advance(wait);
+        scheduler.do_try_match_quietly_for_test().await?;
+        passes += 1;
+    }
+    assert!(MockClock::time() >= last_lapse);
+    assert!(passes <= 61, "{passes} passes for the lapses of one minute");
+    assert_eq!(listeners.len(), ACTIONS as usize + 2);
+    Ok(())
+}
+
+/// With no worker connected a lapse could place nothing, so it sets no
+/// wake; a worker connecting starts a pass of its own.
+#[nativelink_test]
+async fn no_lapse_wake_without_workers() -> Result<(), Error> {
+    let scheduler = make_scheduler(&spec(Some(DEDICATED)));
+    let _action = add_action(&scheduler, 1, DEDICATED).await?;
+    scheduler.do_try_match_for_test().await?;
+    assert_eq!(scheduler.next_wake_for_test(), None);
     Ok(())
 }
