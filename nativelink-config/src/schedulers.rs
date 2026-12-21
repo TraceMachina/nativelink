@@ -614,6 +614,10 @@ const fn default_historical_resource_headroom_percent() -> u64 {
     20
 }
 
+const fn default_historical_resource_mnemonic_fallback() -> bool {
+    true
+}
+
 const fn default_historical_resource_window_days() -> u64 {
     7
 }
@@ -945,6 +949,20 @@ pub struct HistoricalResourceSpec {
     /// interval. In learning mode the file is only a startup seed.
     #[serde(default)]
     pub learn_from_workers: bool,
+
+    /// Whether an action that nothing more specific sizes takes the size of
+    /// its mnemonic alone, across every target. For a broad mnemonic such as
+    /// `TestRunner` that is the size of the heaviest targets, which a new
+    /// target reserves until it has been measured itself. False skips that
+    /// step, in the learned sizes and in `hints_file` alike: the action goes
+    /// to `class_by_mnemonic`, `class_by_timeout`, `default_class` or
+    /// `cold_start`. Set one of those with it, or the action reserves
+    /// nothing. An action whose client names a mnemonic and no target is
+    /// learned by its mnemonic only, so with false it always takes those
+    /// rules.
+    /// Default: true
+    #[serde(default = "default_historical_resource_mnemonic_fallback")]
+    pub mnemonic_fallback: bool,
 
     /// JSON hints file. With learning disabled, reload it at `refresh_interval_s`
     /// and preserve the last usable hints if a reload fails. In learning mode,
