@@ -4375,7 +4375,7 @@ impl RunningActionImpl {
                                     if let (Some(used), Some(older)) = (
                                         properties.get(PERSISTENT_WORKER_PROTOCOL_PROPERTY),
                                         properties.get(REQUIRES_WORKER_PROTOCOL_PROPERTY),
-                                    ) && used != older
+                                    ) && !used.eq_ignore_ascii_case(older)
                                     {
                                         warn!(
                                             ?key,
