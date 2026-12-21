@@ -405,6 +405,24 @@ struct PoolState {
 }
 
 impl PoolState {
+    /// Takes the idle processes that have exited (an OOM kill while idle),
+    /// so their memory stops counting: a peek at each, never a reap.
+    fn take_dead_idle(&mut self) -> Vec<(WorkerKey, LiveWorker)> {
+        let Self {
+            keys,
+            idle_memory_kb,
+            ..
+        } = self;
+        let mut dead = Vec::new();
+        for (key, entry) in keys.iter_mut() {
+            for worker in entry.idle.extract_if(.., LiveWorker::is_dead) {
+                *idle_memory_kb = idle_memory_kb.saturating_sub(worker.memory_kb());
+                dead.push((key.clone(), worker));
+            }
+        }
+        dead
+    }
+
     /// Takes the least recently used idle process of any key, leaving every
     /// count as it is. O(idle processes), at most `max_processes`.
     fn take_lru_idle(&mut self) -> Option<(WorkerKey, LiveWorker)> {
@@ -529,6 +547,14 @@ impl PoolInner {
             return;
         }
         self.returned.notify_waiters();
+    }
+
+    /// Ends idle processes found dead; each keeps its place until reaped.
+    fn retire_dead(self: &Arc<Self>, dead: Vec<(WorkerKey, LiveWorker)>) {
+        for (key, worker) in dead {
+            warn!(?key, "An idle persistent worker had exited; removing it");
+            drop(self.retire(key, worker));
+        }
     }
 
     /// Ends `worker` on a task of its own. It keeps its place in the
@@ -850,16 +876,19 @@ impl PersistentWorkerPool {
     /// place until it has exited. Returns how many, and their memory.
     pub fn reclaim(&self, want_kb: u64) -> (usize, u64) {
         let mut freed_kb = 0;
-        let victims: Vec<_> = {
+        let (dead, victims): (_, Vec<_>) = {
             let mut state = self.inner.state.lock();
-            core::iter::from_fn(|| {
+            let dead = state.take_dead_idle();
+            let victims = core::iter::from_fn(|| {
                 (freed_kb < want_kb)
                     .then(|| state.take_lru_idle())
                     .flatten()
                     .inspect(|(_, worker)| freed_kb += worker.memory_kb())
             })
-            .collect()
+            .collect();
+            (dead, victims)
         };
+        self.inner.retire_dead(dead);
         let ended = victims.len();
         for (key, worker) in victims {
             drop(self.inner.retire(key, worker));
@@ -867,9 +896,15 @@ impl PersistentWorkerPool {
         (ended, freed_kb)
     }
 
-    /// The idle processes' memory by their last sample, in KiB.
+    /// The idle processes' memory by their last sample, in KiB, after
+    /// dropping any that died while idle.
     pub fn idle_memory_kb(&self) -> u64 {
-        self.inner.state.lock().idle_memory_kb
+        let (dead, idle_memory_kb) = {
+            let mut state = self.inner.state.lock();
+            (state.take_dead_idle(), state.idle_memory_kb)
+        };
+        self.inner.retire_dead(dead);
+        idle_memory_kb
     }
 
     #[cfg(test)]
@@ -902,7 +937,7 @@ impl PersistentWorkerPool {
             .unwrap_or_else(std::time::Instant::now);
         let evicted: Vec<(WorkerKey, LiveWorker)> = {
             let mut state = self.inner.state.lock();
-            let mut evicted = Vec::new();
+            let mut evicted = state.take_dead_idle();
             let PoolState {
                 keys,
                 idle_memory_kb,
@@ -1756,6 +1791,31 @@ mod tests {
         );
         again.release(false).await;
         evicting.await.unwrap().0.release(false).await;
+    }
+
+    /// An idle process that died (an OOM kill while idle) stops counting as
+    /// idle memory at the next read, and is not reclaimed as if it held it.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn dead_idle_memory_is_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let (mut lease, pid) = answered(&pool, tool(&script, "a"), dir.path()).await;
+        lease.record_memory(100);
+        lease.release(true).await;
+        assert_eq!(pool.idle_memory_kb(), 100);
+        // SAFETY: a plain signal to the test's own child.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while pool.idle_memory_kb() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(pool.idle_memory_kb(), 0);
+        assert_eq!(pool.reclaim(50), (0, 0));
     }
 
     #[nativelink_test]
