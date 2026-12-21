@@ -173,9 +173,43 @@ fn tag_missing_input(err: Error) -> Error {
 /// left behind is read to the end.
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Whether a signal is one a process dies of by its own fault: a crash, an
+/// abort or a write to a closed pipe.
+const fn is_own_fault_signal(signal: i32) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        matches!(
+            signal,
+            libc::SIGILL
+                | libc::SIGTRAP
+                | libc::SIGABRT
+                | libc::SIGBUS
+                | libc::SIGFPE
+                | libc::SIGSEGV
+                | libc::SIGPIPE
+                | libc::SIGSYS
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = signal;
+        false
+    }
+}
+
+/// The exit code for a process a signal ended: a shell's 128 + signal for a
+/// fault of the action's own, a fixed code for a kill.
+pub const fn signal_exit_code(kill_reason: Option<KillReason>, signal: Option<i32>) -> i32 {
+    match (kill_reason, signal) {
+        (None, Some(signal)) if is_own_fault_signal(signal) => 128 + signal,
+        _ => EXIT_CODE_FOR_SIGNAL,
+    }
+}
+
 /// Classifies how an action ended. A kill the worker sent names itself; a
-/// SIGKILL nobody here sent, with the last memory sample within 10% of the
-/// limit, is the kernel's OOM killer; any other signal is external.
+/// fault of the action's own is the action ending itself; a SIGKILL nobody
+/// here sent, with the last memory sample within 10% of the limit, is the
+/// kernel's OOM killer; any other signal is external.
 pub fn classify_outcome(
     kill_reason: Option<KillReason>,
     signal: Option<i32>,
@@ -187,6 +221,7 @@ pub fn classify_outcome(
         (Some(KillReason::Disk), _) => (ResourceOutcome::KilledDisk, true),
         (Some(KillReason::Timeout), _) => (ResourceOutcome::KilledTimeout, false),
         (None, None) => (ResourceOutcome::Completed, false),
+        (None, Some(signal)) if is_own_fault_signal(signal) => (ResourceOutcome::Completed, false),
         (None, Some(SIGKILL_NUMBER)) => {
             let near_limit = memory_limit_kb.is_some_and(|limit_kb| {
                 limit_kb > 0 && last_memory_kb.saturating_mul(10) >= limit_kb.saturating_mul(9)
@@ -5035,7 +5070,7 @@ impl RunningActionImpl {
 
                     let exit_code = exit_status.code().map_or_else(|| {
                         self.metrics().child_process_failure_error_code.inc();
-                        if kill_reason.is_none() {
+                        if kill_reason.is_none() && outcome != ResourceOutcome::Completed {
                             // No exit code and no kill of ours: a signal from
                             // outside. SIGKILL near the memory limit is the
                             // kernel's OOM killer.
@@ -5047,7 +5082,7 @@ impl RunningActionImpl {
                                 "Runner subprocess terminated by a signal nobody here sent"
                             );
                         }
-                        EXIT_CODE_FOR_SIGNAL
+                        signal_exit_code(kill_reason, signal)
                     }, |exit_code| {
                         if exit_code == 0 {
                             self.metrics().child_process_success_error_code.inc();
