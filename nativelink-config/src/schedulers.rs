@@ -157,14 +157,16 @@ pub struct SimpleSpec {
     ///
     /// The wait runs from when the action was first queued, the time
     /// `unsatisfiable_action_timeout_s` also measures from, so an action
-    /// queued again after its worker was lost is usually past it. An action
-    /// is not failed as unsatisfiable while one of these requirements still
-    /// holds for it; it is judged without the property once it has lapsed.
+    /// queued again after its worker was lost is usually past it. While one
+    /// of these requirements holds, `unsatisfiable_action_timeout_s` judges
+    /// the action as if it had lapsed, so the property alone never fails it.
     ///
     /// Meant for a property that a `property_modifier` adds and that is not
     /// listed in `supported_platform_properties`: until the requirement
     /// lapses, workers that advertise another value of the property do not
     /// take the action, and workers that do not advertise it at all do.
+    /// Once it lapses the action can run on any pool that fits the rest of
+    /// it, so a property used here must not also be what fences other pools.
     ///
     /// Example: `[{ "name": "pool-role", "value": "persistent-workers", "after_s": 180 }]`
     ///
