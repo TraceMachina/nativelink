@@ -3804,19 +3804,17 @@ impl RunningActionImpl {
         if mount_paths.is_empty() {
             return None;
         }
-        let command = if self.persistent_worker_request().is_none() {
-            match self.fetch_command().await {
-                Ok(command) => Some(command),
-                Err(error) => {
-                    warn!(
-                        ?error,
-                        "Reading the Command to choose input mounts failed; using ordinary input setup"
-                    );
-                    None
-                }
+        // A pooled process reads its inputs from its own exec root, so an
+        // action that will run on one gets no mounts.
+        let command = match self.fetch_command().await {
+            Ok(command) => Some(command).filter(|command| !self.runs_pooled(command)),
+            Err(error) => {
+                warn!(
+                    ?error,
+                    "Reading the Command to choose input mounts failed; using ordinary input setup"
+                );
+                None
             }
-        } else {
-            None
         };
         let mut input_mounts = match (&command, &manager.directory_cache) {
             (Some(command), Some(cache)) => InputMounts::for_command(
@@ -4181,6 +4179,64 @@ impl RunningActionImpl {
         }
     }
 
+    /// The timeout the action asked for, or the worker's maximum.
+    fn requested_timeout(&self) -> Duration {
+        if self.action_info.timeout.is_zero() {
+            self.running_actions_manager.max_action_timeout
+        } else {
+            self.action_info.timeout
+        }
+    }
+
+    /// The pool key `command` runs under, or why it cannot share a process.
+    fn persistent_worker_key(
+        &self,
+        command: &ProtoCommand,
+        worker_request: &PersistentWorkerRequest,
+        requested_timeout: Duration,
+    ) -> Result<WorkerKey, Error> {
+        // The process's working directory is its exec root for its whole
+        // life; Bazel never sets one, and an action that does cannot share
+        // a process with others.
+        if !command.working_directory.is_empty() {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "A persistent worker action cannot set a working directory ({})",
+                command.working_directory
+            ));
+        }
+        let argv: Vec<String> = self
+            .running_actions_manager
+            .execution_configuration
+            .entrypoint
+            .iter()
+            .chain(&command.arguments)
+            .cloned()
+            .collect();
+        let key =
+            WorkerKey::from_argv(&argv, worker_request.wire_format, &worker_request.tool_key)?;
+        // What a one-shot action gets, but for the sources that belong to
+        // one action: a process that serves many cannot carry a timeout, a
+        // side channel file or an action directory.
+        let env = self.action_environment(command, requested_timeout, None);
+        Ok(key.with_env(env.into_iter().collect()))
+    }
+
+    /// Whether `command` will run on a pooled process, as far as can be told
+    /// before it runs: a cap or a failed start can still send it one-shot.
+    fn runs_pooled(&self, command: &ProtoCommand) -> bool {
+        let Some(Ok(worker_request)) = self.persistent_worker_request() else {
+            return false;
+        };
+        self.persistent_worker_key(command, &worker_request, self.requested_timeout())
+            .is_ok_and(|key| {
+                !self
+                    .running_actions_manager
+                    .persistent_worker_pool
+                    .is_known_non_worker(&key)
+            })
+    }
+
     /// What a pooled action reports: the process's usage while it served
     /// the request, against no limit of its own.
     fn pooled_resource_usage(
@@ -4272,37 +4328,20 @@ impl RunningActionImpl {
         let program = self
             .canonicalise_path(args[0], &command_proto.working_directory)
             .err_tip(|| format!("Canonicalisation failure. Command={args:#?}"))?;
-        let requested_timeout = if self.action_info.timeout.is_zero() {
-            self.running_actions_manager.max_action_timeout
-        } else {
-            self.action_info.timeout
-        };
+        let requested_timeout = self.requested_timeout();
         if let Some(worker_request) = self.persistent_worker_request() {
             // The key and the request, or why this action runs one-shot.
-            let prepared = match worker_request {
-                // The process's working directory is its exec root for its
-                // whole life; Bazel never sets one, and an action that does
-                // cannot share a process with others.
-                Ok(_) if !command_proto.working_directory.is_empty() => Err(make_err!(
-                    Code::InvalidArgument,
-                    "A persistent worker action cannot set a working directory ({})",
-                    command_proto.working_directory
-                )),
-                Ok(worker_request) => {
+            let prepared = match worker_request.and_then(|worker_request| {
+                self.persistent_worker_key(&command_proto, &worker_request, requested_timeout)
+            }) {
+                Ok(key) => {
                     let command_argv = os_args_to_strings(&args)?;
-                    match WorkerKey::from_argv(
+                    Box::pin(persistent_worker_request_arguments(
                         &command_argv,
-                        worker_request.wire_format,
-                        &worker_request.tool_key,
-                    ) {
-                        Ok(key) => Box::pin(persistent_worker_request_arguments(
-                            &command_argv,
-                            Path::new(&command_directory),
-                        ))
-                        .await
-                        .map(|arguments| (key, arguments)),
-                        Err(err) => Err(err),
-                    }
+                        Path::new(&command_directory),
+                    ))
+                    .await
+                    .map(|arguments| (key, arguments))
                 }
                 Err(err) => Err(err),
             };
@@ -4311,12 +4350,6 @@ impl RunningActionImpl {
             'persistent: {
                 match prepared {
                     Ok((key, arguments)) => {
-                        // What a one-shot action gets, but for the sources that
-                        // belong to one action: a process that serves many
-                        // cannot carry a timeout, a side channel file or an
-                        // action directory.
-                        let env = self.action_environment(&command_proto, requested_timeout, None);
-                        let key = key.with_env(env.into_iter().collect());
                         if self
                             .running_actions_manager
                             .persistent_worker_pool

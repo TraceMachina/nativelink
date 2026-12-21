@@ -221,7 +221,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[nativelink_test]
     async fn readonly_inputs_reuse_subtrees_and_fall_back_for_outputs() -> Result<(), Error> {
-        readonly_inputs(&[]).await
+        readonly_inputs(&[], true).await
     }
 
     /// A persistent worker tool's action keeps its input mounts when the
@@ -229,13 +229,21 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[nativelink_test]
     async fn readonly_inputs_for_a_worker_tool_with_the_pool_off() -> Result<(), Error> {
-        readonly_inputs(&[("persistentWorkerKey", "tool-v1")]).await
+        readonly_inputs(&[("persistentWorkerKey", "tool-v1")], false).await
+    }
+
+    /// With the pool on, a worker tool's action that will run one-shot
+    /// anyway (its command names no flagfile) keeps its input mounts.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn readonly_inputs_for_a_worker_tool_that_runs_one_shot() -> Result<(), Error> {
+        readonly_inputs(&[("persistentWorkerKey", "tool-v1")], true).await
     }
 
     /// Runs the read-only input mount cases with `properties` on each
-    /// action's platform, and the pool off when there are any.
+    /// action's platform and the pool on or off.
     #[cfg(target_os = "linux")]
-    async fn readonly_inputs(properties: &[(&str, &str)]) -> Result<(), Error> {
+    async fn readonly_inputs(properties: &[(&str, &str)], pool: bool) -> Result<(), Error> {
         let platform = Platform {
             properties: properties
                 .iter()
@@ -270,7 +278,7 @@ mod tests {
             root_action_directory: root.clone(),
             execution_configuration: ExecutionConfiguration {
                 persistent_workers: PersistentWorkersSettings {
-                    enabled: properties.is_empty(),
+                    enabled: pool,
                     ..Default::default()
                 },
                 ..Default::default()
