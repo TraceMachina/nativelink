@@ -753,8 +753,25 @@ pub struct ExpiringRequirement {
     #[serde(default)]
     pub value: Option<String>,
     /// Seconds from when the action was queued until the requirement lapses.
-    #[serde(deserialize_with = "convert_duration_with_shellexpand")]
+    /// At most ten years.
+    #[serde(deserialize_with = "convert_expiring_after_s")]
     pub after_s: u64,
+}
+
+/// The longest `after_s`: far beyond any queue wait, and far short of
+/// overflowing a timestamp.
+const MAX_EXPIRING_AFTER_S: u64 = 10 * 365 * 24 * 60 * 60;
+
+fn convert_expiring_after_s<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u64, D::Error> {
+    let after_s: u64 = convert_duration_with_shellexpand(deserializer)?;
+    if after_s > MAX_EXPIRING_AFTER_S {
+        return Err(serde::de::Error::custom(format!(
+            "after_s of {after_s} is above the limit of {MAX_EXPIRING_AFTER_S} seconds (ten years)"
+        )));
+    }
+    Ok(after_s)
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, Copy)]

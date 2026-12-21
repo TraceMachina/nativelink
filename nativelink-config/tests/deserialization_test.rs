@@ -1008,4 +1008,8 @@ fn simple_spec_expiring_requirements() {
         )
         .is_err()
     );
+    let ten_years = r#"{ expiring_requirements: [{ name: "pool-role", after_s: 315360000 }] }"#;
+    assert!(serde_json5::from_str::<SimpleSpec>(ten_years).is_ok());
+    let longer = r#"{ expiring_requirements: [{ name: "pool-role", after_s: 315360001 }] }"#;
+    assert!(serde_json5::from_str::<SimpleSpec>(longer).is_err());
 }
