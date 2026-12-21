@@ -16,8 +16,8 @@
 
 //! `PersistentWorkerPool`: per-`LocalWorker` pool of `LiveWorker`s keyed by
 //! `WorkerKey`. Mirrors Bazel's notion of `WorkerKey` — two actions whose
-//! executable + startup-flag prefix + wire format are identical share a worker
-//! process.
+//! executable, startup arguments, wire format, environment and tool files (by
+//! Bazel's `persistentWorkerKey`) are identical share a worker process.
 
 use core::time::Duration;
 use core::{fmt, mem};
@@ -32,8 +32,21 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
+use super::exec_root::ExecRoot;
 use super::live_worker::LiveWorker;
 use super::protocol::WireFormat;
+
+/// The program to start for `executable` (an action's `argv[0]`) in
+/// `exec_root`: a relative path with a directory in it names a file in the
+/// exec root; an absolute path, or a bare name looked up on `PATH`, is used
+/// as it is.
+fn exec_root_executable(executable: &Path, exec_root: &Path) -> PathBuf {
+    if executable.is_relative() && executable.components().count() > 1 {
+        exec_root.join(executable)
+    } else {
+        executable.to_path_buf()
+    }
+}
 
 /// Default per-key bound on live workers. Matches Bazel's `worker_max_instances`
 /// default and keeps memory pressure bounded without operator intervention.
@@ -47,6 +60,12 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
 /// dropped on `release` (helps recycle accumulated JVM state).
 pub const DEFAULT_MAX_REQUESTS_PER_WORKER: u64 = 200;
 
+/// How many keys the pool remembers as not being persistent workers.
+const MAX_REMEMBERED_NON_WORKERS: usize = 4096;
+
+/// How long a key is remembered as not being a persistent worker.
+const NON_WORKER_MEMORY: Duration = Duration::from_mins(15);
+
 /// Default wait for a worker to come back when a key is at its cap.
 pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -56,9 +75,10 @@ pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct WorkerKey {
     /// Resolved tool executable. Mirrors `Action.arguments[0]`.
     pub executable: PathBuf,
-    /// Leading arguments that become tool startup flags. Computed as the prefix
-    /// of `Action.arguments[1..]` up to (excluding) the first arg starting
-    /// with `@` (Bazel's response-file convention).
+    /// The arguments the tool is started with: every argument after the
+    /// executable that is not a flagfile, as Bazel's `WorkerParser` splits
+    /// them. The flagfiles are the per-request part, sent in the
+    /// `WorkRequest`.
     pub startup_args: Vec<String>,
     /// Wire format from the action's `requires-worker-protocol`.
     pub wire_format: WireFormat,
@@ -66,6 +86,12 @@ pub struct WorkerKey {
     /// started with exactly this environment, the way a one-shot action is,
     /// so two actions that differ in it do not share a process.
     pub env: Vec<(String, String)>,
+    /// The `persistentWorkerKey` platform property: Bazel's hash of the
+    /// tool's files (by content), its startup arguments and its environment.
+    /// The path and arguments above do not change when the tool behind them
+    /// does, so without this a process started from an old tool would keep
+    /// serving actions built against a new one.
+    pub tool_key: String,
 }
 
 /// The key is logged on every spawn and completion and quoted in errors the
@@ -81,28 +107,54 @@ impl fmt::Debug for WorkerKey {
                 "env",
                 &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
             )
+            .field("tool_key", &self.tool_key)
             .finish()
     }
 }
 
+/// Whether `arg` names a flagfile: `@file`, `--flagfile=file` or
+/// `-flagfile=file`, but not an `@@`-escaped argument. Bazel's
+/// `WorkerParser::isFlagFileArg`.
+#[must_use]
+pub fn is_flagfile_arg(arg: &str) -> bool {
+    if arg.starts_with("@@") {
+        return false;
+    }
+    let path = arg
+        .strip_prefix('@')
+        .or_else(|| arg.strip_prefix("--flagfile="))
+        .or_else(|| arg.strip_prefix("-flagfile="));
+    path.is_some_and(|path| !path.is_empty())
+}
+
 impl WorkerKey {
-    /// Derive a `WorkerKey` from a full action `argv` and the negotiated wire
-    /// format.
+    /// Derive a `WorkerKey` from a full action `argv`, the negotiated wire
+    /// format and the action's `persistentWorkerKey`.
     ///
-    /// `argv[0]` is the executable. Subsequent arguments are scanned
-    /// left-to-right and treated as startup flags until the first
-    /// `@`-prefixed argument (Bazel's response file), at which point the rest
-    /// are considered per-request inputs and excluded from the key.
-    pub fn from_argv(argv: &[String], wire_format: WireFormat) -> Result<Self, Error> {
+    /// `argv[0]` is the executable. Every later argument that is not a
+    /// flagfile is a startup argument; the flagfiles are per-request input
+    /// and excluded from the key. A command with no flagfile is not a worker
+    /// command (Bazel refuses to run one as a worker) and is an error.
+    pub fn from_argv(
+        argv: &[String],
+        wire_format: WireFormat,
+        tool_key: &str,
+    ) -> Result<Self, Error> {
         let (exe, rest) = argv.split_first().ok_or_else(|| {
             make_err!(
                 Code::InvalidArgument,
                 "Cannot derive WorkerKey from empty argument list"
             )
         })?;
+        if !rest.iter().any(|arg| is_flagfile_arg(arg)) {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "A persistent worker command needs an @flagfile or --flagfile= argument; {exe} has none"
+            ));
+        }
         let startup_args: Vec<String> = rest
             .iter()
-            .take_while(|a| !a.starts_with('@'))
+            .filter(|arg| !is_flagfile_arg(arg))
             .cloned()
             .collect();
         Ok(Self {
@@ -110,6 +162,7 @@ impl WorkerKey {
             startup_args,
             wire_format,
             env: Vec::new(),
+            tool_key: tool_key.to_string(),
         })
     }
 
@@ -278,6 +331,12 @@ impl KeyState {
 struct PoolInner {
     config: PoolConfig,
     state: Mutex<HashMap<WorkerKey, KeyState>>,
+    /// Keys whose process failed before its first response, and when:
+    /// tools that are not persistent workers. Forgotten after
+    /// `NON_WORKER_MEMORY`, so a real worker that crashed on its first
+    /// request (an OOM) gets another chance; bounded, and cleared wholesale
+    /// when full, which costs one more failed start per key.
+    non_workers: Mutex<HashMap<WorkerKey, std::time::Instant>>,
     /// Woken whenever a worker is returned or a slot is freed, for an
     /// `acquire` waiting on a key at its cap.
     returned: Notify,
@@ -331,6 +390,28 @@ impl Default for PersistentWorkerPool {
 }
 
 impl PersistentWorkerPool {
+    /// Remember that `key`'s tool is not a persistent worker.
+    pub fn mark_non_worker(&self, key: &WorkerKey) {
+        let mut non_workers = self.inner.non_workers.lock();
+        if non_workers.len() >= MAX_REMEMBERED_NON_WORKERS {
+            non_workers.clear();
+        }
+        non_workers.insert(key.clone(), std::time::Instant::now());
+    }
+
+    /// Whether `key`'s tool failed to start as a persistent worker before.
+    pub fn is_known_non_worker(&self, key: &WorkerKey) -> bool {
+        let mut non_workers = self.inner.non_workers.lock();
+        match non_workers.get(key) {
+            Some(marked) if marked.elapsed() < NON_WORKER_MEMORY => true,
+            Some(_) => {
+                non_workers.remove(key);
+                false
+            }
+            None => false,
+        }
+    }
+
     /// How long `acquire` waits at the cap before giving up.
     pub fn acquire_timeout(&self) -> Duration {
         self.inner.config.acquire_timeout
@@ -341,6 +422,7 @@ impl PersistentWorkerPool {
             inner: Arc::new(PoolInner {
                 config,
                 state: Mutex::new(HashMap::new()),
+                non_workers: Mutex::new(HashMap::new()),
                 returned: Notify::new(),
             }),
         }
@@ -352,14 +434,36 @@ impl PersistentWorkerPool {
     /// returns `Err(Code::ResourceExhausted)` — the caller should fall back to
     /// the one-shot subprocess path or wait and retry.
     ///
-    /// `working_dir` is a stable worker process directory. Per-request action
-    /// directories are passed through `WorkRequest::sandbox_dir`, because the
-    /// action directory is deleted after each action completes.
+    /// The worker is handed back with `action_directory` staged into its
+    /// exec root (see [`ExecRoot`]): a new process is started in one made
+    /// under `root_action_directory`, an idle one has its exec root restaged
+    /// for this action. The executable and any relative startup paths are
+    /// resolved there, as Bazel resolves them in its worker's exec root.
     pub async fn acquire(
         &self,
         key: WorkerKey,
-        executable_path: &Path,
-        working_dir: &Path,
+        root_action_directory: &Path,
+        action_directory: &Path,
+    ) -> Result<Lease, Error> {
+        let mut lease = self
+            .acquire_unstaged(key, root_action_directory, action_directory)
+            .await?;
+        let staged = match lease.worker().exec_root() {
+            Some(exec_root) => exec_root.stage(action_directory).await,
+            None => Ok(()),
+        };
+        if let Err(err) = staged {
+            lease.release(false).await;
+            return Err(err);
+        }
+        Ok(lease)
+    }
+
+    async fn acquire_unstaged(
+        &self,
+        key: WorkerKey,
+        root_action_directory: &Path,
+        action_directory: &Path,
     ) -> Result<Lease, Error> {
         let deadline = tokio::time::Instant::now() + self.inner.config.acquire_timeout;
         loop {
@@ -408,14 +512,24 @@ impl PersistentWorkerPool {
 
         // Lock released; spawn outside the critical section.
         let count_slot = CountSlotGuard::new(self.inner.clone(), key.clone());
-        let spawn_result = LiveWorker::spawn(
-            executable_path,
-            &key.startup_args,
-            key.wire_format,
-            working_dir,
-            &key.env,
-            self.inner.config.namespaced,
-        );
+        let spawn_result = async {
+            let exec_root = ExecRoot::create(root_action_directory)?;
+            // Staged before the process starts: a tool reads its own files
+            // (a jar named on its command line) as it starts.
+            exec_root.stage(action_directory).await?;
+            let executable = exec_root_executable(&key.executable, exec_root.path());
+            let mut worker = LiveWorker::spawn(
+                &executable,
+                &key.startup_args,
+                key.wire_format,
+                exec_root.path(),
+                &key.env,
+                self.inner.config.namespaced,
+            )?;
+            worker.attach_exec_root(exec_root);
+            Ok::<_, Error>(worker)
+        }
+        .await;
         let worker = match spawn_result {
             Ok(w) => w,
             Err(err) => {
@@ -513,6 +627,14 @@ mod tests {
         )]
     }
 
+    /// An empty action directory beside the exec roots, for a worker whose
+    /// tool lives elsewhere.
+    fn action_dir(dir: &Path) -> PathBuf {
+        let action = dir.join("action");
+        std::fs::create_dir_all(&action).unwrap();
+        action
+    }
+
     #[cfg(unix)]
     fn shell_worker_key(script: &Path) -> WorkerKey {
         WorkerKey {
@@ -520,91 +642,99 @@ mod tests {
             startup_args: vec![script.display().to_string()],
             wire_format: WireFormat::Json,
             env: path_env(),
+            tool_key: String::new(),
         }
     }
 
+    fn key(argv: &[&str], wire_format: WireFormat, tool_key: &str) -> Result<WorkerKey, Error> {
+        let argv: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+        WorkerKey::from_argv(&argv, wire_format, tool_key)
+    }
+
     #[test]
-    fn worker_key_excludes_argfile_and_later_args() {
-        let argv: Vec<String> = ["javac", "-source", "21", "@args.txt", "Foo.java"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        let key = WorkerKey::from_argv(&argv, WireFormat::Proto).unwrap();
+    fn worker_key_excludes_flagfiles_wherever_they_are() {
+        // Bazel's split: every flagfile is per-request, every other argument
+        // starts the tool, whatever order they come in.
+        let key = key(
+            &[
+                "javac",
+                "-source",
+                "21",
+                "@args.txt",
+                "--flagfile=more.txt",
+                "-g",
+            ],
+            WireFormat::Proto,
+            "k",
+        )
+        .unwrap();
         assert_eq!(key.executable, PathBuf::from("javac"));
-        assert_eq!(key.startup_args, vec!["-source".to_string(), "21".into()]);
+        assert_eq!(key.startup_args, vec!["-source", "21", "-g"]);
     }
 
     #[test]
     fn worker_key_handles_empty_startup_args() {
-        let argv: Vec<String> = ["javac", "@args.txt"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        let key = WorkerKey::from_argv(&argv, WireFormat::Json).unwrap();
+        let key = key(&["javac", "@args.txt"], WireFormat::Json, "k").unwrap();
         assert_eq!(key.startup_args, Vec::<String>::new());
         assert_eq!(key.wire_format, WireFormat::Json);
     }
 
     #[test]
-    fn worker_key_handles_no_argfile() {
-        // No @argfile means *all* trailing args are startup flags. Unusual but
-        // legal — the action just doesn't use a response file.
-        let argv: Vec<String> = ["scalac", "-deprecation", "-Xfatal-warnings"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        let key = WorkerKey::from_argv(&argv, WireFormat::Proto).unwrap();
-        assert_eq!(key.startup_args.len(), 2);
+    fn worker_key_refuses_a_command_without_a_flagfile() {
+        // `/bin/bash -c "..."` from a genrule: not a worker command, whatever
+        // its platform says. An `@@` argument is an escaped literal, not a
+        // flagfile.
+        assert!(
+            key(
+                &["/bin/bash", "-c", "echo hi > out"],
+                WireFormat::Proto,
+                "k"
+            )
+            .is_err()
+        );
+        assert!(key(&["tool", "@@literal"], WireFormat::Proto, "k").is_err());
+        assert!(key(&["tool", "@"], WireFormat::Proto, "k").is_err());
     }
 
     #[test]
     fn worker_key_rejects_empty_argv() {
-        let argv: Vec<String> = Vec::new();
-        assert!(WorkerKey::from_argv(&argv, WireFormat::Proto).is_err());
+        assert!(key(&[], WireFormat::Proto, "k").is_err());
     }
 
     #[test]
     fn worker_key_equality_collapses_compatible_actions() {
-        let a = WorkerKey::from_argv(
-            &["javac", "-source", "21", "@a"].map(String::from),
-            WireFormat::Proto,
-        )
-        .unwrap();
-        let b = WorkerKey::from_argv(
-            &["javac", "-source", "21", "@b"].map(String::from),
-            WireFormat::Proto,
-        )
-        .unwrap();
+        let a = key(&["javac", "-source", "21", "@a"], WireFormat::Proto, "k").unwrap();
+        let b = key(&["javac", "-source", "21", "@b"], WireFormat::Proto, "k").unwrap();
         assert_eq!(a, b);
     }
 
     #[test]
     fn worker_key_distinguishes_different_startup_args() {
-        let a = WorkerKey::from_argv(
-            &["javac", "-source", "21", "@a"].map(String::from),
-            WireFormat::Proto,
-        )
-        .unwrap();
-        let b = WorkerKey::from_argv(
-            &["javac", "-source", "17", "@a"].map(String::from),
-            WireFormat::Proto,
-        )
-        .unwrap();
+        let a = key(&["javac", "-source", "21", "@a"], WireFormat::Proto, "k").unwrap();
+        let b = key(&["javac", "-source", "17", "@a"], WireFormat::Proto, "k").unwrap();
         assert_ne!(a, b);
     }
 
     #[test]
     fn worker_key_distinguishes_wire_formats() {
-        let a =
-            WorkerKey::from_argv(&["javac", "@a"].map(String::from), WireFormat::Proto).unwrap();
-        let b = WorkerKey::from_argv(&["javac", "@a"].map(String::from), WireFormat::Json).unwrap();
+        let a = key(&["javac", "@a"], WireFormat::Proto, "k").unwrap();
+        let b = key(&["javac", "@a"], WireFormat::Json, "k").unwrap();
         assert_ne!(a, b);
     }
 
     #[test]
+    fn worker_key_distinguishes_tool_content() {
+        // The same path and arguments with different tool files behind them:
+        // a process started from the old tool must not serve the new one.
+        let a = key(&["./worker.py", "@a"], WireFormat::Json, "old-tool-hash").unwrap();
+        let b = key(&["./worker.py", "@a"], WireFormat::Json, "new-tool-hash").unwrap();
+        assert_ne!(a, b);
+        assert!(format!("{b:?}").contains("new-tool-hash"));
+    }
+
+    #[test]
     fn worker_key_distinguishes_environments_and_ignores_their_order() {
-        let base =
-            || WorkerKey::from_argv(&["javac", "@a"].map(String::from), WireFormat::Proto).unwrap();
+        let base = || key(&["javac", "@a"], WireFormat::Proto, "k").unwrap();
         let a = base().with_env(vec![
             ("PATH".into(), "/bin".into()),
             ("LANG".into(), "C".into()),
@@ -616,6 +746,21 @@ mod tests {
         let c = base().with_env(vec![("PATH".into(), "/usr/bin".into())]);
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn flagfile_args_match_bazel() {
+        for arg in [
+            "@a.params",
+            "--flagfile=a",
+            "-flagfile=a",
+            "@bazel-out/x/y.params",
+        ] {
+            assert!(is_flagfile_arg(arg), "{arg}");
+        }
+        for arg in ["@@a", "@", "--flagfile=", "-source", "a@b", "--other=@x"] {
+            assert!(!is_flagfile_arg(arg), "{arg}");
+        }
     }
 
     #[nativelink_test]
@@ -632,7 +777,7 @@ mod tests {
         let _sweeper = pool.spawn_sweeper();
 
         let lease = pool
-            .acquire(key, Path::new("/bin/sh"), dir.path())
+            .acquire(key, dir.path(), &action_dir(dir.path()))
             .await
             .unwrap();
         lease.release(true).await;
@@ -660,7 +805,7 @@ mod tests {
         });
 
         let lease = pool
-            .acquire(key.clone(), Path::new("/bin/sh"), dir.path())
+            .acquire(key.clone(), dir.path(), &action_dir(dir.path()))
             .await
             .unwrap();
         let release_handle =
@@ -671,7 +816,7 @@ mod tests {
 
         let next_lease = tokio::time::timeout(
             Duration::from_secs(2),
-            pool.acquire(key, Path::new("/bin/sh"), dir.path()),
+            pool.acquire(key, dir.path(), &action_dir(dir.path())),
         )
         .await
         .unwrap()
@@ -693,7 +838,7 @@ mod tests {
         });
 
         let lease = pool
-            .acquire(key.clone(), Path::new("/bin/sh"), dir.path())
+            .acquire(key.clone(), dir.path(), &action_dir(dir.path()))
             .await
             .unwrap();
         let waiter = {
@@ -701,7 +846,7 @@ mod tests {
             let key = key.clone();
             let dir = dir.path().to_path_buf();
             background_spawn!("persistent_worker_acquire_waiter", async move {
-                pool.acquire(key, Path::new("/bin/sh"), &dir).await
+                pool.acquire(key, &dir, &action_dir(&dir)).await
             })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -732,11 +877,11 @@ mod tests {
         });
 
         let lease = pool
-            .acquire(key.clone(), Path::new("/bin/sh"), dir.path())
+            .acquire(key.clone(), dir.path(), &action_dir(dir.path()))
             .await
             .unwrap();
         let err = pool
-            .acquire(key, Path::new("/bin/sh"), dir.path())
+            .acquire(key, dir.path(), &action_dir(dir.path()))
             .await
             .unwrap_err();
         assert_eq!(err.code, Code::ResourceExhausted);

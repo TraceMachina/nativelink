@@ -3,6 +3,97 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.10.3](https://github.com/TraceMachina/nativelink/compare/v1.10.2..v1.10.3) - 2026-12-18
+
+### Upgrade and rollback
+
+- Existing configs upgrade to v1.10.3 unchanged. The one new config field,
+  `mnemonic_fallback` on a historical resource scheduler (default true, the
+  v1.10.2 behaviour), is optional. v1.10.2 rejects it, so roll the binaries
+  before setting it and remove it before rolling back.
+- Persistent workers: an action now takes the worker pool only when it
+  carries `persistentWorkerKey`, which Bazel adds with
+  `--experimental_remote_mark_tool_inputs` to the actions whose rules
+  declare worker support. That key, a hash of the tool's files, is part of
+  the pool key, so a tool that changes behind the same path gets a new
+  process instead of a warm one running the old tool. A build that sends
+  `supports-workers=1` without the key now runs those actions one-shot,
+  which is correct but slower: add `--experimental_remote_mark_tool_inputs`
+  and remove `supports-workers` from the execution platform. With tool
+  marking on, Bazel 9 itself fails a genrule that has tools when the
+  platform sets `supports-workers`. Bazel 9 sends no worker protocol, so a
+  JSON worker still needs `requires-worker-protocol` set to `json` in its
+  targets' `exec_properties`. Rolling back to v1.10.2 brings back both the
+  warm process with the old tool and the pooled non-worker actions.
+- Pooled worker processes now run in an exec root of their own, staged with
+  each request's inputs as hard links, with `@flagfile` arguments expanded
+  into the `WorkRequest`. A tool that exits or answers garbage before its
+  first response runs one-shot, as do later actions for it for 15 minutes.
+- A compression store now reports a present digest's size from its frame
+  footer instead of the digest. Action-cache entries behind a compression
+  store no longer fail a fast-slow fill with `DATA_LOSS`.
+
+### ⛰️  Features
+
+- *(scheduler)* let historical hints skip the mnemonic-alone size ([#3471](https://github.com/TraceMachina/nativelink/issues/3471)) - ([cdd39b3](https://github.com/TraceMachina/nativelink/commit/cdd39b3a8fe9aa47ba6dd5ca8d606e2c719e01c7))
+
+### 🐛 Bug Fixes
+
+- *(store)* report compression-store payload size from the frame footer ([#3230](https://github.com/TraceMachina/nativelink/issues/3230)) - ([0d18eea](https://github.com/TraceMachina/nativelink/commit/0d18eeab379a840528584b3b20f7ad220ec8d41d))
+- *(worker)* pool persistent workers by Bazel's tool key, and only worker actions ([#3472](https://github.com/TraceMachina/nativelink/issues/3472)) - ([6e370e2](https://github.com/TraceMachina/nativelink/commit/6e370e2f6ac84d31ce91346aa964d39beb5b9f44))
+
+### 🧪 Testing & CI
+
+- *(worker)* stop leaking the persistent worker test scripts ([#3476](https://github.com/TraceMachina/nativelink/issues/3476)) - ([bd69f26](https://github.com/TraceMachina/nativelink/commit/bd69f260c848de012dbe3442476fef1188a92ae9))
+- Bind test listeners on the socket the OS assigned. ([#3430](https://github.com/TraceMachina/nativelink/issues/3430)) - ([1fc1cde](https://github.com/TraceMachina/nativelink/commit/1fc1cde5737545447b5020b41301ccf90c5060dd))
+
+### ⬆️ Bumps & Version Updates
+
+- *(docker)* refresh Noble curl and ca-certificates package pins ([#3473](https://github.com/TraceMachina/nativelink/issues/3473)) - ([a053fb3](https://github.com/TraceMachina/nativelink/commit/a053fb3e16bb7f69a3a182d245e9e1f59d66be34))
+
+## [1.10.2](https://github.com/TraceMachina/nativelink/compare/v1.10.1..v1.10.2) - 2026-12-17
+
+### Upgrade and rollback
+
+- Existing configs upgrade to v1.10.2 unchanged. It adds no config fields,
+  so rolling back to v1.10.1 needs no config change.
+- On v1.10.0, upgrade straight to v1.10.2. v1.10.1 breaks BLAKE3 remote
+  execution, as below, where v1.10.0 did not; v1.10.2 fixes it.
+- RPC handlers and the worker's action task now keep the request's digest
+  function inside their tracing spans. On v1.10.1, with
+  `--digest_function=blake3`, `BatchUpdateBlobs` into a `verify` store with
+  `verify_hash`, and remote execution on a worker whose store verifies
+  uploads, failed with "Hash verification using SHA256 failed". The AC,
+  Execute, Fetch, Push and ByteStream read handlers now see the request's
+  digest function instead of the server default; SHA256 requests behave as
+  before. A `global.default_digest_hash_function` set to BLAKE3 only to get
+  around this is no longer needed, and it should stay unset on a server with
+  SHA256 clients. Rolling back to v1.10.1 brings the failure back.
+- In sentinel mode the Redis store now asks the sentinels for the master
+  again after its connection drops, instead of reconnecting to the old
+  address, which after a failover can be a replica. Right after a
+  disconnect, if no sentinel answers, operations fail fast and are retried.
+  Standard and cluster modes are unchanged. This narrows the window after a
+  failover rather than closing it: a master pod replaced by hand right after
+  one can still be read for a moment, so leave Redis pods running during a
+  rollback.
+- On macOS the worker's memory figure for an action is now the larger of
+  its footprint and the dirty and swapped pages of its unshared regions, so
+  an action that grows one buffer can no longer pass its memory limit. The
+  walk costs 7 to 25 ms per large process on the sampler's thread. Memory
+  held behind `PROT_NONE` is not counted, and Rosetta processes keep the
+  footprint.
+
+### 🐛 Bug Fixes
+
+- *(store)* ask the Redis sentinels for the master again after its connection drops ([#3462](https://github.com/TraceMachina/nativelink/issues/3462)) - ([e12f166](https://github.com/TraceMachina/nativelink/commit/e12f16605d1169e9ed400dfb09310c44287f07de))
+- *(worker)* count macOS memory an action holds that its footprint does not charge ([#3463](https://github.com/TraceMachina/nativelink/issues/3463)) - ([bac1dbb](https://github.com/TraceMachina/nativelink/commit/bac1dbb22abc12af820dca285a6d6d4b81e253dd))
+- keep the request's digest function inside RPC and worker task spans ([#3461](https://github.com/TraceMachina/nativelink/issues/3461)) - ([7352d0f](https://github.com/TraceMachina/nativelink/commit/7352d0f3ec2cfad8b44cd219a3cbe332db8e1508))
+
+### 🧪 Testing & CI
+
+- skip the PR template check for tracemachina-bot ([#3464](https://github.com/TraceMachina/nativelink/issues/3464)) - ([2f69305](https://github.com/TraceMachina/nativelink/commit/2f69305eac35e4a32540f7e6b965561538280264))
+
 ## [1.10.1](https://github.com/TraceMachina/nativelink/compare/v1.10.0..v1.10.1) - 2026-12-17
 
 ### Upgrade and rollback

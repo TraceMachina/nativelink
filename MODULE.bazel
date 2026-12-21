@@ -1,6 +1,6 @@
 module(
     name = "nativelink",
-    version = "1.10.1",
+    version = "1.10.3",
 )
 
 bazel_dep(name = "rules_cc", version = "0.2.22")
@@ -17,6 +17,9 @@ bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "llvm", version = "0.8.18")
 
 register_toolchains("@llvm//toolchain:all")
+
+python = use_extension("@rules_python//python/extensions:python.bzl", "python")
+use_repo(python, "pythons_hub")
 
 # We use the Nix Python install, as per https://rules-python.readthedocs.io/en/latest/toolchains.html#local-toolchain
 # Can't use the rules_python download versions as it breaks with the genrule stuff in nativelink-proto

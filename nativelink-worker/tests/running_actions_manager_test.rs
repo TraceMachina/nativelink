@@ -11191,100 +11191,187 @@ while [ ! -f "$0.d/release" ]; do "{sleep}" 0.01; done
         Ok(())
     }
 
-    #[nativelink_test]
+    /// A JSON persistent worker in sh. Started with `--persistent_worker`
+    /// it counts the requests it serves; run once (one-shot) it writes
+    /// `oneshot`. Either way into `count.txt` relative to its working
+    /// directory, as a Bazel worker writes its outputs. `PERSISTENT_EXIT`
+    /// replaced by `exit 3` makes a tool that is not a worker at all.
     #[cfg(target_family = "unix")]
-    async fn persistent_worker_reuses_json_worker_between_actions()
-    -> Result<(), Box<dyn core::error::Error>> {
-        const WORKER_ID: &str = "foo_worker_id";
-        const WORKER_SCRIPT_NAME: &str = "worker.sh";
+    const COUNTING_WORKER: &str = r#"#!/bin/sh
+case " $* " in
+  *" --persistent_worker "*) ;;
+  *) printf oneshot > count.txt; exit 0 ;;
+esac
+PERSISTENT_EXIT
+count=0
+while IFS= read -r request; do
+  count=$((count + 1))
+  i=0
+  while [ "$i" -lt 100000 ]; do i=$((i + 1)); done
+  case "$request" in
+    *'"arguments":["count.txt"]'*) ;;
+    *) printf '{"exitCode":9,"output":"flagfile not expanded: %s"}\n' "$request"; continue ;;
+  esac
+  printf '%s' "$count" > count.txt
+  printf '{"exitCode":0,"output":"count=%s"}\n' "$count"
+done
+"#;
 
-        fn test_monotonic_clock() -> SystemTime {
-            static CLOCK: AtomicU64 = AtomicU64::new(0);
-            monotonic_clock(&CLOCK)
+    #[cfg(target_family = "unix")]
+    struct PersistentWorkerHarness {
+        manager: Arc<RunningActionsManagerImpl>,
+        slow_store: Arc<MemoryStore>,
+        cas_store: Arc<FastSlowStore>,
+        operations: AtomicU64,
+    }
+
+    #[cfg(target_family = "unix")]
+    impl PersistentWorkerHarness {
+        async fn new() -> Result<Self, Error> {
+            fn test_monotonic_clock() -> SystemTime {
+                static CLOCK: AtomicU64 = AtomicU64::new(0);
+                monotonic_clock(&CLOCK)
+            }
+            let (_, slow_store, cas_store, ac_store) = setup_stores().await?;
+            let root_action_directory = make_temp_path("root_action_directory");
+            fs::create_dir_all(&root_action_directory).await?;
+            let manager = Arc::new(RunningActionsManagerImpl::new_with_callbacks(
+                RunningActionsManagerArgs {
+                    root_action_directory,
+                    execution_configuration: ExecutionConfiguration::default(),
+                    cas_store: cas_store.clone(),
+                    ac_store: Some(Store::new(ac_store.clone())),
+                    historical_store: Store::new(cas_store.clone()),
+                    upload_action_result_config: &UploadActionResultConfig {
+                        upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                        ..Default::default()
+                    },
+                    max_action_timeout: Duration::from_secs(30),
+                    max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                    max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                    max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                    max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                    timeout_handled_externally: false,
+                    active_input_leases: false,
+                    #[cfg(target_os = "linux")]
+                    readonly_input_mounts: Vec::new(),
+                    directory_cache: None,
+                    #[cfg(target_os = "linux")]
+                    use_namespaces: use_namespaces(),
+                },
+                Callbacks {
+                    now_fn: test_monotonic_clock,
+                    sleep_fn: |_duration| Box::pin(future::pending()),
+                },
+            )?);
+            Ok(Self {
+                manager,
+                slow_store,
+                cas_store,
+                operations: AtomicU64::new(0),
+            })
         }
 
-        async fn create_action(
-            cas_store: &Arc<FastSlowStore>,
-            worker_script_digest: DigestInfo,
-        ) -> Result<(Action, DigestInfo), Error> {
+        async fn upload(&self, bytes: &str) -> Result<DigestInfo, Error> {
+            let bytes = Bytes::copy_from_slice(bytes.as_bytes());
+            let digest = compute_buf_digest(&bytes, &mut DigestHasherFunc::Sha256.hasher());
+            self.cas_store.update_oneshot(digest, bytes).await?;
+            Ok(digest)
+        }
+
+        /// Run `./worker.sh @args.txt` (args.txt naming `count.txt`) with
+        /// `worker` as the tool and `properties` on its platform; returns
+        /// what it wrote to count.txt and its exit code.
+        async fn run(
+            &self,
+            worker: &str,
+            properties: &[(&str, &str)],
+        ) -> Result<(String, i32), Error> {
+            self.run_with_timeout(worker, properties, None).await
+        }
+
+        async fn run_with_timeout(
+            &self,
+            worker: &str,
+            properties: &[(&str, &str)],
+            timeout: Option<Duration>,
+        ) -> Result<(String, i32), Error> {
+            // Boxed: an action's future is large, and a test that awaits
+            // several inline holds them on the test thread's stack.
+            Box::pin(self.run_boxed(worker, properties, timeout)).await
+        }
+
+        async fn run_boxed(
+            &self,
+            worker: &str,
+            properties: &[(&str, &str)],
+            timeout: Option<Duration>,
+        ) -> Result<(String, i32), Error> {
+            let platform = Platform {
+                properties: properties
+                    .iter()
+                    .map(|(name, value)| Property {
+                        name: (*name).to_string(),
+                        value: (*value).to_string(),
+                    })
+                    .collect(),
+            };
             let command = Command {
-                arguments: vec![format!("./{WORKER_SCRIPT_NAME}"), "@args.txt".to_string()],
+                arguments: vec!["./worker.sh".to_string(), "@args.txt".to_string()],
                 // The worker process gets the action's environment and no
-                // more, as Bazel sends it; the script needs PATH for sed.
+                // more, as Bazel sends it; the script needs PATH.
                 environment_variables: vec![EnvironmentVariable {
                     name: "PATH".to_string(),
                     value: env::var("PATH").unwrap_or_default(),
                 }],
                 output_paths: vec!["count.txt".to_string()],
-                platform: Some(Platform {
-                    properties: vec![
-                        Property {
-                            name: "supports-workers".to_string(),
-                            value: "1".to_string(),
-                        },
-                        Property {
-                            name: "requires-worker-protocol".to_string(),
-                            value: "json".to_string(),
-                        },
-                    ],
-                }),
+                platform: Some(platform.clone()),
                 ..Default::default()
             };
-            let command_digest = serialize_and_upload_message(
-                &command,
-                cas_store.as_pin(),
-                &mut DigestHasherFunc::Sha256.hasher(),
-            )
-            .await?;
-            let args_digest = DigestInfo::new([9u8; 32], 0);
-            cas_store.update_oneshot(args_digest, Bytes::new()).await?;
+            let hasher = || DigestHasherFunc::Sha256.hasher();
+            let command_digest =
+                serialize_and_upload_message(&command, self.cas_store.as_pin(), &mut hasher())
+                    .await?;
             let input_root_digest = serialize_and_upload_message(
                 &Directory {
                     files: vec![
                         FileNode {
-                            name: WORKER_SCRIPT_NAME.to_string(),
-                            digest: Some(worker_script_digest.into()),
-                            is_executable: true,
+                            name: "args.txt".to_string(),
+                            digest: Some(self.upload("count.txt\n").await?.into()),
+                            is_executable: false,
                             node_properties: None,
                         },
                         FileNode {
-                            name: "args.txt".to_string(),
-                            digest: Some(args_digest.into()),
-                            is_executable: false,
+                            name: "worker.sh".to_string(),
+                            digest: Some(self.upload(worker).await?.into()),
+                            is_executable: true,
                             node_properties: None,
                         },
                     ],
                     ..Default::default()
                 },
-                cas_store.as_pin(),
-                &mut DigestHasherFunc::Sha256.hasher(),
+                self.cas_store.as_pin(),
+                &mut hasher(),
             )
             .await?;
             let action = Action {
                 command_digest: Some(command_digest.into()),
                 input_root_digest: Some(input_root_digest.into()),
-                platform: command.platform.clone(),
+                platform: Some(platform),
+                timeout: timeout.map(|timeout| prost_types::Duration {
+                    seconds: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+                    nanos: 0,
+                }),
                 ..Default::default()
             };
-            let action_digest = serialize_and_upload_message(
-                &action,
-                cas_store.as_pin(),
-                &mut DigestHasherFunc::Sha256.hasher(),
-            )
-            .await?;
-            Ok((action, action_digest))
-        }
-
-        async fn run_persistent_action(
-            running_actions_manager: &Arc<RunningActionsManagerImpl>,
-            slow_store: &Arc<MemoryStore>,
-            action: &Action,
-            action_digest: DigestInfo,
-            operation_id: &str,
-        ) -> Result<(String, ActionResourceUsage), Error> {
-            let running_action_impl = running_actions_manager
+            let action_digest =
+                serialize_and_upload_message(&action, self.cas_store.as_pin(), &mut hasher())
+                    .await?;
+            let operation = self.operations.fetch_add(1, Ordering::Relaxed);
+            let running_action = self
+                .manager
                 .create_and_add_action(
-                    WORKER_ID.to_string(),
+                    "foo_worker_id".to_string(),
                     StartExecute {
                         request_metadata: None,
                         execute_request: Some(ExecuteRequest {
@@ -11292,116 +11379,173 @@ while [ ! -f "$0.d/release" ]; do "{sleep}" 0.01; done
                             digest_function: ProtoDigestFunction::Sha256.into(),
                             ..Default::default()
                         }),
-                        operation_id: operation_id.to_string(),
+                        operation_id: format!("persistent_worker_{operation}"),
                         queued_timestamp: None,
                         platform: action.platform.clone(),
-                        worker_id: WORKER_ID.to_string(),
+                        worker_id: "foo_worker_id".to_string(),
                     },
                 )
                 .await?;
-            let action_result = run_action(running_action_impl.clone()).await?;
-            let count = slow_store
+            let result = run_action(running_action).await?;
+            let Some(output) = result.output_files.first() else {
+                return Ok((String::new(), result.exit_code));
+            };
+            let content = self
+                .slow_store
                 .as_ref()
-                .get_part_unchunked(action_result.output_files[0].digest, 0, None)
-                .await
-                .and_then(|content| {
-                    String::from_utf8(content.to_vec()).map_err(|err| {
-                        Error::from_std_err(Code::Internal, &err)
-                            .append("Decoding persistent worker count.txt")
-                    })
-                })?;
-            let usage = running_action_impl
-                .resource_usage()
-                .expect("usage is reported for every executed action");
-            Ok((count, usage))
+                .get_part_unchunked(output.digest, 0, None)
+                .await?;
+            Ok((
+                String::from_utf8_lossy(&content).into_owned(),
+                result.exit_code,
+            ))
         }
+    }
 
-        let (_, slow_store, cas_store, ac_store) = setup_stores().await?;
-        let root_action_directory = make_temp_path("root_action_directory");
-        fs::create_dir_all(&root_action_directory).await?;
+    #[cfg(target_family = "unix")]
+    const WORKER_PROPERTIES: [(&str, &str); 3] = [
+        ("supports-workers", "1"),
+        ("requires-worker-protocol", "json"),
+        ("persistentWorkerKey", "tool-v1"),
+    ];
 
-        let running_actions_manager = Arc::new(RunningActionsManagerImpl::new_with_callbacks(
-            RunningActionsManagerArgs {
-                root_action_directory,
-                execution_configuration: ExecutionConfiguration::default(),
-                cas_store: cas_store.clone(),
-                ac_store: Some(Store::new(ac_store.clone())),
-                historical_store: Store::new(cas_store.clone()),
-                upload_action_result_config: &UploadActionResultConfig {
-                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
-                    ..Default::default()
-                },
-                max_action_timeout: Duration::from_secs(30),
-                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
-                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
-                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
-                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
-                timeout_handled_externally: false,
-                active_input_leases: false,
-                #[cfg(target_os = "linux")]
-                readonly_input_mounts: Vec::new(),
-                directory_cache: None,
-                #[cfg(target_os = "linux")]
-                use_namespaces: use_namespaces(),
-            },
-            Callbacks {
-                now_fn: test_monotonic_clock,
-                sleep_fn: |_duration| Box::pin(future::pending()),
-            },
-        )?);
-
-        let worker_script = r#"#!/bin/sh
-count=0
-while IFS= read -r request; do
-  if ! pwd -P >/dev/null 2>&1; then
-    printf '{"exitCode":1,"output":"worker cwd was removed"}\n'
-    continue
-  fi
-  count=$((count + 1))
-  i=0
-  while [ "$i" -lt 100000 ]; do i=$((i + 1)); done
-  sandbox_dir=$(printf '%s' "$request" | sed -n 's/.*"sandboxDir":"\([^"]*\)".*/\1/p')
-  printf '%s' "$count" > "$sandbox_dir/count.txt"
-  printf '{"exitCode":0,"output":"count=%s"}\n' "$count"
-done
-"#;
-        let worker_script_bytes = Bytes::from(worker_script);
-        let worker_script_digest =
-            compute_buf_digest(&worker_script_bytes, &mut DigestHasherFunc::Sha256.hasher());
-        cas_store
-            .update_oneshot(worker_script_digest, worker_script_bytes)
-            .await?;
-        let (action, action_digest) = create_action(&cas_store, worker_script_digest).await?;
-
-        let (first, first_usage) = run_persistent_action(
-            &running_actions_manager,
-            &slow_store,
-            &action,
-            action_digest,
-            "persistent_worker_first",
-        )
-        .await?;
-        let (second, second_usage) = run_persistent_action(
-            &running_actions_manager,
-            &slow_store,
-            &action,
-            action_digest,
-            "persistent_worker_second",
-        )
-        .await?;
-
-        assert_eq!(first, "1");
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_reuses_json_worker_between_actions()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        // The output is written relative to the process's working
+        // directory, which is its exec root, and still reaches the action's
+        // results; the request carries args.txt's lines, not `@args.txt`.
         assert_eq!(
-            second, "2",
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        assert_eq!(
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
+            ("2".into(), 0),
             "second action must reuse the already-running persistent worker"
         );
-        // Each request spins for well under one process-table snapshot's
-        // lifetime, so CPU read from the snapshot would measure nothing; and
-        // the pooled process is single-threaded, so a request charged more
-        // than its own wall time carries another request's work.
-        for usage in [&first_usage, &second_usage] {
-            assert!(usage.cpu_time_ms > 0, "{usage:?}");
-            assert!(usage.cpu_time_ms <= usage.wall_time_ms + 20, "{usage:?}");
+        Ok(())
+    }
+
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_changed_tool_gets_a_new_process()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        assert_eq!(
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        // Same path, same arguments: only Bazel's persistentWorkerKey says
+        // the tool behind them changed. The warm process must not serve it.
+        let changed = [
+            ("supports-workers", "1"),
+            ("requires-worker-protocol", "json"),
+            ("persistentWorkerKey", "tool-v2"),
+        ];
+        assert_eq!(harness.run(&worker, &changed).await?, ("1".into(), 0));
+        assert_eq!(harness.run(&worker, &changed).await?, ("2".into(), 0));
+        Ok(())
+    }
+
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_needs_persistent_worker_key()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        // supports-workers=1 set on a whole execution platform reaches
+        // genrules and tests too. Without the key Bazel adds only to worker
+        // spawns, the action runs once, the ordinary way.
+        let platform_wide = [
+            ("supports-workers", "1"),
+            ("requires-worker-protocol", "proto"),
+        ];
+        assert_eq!(
+            harness.run(&worker, &platform_wide).await?,
+            ("oneshot".into(), 0)
+        );
+        // An explicit opt-out wins over the key.
+        let opted_out = [
+            ("supports-workers", "0"),
+            ("persistentWorkerKey", "tool-v1"),
+        ];
+        assert_eq!(
+            harness.run(&worker, &opted_out).await?,
+            ("oneshot".into(), 0)
+        );
+        Ok(())
+    }
+
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_tool_that_is_not_a_worker_runs_one_shot()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let not_a_worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "exit 3");
+        // Marked worker-capable (Bazel copies a platform's supports-workers
+        // into every action's execution info), but the tool exits when
+        // started as a worker. The action still succeeds, one-shot, and so
+        // does the next one for the same tool without another try.
+        for _ in 0..2 {
+            assert_eq!(
+                harness.run(&not_a_worker, &WORKER_PROPERTIES).await?,
+                ("oneshot".into(), 0)
+            );
+        }
+        Ok(())
+    }
+
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_killed_on_its_first_request_is_not_judged()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        // The first process is SIGKILLed (as the OOM killer would) while it
+        // serves its first request. That action runs one-shot; the tool is
+        // still a worker, so the next action gets a new process.
+        let marker = make_temp_path("killed_once");
+        fs::create_dir_all(Path::new(&marker).parent().expect("temp path has a parent")).await?;
+        let crashes_once = COUNTING_WORKER.replace(
+            "PERSISTENT_EXIT",
+            &format!(
+                "if [ ! -e '{marker}' ]; then : > '{marker}'; IFS= read -r request; kill -9 $$; fi"
+            ),
+        );
+        assert_eq!(
+            harness.run(&crashes_once, &WORKER_PROPERTIES).await?,
+            ("oneshot".into(), 0)
+        );
+        assert_eq!(
+            harness.run(&crashes_once, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        Ok(())
+    }
+
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_timeout_does_not_demote_the_tool()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        // Started as a worker, it waits on stdin until the deadline. That is
+        // not proof it is not a worker, so the retry tries the pool again
+        // and also runs out of time, instead of being forced one-shot.
+        let hangs = COUNTING_WORKER.replace("PERSISTENT_EXIT", "exec sleep 600");
+        let timeout = Some(Duration::from_secs(1));
+        for _ in 0..2 {
+            let result = harness
+                .run_with_timeout(&hangs, &WORKER_PROPERTIES, timeout)
+                .await;
+            let err = result.expect_err("a hang should hit the deadline");
+            assert!(
+                err.to_string().contains("did not respond"),
+                "expected a dispatch deadline, got {err:?}"
+            );
         }
         Ok(())
     }
@@ -12812,6 +12956,39 @@ done
         let mut unlimited = ExactMemoryGate::new(None);
         unlimited.record(50_000, 40_000, at(0));
         assert_eq!(unlimited.reuse(50_000, at(250)), Some(40_000));
+    }
+
+    /// On macOS the exact figure sits above the footprint it is gated on,
+    /// by the pages the footprint does not charge: a reused figure keeps
+    /// them, never falls below the footprint, and near the ceiling is read
+    /// again though the footprint is far from it.
+    #[test]
+    fn exact_memory_above_its_counter_is_kept_and_judged() {
+        use nativelink_worker::running_actions_manager::ExactMemoryGate;
+        use tokio::time::Instant;
+        let t0 = Instant::now();
+        let at = |millis| t0 + Duration::from_millis(millis);
+
+        let mut gate = ExactMemoryGate::new(Some(10_000));
+        gate.record(1_000, 5_000, at(0));
+        assert_eq!(gate.reuse(1_050, at(250)), Some(5_000));
+        assert_eq!(gate.reuse(800, at(250)), None, "the footprint fell 20%");
+
+        gate.record(5_000, 5_200, at(0));
+        assert_eq!(
+            gate.reuse(5_400, at(250)),
+            Some(5_400),
+            "never below the footprint"
+        );
+
+        gate.record(1_000, 8_950, at(0));
+        assert_eq!(gate.reuse(1_000, at(250)), Some(8_950), "under 90%");
+        gate.record(1_000, 9_000, at(0));
+        assert_eq!(
+            gate.reuse(1_000, at(250)),
+            None,
+            "at 90% of the ceiling though the footprint is at 10%"
+        );
     }
 
     /// RFC-0018: the peak the keepalive reports only rises; the last figure

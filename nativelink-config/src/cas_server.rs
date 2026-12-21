@@ -1581,16 +1581,19 @@ pub struct UploadActionResultConfig {
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub struct PersistentWorkersConfig {
-    /// Run an action whose platform properties carry `supports-workers=1`
-    /// in a pooled worker process that outlives it and serves the next
-    /// action with the same executable, startup arguments and environment.
-    /// Off, every such action runs as a one-shot process like any other.
+    /// Run an action whose platform carries `persistentWorkerKey` (which
+    /// Bazel adds, with `--experimental_remote_mark_tool_inputs`, to the
+    /// actions whose rules say they support workers) in a pooled worker
+    /// process that outlives it and serves the next action with the same
+    /// tool (by that key), executable, startup arguments and environment.
+    /// `supports-workers=1` alone, as set on a whole execution platform,
+    /// does not. Off, every action runs as a one-shot process.
     /// Default: true
     #[serde(default = "default_true")]
     pub enabled: bool,
 
-    /// Most worker processes kept per key (executable, startup arguments,
-    /// environment, protocol). An action whose key is at the cap and has
+    /// Most worker processes kept per key (tool, executable, startup
+    /// arguments, environment, protocol). An action whose key is at the cap and has
     /// no idle process waits `acquire_timeout_s` for one to come back, then
     /// runs one-shot. 0 takes the default.
     /// Default: 4
@@ -1936,8 +1939,8 @@ pub struct LocalWorkerConfig {
     #[serde(default = "default_true")]
     pub set_tmpdir: bool,
 
-    /// Bazel persistent workers: how an action whose platform properties
-    /// carry `supports-workers=1` is run and how the pool of worker
+    /// Bazel persistent workers: how an action whose platform carries
+    /// Bazel's `persistentWorkerKey` is run and how the pool of worker
     /// processes is sized. Unset takes every default below.
     #[serde(default)]
     pub persistent_workers: Option<PersistentWorkersConfig>,
