@@ -354,8 +354,40 @@ mod tests {
     }
 
     #[test]
-    fn auto_detects_each_filesystem_family() {
+    fn default_spec_stays_local_even_on_non_local_mounts() {
         let spec = FilesystemSpec::default();
+        assert_eq!(spec.filesystem_type, FilesystemType::Local);
+
+        for detected in [
+            DetectedFilesystem::Local,
+            DetectedFilesystem::Tmpfs,
+            DetectedFilesystem::Lustre,
+            DetectedFilesystem::Nfs,
+            DetectedFilesystem::CephFs,
+            DetectedFilesystem::Gpfs,
+            DetectedFilesystem::BeeGfs,
+            DetectedFilesystem::Weka,
+            DetectedFilesystem::Fuse,
+            DetectedFilesystem::Smb,
+            DetectedFilesystem::Unknown,
+        ] {
+            let profile = resolve_filesystem_profile(&spec, Some(probed(detected))).unwrap();
+            assert_eq!(profile.effective_type, ResolvedFilesystemType::Local);
+            assert_eq!(profile.sync_mode, ResolvedSyncMode::Full);
+            assert_eq!(profile.read_buffer_size, DEFAULT_READ_BUFF_SIZE);
+            assert_eq!(profile.directory_sharding_depth, 0);
+            assert!(!profile.tolerant_chmod);
+            assert!(!profile.ignore_nfs_silly_renames);
+            assert!(!profile.shared_storage);
+        }
+    }
+
+    #[test]
+    fn auto_detects_each_filesystem_family() {
+        let spec = FilesystemSpec {
+            filesystem_type: FilesystemType::Auto,
+            ..Default::default()
+        };
 
         let local =
             resolve_filesystem_profile(&spec, Some(probed(DetectedFilesystem::Local))).unwrap();

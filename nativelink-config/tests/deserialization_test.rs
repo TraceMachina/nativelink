@@ -1057,7 +1057,7 @@ fn filesystem_spec_defaults_and_fs_type_variants_deserialize() {
         }"#,
     )
     .unwrap();
-    assert_eq!(minimal.filesystem_type, FilesystemType::Auto);
+    assert_eq!(minimal.filesystem_type, FilesystemType::Local);
     assert_eq!(minimal.sync_mode, FilesystemSyncMode::Auto);
     assert_eq!(minimal.directory_sharding_depth, None);
     assert!(!minimal.shared_storage);

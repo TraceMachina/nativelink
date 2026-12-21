@@ -878,13 +878,16 @@ pub struct RefSpec {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub enum FilesystemType {
-    /// Detect the backing filesystem at startup using OS probes (`statfs(2)` on
-    /// Linux and macOS, path inspection on Windows) and select matching I/O,
-    /// durability, and sharding defaults.
-    #[default]
-    Auto,
     /// Local block-backed filesystem (`ext4`, `XFS`, `Btrfs`, `ZFS`, `APFS`, `NTFS`).
+    /// Preserves the classic flat directory layout (`directory_sharding_depth: 0`),
+    /// `full` durability, and 32 KiB read buffers with zero automatic behavior
+    /// change on upgrade or rollback.
+    #[default]
     Local,
+    /// Opt-in startup detection using OS probes (`statfs(2)` on Linux and macOS,
+    /// path inspection on Windows) to select matching I/O, durability, and
+    /// sharding defaults for the backing mount.
+    Auto,
     /// In-memory filesystem (`tmpfs`, `ramfs`). Skips no-op `fsync` calls while
     /// keeping a flat directory layout.
     Tmpfs,
@@ -1013,13 +1016,16 @@ pub struct FilesystemSpec {
     /// and filesystem-specific quirk handling (such as `.nfs*` silly-rename
     /// entries and non-fatal `chmod` errors).
     ///
-    /// When set to `"auto"` (the default), `NativeLink` probes `content_path` at
-    /// startup using `statfs(2)` on Linux and macOS (or path inspection on
-    /// Windows) and selects the matching profile. Explicit `read_buffer_size`,
+    /// Defaults to `"local"` so existing deployments keep identical flat-layout,
+    /// full-durability behavior with zero automatic behavior change on upgrade
+    /// or rollback. Set `"auto"` to opt into startup detection via `statfs(2)`
+    /// (Linux/macOS) or UNC path inspection (Windows), or name a specific
+    /// profile (`"tmpfs"`, `"lustre"`, `"nfs"`, `"cephfs"`, `"gpfs"`,
+    /// `"beegfs"`, `"weka"`, `"fuse"`, `"smb"`). Explicit `read_buffer_size`,
     /// `sync_mode`, and `directory_sharding_depth` settings always override
     /// the profile defaults.
     ///
-    /// Default: `"auto"`
+    /// Default: `"local"`
     #[serde(default)]
     pub filesystem_type: FilesystemType,
 

@@ -147,9 +147,11 @@ For remote execution clusters backed by HPC or shared network storage —
 including **Lustre** (Amazon FSx for Lustre, Azure Managed Lustre, GCP Managed
 Lustre), **NFS** (Amazon EFS, GCP Filestore, Azure Files NFS), **CephFS**,
 **GPFS** (IBM Storage Scale), **BeeGFS**, **WEKA**, **FUSE** mounts, **SMB**,
-and **`tmpfs`** — `filesystem_type` defaults to `"auto"`. On startup,
-NativeLink probes `content_path` (`statfs(2)` on Linux and macOS, UNC path
-detection on Windows) and applies a profile matched to the mount.
+and **`tmpfs`** — `filesystem_type` defaults to `"local"` so existing
+deployments keep flat-layout, full-durability behavior with zero automatic
+change on upgrade or rollback. Set `filesystem_type: "auto"` to opt into
+startup OS detection (`statfs(2)` on Linux and macOS, UNC path detection on
+Windows), or name a specific profile explicitly.
 
 | `filesystem_type` | Default `sync_mode` | Default `read_buffer_size` | Default `directory_sharding_depth` | Special handling |
 | --- | --- | --- | --- | --- |
