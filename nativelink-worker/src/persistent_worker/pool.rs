@@ -433,13 +433,15 @@ impl PoolInner {
         idle
     }
 
-    /// Shut `worker` down and stop tracking its group.
-    async fn end(&self, worker: LiveWorker) {
-        let pid = worker.pid();
-        worker.shutdown(self.config.shutdown_grace).await;
-        if let Some(pid) = pid {
+    /// Shut `worker` down. Its group is dropped from the exit pass's list
+    /// after it has been killed and before its leader is reaped, so the exit
+    /// pass never signals a group id that could have been reused.
+    async fn end(&self, mut worker: LiveWorker) {
+        worker.stop(self.config.shutdown_grace).await;
+        if let Some(pid) = worker.pid() {
             self.state.lock().groups.remove(&pid);
         }
+        worker.reap(self.config.shutdown_grace).await;
     }
 
     fn return_worker(self: &Arc<Self>, key: WorkerKey, worker: LiveWorker, healthy: bool) {
@@ -769,13 +771,18 @@ impl PersistentWorkerPool {
             .into_iter()
             .map(|(key, worker)| self.inner.retire(key, worker))
             .collect();
-        let groups = mem::take(&mut self.inner.state.lock().groups);
-        #[cfg(target_family = "unix")]
-        for pgid in groups {
-            crate::running_actions_manager::signal_process_group(pgid, libc::SIGKILL);
+        {
+            // Under the lock `end` takes to forget a group before reaping its
+            // leader: every id here is still its group's.
+            let mut state = self.inner.state.lock();
+            let groups = mem::take(&mut state.groups);
+            #[cfg(target_family = "unix")]
+            for pgid in groups {
+                crate::running_actions_manager::signal_process_group(pgid, libc::SIGKILL);
+            }
+            #[cfg(not(target_family = "unix"))]
+            drop(groups);
         }
-        #[cfg(not(target_family = "unix"))]
-        drop(groups);
         futures::future::join_all(retiring).await;
         let exec_roots = root_action_directory.join(EXEC_ROOTS_DIR);
         if let Err(err) = nativelink_util::fs::remove_dir_all(&exec_roots).await
