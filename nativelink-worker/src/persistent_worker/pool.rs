@@ -384,7 +384,8 @@ impl PoolInner {
     /// Shut `worker` down and stop tracking its group.
     async fn end(&self, worker: LiveWorker) {
         let pid = worker.pid();
-        worker.shutdown(self.config.shutdown_grace).await;
+        // Boxed: inline, it overflows a debug-built action's stack at release.
+        Box::pin(worker.shutdown(self.config.shutdown_grace)).await;
         if let Some(pid) = pid {
             self.state.lock().groups.remove(&pid);
         }
