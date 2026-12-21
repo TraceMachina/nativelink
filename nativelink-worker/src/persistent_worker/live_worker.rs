@@ -732,6 +732,90 @@ mod tests {
         }
     }
 
+    /// The host pid of the process whose arguments include `marker`.
+    #[cfg(target_os = "linux")]
+    fn host_pid_of(marker: &str) -> Option<i32> {
+        std::fs::read_dir("/proc")
+            .ok()?
+            .flatten()
+            .find_map(|entry| {
+                let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
+                let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
+                cmdline
+                    .split(|byte| *byte == 0)
+                    .any(|arg| arg == marker.as_bytes())
+                    .then_some(pid)
+            })
+    }
+
+    /// In namespaces the tool is its PID namespace's first process, under a
+    /// reaper, and every way it is ended still takes what it forked. The
+    /// tool's `$!` is a pid in its own namespace, so the helper is found by
+    /// its arguments instead.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn namespaced_kill_takes_children() {
+        if !crate::namespace_utils::namespaces_supported(false, false) {
+            eprintln!("SKIP: namespaces unavailable");
+            return;
+        }
+        for (case, (how, after_request)) in [
+            ("timeout", "exec sleep 60"),
+            ("shutdown", "exec sleep 60"),
+            ("shutdown", "exit 0"),
+            ("drop", "exec sleep 60"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let marker = format!("60.{}{case}", std::process::id());
+            let dir = tempfile::tempdir().unwrap();
+            let script = echo_script(
+                dir.path(),
+                &format!("sleep {marker} &\nread line\n{after_request}\n"),
+                "",
+            );
+            let mut worker = LiveWorker::spawn(
+                &script.executable,
+                script.startup_args(),
+                WireFormat::Json,
+                dir.path(),
+                &path_env(),
+                true,
+            )
+            .unwrap();
+            let mut helper = None;
+            for _ in 0..50 {
+                helper = host_pid_of(&marker);
+                if helper.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let helper = helper.expect("the namespaced tool started its helper");
+            match how {
+                "timeout" => {
+                    let err = worker
+                        .dispatch_with_timeout(&WorkRequest::default(), Duration::from_millis(100))
+                        .await
+                        .unwrap_err();
+                    assert_eq!(err.code, Code::DeadlineExceeded);
+                    assert!(
+                        wait_until_exited(helper).await,
+                        "the helper outlived the timeout kill"
+                    );
+                    drop(worker);
+                }
+                "shutdown" => worker.shutdown(Duration::from_millis(200)).await,
+                _ => drop(worker),
+            }
+            assert!(
+                wait_until_exited(helper).await,
+                "the helper outlived {how} ({after_request}), namespaced"
+            );
+        }
+    }
+
     #[nativelink_test]
     async fn rejects_multiplex_request_id() {
         let dir = tempfile::tempdir().unwrap();
