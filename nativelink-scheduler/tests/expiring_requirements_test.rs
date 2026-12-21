@@ -18,7 +18,7 @@ use std::time::UNIX_EPOCH;
 
 use mock_instant::thread_local::MockClock;
 use nativelink_config::schedulers::{ExpiringRequirement, SimpleSpec};
-use nativelink_error::{Error, ResultExt};
+use nativelink_error::{Code, Error, ResultExt};
 use nativelink_macro::nativelink_test;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     StartExecute, UpdateForWorker, update_for_worker,
@@ -382,5 +382,39 @@ async fn no_lapse_wake_without_workers() -> Result<(), Error> {
     let _action = add_action(&scheduler, 1, DEDICATED).await?;
     scheduler.do_try_match_for_test().await?;
     assert_eq!(scheduler.next_wake_for_test(), None);
+    Ok(())
+}
+
+/// An action no worker could run even without the stamp, here for its OS,
+/// is judged as if it had no expiring requirement: it fails at the
+/// unsatisfiable timeout, and the client hears about the OS, not the stamp.
+#[nativelink_test]
+async fn unsatisfiable_without_the_stamp_fails_at_once() -> Result<(), Error> {
+    let scheduler = make_scheduler(&SimpleSpec {
+        unsatisfiable_action_timeout_s: 60,
+        ..spec(Some(DEDICATED))
+    });
+    let _general = add_worker_with(
+        &scheduler,
+        "general",
+        &[(ROLE, GENERAL), ("OSFamily", "Linux")],
+    )
+    .await?;
+    let action =
+        add_action_with(&scheduler, 1, &[(ROLE, DEDICATED), ("OSFamily", "Windows")]).await?;
+
+    scheduler.do_try_match_for_test().await?;
+    MockClock::advance(Duration::from_mins(1));
+    scheduler.do_try_match_for_test().await?;
+    let ActionStage::Completed(result) = stage_of(action.as_ref()).await? else {
+        panic!("the action should have failed before its stamp lapsed");
+    };
+    let err = result.error.expect("the action carries an error");
+    assert_eq!(err.code, Code::FailedPrecondition);
+    let message = err.message_string();
+    assert!(
+        message.contains("OSFamily") && !message.contains(ROLE),
+        "{message}"
+    );
     Ok(())
 }

@@ -321,15 +321,13 @@ fn typed_properties_for(
 }
 
 /// The raw properties a pass matches an action on: a pair an expiring
-/// requirement names is left out once the action has been queued that long.
+/// requirement names is left out once the action has `waited` that long.
 /// Also how long until the next pair still in force lapses.
 fn properties_in_force<'a>(
     raw: &'a HashMap<String, String>,
     expiring: &[ExpiringRequirement],
-    queued_at: SystemTime,
-    now: SystemTime,
+    waited: Duration,
 ) -> (Cow<'a, HashMap<String, String>>, Option<Duration>) {
-    let waited = now.duration_since(queued_at).unwrap_or_default();
     let mut in_force = Cow::Borrowed(raw);
     let mut lapses_in: Option<Duration> = None;
     for requirement in expiring {
@@ -430,6 +428,28 @@ impl SimpleScheduler {
             .filter_operations_tracked(filter)
             .await
             .err_tip(|| "In SimpleScheduler::get_queued_operations getting filter result")
+    }
+
+    /// An action's properties with every expiring pair left out, and why no
+    /// worker could run it so, if none could.
+    async fn lapsed_verdict(
+        &self,
+        raw: &HashMap<String, String>,
+        now: SystemTime,
+    ) -> Option<(PlatformProperties, Arc<UnsatisfiableReason>)> {
+        let (lapsed, _) = properties_in_force(raw, &self.expiring_requirements, Duration::MAX);
+        // A subset of pairs the pass has already typed, so this cannot fail.
+        let typed = typed_properties_for(
+            &self.typed_properties,
+            &self.platform_property_manager,
+            &lapsed,
+        )
+        .ok()?;
+        let reason = self
+            .worker_scheduler
+            .unsatisfiable_reason(&typed, now)
+            .await?;
+        Some((typed, reason))
     }
 
     pub async fn do_try_match_for_test(&self) -> Result<(), Error> {
@@ -714,8 +734,8 @@ impl SimpleScheduler {
             let (in_force, requirement_lapses_in) = properties_in_force(
                 &action_info.platform_properties,
                 expiring_requirements,
-                action_info.insert_timestamp,
-                now,
+                now.duration_since(action_info.insert_timestamp)
+                    .unwrap_or_default(),
             );
             let platform_properties =
                 typed_properties_for(typed_properties, platform_property_manager, &in_force)
@@ -1305,17 +1325,36 @@ impl SimpleScheduler {
                         result = result.merge(completed).merge(failed);
                     }
                 }
-                // A worker may take it once its expiring requirements lapse.
-                MatchOutcome::Unsatisfiable(_) if loaded.requirement_lapses_in.is_some() => {}
                 MatchOutcome::Unsatisfiable(reason) => {
+                    // An expiring requirement never fails an action by
+                    // itself: while one holds, judge the form it lapses to.
+                    let lapsed = if loaded.requirement_lapses_in.is_some() {
+                        let (lapsed, completed) = dispatches
+                            .while_waiting(self.lapsed_verdict(
+                                &loaded.action_info.inner.platform_properties,
+                                unsatisfiable_pass.now,
+                            ))
+                            .await;
+                        result = result.merge(completed);
+                        let Some(lapsed) = lapsed else {
+                            continue;
+                        };
+                        Some(lapsed)
+                    } else {
+                        None
+                    };
+                    let (platform_properties, reason) = lapsed.as_ref().map_or(
+                        (&loaded.action_info.platform_properties, &reason),
+                        |(properties, reason)| (properties, reason),
+                    );
                     let (failed, completed) = dispatches
                         .while_waiting(handle_unsatisfiable(
                             loaded.action_state_result.as_ref(),
                             matching_engine_state_manager,
                             workers,
-                            &loaded.action_info.platform_properties,
+                            platform_properties,
                             loaded.action_info.inner.insert_timestamp,
-                            &reason,
+                            reason,
                             &unsatisfiable_pass,
                         ))
                         .await;
