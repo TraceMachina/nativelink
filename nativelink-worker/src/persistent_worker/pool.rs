@@ -567,12 +567,14 @@ impl PersistentWorkerPool {
         root_action_directory: &Path,
         action_directory: &Path,
     ) -> Result<Lease, Error> {
-        let mut lease = self
-            .acquire_unstaged(key, root_action_directory, action_directory)
+        let (mut lease, spawned) = self
+            .acquire_process(key, root_action_directory, action_directory)
             .await?;
+        // A new process was started in an exec root staged for this action.
+        // Staging it again would remove what the tool has written since.
         let staged = match lease.worker().exec_root() {
-            Some(exec_root) => exec_root.stage(action_directory).await,
-            None => Ok(()),
+            Some(exec_root) if !spawned => exec_root.stage(action_directory).await,
+            _ => Ok(()),
         };
         if let Err(err) = staged {
             lease.release(false).await;
@@ -581,12 +583,13 @@ impl PersistentWorkerPool {
         Ok(lease)
     }
 
-    async fn acquire_unstaged(
+    /// A leased process, and whether it was spawned for this call.
+    async fn acquire_process(
         &self,
         key: WorkerKey,
         root_action_directory: &Path,
         action_directory: &Path,
-    ) -> Result<Lease, Error> {
+    ) -> Result<(Lease, bool), Error> {
         let deadline = tokio::time::Instant::now() + self.inner.config.acquire_timeout;
         let probe = loop {
             // Take an idle worker, or reserve a slot to spawn one, without
@@ -617,14 +620,15 @@ impl PersistentWorkerPool {
                         }
                         continue;
                     }
-                    return Ok(Lease {
+                    let lease = Lease {
                         inner: Some(LeaseInner {
                             worker,
                             pool: self.inner.clone(),
                             key,
                             probe: false,
                         }),
-                    });
+                    };
+                    return Ok((lease, false));
                 }
                 // An unproven key is tried by one process at a time. The
                 // rest wait for its first request to be answered, however
@@ -687,14 +691,15 @@ impl PersistentWorkerPool {
         };
         count_slot.disarm();
         info!(?key, probe, "Spawned new persistent worker");
-        Ok(Lease {
+        let lease = Lease {
             inner: Some(LeaseInner {
                 worker,
                 pool: self.inner.clone(),
                 key,
                 probe,
             }),
-        })
+        };
+        Ok((lease, true))
     }
 
     /// Runs `sweep_idle` on a timer until the pool is dropped. Without it an
@@ -1042,6 +1047,33 @@ mod tests {
             .unwrap()
             .unwrap();
         second.release(false).await;
+    }
+
+    /// A new process is started in an exec root staged for its action, and
+    /// is not staged again before it serves it; a process reused from the
+    /// idle set is restaged for the next action.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn staged_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let key = shell_worker_key(&script);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let mut lease = pool
+            .acquire(key.clone(), dir.path(), &action_dir(dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(lease.worker().exec_root().unwrap().stages(), 1);
+        lease.release(true).await;
+        let mut lease = pool
+            .acquire(key, dir.path(), &action_dir(dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(lease.worker().exec_root().unwrap().stages(), 2);
+        lease.release(false).await;
     }
 
     /// The pid a worker started by `FORKS_A_HELPER` wrote for its helper.

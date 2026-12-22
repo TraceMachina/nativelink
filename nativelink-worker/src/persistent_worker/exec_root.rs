@@ -50,6 +50,8 @@ pub const EXEC_ROOTS_DIR: &str = ".persistent-workers";
 #[derive(Debug)]
 pub struct ExecRoot {
     path: PathBuf,
+    #[cfg(test)]
+    stages: core::sync::atomic::AtomicUsize,
 }
 
 impl ExecRoot {
@@ -60,11 +62,20 @@ impl ExecRoot {
             .join(uuid::Uuid::new_v4().simple().to_string());
         fs::create_dir_all(&path)
             .err_tip(|| format!("Creating persistent worker exec root {}", path.display()))?;
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            #[cfg(test)]
+            stages: core::sync::atomic::AtomicUsize::new(0),
+        })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stages(&self) -> usize {
+        self.stages.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Make the exec root hold exactly the contents of `action_directory`:
@@ -72,6 +83,9 @@ impl ExecRoot {
     /// link cannot be made), symlinks recreated. A file already linked to
     /// the same inode is left alone, so the tool's files are untouched.
     pub async fn stage(&self, action_directory: &Path) -> Result<(), Error> {
+        #[cfg(test)]
+        self.stages
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let src = action_directory.to_path_buf();
         let dst = self.path.clone();
         spawn_blocking!("persistent_worker_stage", move || mirror(&src, &dst))
