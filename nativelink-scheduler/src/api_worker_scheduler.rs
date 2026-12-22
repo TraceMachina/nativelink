@@ -174,7 +174,7 @@ fn attempt_end_reason(update: &UpdateOperationType) -> Option<(AttemptEndReason,
         UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(result)) => {
             match result.error.as_ref() {
                 Some(err) if err.code == Code::DeadlineExceeded => {
-                    Some((AttemptEndReason::Timeout, err.message_string()))
+                    Some((AttemptEndReason::CommandTimeout, err.message_string()))
                 }
                 Some(err) if err.code == Code::FailedPrecondition => {
                     let message = err.message_string();
