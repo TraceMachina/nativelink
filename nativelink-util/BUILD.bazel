@@ -1,5 +1,6 @@
 load(
     "@rules_rust//rust:defs.bzl",
+    "rust_binary",
     "rust_doc",
     "rust_doc_test",
     "rust_library",
@@ -37,6 +38,7 @@ rust_library(
         "src/origin_event_publisher.rs",
         "src/platform_properties.rs",
         "src/proto_stream_utils.rs",
+        "src/rep_max_cdc.rs",
         "src/resource_info.rs",
         "src/retry.rs",
         "src/shutdown_guard.rs",
@@ -108,6 +110,19 @@ rust_library(
     ],
 )
 
+# Compares the FastCDC 2020 and RepMaxCDC chunking functions:
+#
+#   bazel run -c opt //nativelink-util:cdc-bench -- --help
+rust_binary(
+    name = "cdc-bench",
+    srcs = ["src/bin/cdc_bench.rs"],
+    deps = [
+        ":nativelink-util",
+        "@crates//:blake3",
+        "@crates//:fastcdc",
+    ],
+)
+
 rust_test_suite(
     name = "integration",
     timeout = "short",
@@ -130,6 +145,7 @@ rust_test_suite(
         "tests/origin_event_test.rs",
         "tests/platform_properties_tests.rs",
         "tests/proto_stream_utils_test.rs",
+        "tests/rep_max_cdc_test.rs",
         "tests/resource_info_test.rs",
         "tests/retry_test.rs",
         "tests/shutdown_guard_test.rs",
@@ -142,6 +158,7 @@ rust_test_suite(
         "tests/data/SekienAkashita.jpg",
         "tests/data/action_message_cachable_060.json",
         "tests/data/action_message_uncachable_060.json",
+        "tests/data/repmaxcdc_test_vectors.txt",
     ],
     data = ["//:Cargo.lock"],
     env = {"CARGO_LOCK_FOR_AUDIT": "$(rootpath //:Cargo.lock)"},
