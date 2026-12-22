@@ -1829,3 +1829,483 @@ async fn mount_selection_requires_an_input_directory() -> Result<(), Error> {
     assert!(!has_mountable_inputs(&cas, digest, &["alias".into()], None).await?);
     Ok(())
 }
+
+#[nativelink_test]
+async fn readonly_input_patterns_match_paths() -> Result<(), Error> {
+    use nativelink_worker::input_mounts::PathPatterns;
+
+    for invalid in [
+        "", "/sdk", "../sdk", "sdk/../x", "sdk//x", "./sdk", "sdk/", "sdk\\x", "sdk\0", "**",
+        "sdk/**", "a/**b/c", "a/b**/c",
+    ] {
+        assert!(
+            PathPatterns::parse(&[invalid.to_owned()]).is_err(),
+            "{invalid:?}"
+        );
+    }
+    assert!(PathPatterns::parse(&[])?.is_empty());
+
+    let patterns = PathPatterns::parse(&[
+        "external/sdk".into(),
+        "bazel-out/**/*.runfiles/*python_3_11*".into(),
+        "tools/*/bin".into(),
+    ])?;
+    for path in [
+        "external/sdk",
+        "bazel-out/k8/bin/t.runfiles/rules_python++python_3_11_aarch64",
+        "bazel-out/k8/bin/pkg/sub/t.runfiles/python_3_11",
+        // `**` also matches no directories at all.
+        "bazel-out/t.runfiles/python_3_11",
+        "tools/a/bin",
+    ] {
+        assert!(patterns.matches(Path::new(path)), "{path}");
+    }
+    for path in [
+        "external",
+        "external/sdk/include",
+        "external/sdk2",
+        "other/external/sdk",
+        "bazel-out/k8/bin/t.runfiles",
+        "bazel-out/k8/bin/t.runfiles/python_3_12",
+        "bazel-out/k8/bin/t.runfiles/_main/python_3_11",
+        "tools/bin",
+        "tools/a/b/bin",
+    ] {
+        assert!(!patterns.matches(Path::new(path)), "{path}");
+    }
+
+    // `*` may match nothing, may appear more than once, and never crosses `/`.
+    let stars = PathPatterns::parse(&["a*b*c".into(), "*".into()])?;
+    for (path, expected) in [
+        ("abc", true),
+        ("a-b-c", true),
+        ("abcbc", true),
+        ("ab", true),
+        ("a-b", true),
+        ("a/b/c", false),
+    ] {
+        assert_eq!(stars.matches(Path::new(path)), expected, "{path}");
+    }
+
+    // A walk can stop descending as soon as no pattern can match below.
+    let states = patterns.start();
+    assert!(!states.descend("external").is_dead());
+    assert!(states.descend("other").is_dead());
+    assert!(states.descend("external").descend("sdk").is_match());
+    assert!(states.descend("external").descend("sdk").is_dead());
+    let runfiles = states.descend("bazel-out").descend("a").descend("b");
+    assert!(!runfiles.is_dead() && !runfiles.is_match());
+    Ok(())
+}
+
+#[nativelink_test]
+async fn pattern_selection_reads_only_candidate_directories() -> Result<(), Error> {
+    use nativelink_proto::build::bazel::remote::execution::v2::Command;
+    use nativelink_worker::input_mounts::{PathPatterns, has_matching_inputs};
+
+    let store = MemoryStore::new(&MemorySpec::default());
+    let upload = async |directory: &ProtoDirectory| {
+        store
+            .update_oneshot(proto_digest(directory), directory.encode_to_vec().into())
+            .await
+            .map(|()| proto_digest(directory))
+    };
+    // Neither the SDK's contents nor the unrelated tree are in the store:
+    // selection has to decide without reading either.
+    let absent = ProtoDirectory {
+        directories: vec![DirectoryNode {
+            name: "never-read".into(),
+            digest: Some(proto_digest(&ProtoDirectory::default()).into()),
+        }],
+        ..Default::default()
+    };
+    let node = |name: &str, digest: DigestInfo| DirectoryNode {
+        name: name.into(),
+        digest: Some(digest.into()),
+    };
+    let config = upload(&ProtoDirectory {
+        directories: vec![node("sdk", proto_digest(&absent))],
+        ..Default::default()
+    })
+    .await?;
+    let out = upload(&ProtoDirectory {
+        directories: vec![node("k8-opt", config)],
+        ..Default::default()
+    })
+    .await?;
+    let root = upload(&ProtoDirectory {
+        directories: vec![node("out", out), node("unrelated", proto_digest(&absent))],
+        ..Default::default()
+    })
+    .await?;
+    let cas = make_cas_store(store.clone()).await;
+    let default_command = Command::default();
+    let matching = async |pattern: &str| {
+        has_matching_inputs(
+            &cas,
+            root,
+            &PathPatterns::parse(&[pattern.to_owned()])?,
+            &default_command,
+            None,
+        )
+        .await
+    };
+    assert!(matching("out/k8-opt/sdk").await?);
+    assert!(matching("out/*/sdk").await?);
+    assert!(matching("out/**/sdk").await?);
+    assert!(matching("out/**/k8-*").await?);
+    assert!(!matching("out/*/absent").await?);
+    assert!(!matching("out/sdk").await?);
+    assert!(!matching("elsewhere/**/sdk").await?);
+    // A leading `**` has to look everywhere, including where it cannot read.
+    assert!(matching("**/absent").await.is_err());
+
+    // Excluded matches (working_directory inside or output overlapping) must
+    // return false when no eligible match remains, without reading the
+    // excluded directory's contents if no deeper match is possible.
+    let patterns = PathPatterns::parse(&["out/*/sdk".into()])?;
+    assert!(
+        !has_matching_inputs(
+            &cas,
+            root,
+            &patterns,
+            &Command {
+                working_directory: "out/k8-opt/sdk/work".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?
+    );
+    assert!(
+        !has_matching_inputs(
+            &cas,
+            root,
+            &patterns,
+            &Command {
+                output_paths: vec!["out/k8-opt/sdk/generated".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await?
+    );
+    assert!(
+        !has_matching_inputs(
+            &cas,
+            root,
+            &patterns,
+            &Command {
+                output_paths: vec!["out/k8-opt".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await?
+    );
+    assert!(
+        !has_matching_inputs(
+            &cas,
+            root,
+            &patterns,
+            &Command {
+                output_paths: vec!["../escape".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await?
+    );
+
+    // When the first pattern hit is excluded, the pre-check must keep walking
+    // to find an eligible sibling match (and return false if both are excluded).
+    let sibling_a = upload(&ProtoDirectory {
+        directories: vec![node("sdk", proto_digest(&absent))],
+        ..Default::default()
+    })
+    .await?;
+    let sibling_b = upload(&ProtoDirectory {
+        directories: vec![node("sdk", proto_digest(&absent))],
+        ..Default::default()
+    })
+    .await?;
+    let two_out = upload(&ProtoDirectory {
+        directories: vec![node("a", sibling_a), node("b", sibling_b)],
+        ..Default::default()
+    })
+    .await?;
+    let two_root = upload(&ProtoDirectory {
+        directories: vec![node("out", two_out)],
+        ..Default::default()
+    })
+    .await?;
+    assert!(
+        has_matching_inputs(
+            &cas,
+            two_root,
+            &patterns,
+            &Command {
+                working_directory: "out/a/sdk".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?
+    );
+    assert!(
+        has_matching_inputs(
+            &cas,
+            two_root,
+            &patterns,
+            &Command {
+                output_paths: vec!["out/a/sdk/generated".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await?
+    );
+    assert!(
+        !has_matching_inputs(
+            &cas,
+            two_root,
+            &patterns,
+            &Command {
+                working_directory: "out/a/sdk".into(),
+                output_paths: vec!["../../../out/b/sdk/generated".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await?
+    );
+
+    // A nested match inside a directory excluded only by working_directory
+    // (on a different branch) is still eligible for `**/sdk`.
+    let nested_other = upload(&ProtoDirectory {
+        directories: vec![node("sdk", proto_digest(&absent))],
+        ..Default::default()
+    })
+    .await?;
+    let outer_sdk = upload(&ProtoDirectory {
+        directories: vec![
+            node("work", proto_digest(&absent)),
+            node("other", nested_other),
+        ],
+        ..Default::default()
+    })
+    .await?;
+    let nested_root = upload(&ProtoDirectory {
+        directories: vec![node("sdk", outer_sdk)],
+        ..Default::default()
+    })
+    .await?;
+    assert!(
+        has_matching_inputs(
+            &cas,
+            nested_root,
+            &PathPatterns::parse(&["**/sdk".into()])?,
+            &Command {
+                working_directory: "sdk/work".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?
+    );
+    Ok(())
+}
+
+/// A sealed cache builds trees that are used in place: no file shares an
+/// inode with the CAS, no directory accepts new entries, and the trees are
+/// still evicted and deleted like any other.
+#[cfg(unix)]
+#[nativelink_test]
+async fn sealed_entries_have_private_inodes_and_readonly_directories() -> Result<(), Error> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use nativelink_proto::build::bazel::remote::execution::v2::Command;
+    use nativelink_worker::input_mounts::{InputMounts, PathPatterns};
+
+    let slow = MemoryStore::new(&MemorySpec::default());
+    let (first_root, _, content) = seed_simple_nested(&slow, 10).await?;
+    let (second_root, _, _) = seed_simple_nested(&slow, 20).await?;
+    let cache_root = PathBuf::from(make_temp_path("sealed_cache"));
+    let config = DirectoryCacheConfig {
+        max_entries: 1,
+        cache_root: cache_root.clone(),
+        ..Default::default()
+    };
+    assert!(
+        DirectoryCache::new_sealed(
+            DirectoryCacheConfig {
+                experimental_subtree_caching: true,
+                ..config.clone()
+            },
+            make_cas_store(slow.clone()).await,
+        )
+        .await
+        .is_err(),
+        "sealed entries cannot be assembled from other entries"
+    );
+    let cache =
+        Arc::new(DirectoryCache::new_sealed(config, make_cas_store(slow.clone()).await).await?);
+
+    let first = cache.prepare_for_mount(first_root, None).await?;
+    let first_path = first.path().to_owned();
+    let file = first_path.join("mid/leaf/a.txt");
+    assert_eq!(tokio::fs::read(&file).await?, content);
+    let metadata = tokio::fs::metadata(&file).await?;
+    assert_eq!(
+        metadata.nlink(),
+        1,
+        "the file must not be a link to the CAS"
+    );
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o444);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt as MacMetadataExt;
+        assert_ne!(
+            metadata.st_flags() & libc::UF_IMMUTABLE,
+            0,
+            "sealed files must carry UF_IMMUTABLE on macOS"
+        );
+        // `chmod` and `utimensat` / `set_modified` must fail without advancing ctime.
+        assert!(
+            tokio::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
+                .await
+                .is_err(),
+            "chmod must fail on an immutable sealed file"
+        );
+        assert!(
+            std::fs::File::open(&file)?
+                .set_modified(std::time::SystemTime::now())
+                .is_err(),
+            "updating mtime must fail on an immutable sealed file"
+        );
+        let after = tokio::fs::metadata(&file).await?;
+        assert_eq!(
+            (after.ctime(), after.ctime_nsec()),
+            (metadata.ctime(), metadata.ctime_nsec()),
+            "failed metadata mutations must not move ctime"
+        );
+    }
+    for directory in ["", "mid", "mid/leaf"] {
+        let dir_meta = tokio::fs::metadata(first_path.join(directory)).await?;
+        let mode = dir_meta.permissions().mode();
+        assert_eq!(mode & 0o777, 0o555, "{directory:?}");
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::macos::fs::MetadataExt as MacMetadataExt;
+            assert_ne!(
+                dir_meta.st_flags() & libc::UF_IMMUTABLE,
+                0,
+                "sealed directory {directory:?} must carry UF_IMMUTABLE on macOS"
+            );
+        }
+    }
+    // A second user gets the same tree, not a rebuilt one.
+    let again = cache.prepare_for_mount(first_root, None).await?;
+    assert_eq!(again.path(), first_path);
+    assert_eq!(tokio::fs::metadata(&file).await?.ino(), metadata.ino());
+
+    assert!(
+        cache
+            .get_or_create(first_root, &cache_root.join("copy"))
+            .await
+            .is_err(),
+        "sealed entries are never copied into an action"
+    );
+
+    // Matching is per directory: only one that the command neither works
+    // inside nor writes into is prepared.
+    let patterns = Arc::new(PathPatterns::parse(&["**/sdk".into()])?);
+    let mounts = |command: Command| {
+        InputMounts::for_patterns(
+            cache.clone(),
+            patterns.clone(),
+            Path::new("/action"),
+            &command,
+        )
+    };
+    let selective = mounts(Command {
+        working_directory: "a/sdk/mid".into(),
+        output_paths: vec!["../../../b/sdk/generated".into(), "result".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    for (path, selected) in [
+        ("/action/c/sdk", true),
+        ("/action/sdk", true),
+        ("/action/a/sdk", false),
+        ("/action/b/sdk", false),
+        ("/action/c/other", false),
+        ("/action", false),
+        ("/elsewhere/sdk", false),
+    ] {
+        assert_eq!(
+            selective.prepare(Path::new(path), first_root, None).await?,
+            selected,
+            "{path}"
+        );
+    }
+    // A command whose outputs cannot be placed in the input root gets none.
+    assert!(
+        mounts(Command {
+            output_paths: vec!["../escape".into()],
+            ..Default::default()
+        })
+        .is_none()
+    );
+    drop(selective);
+
+    // With every pin released, a second tree evicts the first, and the
+    // read-only / immutable flags do not stop it from being deleted.
+    drop((first, again));
+    let second = cache.prepare_for_mount(second_root, None).await?;
+    let second_path = second.path().to_owned();
+    assert!(second_path.join("mid/leaf/a.txt").is_file());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut entries = tokio::fs::read_dir(&cache_root).await.unwrap();
+            let mut count = 0;
+            while entries.next_entry().await.unwrap().is_some() {
+                count += 1;
+            }
+            if count == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the evicted sealed tree must be deleted");
+    assert!(!first_path.exists());
+
+    // Startup orphan cleanup must also clear immutable flags and remove stale
+    // sealed trees left on disk.
+    drop((second, cache));
+    let _reopened = DirectoryCache::new_sealed(
+        DirectoryCacheConfig {
+            max_entries: 1,
+            cache_root: cache_root.clone(),
+            ..Default::default()
+        },
+        make_cas_store(slow).await,
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut entries = tokio::fs::read_dir(&cache_root).await.unwrap();
+            if entries.next_entry().await.unwrap().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("startup orphan sweep must delete stale sealed tree");
+    assert!(!second_path.exists());
+    nativelink_util::fs::remove_dir_all(&cache_root).await?;
+    Ok(())
+}
