@@ -626,8 +626,9 @@ impl PersistentWorkerPool {
                         }),
                     });
                 }
-                // An unproven key is tried by one process at a time; the
-                // rest wait for its verdict.
+                // An unproven key is tried by one process at a time. The
+                // rest wait for its first request to be answered, however
+                // long that request is, up to `acquire_timeout`.
                 if !entry.probing && entry.total_count < self.inner.config.max_workers_per_key {
                     // Reserve a slot before releasing the lock so a concurrent
                     // acquire can't over-commit.

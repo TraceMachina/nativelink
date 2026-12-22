@@ -1743,9 +1743,11 @@ pub struct PersistentWorkersConfig {
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub shutdown_grace_ms: u64,
 
-    /// Seconds an action waits for a worker process to come back when its
-    /// key is at `max_workers_per_key` with none idle, before it runs
-    /// one-shot instead. 0 takes the default.
+    /// Seconds an action waits for a worker process before it runs one-shot
+    /// instead: for one to come back when its key is at
+    /// `max_workers_per_key` with none idle, or for the key's first request
+    /// to be answered, since only one process starts for a key until then.
+    /// Lower it if first requests take long. 0 takes the default.
     /// Default: 30
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub acquire_timeout_s: u64,
