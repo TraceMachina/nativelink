@@ -299,22 +299,23 @@ async fn an_abandoned_queued_action_is_counted_once() -> Result<(), Error> {
     Ok(())
 }
 
-/// A queued action a filter pass finds its client gone from is completed
-/// there, and is counted once like any other.
+/// A queued action whose client a lookup by id finds gone is completed there,
+/// and is counted once like any other.
 #[nativelink_test]
-async fn a_queued_action_timed_out_by_a_filter_pass_is_counted_once() -> Result<(), Error> {
+async fn a_queued_action_timed_out_by_a_lookup_is_counted_once() -> Result<(), Error> {
     let _serial = SERIAL.lock().await;
     let recorder = install_recorder();
     MockClock::set_time(Duration::from_secs(NOW_TIME));
     let state_mgr = state_manager();
 
-    let (_operation_id, client) = queue(state_mgr.as_ref(), 4).await?;
+    let (operation_id, client) = queue(state_mgr.as_ref(), 4).await?;
     drop(client);
     MockClock::advance(CLIENT_ACTION_TIMEOUT + Duration::from_mins(1));
     let still_queued = MatchingEngineStateManager::filter_operations(
         state_mgr.as_ref(),
         OperationFilter {
             stages: OperationStageFlags::Queued,
+            operation_id: Some(operation_id),
             ..Default::default()
         },
     )
