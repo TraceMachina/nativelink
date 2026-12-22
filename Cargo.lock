@@ -3293,6 +3293,7 @@ dependencies = [
  "bitflags",
  "blake3",
  "bytes",
+ "fastcdc",
  "futures",
  "ginepro",
  "hex",

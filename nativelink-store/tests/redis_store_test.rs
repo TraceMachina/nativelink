@@ -34,8 +34,8 @@ use nativelink_store::cas_utils::ZERO_BYTE_DIGESTS;
 use nativelink_store::existence_cache_store::ExistenceCacheStore;
 use nativelink_store::redis_store::{
     ClusterRedisManager, DEFAULT_MAX_CHUNK_UPLOADS_PER_UPDATE, DEFAULT_MAX_COUNT_PER_CURSOR,
-    LUA_DELETE_IF_NOT_LENGTH_SCRIPT, LUA_VERSION_SET_SCRIPT, RedisStore, RedisSubscriptionManager,
-    decode_key,
+    LUA_DELETE_IF_NOT_LENGTH_SCRIPT, LUA_VERSION_SET_SCRIPT, RedisManager, RedisStore,
+    RedisSubscriptionManager, decode_key,
 };
 use nativelink_store::verify_store::VerifyStore;
 use nativelink_util::buf_channel::make_buf_channel_pair;
@@ -158,6 +158,26 @@ async fn make_mock_store_with_prefix(
 /// Lifetime `RedisStore` gives an upload's temp key when `key_ttl_s` is not
 /// set: `TEMP_KEY_TTL` in the store, one hour.
 const TEMP_TTL: i64 = 60 * 60;
+
+/// The streamed write (temp key, chunks, length check, publish) that
+/// `update_oneshot` used before it became one `SET`. The tests of that path
+/// drive it here.
+async fn update_streamed<'a>(
+    store: &'a impl StoreLike,
+    key: impl Into<StoreKey<'a>>,
+    data: Bytes,
+) -> Result<(), Error> {
+    let (mut tx, rx) = make_buf_channel_pair();
+    let len = u64::try_from(data.len()).unwrap();
+    let send = async move {
+        if !data.is_empty() {
+            tx.send(data).await?;
+        }
+        tx.send_eof()
+    };
+    futures::try_join!(send, store.update(key, rx, UploadSizeInfo::ExactSize(len)))?;
+    Ok(())
+}
 
 /// The first command of every upload: the temp key created with its
 /// lifetime, before any chunk lands.
@@ -299,7 +319,7 @@ async fn upload_and_get_data() -> Result<(), Error> {
 
     let store = make_mock_store(commands).await;
 
-    store.update_oneshot(digest, data.clone()).await.unwrap();
+    update_streamed(&store, digest, data.clone()).await.unwrap();
 
     let result = store.has(digest).await.unwrap();
     assert!(
@@ -342,7 +362,7 @@ async fn update_retries_after_transient_zero_length() -> Result<(), Error> {
 
     let store = make_mock_store(commands).await;
     // Must succeed despite the transient zero-length read.
-    store.update_oneshot(digest, data).await?;
+    update_streamed(&store, digest, data).await?;
     Ok(())
 }
 
@@ -381,7 +401,7 @@ async fn update_errors_when_length_never_matches() -> Result<(), Error> {
     ));
 
     let store = make_mock_store(commands).await;
-    let result = store.update_oneshot(digest, data).await;
+    let result = update_streamed(&store, digest, data).await;
     assert!(
         result.is_err(),
         "expected a Data length mismatch error after exhausting retries",
@@ -463,7 +483,7 @@ async fn update_retries_after_transient_write_error() -> Result<(), Error> {
 
     let store = make_mock_store(commands).await;
     // Must succeed despite the transient write error.
-    store.update_oneshot(digest, data).await?;
+    update_streamed(&store, digest, data).await?;
     Ok(())
 }
 
@@ -500,7 +520,7 @@ async fn upload_and_get_data_with_prefix() -> Result<(), Error> {
 
     let store = make_mock_store_with_prefix(commands, prefix.to_string()).await;
 
-    store.update_oneshot(digest, data.clone()).await.unwrap();
+    update_streamed(&store, digest, data.clone()).await.unwrap();
 
     let result = store.has(digest).await.unwrap();
     assert!(
@@ -603,7 +623,7 @@ async fn test_large_downloads_are_chunked() -> Result<(), Error> {
 
     let store = make_mock_store(commands).await;
 
-    store.update_oneshot(digest, data.clone()).await.unwrap();
+    update_streamed(&store, digest, data.clone()).await.unwrap();
 
     let result = store.has(digest).await.unwrap();
     assert!(
@@ -1116,16 +1136,15 @@ async fn test_health() {
                 "nativelink_store::redis_store::RedisStore<redis::aio::connection_manager::ConnectionManager, nativelink_store::redis_store::StandardRedisManager<redis::aio::connection_manager::ConnectionManager>>"
             );
             // The write path treats a timeout as retryable (a failover symptom),
-            // so it re-resolves the master and retries the first write, the
-            // temp key's creation, once before surfacing the error, hence
-            // the "(after reconnect)" prefix.
+            // so it re-resolves the master and sends the SET again before
+            // surfacing the error.
             assert!(
-                message.starts_with("Store.update_oneshot() failed: Error { code: DeadlineExceeded, messages: [\"Io: timed out\", \"(after reconnect) while creating temp key ("),
+                message.starts_with("Store.update_oneshot() failed: Error { code: DeadlineExceeded, messages: [\"Io: timed out\", \"While writing "),
                 "message: '{message}'"
             );
             logs_assert(|logs| {
                 for log in logs {
-                    if log.contains("check_health Store.update_oneshot() failed e=Error { code: DeadlineExceeded, messages: [\"Io: timed out\", \"(after reconnect) while creating temp key (") {
+                    if log.contains("check_health Store.update_oneshot() failed e=Error { code: DeadlineExceeded, messages: [\"Io: timed out\", \"While writing ") {
                         return Ok(())
                     }
                 }
@@ -3351,7 +3370,7 @@ async fn update_sets_a_ttl_when_configured() -> Result<(), Error> {
         Duration::from_secs(TTL_SECONDS),
     )
     .await;
-    store.update_oneshot(digest, data).await?;
+    update_streamed(&store, digest, data).await?;
     let size = store.has(digest).await?;
     assert_eq!(size, Some(2), "the value must survive the expiry being set");
     Ok(())
@@ -3388,7 +3407,7 @@ async fn update_retries_the_publish_after_a_failover() -> Result<(), Error> {
         Duration::from_secs(TTL_SECONDS),
     )
     .await;
-    store.update_oneshot(digest, data).await?;
+    update_streamed(&store, digest, data).await?;
     Ok(())
 }
 
@@ -3422,7 +3441,7 @@ async fn update_retries_the_length_check_after_a_failover() -> Result<(), Error>
         publish(&temp_key, &real_key),
     ])
     .await;
-    store.update_oneshot(digest, data).await?;
+    update_streamed(&store, digest, data).await?;
     Ok(())
 }
 
@@ -3447,7 +3466,7 @@ async fn update_leaves_the_real_key_without_a_ttl_by_default() -> Result<(), Err
         publish(&temp_key, &real_key),
     ])
     .await;
-    store.update_oneshot(digest, data).await?;
+    update_streamed(&store, digest, data).await?;
     Ok(())
 }
 
@@ -3483,7 +3502,7 @@ async fn update_deletes_the_temp_key_when_the_upload_fails() -> Result<(), Error
         ),
     ])
     .await;
-    let result = store.update_oneshot(digest, data).await;
+    let result = update_streamed(&store, digest, data).await;
     assert!(result.is_err(), "the write error must fail the upload");
     assert_eq!(store.has(digest).await?, None);
     Ok(())
@@ -3566,7 +3585,7 @@ async fn update_refuses_a_temp_key_that_lost_its_ttl() -> Result<(), Error> {
         ),
     ])
     .await;
-    let err = store.update_oneshot(digest, data).await.unwrap_err();
+    let err = update_streamed(&store, digest, data).await.unwrap_err();
     assert_eq!(err.code, Code::Aborted, "{err:?}");
     assert!(err.to_string().contains("lost its temp key"), "{err:?}");
     assert_eq!(store.has(digest).await?, None);
@@ -3605,7 +3624,7 @@ async fn a_chunk_that_finds_its_temp_key_gone_deletes_it_and_fails() -> Result<(
         ),
     ])
     .await;
-    let err = store.update_oneshot(digest, data).await.unwrap_err();
+    let err = update_streamed(&store, digest, data).await.unwrap_err();
     assert_eq!(err.code, Code::Aborted, "{err:?}");
     assert!(
         err.to_string().contains("found the temp key gone"),
@@ -3649,7 +3668,7 @@ async fn a_publish_whose_reply_was_lost_is_accepted_on_retry() -> Result<(), Err
         MockCmd::new(redis::cmd("STRLEN").arg(&real_key), Ok(Value::Int(2))),
     ])
     .await;
-    store.update_oneshot(digest, data).await?;
+    update_streamed(&store, digest, data).await?;
     Ok(())
 }
 
@@ -3685,7 +3704,7 @@ async fn a_lost_publish_whose_final_key_is_not_the_upload_fails() -> Result<(), 
         MockCmd::new(redis::cmd("DEL").arg(&temp_key), Ok(Value::Int(0))),
     ])
     .await;
-    let err = store.update_oneshot(digest, data).await.unwrap_err();
+    let err = update_streamed(&store, digest, data).await.unwrap_err();
     assert_eq!(err.code, Code::Aborted, "{err:?}");
     assert!(err.to_string().contains("is not it"), "{err:?}");
     Ok(())
@@ -3720,7 +3739,7 @@ async fn update_refuses_a_key_that_expired_as_it_was_published() -> Result<(), E
         ),
     ])
     .await;
-    let err = store.update_oneshot(digest, data).await.unwrap_err();
+    let err = update_streamed(&store, digest, data).await.unwrap_err();
     assert_eq!(err.code, Code::Aborted, "{err:?}");
     assert!(err.to_string().contains("expired"), "{err:?}");
     assert_eq!(store.has(digest).await?, None);
@@ -4614,5 +4633,482 @@ async fn redis_declares_itself_a_cache_tier_and_wrappers_forward_it() -> Result<
             .optimized_for(StoreOptimizations::CacheTier)
     );
     assert!(!store.optimized_for(StoreOptimizations::NoopUpdates));
+    Ok(())
+}
+
+async fn make_mock_store_with_channel(
+    commands: Vec<MockCmd>,
+    key_ttl: Option<Duration>,
+) -> RedisStore<MockRedisConnection, ClusterRedisManager<MockRedisConnection>> {
+    let mut commands = commands;
+    commands.insert(
+        0,
+        MockCmd::new(
+            redis::cmd("SCRIPT").arg("LOAD").arg(LUA_VERSION_SET_SCRIPT),
+            Ok(FAKE_SCRIPT_SHA),
+        ),
+    );
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let manager = ClusterRedisManager::new(MockRedisConnection::new(commands))
+        .await
+        .unwrap();
+    RedisStore::new_from_builder_and_parts(
+        Some("BEP".to_string()),
+        mock_uuid_generator,
+        String::new(),
+        DEFAULT_READ_CHUNK_SIZE,
+        DEFAULT_MAX_CHUNK_UPLOADS_PER_UPDATE,
+        DEFAULT_SCAN_COUNT,
+        DEFAULT_MAX_PERMITS,
+        DEFAULT_MAX_COUNT_PER_CURSOR,
+        Duration::from_secs(4),
+        key_ttl,
+        rx,
+        manager,
+    )
+    .await
+    .unwrap()
+}
+
+const EVENT_KEY: &str = "BepEvent:be:build:invocation:7";
+
+/// `SET` of the whole value, with `EX` when the store has a TTL, and the
+/// change notice behind it when `notice` is set.
+fn set_and_notice(key: &str, data: &[u8], ttl_secs: Option<i64>, notice: bool) -> redis::Pipeline {
+    let mut write = redis::pipe();
+    write.cmd("SET").arg(key).arg(data);
+    if let Some(ttl_secs) = ttl_secs {
+        write.arg("EX").arg(ttl_secs);
+    }
+    if notice {
+        write.cmd("PUBLISH").arg("BEP").arg(key);
+    }
+    write
+}
+
+/// The reply Redis gives a command it refuses.
+fn refused(reply: &str) -> Value {
+    let value = redis::parse_redis_value(format!("-{reply}\r\n").as_bytes()).unwrap();
+    assert!(matches!(value, Value::ServerError(_)), "{value:?}");
+    value
+}
+
+fn connection_reset() -> RedisError {
+    RedisError::from(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "connection reset by peer",
+    ))
+}
+
+// A value in memory is one request: the SET and its change notice, not the
+// streamed path's temp key, chunk, length check and rename. The mock answers
+// exactly the requests listed, so a second one fails the test.
+#[nativelink_test]
+async fn update_oneshot_is_one_set_and_its_notice() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![MockCmd::with_values(
+            set_and_notice(EVENT_KEY, &data, None, true),
+            Ok(vec![Value::Okay, Value::Int(1)]),
+        )],
+        None,
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await
+}
+
+// With `key_ttl_s` the SET carries the TTL, counted from the write, as the
+// streamed path's EXPIRE after its rename does.
+#[nativelink_test]
+async fn update_oneshot_sets_the_store_ttl() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![MockCmd::with_values(
+            set_and_notice(EVENT_KEY, &data, Some(90), true),
+            Ok(vec![Value::Okay, Value::Int(1)]),
+        )],
+        Some(Duration::from_secs(90)),
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await
+}
+
+// Without a channel there is nothing to announce, and the key carries the
+// store's prefix as every other write's does.
+#[nativelink_test]
+async fn update_oneshot_without_a_channel_is_one_set() -> Result<(), Error> {
+    let data = Bytes::from_static(b"value");
+    let store = make_mock_store_with_prefix(
+        vec![MockCmd::with_values(
+            set_and_notice(&format!("prefix:{EVENT_KEY}"), &data, None, false),
+            Ok(vec![Value::Okay]),
+        )],
+        "prefix:".to_string(),
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await
+}
+
+#[nativelink_test]
+async fn update_oneshot_writes_nothing_for_the_empty_digest() -> Result<(), Error> {
+    let store = make_mock_store_with_channel(vec![], None).await;
+    store
+        .update_oneshot(ZERO_BYTE_DIGESTS[0], Bytes::new())
+        .await
+}
+
+// A failover mid-write sends the same SET again on the new connection, after
+// a pause that doubles.
+#[nativelink_test(start_paused = true)]
+async fn update_oneshot_retries_after_a_transient_error() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Err::<Vec<Value>, _>(connection_reset()),
+            ),
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Ok(vec![Value::Okay, Value::Int(1)]),
+            ),
+        ],
+        None,
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data.clone()).await
+}
+
+// A master that was demoted refuses the SET with READONLY; the write is sent
+// again, so its notice goes out twice, once from the replica that refused it.
+#[nativelink_test(start_paused = true)]
+async fn update_oneshot_retries_a_set_a_replica_refused() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Ok(vec![
+                    refused("READONLY You can't write against a read only replica."),
+                    Value::Int(0),
+                ]),
+            ),
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Ok(vec![Value::Okay, Value::Int(1)]),
+            ),
+        ],
+        None,
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await
+}
+
+// Attempts 0.2 s apart, doubling up to 2 s, until the deadline (20 s with
+// the default command timeout): thirteen, the last at 19 s. A fourteenth
+// would succeed, so a loop that outlives its deadline fails here.
+#[nativelink_test(start_paused = true)]
+async fn update_oneshot_retries_until_its_deadline() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let mut commands: Vec<MockCmd> = (0..13)
+        .map(|_| {
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Err::<Vec<Value>, _>(connection_reset()),
+            )
+        })
+        .collect();
+    commands.push(MockCmd::with_values(
+        set_and_notice(EVENT_KEY, &data, None, true),
+        Ok(vec![Value::Okay, Value::Int(1)]),
+    ));
+    let store = make_mock_store_with_channel(commands, None).await;
+    let start = tokio::time::Instant::now();
+    let err = store
+        .update_oneshot(EVENT_KEY, data)
+        .await
+        .expect_err("the deadline must end the write");
+    assert!(
+        err.to_string().contains(&format!(
+            "While writing {EVENT_KEY} in RedisStore::update_oneshot: no answer within 20s over 13 attempts"
+        )),
+        "{err:?}"
+    );
+    assert_eq!(start.elapsed(), Duration::from_secs(20));
+    Ok(())
+}
+
+/// Hands out one mock connection, and refuses to reconnect until `back_at`,
+/// as a Redis whose pod is being replaced does.
+struct ReconnectRefusedUntil {
+    connection: MockRedisConnection,
+    back_at: tokio::time::Instant,
+    script: redis::Script,
+}
+
+impl RedisManager<MockRedisConnection> for ReconnectRefusedUntil {
+    async fn get_connection(&self) -> Result<(MockRedisConnection, uuid::Uuid), Error> {
+        Ok((self.connection.clone(), uuid::Uuid::nil()))
+    }
+
+    async fn reconnect(
+        &self,
+        uuid: uuid::Uuid,
+    ) -> Result<(MockRedisConnection, uuid::Uuid), Error> {
+        if tokio::time::Instant::now() < self.back_at {
+            return Err(make_err!(
+                Code::Unavailable,
+                "Io: Connection refused (os error 111)"
+            ));
+        }
+        Ok((self.connection.clone(), uuid))
+    }
+
+    fn update_script(&self, key: &str) -> redis::ScriptInvocation<'_> {
+        self.script.key(key)
+    }
+
+    async fn psubscribe(&self, _pattern: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+// Redis goes away and comes back after 70 % of the 20 s deadline. Every
+// attempt and every reconnect before that fails; the attempt at 15 s lands.
+#[nativelink_test(start_paused = true)]
+async fn update_oneshot_lands_when_redis_returns_late_in_its_deadline() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let mut commands: Vec<MockCmd> = (0..10)
+        .map(|_| {
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Err::<Vec<Value>, _>(connection_reset()),
+            )
+        })
+        .collect();
+    commands.push(MockCmd::with_values(
+        set_and_notice(EVENT_KEY, &data, None, true),
+        Ok(vec![Value::Okay, Value::Int(1)]),
+    ));
+    let start = tokio::time::Instant::now();
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let store = RedisStore::new_from_builder_and_parts(
+        Some("BEP".to_string()),
+        mock_uuid_generator,
+        String::new(),
+        DEFAULT_READ_CHUNK_SIZE,
+        DEFAULT_MAX_CHUNK_UPLOADS_PER_UPDATE,
+        DEFAULT_SCAN_COUNT,
+        DEFAULT_MAX_PERMITS,
+        DEFAULT_MAX_COUNT_PER_CURSOR,
+        Duration::from_secs(4),
+        None,
+        rx,
+        ReconnectRefusedUntil {
+            connection: MockRedisConnection::new(commands),
+            back_at: start + Duration::from_secs(14),
+            script: redis::Script::new(LUA_VERSION_SET_SCRIPT),
+        },
+    )
+    .await?;
+    let writing = tokio::time::Instant::now();
+    store.update_oneshot(EVENT_KEY, data).await?;
+    // The timer wheel's millisecond ticks add a few milliseconds over ten pauses.
+    let waited = writing.elapsed();
+    assert!(
+        waited >= Duration::from_secs(15) && waited < Duration::from_millis(15_100),
+        "waited {waited:?}"
+    );
+    Ok(())
+}
+
+/// Hands out one mock connection, except that the first caller waits a
+/// minute for it, as a call stuck on a dead master does.
+struct FirstConnectionHangs {
+    connection: MockRedisConnection,
+    hung: core::sync::atomic::AtomicBool,
+    script: redis::Script,
+}
+
+impl RedisManager<MockRedisConnection> for FirstConnectionHangs {
+    async fn get_connection(&self) -> Result<(MockRedisConnection, uuid::Uuid), Error> {
+        if !self.hung.swap(true, core::sync::atomic::Ordering::SeqCst) {
+            sleep(Duration::from_mins(1)).await;
+        }
+        Ok((self.connection.clone(), uuid::Uuid::nil()))
+    }
+
+    async fn reconnect(
+        &self,
+        uuid: uuid::Uuid,
+    ) -> Result<(MockRedisConnection, uuid::Uuid), Error> {
+        Ok((self.connection.clone(), uuid))
+    }
+
+    fn update_script(&self, key: &str) -> redis::ScriptInvocation<'_> {
+        self.script.key(key)
+    }
+
+    async fn psubscribe(&self, _pattern: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+// With one client permit held by a call stuck on Redis for a minute (here an
+// existence check, which has no deadline), the write queued behind it waits
+// for the permit as long as it takes, then has its whole deadline for Redis:
+// it lands at 60 s instead of failing at 20 s without having sent anything.
+#[nativelink_test(start_paused = true)]
+async fn update_oneshot_deadline_starts_after_the_client_permit() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let store = RedisStore::new_from_builder_and_parts(
+        Some("BEP".to_string()),
+        mock_uuid_generator,
+        String::new(),
+        DEFAULT_READ_CHUNK_SIZE,
+        DEFAULT_MAX_CHUNK_UPLOADS_PER_UPDATE,
+        DEFAULT_SCAN_COUNT,
+        1,
+        DEFAULT_MAX_COUNT_PER_CURSOR,
+        Duration::from_secs(4),
+        None,
+        rx,
+        FirstConnectionHangs {
+            connection: MockRedisConnection::new(vec![
+                MockCmd::with_values(
+                    redis::pipe()
+                        .cmd("STRLEN")
+                        .arg("held")
+                        .cmd("EXISTS")
+                        .arg("held"),
+                    Ok(vec![Value::Int(0), Value::Boolean(false)]),
+                ),
+                MockCmd::with_values(
+                    set_and_notice("queued", &data, None, true),
+                    Ok(vec![Value::Okay, Value::Int(1)]),
+                ),
+            ]),
+            hung: core::sync::atomic::AtomicBool::new(false),
+            script: redis::Script::new(LUA_VERSION_SET_SCRIPT),
+        },
+    )
+    .await?;
+    let start = tokio::time::Instant::now();
+    let (held, queued) = futures::join!(store.has("held"), async {
+        sleep(Duration::from_millis(1)).await;
+        store.update_oneshot("queued", data.clone()).await
+    });
+    assert_eq!(held?, None);
+    queued?;
+    assert!(start.elapsed() >= Duration::from_mins(1));
+    Ok(())
+}
+
+// A SET Redis refuses for good (here a full Redis with noeviction) fails the
+// write at once; the next request would succeed, so a retry fails the test.
+#[nativelink_test]
+async fn update_oneshot_fails_when_redis_refuses_the_set() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Ok(vec![
+                    refused("OOM command not allowed when used memory > 'maxmemory'."),
+                    Value::Int(1),
+                ]),
+            ),
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Ok(vec![Value::Okay, Value::Int(1)]),
+            ),
+        ],
+        None,
+    )
+    .await;
+    let err = store
+        .update_oneshot(EVENT_KEY, data)
+        .await
+        .expect_err("a refused SET must fail the write");
+    assert!(err.to_string().contains("OOM"), "{err:?}");
+    Ok(())
+}
+
+// A notice Redis refuses does not undo a SET that landed: the write stands
+// and the refusal is logged, as on the streamed path.
+#[nativelink_test]
+async fn update_oneshot_keeps_a_write_whose_notice_was_refused() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![MockCmd::with_values(
+            set_and_notice(EVENT_KEY, &data, None, true),
+            Ok(vec![
+                Value::Okay,
+                refused("NOPERM User has no permissions to access the 'BEP' channel"),
+            ]),
+        )],
+        None,
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await?;
+    assert!(logs_contain("Could not publish a change notice"));
+    Ok(())
+}
+
+// In cluster mode redis-rs refuses the pair before sending it unless the key
+// and the channel hash to one slot. The SET then goes alone and the notice
+// after it, two requests instead of one.
+#[nativelink_test]
+async fn update_oneshot_sends_the_notice_apart_when_cluster_slots_differ() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Err::<Vec<Value>, _>(RedisError::from((
+                    redis::ErrorKind::Server(redis::ServerErrorKind::CrossSlot),
+                    "Received crossed slots in pipeline",
+                ))),
+            ),
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, false),
+                Ok(vec![Value::Okay]),
+            ),
+            MockCmd::new(
+                redis::cmd("PUBLISH").arg("BEP").arg(EVENT_KEY),
+                Ok(Value::Int(1)),
+            ),
+        ],
+        None,
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await
+}
+
+// A master that takes the connection and never answers fails the write
+// within twice the command timeout, retries included, as the staged write
+// did: one attempt times out, the next is cut short by the deadline.
+#[nativelink_test]
+async fn update_oneshot_fails_within_its_deadline_when_redis_never_answers() -> Result<(), Error> {
+    let port = make_fake_redis().await;
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{port}/")],
+        command_timeout_ms: 1000,
+        ..Default::default()
+    })
+    .await?;
+    let start = std::time::Instant::now();
+    let err = store
+        .update_oneshot(EVENT_KEY, Bytes::from_static(b"event"))
+        .await
+        .expect_err("a master that never answers must fail the write");
+    let waited = start.elapsed();
+    assert_eq!(err.code, Code::DeadlineExceeded, "{err:?}");
+    assert!(err.to_string().contains("over 2 attempts"), "{err:?}");
+    assert!(
+        waited < Duration::from_millis(2_500),
+        "waited {waited:?} past the 2 s deadline"
+    );
     Ok(())
 }
