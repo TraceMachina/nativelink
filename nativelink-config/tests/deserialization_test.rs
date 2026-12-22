@@ -931,6 +931,38 @@ fn property_modifier_default_refuses_unknown_fields() {
 }
 
 #[test]
+fn property_modifier_add_when_present_parses() {
+    use nativelink_config::schedulers::{PropertyModification, PropertyModifierSpec};
+
+    let spec: PropertyModifierSpec = serde_json5::from_str(
+        r#"{
+            modifications: [
+                { add_when_present: { when_present: "persistentWorkerKey", name: "pool-role", value: "persistent-workers" } },
+                { default: { name: "pool-role", value: "general" } },
+            ],
+            scheduler: { simple: {} },
+        }"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            spec.modifications.as_slice(),
+            [PropertyModification::AddWhenPresent(addition), PropertyModification::Default(_)]
+                if addition.when_present == "persistentWorkerKey"
+                    && addition.name == "pool-role"
+                    && addition.value == "persistent-workers"
+        ),
+        "{spec:?}"
+    );
+    assert!(
+        serde_json5::from_str::<PropertyModification>(
+            r#"{ add_when_present: { name: "pool-role", value: "persistent-workers" } }"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn chunking_function_names_and_defaults() {
     use nativelink_config::cas_server::{CasChunkingConfig, CasChunkingParams};
 
@@ -975,4 +1007,41 @@ fn chunking_function_names_and_defaults() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn simple_spec_expiring_requirements() {
+    use nativelink_config::schedulers::SimpleSpec;
+
+    let empty: SimpleSpec = serde_json5::from_str("{}").unwrap();
+    assert!(empty.expiring_requirements.is_empty());
+
+    let spec: SimpleSpec = serde_json5::from_str(
+        r#"{
+            expiring_requirements: [
+                { name: "pool-role", value: "persistent-workers", after_s: 180 },
+                { name: "zone", after_s: "2m" },
+            ],
+        }"#,
+    )
+    .unwrap();
+    let [stamped, any_value] = spec.expiring_requirements.as_slice() else {
+        panic!("{spec:?}");
+    };
+    assert_eq!(stamped.name, "pool-role");
+    assert_eq!(stamped.value.as_deref(), Some("persistent-workers"));
+    assert_eq!(stamped.after_s, 180);
+    assert_eq!(any_value.value, None);
+    assert_eq!(any_value.after_s, 120);
+
+    assert!(
+        serde_json5::from_str::<SimpleSpec>(
+            r#"{ expiring_requirements: [{ name: "pool-role", value: "persistent-workers" }] }"#
+        )
+        .is_err()
+    );
+    let ten_years = r#"{ expiring_requirements: [{ name: "pool-role", after_s: 315360000 }] }"#;
+    assert!(serde_json5::from_str::<SimpleSpec>(ten_years).is_ok());
+    let longer = r#"{ expiring_requirements: [{ name: "pool-role", after_s: 315360001 }] }"#;
+    assert!(serde_json5::from_str::<SimpleSpec>(longer).is_err());
 }

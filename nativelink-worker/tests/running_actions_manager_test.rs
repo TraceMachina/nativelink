@@ -47,6 +47,7 @@ mod tests {
     };
     use nativelink_config::stores::{
         EvictionPolicy, FastSlowSpec, FilesystemSpec, MemorySpec, StoreDirection, StoreSpec,
+        VerifySpec,
     };
     #[cfg(any(target_family = "unix", target_os = "windows"))]
     use nativelink_error::make_err;
@@ -73,6 +74,7 @@ mod tests {
     use nativelink_store::fast_slow_store::FastSlowStore;
     use nativelink_store::filesystem_store::FilesystemStore;
     use nativelink_store::memory_store::MemoryStore;
+    use nativelink_store::verify_store::VerifyStore;
     #[cfg(target_family = "unix")]
     use nativelink_util::action_messages::DirectoryInfo;
     #[cfg(target_family = "unix")]
@@ -7830,6 +7832,31 @@ exit 0
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[nativelink_test]
+    async fn a_fault_of_the_actions_own_is_its_exit_not_a_kill()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use nativelink_worker::running_actions_manager::signal_exit_code;
+
+        const SIGKILL: i32 = 9;
+        const SIGSEGV: i32 = 11;
+        assert_eq!(
+            classify_outcome(None, Some(SIGSEGV), 1000, Some(1000)),
+            (ResourceOutcome::Completed, false)
+        );
+        assert_eq!(signal_exit_code(None, Some(SIGSEGV)), 139);
+        assert_eq!(
+            classify_outcome(Some(KillReason::Timeout), Some(SIGSEGV), 0, None),
+            (ResourceOutcome::KilledTimeout, false)
+        );
+        assert_eq!(
+            signal_exit_code(Some(KillReason::Timeout), Some(SIGSEGV)),
+            9
+        );
+        assert_eq!(signal_exit_code(None, Some(SIGKILL)), 9);
+        Ok(())
+    }
+
     /// Output past the cap spills to disk and is uploaded whole; the worker
     /// keeps only the cap in memory.
     #[cfg(target_family = "unix")]
@@ -9373,6 +9400,85 @@ exec \"$@\"
         };
         let retrieved_result = get_and_decode_digest::<HistoricalExecuteResponse>(
             cas_store.as_ref(),
+            historical_digest.into(),
+        )
+        .await?;
+        assert_eq!(retrieved_result.action_digest, Some(action_digest.into()));
+
+        Ok(())
+    }
+
+    // The caller's context does not name the action's digest function, as on
+    // the worker's save task, so the store must still hash with the one given.
+    #[nativelink_test]
+    async fn blake3_failure_uploads_historical_results_to_a_verifying_cas()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (_, _, cas_store, _) = setup_stores().await?;
+        let historical = MemoryStore::new(&MemorySpec::default());
+        let verifying = VerifyStore::new(
+            &VerifySpec {
+                backend: StoreSpec::Memory(MemorySpec::default()),
+                verify_size: true,
+                verify_hash: true,
+            },
+            Store::new(historical.clone()),
+        );
+
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory: String::new(),
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store,
+                ac_store: None,
+                historical_store: Store::new(verifying),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    #[expect(
+                        clippy::literal_string_with_formatting_args,
+                        reason = "passed to `formatx` crate for runtime interpretation"
+                    )]
+                    failure_message_template: "{historical_results_hash}-{historical_results_size}"
+                        .to_string(),
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            })?);
+
+        let action_digest = DigestInfo::new([2u8; 32], 32);
+        let mut action_result = ActionResult {
+            exit_code: 1,
+            ..ActionResult::default()
+        };
+        running_actions_manager
+            .cache_action_result(
+                action_digest,
+                &mut action_result,
+                DigestHasherFunc::Blake3,
+                false,
+            )
+            .await?;
+
+        let (historical_results_hash, historical_results_size) = action_result
+            .message
+            .split_once('-')
+            .expect("Message should be in format {hash}-{size}");
+        let historical_digest = DigestInfo::try_new(
+            historical_results_hash,
+            historical_results_size.parse::<i64>()?,
+        )?;
+        let retrieved_result = get_and_decode_digest::<HistoricalExecuteResponse>(
+            historical.as_ref(),
             historical_digest.into(),
         )
         .await?;
@@ -11307,6 +11413,28 @@ done
             properties: &[(&str, &str)],
             timeout: Option<Duration>,
         ) -> Result<(String, i32), Error> {
+            let (result, _) = self.run_full(worker, properties, timeout).await?;
+            let Some(output) = result.output_files.first() else {
+                return Ok((String::new(), result.exit_code));
+            };
+            let content = self
+                .slow_store
+                .as_ref()
+                .get_part_unchunked(output.digest, 0, None)
+                .await?;
+            Ok((
+                String::from_utf8_lossy(&content).into_owned(),
+                result.exit_code,
+            ))
+        }
+
+        /// The whole result, and the usage the action reported.
+        async fn run_full(
+            &self,
+            worker: &str,
+            properties: &[(&str, &str)],
+            timeout: Option<Duration>,
+        ) -> Result<(ActionResult, Option<ActionResourceUsage>), Error> {
             let platform = Platform {
                 properties: properties
                     .iter()
@@ -11386,19 +11514,8 @@ done
                     },
                 )
                 .await?;
-            let result = run_action(running_action).await?;
-            let Some(output) = result.output_files.first() else {
-                return Ok((String::new(), result.exit_code));
-            };
-            let content = self
-                .slow_store
-                .as_ref()
-                .get_part_unchunked(output.digest, 0, None)
-                .await?;
-            Ok((
-                String::from_utf8_lossy(&content).into_owned(),
-                result.exit_code,
-            ))
+            let result = run_action(running_action.clone()).await?;
+            Ok((result, running_action.resource_usage()))
         }
     }
 
@@ -11527,24 +11644,33 @@ done
         Ok(())
     }
 
+    /// A pooled action that runs out of time ends the way a one-shot one
+    /// does: a completed attempt that carries `DeadlineExceeded`, which the
+    /// scheduler reports instead of retrying. A hang is no proof the tool is
+    /// not a worker, so the next action is pooled again.
     #[nativelink_test]
     #[cfg(target_family = "unix")]
-    async fn persistent_worker_timeout_does_not_demote_the_tool()
-    -> Result<(), Box<dyn core::error::Error>> {
+    async fn pooled_timeout_is_a_result() -> Result<(), Box<dyn core::error::Error>> {
         let harness = PersistentWorkerHarness::new().await?;
-        // Started as a worker, it waits on stdin until the deadline. That is
-        // not proof it is not a worker, so the retry tries the pool again
-        // and also runs out of time, instead of being forced one-shot.
         let hangs = COUNTING_WORKER.replace("PERSISTENT_EXIT", "exec sleep 600");
         let timeout = Some(Duration::from_secs(1));
         for _ in 0..2 {
-            let result = harness
-                .run_with_timeout(&hangs, &WORKER_PROPERTIES, timeout)
-                .await;
-            let err = result.expect_err("a hang should hit the deadline");
-            assert!(
-                err.to_string().contains("did not respond"),
-                "expected a dispatch deadline, got {err:?}"
+            let (result, usage) = Box::pin(harness.run_full(&hangs, &WORKER_PROPERTIES, timeout))
+                .await
+                .expect("a timeout is a result, not a failed attempt");
+            let err = result
+                .error
+                .as_ref()
+                .expect("the result carries the timeout");
+            assert_eq!(err.code, Code::DeadlineExceeded, "{err}");
+            assert!(err.to_string().contains("timed out"), "{err}");
+            // Not run one-shot, which would have exited 0.
+            assert_eq!(result.exit_code, 9, "{result:?}");
+            let usage = usage.expect("a timed-out pooled action reports its usage");
+            assert_eq!(
+                usage.outcome,
+                ResourceOutcome::KilledTimeout as i32,
+                "{usage:?}"
             );
         }
         Ok(())

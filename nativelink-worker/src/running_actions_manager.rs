@@ -76,6 +76,7 @@ use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
 use nativelink_util::store_trait::{Store, StoreDriver, StoreLike, UploadSizeInfo, blob_presence};
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn, spawn_blocking};
+use opentelemetry::context::{Context, FutureExt as _};
 use parking_lot::Mutex;
 use prost::Message;
 use relative_path::RelativePath;
@@ -173,9 +174,43 @@ fn tag_missing_input(err: Error) -> Error {
 /// left behind is read to the end.
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Whether a signal is one a process dies of by its own fault: a crash, an
+/// abort or a write to a closed pipe.
+const fn is_own_fault_signal(signal: i32) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        matches!(
+            signal,
+            libc::SIGILL
+                | libc::SIGTRAP
+                | libc::SIGABRT
+                | libc::SIGBUS
+                | libc::SIGFPE
+                | libc::SIGSEGV
+                | libc::SIGPIPE
+                | libc::SIGSYS
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = signal;
+        false
+    }
+}
+
+/// The exit code for a process a signal ended: a shell's 128 + signal for a
+/// fault of the action's own, a fixed code for a kill.
+pub const fn signal_exit_code(kill_reason: Option<KillReason>, signal: Option<i32>) -> i32 {
+    match (kill_reason, signal) {
+        (None, Some(signal)) if is_own_fault_signal(signal) => 128 + signal,
+        _ => EXIT_CODE_FOR_SIGNAL,
+    }
+}
+
 /// Classifies how an action ended. A kill the worker sent names itself; a
-/// SIGKILL nobody here sent, with the last memory sample within 10% of the
-/// limit, is the kernel's OOM killer; any other signal is external.
+/// fault of the action's own is the action ending itself; a SIGKILL nobody
+/// here sent, with the last memory sample within 10% of the limit, is the
+/// kernel's OOM killer; any other signal is external.
 pub fn classify_outcome(
     kill_reason: Option<KillReason>,
     signal: Option<i32>,
@@ -187,6 +222,7 @@ pub fn classify_outcome(
         (Some(KillReason::Disk), _) => (ResourceOutcome::KilledDisk, true),
         (Some(KillReason::Timeout), _) => (ResourceOutcome::KilledTimeout, false),
         (None, None) => (ResourceOutcome::Completed, false),
+        (None, Some(signal)) if is_own_fault_signal(signal) => (ResourceOutcome::Completed, false),
         (None, Some(SIGKILL_NUMBER)) => {
             let near_limit = memory_limit_kb.is_some_and(|limit_kb| {
                 limit_kb > 0 && last_memory_kb.saturating_mul(10) >= limit_kb.saturating_mul(9)
@@ -614,7 +650,7 @@ fn start_disk_sample(
 /// that gives an action its grace, and for the stragglers left once the
 /// action's own process has exited. Returns whether any process got it.
 #[cfg(target_family = "unix")]
-fn signal_process_group(pgid: u32, signal: i32) -> bool {
+pub(crate) fn signal_process_group(pgid: u32, signal: i32) -> bool {
     let Ok(pgid) = i32::try_from(pgid) else {
         return false;
     };
@@ -4127,6 +4163,47 @@ impl RunningActionImpl {
             (self.running_actions_manager.callbacks.now_fn)();
     }
 
+    /// What a pooled action reports: the process's usage while it served
+    /// the request, against no limit of its own.
+    fn pooled_resource_usage(
+        &self,
+        sampled_usage: &SampledResourceUsage,
+        wall_time: Duration,
+        outcome: ResourceOutcome,
+    ) -> ActionResourceUsage {
+        let (memory_property, disk_property) = self
+            .running_actions_manager
+            .execution_configuration
+            .resource_enforcement
+            .as_ref()
+            .map_or((None, None), |e| {
+                (
+                    e.memory.as_ref().map(|m| m.property_name.as_str()),
+                    e.disk_property_name.as_deref(),
+                )
+            });
+        let fetched_input = self.state.lock().input_bytes;
+        ActionResourceUsage {
+            peak_memory_kb: sampled_usage.peak_memory_kb,
+            cpu_time_ms: sampled_usage.cpu_time_ms,
+            sampled: sampled_usage.peak_memory_kb > 0 || sampled_usage.cpu_time_ms > 0,
+            operation_id: String::new(),
+            worker_id: String::new(),
+            wall_time_ms: u64::try_from(wall_time.as_millis()).unwrap_or(u64::MAX),
+            peak_disk_kb: 0,
+            outcome: outcome.into(),
+            enforced: false,
+            reserved: reservation_of(
+                &self.action_info.platform_properties,
+                memory_property,
+                disk_property,
+            ),
+            input_bytes: fetched_input.0,
+            input_cached_bytes: fetched_input.1,
+            ..Default::default()
+        }
+    }
+
     async fn inner_execute(self: Arc<Self>) -> Result<Arc<Self>, Error> {
         let (command_proto, mut kill_channel_rx) = {
             let mut state = self.state.lock();
@@ -4409,14 +4486,61 @@ impl RunningActionImpl {
                                         self.metrics().persistent_worker_fallbacks.inc();
                                         break 'persistent;
                                     }
+                                    // Out of time, on any request: the
+                                    // action's own timeout, reported as a
+                                    // one-shot action's is. The process was
+                                    // killed, which says nothing about the
+                                    // tool: a cold JavaBuilder looks the same
+                                    // as a program sitting on stdin.
+                                    Some(Err(err)) if err.code == Code::DeadlineExceeded => {
+                                        drop(timer);
+                                        lease.release(false).await;
+                                        self.running_actions_manager.metrics.task_timeouts.inc();
+                                        let command = args
+                                            .join(OsStr::new(" "))
+                                            .to_string_lossy()
+                                            .into_owned();
+                                        info!(
+                                            seconds = self.timeout.as_secs_f32(),
+                                            %command,
+                                            ?key,
+                                            "Persistent worker command timed out"
+                                        );
+                                        let resource_usage = self.pooled_resource_usage(
+                                            &sampled_usage,
+                                            execution_started.elapsed(),
+                                            ResourceOutcome::KilledTimeout,
+                                        );
+                                        {
+                                            let mut state = self.state.lock();
+                                            state.error = Error::merge_option(
+                                                state.error.take(),
+                                                Some(Error::new(
+                                                    Code::DeadlineExceeded,
+                                                    format!(
+                                                        "Command '{command}' timed out after {} seconds",
+                                                        self.timeout.as_secs_f32()
+                                                    ),
+                                                )),
+                                            );
+                                            state.command_proto = Some(command_proto);
+                                            state.execution_result =
+                                                Some(RunningActionImplExecutionResult {
+                                                    stdout: Bytes::new().into(),
+                                                    stderr: Bytes::new().into(),
+                                                    exit_code: EXIT_CODE_FOR_SIGNAL,
+                                                    resource_usage: Some(resource_usage),
+                                                });
+                                            state
+                                                .execution_metadata
+                                                .execution_completed_timestamp =
+                                                (self.running_actions_manager.callbacks.now_fn)();
+                                        }
+                                        return Ok(self);
+                                    }
+                                    // A later request whose process died or
+                                    // answered garbage: this attempt fails.
                                     Some(Err(err)) => {
-                                        // A first request that ran out of time.
-                                        // NativeLink killed the process, so this
-                                        // is not evidence the tool is not a
-                                        // worker: a cold JavaBuilder looks the
-                                        // same as a program sitting on stdin.
-                                        // This attempt fails. The retry is
-                                        // allowed to pool again.
                                         lease.release(false).await;
                                         return Err(err).err_tip(|| {
                                             format!(
@@ -4443,47 +4567,11 @@ impl RunningActionImpl {
                                     self.metrics().child_process_failure_error_code.inc();
                                 }
                                 info!(?args, ?key, "Persistent worker command complete");
-                                let (memory_property, disk_property) = self
-                                    .running_actions_manager
-                                    .execution_configuration
-                                    .resource_enforcement
-                                    .as_ref()
-                                    .map_or((None, None), |e| {
-                                        (
-                                            e.memory.as_ref().map(|m| m.property_name.as_str()),
-                                            e.disk_property_name.as_deref(),
-                                        )
-                                    });
-                                let (outcome, enforced) = classify_outcome(
-                                    None,
-                                    None,
-                                    sampled_usage.last_memory_kb,
-                                    None,
-                                );
-                                let fetched_input = self.state.lock().input_bytes;
-                                let resource_usage = Some(ActionResourceUsage {
-                                    peak_memory_kb: sampled_usage.peak_memory_kb,
-                                    cpu_time_ms: sampled_usage.cpu_time_ms,
-                                    sampled: sampled_usage.peak_memory_kb > 0
-                                        || sampled_usage.cpu_time_ms > 0,
-                                    operation_id: String::new(),
-                                    worker_id: String::new(),
-                                    wall_time_ms: u64::try_from(
-                                        execution_started.elapsed().as_millis(),
-                                    )
-                                    .unwrap_or(u64::MAX),
-                                    peak_disk_kb: 0,
-                                    outcome: outcome.into(),
-                                    enforced,
-                                    reserved: reservation_of(
-                                        &self.action_info.platform_properties,
-                                        memory_property,
-                                        disk_property,
-                                    ),
-                                    input_bytes: fetched_input.0,
-                                    input_cached_bytes: fetched_input.1,
-                                    ..Default::default()
-                                });
+                                let resource_usage = Some(self.pooled_resource_usage(
+                                    &sampled_usage,
+                                    execution_started.elapsed(),
+                                    ResourceOutcome::Completed,
+                                ));
                                 {
                                     let mut state = self.state.lock();
                                     state.command_proto = Some(command_proto);
@@ -5035,7 +5123,7 @@ impl RunningActionImpl {
 
                     let exit_code = exit_status.code().map_or_else(|| {
                         self.metrics().child_process_failure_error_code.inc();
-                        if kill_reason.is_none() {
+                        if kill_reason.is_none() && outcome != ResourceOutcome::Completed {
                             // No exit code and no kill of ours: a signal from
                             // outside. SIGKILL near the memory limit is the
                             // kernel's OOM killer.
@@ -5047,7 +5135,7 @@ impl RunningActionImpl {
                                 "Runner subprocess terminated by a signal nobody here sent"
                             );
                         }
-                        EXIT_CODE_FOR_SIGNAL
+                        signal_exit_code(kill_reason, signal)
                     }, |exit_code| {
                         if exit_code == 0 {
                             self.metrics().child_process_success_error_code.inc();
@@ -5879,6 +5967,14 @@ pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
     /// (RFC-0018). Empty where nothing samples.
     fn memory_peaks(&self) -> Vec<(String, u64)> {
         Vec::new()
+    }
+
+    /// Ends the persistent worker processes as the worker shuts down: the
+    /// idle ones when it starts draining, and everything, with their exec
+    /// roots, when `exiting`.
+    fn shutdown_persistent_workers(&self, exiting: bool) -> impl Future<Output = ()> + Send {
+        let _ = exiting;
+        core::future::ready(())
     }
 }
 
@@ -7335,14 +7431,15 @@ impl RunningActionsManager for RunningActionsManagerImpl {
         hasher: DigestHasherFunc,
         do_not_cache: bool,
     ) -> Result<(), Error> {
+        // Stores name the digest function from context, and the caller's
+        // context may not carry this action's.
         self.metrics
             .cache_action_result
-            .wrap(self.upload_action_results.cache_action_result(
-                action_info,
-                action_result,
-                hasher,
-                do_not_cache,
-            ))
+            .wrap(
+                self.upload_action_results
+                    .cache_action_result(action_info, action_result, hasher, do_not_cache)
+                    .with_context(Context::current_with_value(hasher)),
+            )
             .await
     }
 
@@ -7397,6 +7494,16 @@ impl RunningActionsManager for RunningActionsManagerImpl {
     #[inline]
     fn metrics(&self) -> &Arc<Metrics> {
         &self.metrics
+    }
+
+    async fn shutdown_persistent_workers(&self, exiting: bool) {
+        if exiting {
+            self.persistent_worker_pool
+                .finish_shutdown(Path::new(&self.root_action_directory))
+                .await;
+        } else {
+            self.persistent_worker_pool.shutdown().await;
+        }
     }
 
     fn memory_peaks(&self) -> Vec<(String, u64)> {
