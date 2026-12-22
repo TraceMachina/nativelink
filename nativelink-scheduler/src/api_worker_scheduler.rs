@@ -3743,6 +3743,19 @@ impl ApiWorkerScheduler {
             && inner.peer_fleet.as_ref().is_some_and(Vec::is_empty)
     }
 
+    /// Why no worker here or on a peer could run an action with these
+    /// properties even when idle; `None` when one could, or while the peer
+    /// census cannot be trusted, as when matching.
+    pub async fn unsatisfiable_reason(
+        &self,
+        platform_properties: &PlatformProperties,
+        now: SystemTime,
+    ) -> Option<Arc<UnsatisfiableReason>> {
+        let mut inner = self.inner.lock().await;
+        let reason = inner.cached_static_verdict(platform_properties, None, false)?;
+        inner.peer_census_trusted(now).then_some(reason)
+    }
+
     /// The capacity generation as of now; see `find_worker_for_action_observed`.
     pub fn capacity_generation(&self) -> u64 {
         self.capacity_generation.load(Ordering::Relaxed)
