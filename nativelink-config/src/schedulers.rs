@@ -147,6 +147,33 @@ pub struct SimpleSpec {
     /// enforce stricter matching.
     pub supported_platform_properties: Option<HashMap<String, PropertyType>>,
 
+    /// Property requirements a queued action drops once it has waited. When
+    /// the scheduler matches a queued action that carries the property
+    /// `name` (with `value`, when that is set) and has been queued for
+    /// `after_s` seconds or more, it matches the action as if the property
+    /// were not there, so any worker that fits the rest of the action can
+    /// take it. Nothing is written back: the stored action and the demand
+    /// listing of the admin API keep the property.
+    ///
+    /// The wait runs from when the action was first queued, the time
+    /// `unsatisfiable_action_timeout_s` also measures from, so an action
+    /// queued again after its worker was lost is usually past it. While one
+    /// of these requirements holds, `unsatisfiable_action_timeout_s` judges
+    /// the action as if it had lapsed, so the property alone never fails it.
+    ///
+    /// Meant for a property that a `property_modifier` adds and that is not
+    /// listed in `supported_platform_properties`: until the requirement
+    /// lapses, workers that advertise another value of the property do not
+    /// take the action, and workers that do not advertise it at all do.
+    /// Once it lapses the action can run on any pool that fits the rest of
+    /// it, so a property used here must not also be what fences other pools.
+    ///
+    /// Example: `[{ "name": "pool-role", "value": "persistent-workers", "after_s": 180 }]`
+    ///
+    /// Default: empty (no requirement lapses)
+    #[serde(default)]
+    pub expiring_requirements: Vec<ExpiringRequirement>,
+
     /// The amount of time to retain completed actions for in case
     /// a `WaitExecution` is called after the action has completed.
     /// Default: 60 seconds
@@ -732,6 +759,40 @@ const fn default_memory_escalation_max_steps() -> u64 {
 
 const fn default_memory_escalation_percent() -> u64 {
     200
+}
+
+/// A property requirement that a queued action drops once it has waited.
+/// See `expiring_requirements`.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct ExpiringRequirement {
+    /// The name of the property.
+    pub name: String,
+    /// Only this value of the property lapses.
+    /// Default: unset (any value lapses)
+    #[serde(default)]
+    pub value: Option<String>,
+    /// Seconds from when the action was queued until the requirement lapses.
+    /// At most ten years.
+    #[serde(deserialize_with = "convert_expiring_after_s")]
+    pub after_s: u64,
+}
+
+/// The longest `after_s`: far beyond any queue wait, and far short of
+/// overflowing a timestamp.
+const MAX_EXPIRING_AFTER_S: u64 = 10 * 365 * 24 * 60 * 60;
+
+fn convert_expiring_after_s<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u64, D::Error> {
+    let after_s: u64 = convert_duration_with_shellexpand(deserializer)?;
+    if after_s > MAX_EXPIRING_AFTER_S {
+        return Err(serde::de::Error::custom(format!(
+            "after_s of {after_s} is above the limit of {MAX_EXPIRING_AFTER_S} seconds (ten years)"
+        )));
+    }
+    Ok(after_s)
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, Copy)]
