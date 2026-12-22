@@ -7832,6 +7832,31 @@ exit 0
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[nativelink_test]
+    async fn a_fault_of_the_actions_own_is_its_exit_not_a_kill()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use nativelink_worker::running_actions_manager::signal_exit_code;
+
+        const SIGKILL: i32 = 9;
+        const SIGSEGV: i32 = 11;
+        assert_eq!(
+            classify_outcome(None, Some(SIGSEGV), 1000, Some(1000)),
+            (ResourceOutcome::Completed, false)
+        );
+        assert_eq!(signal_exit_code(None, Some(SIGSEGV)), 139);
+        assert_eq!(
+            classify_outcome(Some(KillReason::Timeout), Some(SIGSEGV), 0, None),
+            (ResourceOutcome::KilledTimeout, false)
+        );
+        assert_eq!(
+            signal_exit_code(Some(KillReason::Timeout), Some(SIGSEGV)),
+            9
+        );
+        assert_eq!(signal_exit_code(None, Some(SIGKILL)), 9);
+        Ok(())
+    }
+
     /// Output past the cap spills to disk and is uploaded whole; the worker
     /// keeps only the cap in memory.
     #[cfg(target_family = "unix")]
