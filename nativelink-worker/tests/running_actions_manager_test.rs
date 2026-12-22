@@ -11413,6 +11413,28 @@ done
             properties: &[(&str, &str)],
             timeout: Option<Duration>,
         ) -> Result<(String, i32), Error> {
+            let (result, _) = self.run_full(worker, properties, timeout).await?;
+            let Some(output) = result.output_files.first() else {
+                return Ok((String::new(), result.exit_code));
+            };
+            let content = self
+                .slow_store
+                .as_ref()
+                .get_part_unchunked(output.digest, 0, None)
+                .await?;
+            Ok((
+                String::from_utf8_lossy(&content).into_owned(),
+                result.exit_code,
+            ))
+        }
+
+        /// The whole result, and the usage the action reported.
+        async fn run_full(
+            &self,
+            worker: &str,
+            properties: &[(&str, &str)],
+            timeout: Option<Duration>,
+        ) -> Result<(ActionResult, Option<ActionResourceUsage>), Error> {
             let platform = Platform {
                 properties: properties
                     .iter()
@@ -11492,19 +11514,8 @@ done
                     },
                 )
                 .await?;
-            let result = run_action(running_action).await?;
-            let Some(output) = result.output_files.first() else {
-                return Ok((String::new(), result.exit_code));
-            };
-            let content = self
-                .slow_store
-                .as_ref()
-                .get_part_unchunked(output.digest, 0, None)
-                .await?;
-            Ok((
-                String::from_utf8_lossy(&content).into_owned(),
-                result.exit_code,
-            ))
+            let result = run_action(running_action.clone()).await?;
+            Ok((result, running_action.resource_usage()))
         }
     }
 
@@ -11633,24 +11644,33 @@ done
         Ok(())
     }
 
+    /// A pooled action that runs out of time ends the way a one-shot one
+    /// does: a completed attempt that carries `DeadlineExceeded`, which the
+    /// scheduler reports instead of retrying. A hang is no proof the tool is
+    /// not a worker, so the next action is pooled again.
     #[nativelink_test]
     #[cfg(target_family = "unix")]
-    async fn persistent_worker_timeout_does_not_demote_the_tool()
-    -> Result<(), Box<dyn core::error::Error>> {
+    async fn pooled_timeout_is_a_result() -> Result<(), Box<dyn core::error::Error>> {
         let harness = PersistentWorkerHarness::new().await?;
-        // Started as a worker, it waits on stdin until the deadline. That is
-        // not proof it is not a worker, so the retry tries the pool again
-        // and also runs out of time, instead of being forced one-shot.
         let hangs = COUNTING_WORKER.replace("PERSISTENT_EXIT", "exec sleep 600");
         let timeout = Some(Duration::from_secs(1));
         for _ in 0..2 {
-            let result = harness
-                .run_with_timeout(&hangs, &WORKER_PROPERTIES, timeout)
-                .await;
-            let err = result.expect_err("a hang should hit the deadline");
-            assert!(
-                err.to_string().contains("did not respond"),
-                "expected a dispatch deadline, got {err:?}"
+            let (result, usage) = Box::pin(harness.run_full(&hangs, &WORKER_PROPERTIES, timeout))
+                .await
+                .expect("a timeout is a result, not a failed attempt");
+            let err = result
+                .error
+                .as_ref()
+                .expect("the result carries the timeout");
+            assert_eq!(err.code, Code::DeadlineExceeded, "{err}");
+            assert!(err.to_string().contains("timed out"), "{err}");
+            // Not run one-shot, which would have exited 0.
+            assert_eq!(result.exit_code, 9, "{result:?}");
+            let usage = usage.expect("a timed-out pooled action reports its usage");
+            assert_eq!(
+                usage.outcome,
+                ResourceOutcome::KilledTimeout as i32,
+                "{usage:?}"
             );
         }
         Ok(())

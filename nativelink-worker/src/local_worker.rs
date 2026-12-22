@@ -1021,6 +1021,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                     let actions_in_flight = actions_in_flight.clone();
                     let actions_notify = actions_notify.clone();
                     let drain_on_shutdown = self.config.drain_on_shutdown;
+                    let running_actions_manager = self.running_actions_manager.clone();
                     // The GoingAway messages below are bounded: a stalled
                     // connection must not hold the pod past its grace
                     // period. One that fails or misses is logged and the
@@ -1043,6 +1044,9 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                         } else {
                             Ok(())
                         };
+                        // A draining worker gets no new work, so its idle
+                        // persistent workers only hold memory.
+                        running_actions_manager.shutdown_persistent_workers(false).await;
                         // Wait for in-flight operations to be fully completed,
                         // for as long as one action is allowed to run.
                         let wait = async {
@@ -1061,6 +1065,8 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             // this worker, of which there should be none.
                             going_away_result = send_going_away(&mut grpc_client, false, going_away_deadline).await;
                         }
+                        // The process exits without running destructors.
+                        running_actions_manager.shutdown_persistent_workers(true).await;
                         // Allow shutdown to occur now.
                         drop(shutdown_guard);
                         going_away_result

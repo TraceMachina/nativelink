@@ -21,7 +21,7 @@
 
 use core::time::Duration;
 use core::{fmt, mem};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -32,7 +32,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
-use super::exec_root::ExecRoot;
+use super::exec_root::{EXEC_ROOTS_DIR, ExecRoot};
 use super::live_worker::LiveWorker;
 use super::protocol::WireFormat;
 
@@ -293,14 +293,13 @@ impl Drop for Lease {
             let pool = inner.pool.clone();
             let key = inner.key.clone();
             let worker = inner.worker;
-            let grace = pool.config.shutdown_grace;
             background_spawn!("persistent_worker_lease_drop", async move {
                 let count_slot = CountSlotGuard::new(pool.clone(), key.clone());
                 warn!(
                     ?key,
                     "Lease dropped without release; treating worker as unhealthy"
                 );
-                worker.shutdown(grace).await;
+                pool.end(worker).await;
                 count_slot.decrement_now();
             });
         }
@@ -327,10 +326,20 @@ impl KeyState {
     }
 }
 
+#[derive(Debug, Default)]
+struct PoolState {
+    keys: HashMap<WorkerKey, KeyState>,
+    /// Set when the worker starts shutting down: nothing is pooled after.
+    shutting_down: bool,
+    /// The process group of every process started and not yet seen to end,
+    /// for the kill on the worker's way out.
+    groups: HashSet<u32>,
+}
+
 #[derive(Debug)]
 struct PoolInner {
     config: PoolConfig,
-    state: Mutex<HashMap<WorkerKey, KeyState>>,
+    state: Mutex<PoolState>,
     /// Keys whose process failed before its first response, and when:
     /// tools that are not persistent workers. Forgotten after
     /// `NON_WORKER_MEMORY`, so a real worker that crashed on its first
@@ -347,16 +356,54 @@ impl PoolInner {
     fn decrement_count(&self, key: &WorkerKey) {
         {
             let mut state = self.state.lock();
-            if let Some(s) = state.get_mut(key) {
+            if let Some(s) = state.keys.get_mut(key) {
                 s.total_count = s.total_count.saturating_sub(1);
             }
         }
         self.returned.notify_waiters();
     }
 
+    /// Stops pooling and hands back every idle process, uncounted.
+    fn stop_pooling(&self) -> Vec<LiveWorker> {
+        let idle = {
+            let mut state = self.state.lock();
+            state.shutting_down = true;
+            state
+                .keys
+                .values_mut()
+                .flat_map(|entry| {
+                    entry.total_count = entry.total_count.saturating_sub(entry.idle.len());
+                    mem::take(&mut entry.idle)
+                })
+                .collect()
+        };
+        self.returned.notify_waiters();
+        idle
+    }
+
+    /// Shut `worker` down and stop tracking its group.
+    async fn end(&self, worker: LiveWorker) {
+        let pid = worker.pid();
+        // Boxed: inline, it overflows a debug-built action's stack at release.
+        Box::pin(worker.shutdown(self.config.shutdown_grace)).await;
+        if let Some(pid) = pid {
+            self.state.lock().groups.remove(&pid);
+        }
+    }
+
     async fn return_worker(self: Arc<Self>, key: WorkerKey, worker: LiveWorker, healthy: bool) {
         let exceeded_cap = worker.request_count() >= self.config.max_requests_per_worker;
-        if !healthy || exceeded_cap {
+        let worker = {
+            let mut state = self.state.lock();
+            if healthy && !exceeded_cap && !state.shutting_down {
+                let entry = state.keys.entry(key.clone()).or_insert_with(KeyState::new);
+                entry.idle.push(worker);
+                None
+            } else {
+                Some(worker)
+            }
+        };
+        if let Some(worker) = worker {
             let count_slot = CountSlotGuard::new(self.clone(), key.clone());
             debug!(
                 ?key,
@@ -364,14 +411,9 @@ impl PoolInner {
                 healthy,
                 "Retiring persistent worker"
             );
-            worker.shutdown(self.config.shutdown_grace).await;
+            self.end(worker).await;
             count_slot.decrement_now();
             return;
-        }
-        {
-            let mut state = self.state.lock();
-            let entry = state.entry(key).or_insert_with(KeyState::new);
-            entry.idle.push(worker);
         }
         self.returned.notify_waiters();
     }
@@ -421,7 +463,7 @@ impl PersistentWorkerPool {
         Self {
             inner: Arc::new(PoolInner {
                 config,
-                state: Mutex::new(HashMap::new()),
+                state: Mutex::new(PoolState::default()),
                 non_workers: Mutex::new(HashMap::new()),
                 returned: Notify::new(),
             }),
@@ -471,11 +513,21 @@ impl PersistentWorkerPool {
             // blocking on the spawn itself.
             let notified = {
                 let mut state = self.inner.state.lock();
-                let entry = state.entry(key.clone()).or_insert_with(KeyState::new);
+                if state.shutting_down {
+                    return Err(make_err!(
+                        Code::Unavailable,
+                        "The worker is shutting down; not starting a persistent worker for {key:?}"
+                    ));
+                }
+                let PoolState { keys, groups, .. } = &mut *state;
+                let entry = keys.entry(key.clone()).or_insert_with(KeyState::new);
                 while let Some(mut worker) = entry.idle.pop() {
                     if worker.is_dead() {
                         // Process died while idle (e.g. JVM OOM). Drop it.
                         entry.total_count = entry.total_count.saturating_sub(1);
+                        if let Some(pid) = worker.pid() {
+                            groups.remove(&pid);
+                        }
                         continue;
                     }
                     return Ok(Lease {
@@ -527,6 +579,9 @@ impl PersistentWorkerPool {
                 self.inner.config.namespaced,
             )?;
             worker.attach_exec_root(exec_root);
+            if let Some(pid) = worker.pid() {
+                self.inner.state.lock().groups.insert(pid);
+            }
             Ok::<_, Error>(worker)
         }
         .await;
@@ -568,6 +623,7 @@ impl PersistentWorkerPool {
         self.inner
             .state
             .lock()
+            .keys
             .values()
             .map(|entry| entry.total_count)
             .sum()
@@ -582,7 +638,7 @@ impl PersistentWorkerPool {
         let evicted: Vec<LiveWorker> = {
             let mut state = self.inner.state.lock();
             let mut evicted = Vec::new();
-            for entry in state.values_mut() {
+            for entry in state.keys.values_mut() {
                 let (keep, drop_): (Vec<_>, Vec<_>) = mem::take(&mut entry.idle)
                     .into_iter()
                     .partition(|w| w.last_used() >= threshold);
@@ -593,7 +649,37 @@ impl PersistentWorkerPool {
             evicted
         };
         for w in evicted {
-            w.shutdown(self.inner.config.shutdown_grace).await;
+            self.inner.end(w).await;
+        }
+    }
+
+    /// The worker is draining: nothing is pooled from now on, and every
+    /// idle process is ended. A process serving an action keeps serving it
+    /// and is ended when it is released.
+    pub async fn shutdown(&self) {
+        let idle = self.inner.stop_pooling();
+        futures::future::join_all(idle.into_iter().map(|worker| self.inner.end(worker))).await;
+    }
+
+    /// The worker is exiting, and no destructor runs after this: SIGKILL to
+    /// every process group the pool started that is still running, idle,
+    /// serving or being ended, and every exec root under
+    /// `root_action_directory` removed.
+    pub async fn finish_shutdown(&self, root_action_directory: &Path) {
+        let idle = self.inner.stop_pooling();
+        let groups = mem::take(&mut self.inner.state.lock().groups);
+        #[cfg(target_family = "unix")]
+        for pgid in groups {
+            crate::running_actions_manager::signal_process_group(pgid, libc::SIGKILL);
+        }
+        #[cfg(not(target_family = "unix"))]
+        drop(groups);
+        drop(idle);
+        let exec_roots = root_action_directory.join(EXEC_ROOTS_DIR);
+        if let Err(err) = nativelink_util::fs::remove_dir_all(&exec_roots).await
+            && err.code != Code::NotFound
+        {
+            warn!(path = %exec_roots.display(), ?err, "Could not remove persistent worker exec roots");
         }
     }
 }
@@ -861,6 +947,88 @@ mod tests {
             .unwrap()
             .unwrap();
         second.release(false).await;
+    }
+
+    /// The pid a worker started by `FORKS_A_HELPER` wrote for its helper.
+    #[cfg(unix)]
+    async fn helper_pid(exec_root: &Path) -> i32 {
+        for _ in 0..50 {
+            if let Some(pid) = std::fs::read_to_string(exec_root.join("helper.pid"))
+                .ok()
+                .and_then(|pid| pid.trim().parse().ok())
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no helper pid in {}", exec_root.display());
+    }
+
+    /// A worker that forks a helper into its group and ignores its stdin.
+    #[cfg(unix)]
+    const FORKS_A_HELPER: &str = "sleep 60 &\necho $! > helper.pid\nexec sleep 60\n";
+
+    /// Whether `pid` has exited; a zombie counts.
+    #[cfg(unix)]
+    async fn exited(pid: i32) -> bool {
+        for _ in 0..50 {
+            #[cfg(target_os = "linux")]
+            let gone = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+                stat.rsplit(')')
+                    .next()
+                    .is_some_and(|rest| rest.trim_start().starts_with('Z'))
+            });
+            // SAFETY: signal 0 only checks that the process exists.
+            #[cfg(not(target_os = "linux"))]
+            let gone = unsafe { libc::kill(pid, 0) != 0 };
+            if gone {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// On its way out the worker runs no destructor, so the pool's final
+    /// pass ends every process it started, idle, serving or being retired,
+    /// and what they forked, and removes their exec roots.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn exit_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), FORKS_A_HELPER);
+        let key = shell_worker_key(&script);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            shutdown_grace: Duration::from_secs(30),
+            ..PoolConfig::default()
+        });
+        let mut leases = Vec::new();
+        let mut helpers = Vec::new();
+        for _ in 0..3 {
+            let mut lease = pool
+                .acquire(key.clone(), dir.path(), &action_dir(dir.path()))
+                .await
+                .unwrap();
+            helpers.push(helper_pid(lease.worker().working_dir()).await);
+            leases.push(lease);
+        }
+        let retiring = leases.pop().unwrap();
+        let retire = background_spawn!("persistent_worker_retire_test", retiring.release(false));
+        let idle = leases.pop().unwrap();
+        idle.release(true).await;
+        let serving = leases.pop().unwrap();
+
+        pool.finish_shutdown(dir.path()).await;
+        for helper in helpers {
+            assert!(exited(helper).await, "helper {helper} outlived the worker");
+        }
+        assert!(!dir.path().join(EXEC_ROOTS_DIR).exists());
+        // The retirement was waiting out a 30 s grace; the kill ended it.
+        tokio::time::timeout(Duration::from_secs(5), retire)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(serving);
     }
 
     #[nativelink_test]
