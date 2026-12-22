@@ -188,7 +188,8 @@ pub struct PoolConfig {
     /// How long `acquire` waits for a worker to come back when the key is
     /// at `max_workers_per_key` with none idle, before the action runs
     /// one-shot instead. Bazel itself queues on `worker_max_instances`; a
-    /// one-shot run of a worker tool pays the tool's startup again.
+    /// one-shot run of a worker tool pays the tool's startup again. It
+    /// bounds only that wait, not a spawn or its staging.
     pub acquire_timeout: Duration,
     /// Start each worker process in its own user, PID, UTS, IPC and mount
     /// namespaces, with a fresh `/proc`, as one-shot actions are when the
@@ -530,11 +531,6 @@ impl PersistentWorkerPool {
         known_non_worker(&mut self.inner.state.lock(), key)
     }
 
-    /// How long `acquire` waits at the cap before giving up.
-    pub fn acquire_timeout(&self) -> Duration {
-        self.inner.config.acquire_timeout
-    }
-
     pub fn new(config: PoolConfig) -> Self {
         Self {
             inner: Arc::new(PoolInner {
@@ -547,9 +543,11 @@ impl PersistentWorkerPool {
 
     /// Acquire a worker for `key`. If an idle worker is available it is
     /// returned. Otherwise a new one is spawned, capped at
-    /// `max_workers_per_key`. If the cap is reached and no idle worker exists,
-    /// returns `Err(Code::ResourceExhausted)` — the caller should fall back to
-    /// the one-shot subprocess path or wait and retry.
+    /// `max_workers_per_key`. At the cap with none idle, it waits up to
+    /// `acquire_timeout` for one to come back, then returns
+    /// `Err(Code::ResourceExhausted)` and the caller runs the action
+    /// one-shot. Only that wait is bounded here; the spawn and the staging
+    /// are the caller's to bound.
     ///
     /// The worker is handed back with `action_directory` staged into its
     /// exec root (see [`ExecRoot`]): a new process is started in one made

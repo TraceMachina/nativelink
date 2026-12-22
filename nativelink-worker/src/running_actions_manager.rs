@@ -4332,16 +4332,13 @@ impl RunningActionImpl {
                             PathBuf::from(&self.running_actions_manager.root_action_directory);
                         let action_directory = PathBuf::from(&self.work_directory);
 
-                        // The wait for a process is bounded by the action's own
-                        // timeout as well as the pool's, and raced against the
-                        // kill: a cancelled action must not hold a slot, and a
-                        // short action cannot wait longer than it may run.
+                        // Getting a process, the pool's wait at a cap and a
+                        // spawn and its staging alike, is bounded by the
+                        // action's own timeout and raced against the kill: a
+                        // cancelled action must not hold a slot, and a short
+                        // action cannot wait longer than it may run.
                         let acquire_started = Instant::now();
-                        let acquire_bound = self
-                            .running_actions_manager
-                            .persistent_worker_pool
-                            .acquire_timeout()
-                            .min(self.timeout);
+                        let acquire_bound = self.timeout;
                         let acquired = {
                             // Boxed, as is everything awaited on this
                             // path: inline, these futures would grow every
@@ -4358,7 +4355,7 @@ impl RunningActionImpl {
                                 _ = &mut kill_channel_rx => None,
                                 () = tokio::time::sleep(acquire_bound) => Some(Err(make_err!(
                                     Code::DeadlineExceeded,
-                                    "No persistent worker came back within the action's remaining time ({acquire_bound:?})"
+                                    "No persistent worker was ready within the action's timeout ({acquire_bound:?})"
                                 ))),
                             }
                         };

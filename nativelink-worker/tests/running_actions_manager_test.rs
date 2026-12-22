@@ -97,6 +97,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     use nativelink_worker::namespace_utils;
     #[cfg(target_family = "unix")]
+    use nativelink_worker::persistent_worker::PoolConfig;
+    #[cfg(target_family = "unix")]
     use nativelink_worker::running_actions_manager::MemoryLimit;
     #[cfg(target_family = "unix")]
     use nativelink_worker::running_actions_manager::download_to_directory_bounded;
@@ -11334,6 +11336,10 @@ done
     #[cfg(target_family = "unix")]
     impl PersistentWorkerHarness {
         async fn new() -> Result<Self, Error> {
+            Self::with_pool(PoolConfig::default()).await
+        }
+
+        async fn with_pool(pool: PoolConfig) -> Result<Self, Error> {
             fn test_monotonic_clock() -> SystemTime {
                 static CLOCK: AtomicU64 = AtomicU64::new(0);
                 monotonic_clock(&CLOCK)
@@ -11344,7 +11350,13 @@ done
             let manager = Arc::new(RunningActionsManagerImpl::new_with_callbacks(
                 RunningActionsManagerArgs {
                     root_action_directory,
-                    execution_configuration: ExecutionConfiguration::default(),
+                    execution_configuration: ExecutionConfiguration {
+                        persistent_workers: PersistentWorkersSettings {
+                            enabled: true,
+                            pool,
+                        },
+                        ..Default::default()
+                    },
                     cas_store: cas_store.clone(),
                     ac_store: Some(Store::new(ac_store.clone())),
                     historical_store: Store::new(cas_store.clone()),
@@ -11639,6 +11651,25 @@ done
         );
         assert_eq!(
             harness.run(&crashes_once, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        Ok(())
+    }
+
+    /// The pool's acquire timeout bounds only a wait at a key's cap: a
+    /// process that takes longer than it to start and stage still serves
+    /// the action, which the action's own timeout bounds.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn spawn_not_bounded_by_acquire_timeout() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::with_pool(PoolConfig {
+            acquire_timeout: Duration::ZERO,
+            ..PoolConfig::default()
+        })
+        .await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        assert_eq!(
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
             ("1".into(), 0)
         );
         Ok(())
