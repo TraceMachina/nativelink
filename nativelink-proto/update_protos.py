@@ -54,7 +54,7 @@ def repo_file_path(pkg):
 
 
 def runfiles_file_path(pkg):
-    return os.path.join(_BAZEL_DIR, "%s.pb.rs" % pkg)
+    return os.path.join(_BAZEL_DIR, "%s.rs" % pkg)
 
 
 def update(proto_packages):
