@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use nativelink_config::cas_server::{
-    CapabilitiesConfig, CasStoreConfig, InstanceName, WithInstanceName,
+    CapabilitiesConfig, CasChunkingParams, CasStoreConfig, InstanceName, WithInstanceName,
 };
 use nativelink_error::{Error, ResultExt};
 use nativelink_proto::build::bazel::remote::execution::v2::capabilities_server::{
@@ -27,7 +27,7 @@ use nativelink_proto::build::bazel::remote::execution::v2::priority_capabilities
 use nativelink_proto::build::bazel::remote::execution::v2::symlink_absolute_path_strategy::Value as SymlinkAbsolutePathStrategy;
 use nativelink_proto::build::bazel::remote::execution::v2::{
     ActionCacheUpdateCapabilities, CacheCapabilities, ExecutionCapabilities, FastCdc2020Params,
-    GetCapabilitiesRequest, PriorityCapabilities, ServerCapabilities, compressor,
+    GetCapabilitiesRequest, PriorityCapabilities, RepMaxCdcParams, ServerCapabilities, compressor,
 };
 use nativelink_proto::build::bazel::semver::SemVer;
 use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
@@ -48,7 +48,7 @@ pub struct CapabilitiesServer {
     // `CacheCapabilities.supported_compressors`. Merging them would leak a fake node
     // property onto the wire.
     remote_cache_compression_instances: RemoteCacheCompressionInstances,
-    chunking_params_for_instance: HashMap<InstanceName, FastCdc2020Params>,
+    chunking_params_for_instance: HashMap<InstanceName, CasChunkingParams>,
     // Whether each instance's Action Cache is read only, mirrored from the AC
     // config so GetCapabilities can report `update_enabled` truthfully. An
     // instance absent here is treated as writable, matching the previous
@@ -70,21 +70,15 @@ impl CapabilitiesServer {
         let mut chunking_params_for_instance = HashMap::new();
         for cas_config in cas_configs {
             if let Some(chunking_config) = &cas_config.experimental_chunking {
-                let avg_chunk_size_bytes = chunking_config
-                    .validated_avg_chunk_size_bytes()
-                    .err_tip(|| {
+                let chunking_params =
+                    chunking_config.validated_chunking_params().err_tip(|| {
                         format!(
                             "In 'experimental_chunking' of instance '{}'",
                             cas_config.instance_name
                         )
                     })?;
-                chunking_params_for_instance.insert(
-                    cas_config.instance_name.clone(),
-                    FastCdc2020Params {
-                        avg_chunk_size_bytes,
-                        seed: 0,
-                    },
-                );
+                chunking_params_for_instance
+                    .insert(cas_config.instance_name.clone(), chunking_params);
             }
         }
 
@@ -185,6 +179,25 @@ impl Capabilities for CapabilitiesServer {
         };
 
         let chunking_params = self.chunking_params_for_instance.get(&instance_name);
+        let fast_cdc_2020_params = match chunking_params {
+            Some(&CasChunkingParams::FastCdc2020 {
+                avg_chunk_size_bytes,
+            }) => Some(FastCdc2020Params {
+                avg_chunk_size_bytes,
+                seed: 0,
+            }),
+            _ => None,
+        };
+        let rep_max_cdc_params = match chunking_params {
+            Some(&CasChunkingParams::RepMaxCdc {
+                min_chunk_size_bytes,
+                horizon_size_bytes,
+            }) => Some(RepMaxCdcParams {
+                min_chunk_size_bytes,
+                horizon_size_bytes,
+            }),
+            _ => None,
+        };
         // Report write permission truthfully: an instance whose Action Cache is
         // configured read only cannot accept UpdateActionResult, so clients
         // (e.g. Bazel) should learn that here rather than failing on upload.
@@ -215,8 +228,8 @@ impl Capabilities for CapabilitiesServer {
                 max_cas_blob_size_bytes: 0,
                 split_blob_support: chunking_params.is_some(),
                 splice_blob_support: chunking_params.is_some(),
-                fast_cdc_2020_params: chunking_params.copied(),
-                rep_max_cdc_params: None,
+                fast_cdc_2020_params,
+                rep_max_cdc_params,
             }),
             execution_capabilities,
             deprecated_api_version: None,
