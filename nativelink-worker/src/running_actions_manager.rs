@@ -109,6 +109,8 @@ const EXIT_CODE_FOR_SIGNAL: i32 = 9;
 
 const SUPPORTS_WORKERS_PROPERTY: &str = "supports-workers";
 const REQUIRES_WORKER_PROTOCOL_PROPERTY: &str = "requires-worker-protocol";
+/// The wire format as Bazel 10 sends it; read before the older key.
+const PERSISTENT_WORKER_PROTOCOL_PROPERTY: &str = "persistentWorkerProtocol";
 /// What Bazel (`--experimental_remote_mark_tool_inputs`) puts on the
 /// platform of a spawn that supports workers, and only on such a spawn: a
 /// hash of the tool's files, startup arguments and environment.
@@ -1220,7 +1222,8 @@ fn action_supports_persistent_workers(
         .filter(|value| !value.is_empty())?;
 
     let protocol = properties
-        .get(REQUIRES_WORKER_PROTOCOL_PROPERTY)
+        .get(PERSISTENT_WORKER_PROTOCOL_PROPERTY)
+        .or_else(|| properties.get(REQUIRES_WORKER_PROTOCOL_PROPERTY))
         .map_or("proto", String::as_str);
     Some(
         WireFormat::parse(protocol).map(|wire_format| PersistentWorkerRequest {
@@ -4367,6 +4370,21 @@ impl RunningActionImpl {
                         match acquired {
                             Ok(mut lease) => {
                                 self.metrics().persistent_worker_dispatches.inc();
+                                if lease.is_probe() {
+                                    let properties = &self.action_info.platform_properties;
+                                    if let (Some(used), Some(older)) = (
+                                        properties.get(PERSISTENT_WORKER_PROTOCOL_PROPERTY),
+                                        properties.get(REQUIRES_WORKER_PROTOCOL_PROPERTY),
+                                    ) && !used.eq_ignore_ascii_case(older)
+                                    {
+                                        warn!(
+                                            ?key,
+                                            %used,
+                                            %older,
+                                            "persistentWorkerProtocol and requires-worker-protocol disagree; using persistentWorkerProtocol"
+                                        );
+                                    }
+                                }
                                 let timer = self.metrics().child_process.begin_timer();
                                 let execution_started = Instant::now();
                                 // What the pooled process and its children use
@@ -4400,9 +4418,8 @@ impl RunningActionImpl {
                                 let dispatch_result = {
                                     let remaining =
                                         self.timeout.saturating_sub(acquire_started.elapsed());
-                                    let mut dispatch_fut = Box::pin(
-                                        lease.worker().dispatch_with_timeout(&request, remaining),
-                                    );
+                                    let mut dispatch_fut =
+                                        Box::pin(lease.dispatch(&request, remaining));
                                     tokio::select! {
                                         result = &mut dispatch_fut => Some(result),
                                         _ = &mut kill_channel_rx => None,
@@ -4444,7 +4461,9 @@ impl RunningActionImpl {
                                     // not a persistent worker (a tool marked
                                     // worker-capable because the execution
                                     // platform says so for every action), and
-                                    // later actions for it run one-shot too.
+                                    // later actions for it run one-shot too,
+                                    // unless another of its processes has
+                                    // answered.
                                     // One ended by a signal crashed (the OOM
                                     // killer) and is not judged. One that ran
                                     // out of time is handled below.
@@ -4472,14 +4491,21 @@ impl RunningActionImpl {
                                                 ?err,
                                                 "Persistent worker was killed before its first response; running this action one-shot"
                                             );
-                                        } else {
-                                            self.running_actions_manager
-                                                .persistent_worker_pool
-                                                .mark_non_worker(&key);
+                                        } else if self
+                                            .running_actions_manager
+                                            .persistent_worker_pool
+                                            .mark_non_worker(&key)
+                                        {
                                             warn!(
                                                 ?key,
                                                 ?err,
                                                 "Not a persistent worker: the process failed before its first response. Running this action, and later ones for this tool, one-shot"
+                                            );
+                                        } else {
+                                            warn!(
+                                                ?key,
+                                                ?err,
+                                                "A persistent worker process failed before its first response; another process of this tool has answered, so only this action runs one-shot"
                                             );
                                         }
                                         lease.release(false).await;

@@ -11644,6 +11644,42 @@ done
         Ok(())
     }
 
+    /// Bazel 10 names the wire format `persistentWorkerProtocol`, Bazel 9
+    /// `requires-worker-protocol`; the newer key wins when both are sent.
+    /// The worker speaks JSON only, and every action below is pooled on it.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn protocol_key_precedence() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        let timeout = Some(Duration::from_secs(5));
+        let runs: [&[(&str, &str)]; 3] = [
+            &[
+                ("persistentWorkerProtocol", "json"),
+                ("persistentWorkerKey", "tool-v1"),
+            ],
+            &[
+                ("persistentWorkerProtocol", "json"),
+                ("requires-worker-protocol", "proto"),
+                ("persistentWorkerKey", "tool-v1"),
+            ],
+            &[
+                ("requires-worker-protocol", "json"),
+                ("persistentWorkerKey", "tool-v1"),
+            ],
+        ];
+        for (count, properties) in (1..).zip(runs) {
+            assert_eq!(
+                harness
+                    .run_with_timeout(&worker, properties, timeout)
+                    .await?,
+                (count.to_string(), 0),
+                "{properties:?}"
+            );
+        }
+        Ok(())
+    }
+
     /// A pooled action that runs out of time ends the way a one-shot one
     /// does: a completed attempt that carries `DeadlineExceeded`, which the
     /// scheduler reports instead of retrying. A hang is no proof the tool is
