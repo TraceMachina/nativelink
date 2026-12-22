@@ -931,6 +931,38 @@ fn property_modifier_default_refuses_unknown_fields() {
 }
 
 #[test]
+fn property_modifier_add_when_present_parses() {
+    use nativelink_config::schedulers::{PropertyModification, PropertyModifierSpec};
+
+    let spec: PropertyModifierSpec = serde_json5::from_str(
+        r#"{
+            modifications: [
+                { add_when_present: { when_present: "persistentWorkerKey", name: "pool-role", value: "persistent-workers" } },
+                { default: { name: "pool-role", value: "general" } },
+            ],
+            scheduler: { simple: {} },
+        }"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            spec.modifications.as_slice(),
+            [PropertyModification::AddWhenPresent(addition), PropertyModification::Default(_)]
+                if addition.when_present == "persistentWorkerKey"
+                    && addition.name == "pool-role"
+                    && addition.value == "persistent-workers"
+        ),
+        "{spec:?}"
+    );
+    assert!(
+        serde_json5::from_str::<PropertyModification>(
+            r#"{ add_when_present: { name: "pool-role", value: "persistent-workers" } }"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn chunking_function_names_and_defaults() {
     use nativelink_config::cas_server::{CasChunkingConfig, CasChunkingParams};
 

@@ -604,6 +604,18 @@ pub struct PlatformPropertyReplacement {
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct PlatformPropertyConditionalAddition {
+    /// The property whose presence is the condition. It is left as it is.
+    pub when_present: String,
+    /// The name of the property to add.
+    pub name: String,
+    /// The value to assign to the property.
+    pub value: String,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub enum PropertyModification {
@@ -612,6 +624,13 @@ pub enum PropertyModification {
     /// Add a property only when the action does not set it, keeping the
     /// action's own value when it does.
     Default(PlatformPropertyAddition),
+    /// Add a property, overwriting the action's own value, when the action
+    /// carries `when_present` with a value that is not empty. For example,
+    /// `{ "when_present": "persistentWorkerKey", "name": "pool-role",
+    /// "value": "persistent-workers" }` followed by a `default` of
+    /// `pool-role` to `general` marks every action with the kind of worker
+    /// it should go to.
+    AddWhenPresent(PlatformPropertyConditionalAddition),
     /// Remove a named property from the action.
     Remove(String),
     /// If a property is found, then replace it with another one.
