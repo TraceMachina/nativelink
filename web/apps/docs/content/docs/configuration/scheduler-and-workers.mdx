@@ -222,6 +222,9 @@ Every executed action reports its resource usage to the scheduler with an
 SIGKILL from the kernel with the last memory sample within 10% of the limit),
 `KILLED_TIMEOUT` or `KILLED_EXTERNAL`, plus wall time and the reservation the
 action ran under. The scheduler logs every kill outcome with its mnemonic.
+An action that dies of a fault of its own, such as a segmentation fault or an
+abort, is `COMPLETED` with the exit code a shell gives it, 128 plus the signal;
+any other signal the worker did not send is `KILLED_EXTERNAL`.
 
 **`resource_enforcement`** (off by default) makes the worker hold an
 action to the memory reservation the scheduler placed it by. With

@@ -282,8 +282,8 @@ enum AttemptEndReason {
     WORKER_LOST = 1;
     /// The scheduler's executing sweep timed it out: past `Action.timeout`
     /// plus the grace a live worker has to report, or no update from the
-    /// worker for too long. A command past its timeout on a live worker
-    /// comes back as a result and is not an ended attempt.
+    /// worker for too long. A command past its timeout on a live worker is
+    /// `COMMAND_TIMEOUT`.
     TIMEOUT = 2;
     /// Killed for memory and requeued with a larger reservation.
     OUT_OF_MEMORY = 3;
@@ -302,6 +302,9 @@ enum AttemptEndReason {
     /// The worker finished it but the scheduler could not store the result,
     /// so the executing sweep requeued it.
     LOST_RESULT = 9;
+    /// The command ran past its own timeout on a live worker, which killed
+    /// it and returned the result: the command's doing, not the platform's.
+    COMMAND_TIMEOUT = 10;
 }
 
 /// One attempt at an action ended without the result it was run for.

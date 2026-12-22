@@ -624,7 +624,7 @@ async fn attempt_ended_is_published_even_if_dispatched_again_mid_write() -> Resu
     };
     assert_eq!(ended.operation_id, op.to_string());
     assert_eq!(ended.worker_id, first.to_string());
-    assert_eq!(ended.reason, i32::from(AttemptEndReason::Timeout));
+    assert_eq!(ended.reason, i32::from(AttemptEndReason::CommandTimeout));
     assert!(
         matches!(
             scheduler.running_on_worker(&second, &op).await,

@@ -28,12 +28,15 @@ use nativelink_proto::google::devtools::build::v1::{
     PublishLifecycleEventRequest,
 };
 use nativelink_store::store_manager::StoreManager;
+use nativelink_util::background_spawn;
 use nativelink_util::store_trait::{Store, StoreDriver, StoreKey, StoreLike};
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::Context;
 use opentelemetry_semantic_conventions::attribute::ENDUSER_ID;
 use prost::Message;
+use tokio::sync::mpsc;
 use tokio::time::sleep;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Result, Status, Streaming};
 use tracing::{Level, instrument, warn};
 
@@ -209,18 +212,29 @@ impl BepServer {
 
         let store = self.store.clone();
         let identity = identity.unwrap_or_default();
-        let response_stream = stream
-            .map(move |request| {
-                let store = store.clone();
-                let identity = identity.clone();
-                async move {
-                    let request = request
-                        .err_tip(|| "While receiving message in publish_build_tool_event_stream")?;
-                    process_request(store.as_store_driver_pin(), request, identity).await
-                }
-            })
-            .buffered(MAX_IN_FLIGHT_BEP_EVENTS);
-        Ok(Response::new(Box::pin(response_stream)))
+        let (acks_tx, acks_rx) = mpsc::channel(MAX_IN_FLIGHT_BEP_EVENTS);
+        // The writes run in a task that reads the request stream to its end.
+        // A client that cancels (Bazel cutting a slow upload) drops only the
+        // response: the events it already sent are still stored.
+        background_spawn!("bep_build_tool_event_stream", async move {
+            let mut acks = stream
+                .map(move |request| {
+                    let store = store.clone();
+                    let identity = identity.clone();
+                    async move {
+                        let request = request.err_tip(
+                            || "While receiving message in publish_build_tool_event_stream",
+                        )?;
+                        process_request(store.as_store_driver_pin(), request, identity).await
+                    }
+                })
+                .buffered(MAX_IN_FLIGHT_BEP_EVENTS);
+            while let Some(ack) = acks.next().await {
+                // Fails once the client is gone; the writes go on.
+                acks_tx.send(ack).await.ok();
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(acks_rx))))
     }
 }
 

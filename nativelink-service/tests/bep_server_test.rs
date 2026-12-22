@@ -45,11 +45,11 @@ use nativelink_util::buf_channel::{
 };
 use nativelink_util::channel_body_for_tests::ChannelBody;
 use nativelink_util::common::encode_stream_proto;
-use nativelink_util::default_health_status_indicator;
 use nativelink_util::health_utils::HealthStatusIndicator;
 use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
+use nativelink_util::{background_spawn, default_health_status_indicator};
 use pretty_assertions::assert_eq;
 use prost::Message;
 use prost_types::Timestamp;
@@ -226,6 +226,76 @@ impl StoreDriver for SlowStore {
 }
 
 default_health_status_indicator!(SlowStore);
+
+/// Holds every write until the gate opens, then records its key, as a store
+/// whose writes Redis has paused.
+#[derive(Debug, MetricsComponent)]
+struct GatedStore {
+    gate: tokio::sync::watch::Sender<bool>,
+    stored: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+#[async_trait]
+impl StoreDriver for GatedStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        _keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        results.fill(None);
+        Ok(())
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        mut reader: DropCloserReadHalf,
+        _upload_size: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        let data = reader.consume(None).await?;
+        let mut open = self.gate.subscribe();
+        open.wait_for(|open| *open)
+            .await
+            .map_err(|_| make_err!(Code::Internal, "gate dropped"))?;
+        self.stored
+            .lock()
+            .unwrap()
+            .insert(key.as_str().into_owned());
+        Ok(data.len() as u64)
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        _key: StoreKey<'_>,
+        _writer: &mut DropCloserWriteHalf,
+        _offset: u64,
+        _length: Option<u64>,
+    ) -> Result<(), Error> {
+        Err(make_err!(Code::NotFound, "GatedStore keeps only keys"))
+    }
+
+    fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(GatedStore);
 
 /// A transient store-upload failure (e.g. a Redis Sentinel failover) must NOT
 /// drop a BEP lifecycle event — the server retries the upload until it lands.
@@ -694,5 +764,82 @@ async fn build_tool_event_stream_pipelines_store_writes() -> Result<(), Box<dyn 
         slow.max_in_flight.load(Ordering::SeqCst) > 1,
         "writes never overlapped"
     );
+    Ok(())
+}
+
+// Bazel cuts an upload whose acks are slow by cancelling the stream. Every
+// event it sent before that is stored once the store takes writes again: the
+// 64 whose writes were in flight and the rest it had not yet read.
+#[nativelink_test]
+async fn build_tool_events_sent_before_a_cancel_are_stored()
+-> Result<(), Box<dyn core::error::Error>> {
+    const EVENTS: usize = 100;
+    let gated = Arc::new(GatedStore {
+        gate: tokio::sync::watch::channel(false).0,
+        stored: std::sync::Mutex::new(std::collections::HashSet::new()),
+    });
+    let store_manager = Arc::new(StoreManager::new());
+    store_manager.add_store(BEP_STORE_NAME, Store::new(gated.clone()))?;
+    let bep_server = make_bep_server(&store_manager)?;
+
+    let (tx, body) = ChannelBody::new();
+    let mut codec = ProstCodec::<PublishBuildToolEventStreamRequest, _>::default();
+    let stream = Streaming::new_request(codec.decoder(), body, None, None);
+    let mut response_stream = bep_server
+        .publish_build_tool_event_stream(Request::new(stream))
+        .await
+        .err_tip(|| "While invoking publish_build_tool_event_stream")?
+        .into_inner();
+
+    let stream_id = StreamId {
+        build_id: "some-build-id".to_string(),
+        invocation_id: "some-invocation-id".to_string(),
+        component: BuildComponent::Controller as i32,
+    };
+    let mut frames = Vec::new();
+    for sequence_number in 1..=i64::try_from(EVENTS)? {
+        let request = PublishBuildToolEventStreamRequest {
+            ordered_build_event: Some(OrderedBuildEvent {
+                stream_id: Some(stream_id.clone()),
+                sequence_number,
+                event: Some(BuildEvent {
+                    event_time: Some(Timestamp::date(1999, 1, 4)?),
+                    event: Some(Event::BuildEnqueued(BuildEnqueued { details: None })),
+                }),
+            }),
+            notification_keywords: vec![],
+            project_id: "some-project-id".to_string(),
+            check_preceding_lifecycle_events_present: false,
+        };
+        frames.push(Frame::data(encode_stream_proto(&request)?));
+    }
+    // The client sends everything; the server reads as its writes allow.
+    let sender = background_spawn!("bep_test_client", async move {
+        for frame in frames {
+            if tx.send(frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // The writes are held, so no ack comes; then the client goes away.
+    let first = tokio::time::timeout(
+        core::time::Duration::from_millis(200),
+        response_stream.next(),
+    )
+    .await;
+    assert!(first.is_err(), "an ack came while every write was held");
+    drop(response_stream);
+
+    gated.gate.send_replace(true);
+    for _ in 0..100 {
+        if gated.stored.lock().unwrap().len() == EVENTS {
+            break;
+        }
+        tokio::time::sleep(core::time::Duration::from_millis(20)).await;
+    }
+    sender.abort();
+    let stored = gated.stored.lock().unwrap().len();
+    assert_eq!(stored, EVENTS, "events sent before the cancel were lost");
     Ok(())
 }
