@@ -2870,6 +2870,22 @@ store for chunk layouts. The index store must not verify content digests and
 must not be the CAS store itself (naming the same store for both is rejected
 at startup):
 
+### Choosing a chunking function
+
+Each instance advertises one chunking function, FastCDC 2020 by default.
+RepMaxCDC, the REAPI's other standard chunking function, is the alternative:
+its chunks always fall in `[min, 2 * min)`, so chunk sizes are much more
+uniform than FastCDC's. Clients need Bazel 9.3.0+ or 8.9.0+ to use it.
+
+### Comparing on your own data
+
+Because a switch invalidates existing chunks, measure on your own artifacts
+first. `cdc-bench`, in the NativeLink repository, runs both functions over the
+same files and reports chunk sizes, the share of the bytes the CAS keeps after
+deduplication, and in-memory chunking throughput. Use `--baseline` to see
+how many bytes an incremental build adds to a cache that already has the
+previous build's outputs:
+
 ## When it helps, and when it doesn't
 
 Chunking pays off when clients reach the cache across a real network (WAN,
