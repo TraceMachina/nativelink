@@ -1506,7 +1506,9 @@ pub struct ResourceEnforcementConfig {
     /// ends the action instead, as a memory kill, so the scheduler requeues
     /// it with a larger reservation. The kill lands on the action furthest
     /// over its reservation, or the largest when none is over, and never
-    /// on one that reserves the whole worker. It does not check that the
+    /// on one that reserves the whole worker. Idle persistent workers are
+    /// ended first, and an action only if the pressure then lasts
+    /// `memory_pressure_kill_after_s` again. It does not check that the
     /// actions caused the pressure: pressure from the worker itself (page
     /// cache from the filesystem store, a large upload) still kills an
     /// action. Needs `memory: soft`, which supplies the per-action samples

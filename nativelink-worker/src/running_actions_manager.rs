@@ -415,14 +415,15 @@ pub enum PressureResponse<T> {
 
 /// The pressure monitor's judgement from one sample to the next. Once
 /// pressure has lasted the window, idle persistent workers go first: their
-/// memory is no action's, and ending them may be enough. If the pressure is
-/// still there at the next sample, an action is picked (see
-/// [`pick_pressure_victim`]) whatever is idle by then, so warm processes
-/// coming back cannot put the kill off.
+/// memory is no action's, and ending them may be enough. They take a moment
+/// to exit and the reading is an average, so it gets one more window to
+/// fall. If it has not, an action is picked (see [`pick_pressure_victim`])
+/// whatever is idle by then, so warm processes coming back cannot put the
+/// kill off again.
 #[derive(Debug, Clone, Copy)]
 pub struct PressureResponder {
     window: PressureWindow,
-    /// The last response ended idle processes.
+    /// This spell of pressure has ended the idle processes once.
     ended_idle: bool,
 }
 
@@ -444,12 +445,13 @@ impl PressureResponder {
         candidates: impl IntoIterator<Item = PressureCandidate<T>>,
         whole_worker_kb: Option<u64>,
     ) -> Option<PressureResponse<T>> {
-        let persists =
-            core::mem::take(&mut self.ended_idle) && reading >= self.window.threshold_percent;
-        if !persists {
-            if !self.window.observe(reading, now) {
-                return None;
-            }
+        if reading < self.window.threshold_percent {
+            self.ended_idle = false;
+        }
+        if !self.window.observe(reading, now) {
+            return None;
+        }
+        if !core::mem::take(&mut self.ended_idle) {
             let ended = pool.end_idle();
             if ended > 0 {
                 self.ended_idle = true;
@@ -6118,9 +6120,10 @@ pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
         0
     }
 
-    /// Ends idle persistent worker processes, least recently used first,
-    /// until `want_kb` of their memory is on its way back, if all of them
-    /// would cover it, sparing those of `spare_tool_key`; returns how much.
+    /// Finds `want_kb` for an action in memory idle persistent workers hold:
+    /// one of its own tool's, `spare_tool_key`, which it will run in, and
+    /// for the rest by ending other tools'. Returns how much, 0 when they
+    /// cannot cover it.
     fn reclaim_idle_memory(&self, want_kb: u64, spare_tool_key: Option<&str>) -> u64 {
         let _ = (want_kb, spare_tool_key);
         0
@@ -7303,8 +7306,8 @@ impl RunningActionsManagerImpl {
 /// Reads the worker cgroup's `memory.pressure` every few seconds and, once
 /// its `full avg10` has stayed at or above the policy's percent for the
 /// policy's duration, ends the idle persistent workers, or when there are
-/// none, or the pressure is still there at the next sample, asks the
-/// running action with the largest last sample to end (see
+/// none, or the pressure lasts that long again, asks the running action
+/// with the largest last sample to end (see
 /// [`PressureResponder`]). The kill
 /// reaches the scheduler as a memory kill, so the action comes back with a
 /// larger reservation instead of thrashing this worker until it is evicted.
@@ -8230,8 +8233,34 @@ mod tests {
         );
     }
 
+    /// The reading is an average over ten seconds, so it stays high for a
+    /// few samples after ending the idle workers has worked: no action is
+    /// killed while it falls.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn pressure_that_ending_idle_workers_relieves_kills_nothing() {
+        let idle = IdleWorkers::new();
+        idle.add().await;
+        let mut responder = PressureResponder::new(20, Duration::from_secs(30));
+        let start = Instant::now();
+        let mut reading = 90.0;
+        let mut ended_at = None;
+        for sample in 0..40u32 {
+            let now = start + Duration::from_secs(2) * sample;
+            match responder.observe(reading, now, &idle.pool, large_action(), None) {
+                Some(PressureResponse::EndedIdle(1)) => ended_at = Some(sample),
+                None => {}
+                other => panic!("sample {sample}, reading {reading}: {other:?}"),
+            }
+            if ended_at.is_some() {
+                reading *= (-0.2_f64).exp();
+            }
+        }
+        assert_eq!(ended_at, Some(15));
+    }
+
     /// Idle workers that come back between samples, as pooled actions
-    /// finish, cannot put the kill off: pressure still there one sample
+    /// finish, cannot put the kill off: pressure that lasts a second window
     /// after they were ended kills the action.
     #[cfg(target_family = "unix")]
     #[nativelink_test]
@@ -8253,7 +8282,7 @@ mod tests {
             }
         }
         assert!(
-            killed_at.is_some_and(|at| at <= WINDOW + SAMPLE),
+            killed_at.is_some_and(|at| at <= (WINDOW + SAMPLE) * 2),
             "killed at {killed_at:?}"
         );
     }
