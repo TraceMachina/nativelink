@@ -176,6 +176,13 @@ fn tag_missing_input(err: Error) -> Error {
 /// left behind is read to the end.
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Longest an action with its own timeout waits for a persistent worker
+/// before it runs one-shot. The scheduler counts that timeout from the
+/// assignment and ends the attempt, to run it again, `worker_timeout_s` (10 s
+/// by default) past it, so a longer wait would keep the worker from
+/// reporting the timeout first.
+const TIMED_ACTION_ACQUIRE_BOUND: Duration = Duration::from_secs(5);
+
 /// Whether a signal is one a process dies of by its own fault: a crash, an
 /// abort or a write to a closed pipe.
 const fn is_own_fault_signal(signal: i32) -> bool {
@@ -4383,6 +4390,11 @@ impl RunningActionImpl {
                         // the action's timeout, which measures only its
                         // request. Raced against the kill: a cancelled action
                         // must not hold a slot.
+                        let acquire_bound = if self.action_info.timeout.is_zero() {
+                            Duration::MAX
+                        } else {
+                            TIMED_ACTION_ACQUIRE_BOUND
+                        };
                         let acquired = {
                             // Boxed, as is everything awaited on this
                             // path: inline, these futures would grow every
@@ -4397,6 +4409,10 @@ impl RunningActionImpl {
                             tokio::select! {
                                 result = &mut acquire_fut => Some(result),
                                 _ = &mut kill_channel_rx => None,
+                                () = tokio::time::sleep(acquire_bound) => Some(Err(make_err!(
+                                    Code::ResourceExhausted,
+                                    "No persistent worker was ready within {acquire_bound:?} for an action with its own timeout"
+                                ))),
                             }
                         };
                         let Some(acquired) = acquired else {

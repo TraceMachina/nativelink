@@ -11741,6 +11741,38 @@ done
         Ok(())
     }
 
+    /// The scheduler ends an action that outlives its own timeout by the
+    /// grace, counted from the assignment, and runs it again. An action with
+    /// a timeout therefore waits only briefly for a process, then runs
+    /// one-shot; one without waits for the process.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn action_with_a_timeout_waits_only_briefly_for_a_process()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "").replace(
+            "count=$((count + 1))",
+            "count=$((count + 1)); [ $count -gt 1 ] || sleep 7",
+        );
+        let pair = async |timeout| {
+            let harness = PersistentWorkerHarness::with_pool(PoolConfig {
+                max_workers_per_key: 1,
+                ..PoolConfig::default()
+            })
+            .await?;
+            let (a, b) = tokio::join!(
+                harness.run_with_timeout(&worker, &WORKER_PROPERTIES, timeout),
+                harness.run_with_timeout(&worker, &WORKER_PROPERTIES, timeout),
+            );
+            let mut results = vec![a?, b?];
+            results.sort();
+            Ok::<_, Error>(results)
+        };
+        let (with_timeout, without) = tokio::join!(pair(Some(Duration::from_secs(20))), pair(None));
+        assert_eq!(with_timeout?, vec![("1".into(), 0), ("oneshot".into(), 0)]);
+        assert_eq!(without?, vec![("1".into(), 0), ("2".into(), 0)]);
+        Ok(())
+    }
+
     /// Bazel 10 names the wire format `persistentWorkerProtocol`, Bazel 9
     /// `requires-worker-protocol`; the newer key wins when both are sent.
     /// The worker speaks JSON only, and every action below is pooled on it.

@@ -1747,7 +1747,9 @@ pub struct PersistentWorkersConfig {
     /// instead: for one to come back when its key is at
     /// `max_workers_per_key` with none idle, or for the key's first request
     /// to be answered, since only one process starts for a key until then.
-    /// Lower it if first requests take long. 0 takes the default.
+    /// Lower it if first requests take long. An action with its own timeout
+    /// waits at most 5 seconds, so that the worker reports a timeout before
+    /// the scheduler gives up on the action. 0 takes the default.
     /// Default: 30
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub acquire_timeout_s: u64,
