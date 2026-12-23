@@ -88,6 +88,11 @@ async fn within_grace<T>(
     exited
 }
 
+/// How long an idle process stays promised to the action admitted to run in
+/// it. One that has not taken it by then was cancelled, ran one-shot or is
+/// still fetching its inputs, and another may.
+const PROMISE_LASTS: Duration = Duration::from_mins(1);
+
 /// One persistent-worker child process.
 #[derive(Debug)]
 pub struct LiveWorker {
@@ -283,12 +288,15 @@ impl LiveWorker {
         self.memory_kb = memory_kb;
     }
 
-    pub(crate) const fn promised_at(&self) -> Option<Instant> {
+    /// Whether an action admitted to run in this idle process has yet to
+    /// take it.
+    pub(crate) fn is_promised(&self) -> bool {
         self.promised_at
+            .is_some_and(|at| at.elapsed() < PROMISE_LASTS)
     }
 
-    pub(crate) const fn set_promised_at(&mut self, promised_at: Option<Instant>) {
-        self.promised_at = promised_at;
+    pub(crate) fn set_promised(&mut self, promised: bool) {
+        self.promised_at = promised.then(Instant::now);
     }
 
     pub fn working_dir(&self) -> &Path {
