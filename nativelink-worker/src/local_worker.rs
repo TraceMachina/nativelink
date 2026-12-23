@@ -1440,7 +1440,8 @@ pub async fn new_local_worker(
     }
 
     // A pooled worker process gets the same PID, user, UTS and IPC
-    // namespaces a one-shot action gets, never the mount namespace.
+    // namespaces a one-shot action gets, and a mount namespace only for a
+    // fresh /proc: never a masked root or a private /tmp.
     #[cfg(target_os = "linux")]
     let persistent_workers_namespaced = !matches!(
         use_namespaces,

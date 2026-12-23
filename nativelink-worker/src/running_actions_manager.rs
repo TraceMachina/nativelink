@@ -828,8 +828,9 @@ async fn sample_action_resource_usage(
             }
         };
         tokio::select! {
+            // A dropped sender means the action's task is gone.
             changed = stop_rx.changed() => {
-                if changed.is_ok() && *stop_rx.borrow() {
+                if changed.is_err() || *stop_rx.borrow() {
                     break;
                 }
             }
@@ -3803,19 +3804,17 @@ impl RunningActionImpl {
         if mount_paths.is_empty() {
             return None;
         }
-        let command = if action_supports_persistent_workers(&self.action_info).is_none() {
-            match self.fetch_command().await {
-                Ok(command) => Some(command),
-                Err(error) => {
-                    warn!(
-                        ?error,
-                        "Reading the Command to choose input mounts failed; using ordinary input setup"
-                    );
-                    None
-                }
+        // A pooled process reads its inputs from its own exec root, so an
+        // action that will run on one gets no mounts.
+        let command = match self.fetch_command().await {
+            Ok(command) => Some(command).filter(|command| !self.runs_pooled(command)),
+            Err(error) => {
+                warn!(
+                    ?error,
+                    "Reading the Command to choose input mounts failed; using ordinary input setup"
+                );
+                None
             }
-        } else {
-            None
         };
         let mut input_mounts = match (&command, &manager.directory_cache) {
             (Some(command), Some(cache)) => InputMounts::for_command(
@@ -4166,6 +4165,78 @@ impl RunningActionImpl {
             (self.running_actions_manager.callbacks.now_fn)();
     }
 
+    /// The persistent worker request this action makes, when the pool is on.
+    fn persistent_worker_request(&self) -> Option<Result<PersistentWorkerRequest, Error>> {
+        if self
+            .running_actions_manager
+            .execution_configuration
+            .persistent_workers
+            .enabled
+        {
+            action_supports_persistent_workers(&self.action_info)
+        } else {
+            None
+        }
+    }
+
+    /// The timeout the action asked for, or the worker's maximum.
+    fn requested_timeout(&self) -> Duration {
+        if self.action_info.timeout.is_zero() {
+            self.running_actions_manager.max_action_timeout
+        } else {
+            self.action_info.timeout
+        }
+    }
+
+    /// The pool key `command` runs under, or why it cannot share a process.
+    fn persistent_worker_key(
+        &self,
+        command: &ProtoCommand,
+        worker_request: &PersistentWorkerRequest,
+        requested_timeout: Duration,
+    ) -> Result<WorkerKey, Error> {
+        // The process's working directory is its exec root for its whole
+        // life; Bazel never sets one, and an action that does cannot share
+        // a process with others.
+        if !command.working_directory.is_empty() {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "A persistent worker action cannot set a working directory ({})",
+                command.working_directory
+            ));
+        }
+        let argv: Vec<String> = self
+            .running_actions_manager
+            .execution_configuration
+            .entrypoint
+            .iter()
+            .chain(&command.arguments)
+            .cloned()
+            .collect();
+        let key =
+            WorkerKey::from_argv(&argv, worker_request.wire_format, &worker_request.tool_key)?;
+        // What a one-shot action gets, but for the sources that belong to
+        // one action: a process that serves many cannot carry a timeout, a
+        // side channel file or an action directory.
+        let env = self.action_environment(command, requested_timeout, None);
+        Ok(key.with_env(env.into_iter().collect()))
+    }
+
+    /// Whether `command` will run on a pooled process, as far as can be told
+    /// before it runs: a cap or a failed start can still send it one-shot.
+    fn runs_pooled(&self, command: &ProtoCommand) -> bool {
+        let Some(Ok(worker_request)) = self.persistent_worker_request() else {
+            return false;
+        };
+        self.persistent_worker_key(command, &worker_request, self.requested_timeout())
+            .is_ok_and(|key| {
+                !self
+                    .running_actions_manager
+                    .persistent_worker_pool
+                    .is_known_non_worker(&key)
+            })
+    }
+
     /// What a pooled action reports: the process's usage while it served
     /// the request, against no limit of its own.
     fn pooled_resource_usage(
@@ -4257,43 +4328,20 @@ impl RunningActionImpl {
         let program = self
             .canonicalise_path(args[0], &command_proto.working_directory)
             .err_tip(|| format!("Canonicalisation failure. Command={args:#?}"))?;
-        let requested_timeout = if self.action_info.timeout.is_zero() {
-            self.running_actions_manager.max_action_timeout
-        } else {
-            self.action_info.timeout
-        };
-        if self
-            .running_actions_manager
-            .execution_configuration
-            .persistent_workers
-            .enabled
-            && let Some(worker_request) = action_supports_persistent_workers(&self.action_info)
-        {
+        let requested_timeout = self.requested_timeout();
+        if let Some(worker_request) = self.persistent_worker_request() {
             // The key and the request, or why this action runs one-shot.
-            let prepared = match worker_request {
-                // The process's working directory is its exec root for its
-                // whole life; Bazel never sets one, and an action that does
-                // cannot share a process with others.
-                Ok(_) if !command_proto.working_directory.is_empty() => Err(make_err!(
-                    Code::InvalidArgument,
-                    "A persistent worker action cannot set a working directory ({})",
-                    command_proto.working_directory
-                )),
-                Ok(worker_request) => {
+            let prepared = match worker_request.and_then(|worker_request| {
+                self.persistent_worker_key(&command_proto, &worker_request, requested_timeout)
+            }) {
+                Ok(key) => {
                     let command_argv = os_args_to_strings(&args)?;
-                    match WorkerKey::from_argv(
+                    Box::pin(persistent_worker_request_arguments(
                         &command_argv,
-                        worker_request.wire_format,
-                        &worker_request.tool_key,
-                    ) {
-                        Ok(key) => Box::pin(persistent_worker_request_arguments(
-                            &command_argv,
-                            Path::new(&command_directory),
-                        ))
-                        .await
-                        .map(|arguments| (key, arguments)),
-                        Err(err) => Err(err),
-                    }
+                        Path::new(&command_directory),
+                    ))
+                    .await
+                    .map(|arguments| (key, arguments))
                 }
                 Err(err) => Err(err),
             };
@@ -4302,12 +4350,6 @@ impl RunningActionImpl {
             'persistent: {
                 match prepared {
                     Ok((key, arguments)) => {
-                        // What a one-shot action gets, but for the sources that
-                        // belong to one action: a process that serves many
-                        // cannot carry a timeout, a side channel file or an
-                        // action directory.
-                        let env = self.action_environment(&command_proto, requested_timeout, None);
-                        let key = key.with_env(env.into_iter().collect());
                         if self
                             .running_actions_manager
                             .persistent_worker_pool
@@ -4332,16 +4374,13 @@ impl RunningActionImpl {
                             PathBuf::from(&self.running_actions_manager.root_action_directory);
                         let action_directory = PathBuf::from(&self.work_directory);
 
-                        // The wait for a process is bounded by the action's own
-                        // timeout as well as the pool's, and raced against the
-                        // kill: a cancelled action must not hold a slot, and a
-                        // short action cannot wait longer than it may run.
+                        // Getting a process, the pool's wait at a cap and a
+                        // spawn and its staging alike, is bounded by the
+                        // action's own timeout and raced against the kill: a
+                        // cancelled action must not hold a slot, and a short
+                        // action cannot wait longer than it may run.
                         let acquire_started = Instant::now();
-                        let acquire_bound = self
-                            .running_actions_manager
-                            .persistent_worker_pool
-                            .acquire_timeout()
-                            .min(self.timeout);
+                        let acquire_bound = self.timeout;
                         let acquired = {
                             // Boxed, as is everything awaited on this
                             // path: inline, these futures would grow every
@@ -4358,7 +4397,7 @@ impl RunningActionImpl {
                                 _ = &mut kill_channel_rx => None,
                                 () = tokio::time::sleep(acquire_bound) => Some(Err(make_err!(
                                     Code::DeadlineExceeded,
-                                    "No persistent worker came back within the action's remaining time ({acquire_bound:?})"
+                                    "No persistent worker was ready within the action's timeout ({acquire_bound:?})"
                                 ))),
                             }
                         };
@@ -5838,7 +5877,7 @@ impl RunningAction for RunningActionImpl {
             .wrap(Self::inner_execute(self))
             .await;
         if let Err(ref e) = res {
-            warn!(?e, "Error during prepare_action");
+            warn!(?e, "Error during execute");
         }
         res
     }
@@ -6942,12 +6981,13 @@ impl RunningActionsManagerImpl {
             )
             .err_tip(|| "Could not create ActionInfo in create_and_add_action()")?;
             // With enforcement on, the scheduler's view of the properties
-            // replaces the client's: a hint or cold-start reservation the
+            // is laid over the client's: a hint or cold-start reservation the
             // scheduler placed this action by only exists there, and what
             // is enforced (and exported to the environment) has to be the
-            // number the ledger charged. Off, the worker keeps reading the
-            // client's copy as it always did, so an upgrade changes no
-            // action's environment on its own.
+            // number the ledger charged. A property only the client sent,
+            // `persistentWorkerKey` among them, is kept. Off, the worker
+            // keeps reading the client's copy as it always did, so an
+            // upgrade changes no action's environment on its own.
             if self.execution_configuration.resource_enforcement.is_some()
                 && let Some(platform) = start_execute.platform
             {
@@ -7951,5 +7991,42 @@ mod tests {
         // The final walk sees the file, so only the cadence kept it unseen.
         assert!(usage.is_some_and(|usage| usage.peak_disk_kb >= 64));
         Ok(())
+    }
+
+    /// A sampler whose action's task was aborted mid-request has its stop
+    /// sender dropped with it, and must end rather than sample in a loop
+    /// for as long as the pooled process lives.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn sampler_ends_when_its_action_is_gone() {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let sampling = background_spawn!(
+            "sampler_test",
+            sample_action_resource_usage(
+                child.id(),
+                stop_rx,
+                Ceilings {
+                    memory_limit_kb: None,
+                    disk_limit_kb: None,
+                    over_limit_tx: None,
+                    watch: Arc::new(ActionMemoryWatch::default()),
+                    pod_near_limit: None,
+                },
+                None,
+                None,
+                Arc::new(ProcessTableCache::new(RESOURCE_USAGE_SAMPLE_INTERVAL)),
+            )
+        );
+        drop(stop_tx);
+        let ended = tokio::time::timeout(Duration::from_secs(5), sampling).await;
+        drop(child.kill());
+        drop(child.wait());
+        assert!(ended.is_ok(), "the sampler outlived its action");
     }
 }

@@ -97,6 +97,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     use nativelink_worker::namespace_utils;
     #[cfg(target_family = "unix")]
+    use nativelink_worker::persistent_worker::PoolConfig;
+    #[cfg(target_family = "unix")]
     use nativelink_worker::running_actions_manager::MemoryLimit;
     #[cfg(target_family = "unix")]
     use nativelink_worker::running_actions_manager::download_to_directory_bounded;
@@ -219,6 +221,38 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[nativelink_test]
     async fn readonly_inputs_reuse_subtrees_and_fall_back_for_outputs() -> Result<(), Error> {
+        readonly_inputs(&[], true).await
+    }
+
+    /// A persistent worker tool's action keeps its input mounts when the
+    /// worker does not pool processes; only a pooled run goes without them.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn readonly_inputs_for_a_worker_tool_with_the_pool_off() -> Result<(), Error> {
+        readonly_inputs(&[("persistentWorkerKey", "tool-v1")], false).await
+    }
+
+    /// With the pool on, a worker tool's action that will run one-shot
+    /// anyway (its command names no flagfile) keeps its input mounts.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn readonly_inputs_for_a_worker_tool_that_runs_one_shot() -> Result<(), Error> {
+        readonly_inputs(&[("persistentWorkerKey", "tool-v1")], true).await
+    }
+
+    /// Runs the read-only input mount cases with `properties` on each
+    /// action's platform and the pool on or off.
+    #[cfg(target_os = "linux")]
+    async fn readonly_inputs(properties: &[(&str, &str)], pool: bool) -> Result<(), Error> {
+        let platform = Platform {
+            properties: properties
+                .iter()
+                .map(|(name, value)| Property {
+                    name: (*name).to_string(),
+                    value: (*value).to_string(),
+                })
+                .collect(),
+        };
         if !namespace_utils::namespaces_supported(true, true) {
             assert!(
                 env::var_os("NATIVELINK_REQUIRE_MOUNT_TESTS").is_none(),
@@ -242,7 +276,13 @@ mod tests {
         );
         let manager = Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
             root_action_directory: root.clone(),
-            execution_configuration: ExecutionConfiguration::default(),
+            execution_configuration: ExecutionConfiguration {
+                persistent_workers: PersistentWorkersSettings {
+                    enabled: pool,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
             cas_store: cas.clone(),
             ac_store: None,
             historical_store: Store::new(cas.clone()),
@@ -389,6 +429,7 @@ mod tests {
                 &Action {
                     command_digest: Some(command_digest.into()),
                     input_root_digest: Some(input_digest.into()),
+                    platform: Some(platform.clone()),
                     ..Default::default()
                 },
                 cas.as_pin(),
@@ -405,6 +446,7 @@ mod tests {
                             ..Default::default()
                         }),
                         operation_id: OperationId::default().to_string(),
+                        platform: Some(platform.clone()),
                         ..Default::default()
                     },
                 )
@@ -11334,6 +11376,10 @@ done
     #[cfg(target_family = "unix")]
     impl PersistentWorkerHarness {
         async fn new() -> Result<Self, Error> {
+            Self::with_pool(PoolConfig::default()).await
+        }
+
+        async fn with_pool(pool: PoolConfig) -> Result<Self, Error> {
             fn test_monotonic_clock() -> SystemTime {
                 static CLOCK: AtomicU64 = AtomicU64::new(0);
                 monotonic_clock(&CLOCK)
@@ -11344,7 +11390,13 @@ done
             let manager = Arc::new(RunningActionsManagerImpl::new_with_callbacks(
                 RunningActionsManagerArgs {
                     root_action_directory,
-                    execution_configuration: ExecutionConfiguration::default(),
+                    execution_configuration: ExecutionConfiguration {
+                        persistent_workers: PersistentWorkersSettings {
+                            enabled: true,
+                            pool,
+                        },
+                        ..Default::default()
+                    },
                     cas_store: cas_store.clone(),
                     ac_store: Some(Store::new(ac_store.clone())),
                     historical_store: Store::new(cas_store.clone()),
@@ -11639,6 +11691,25 @@ done
         );
         assert_eq!(
             harness.run(&crashes_once, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        Ok(())
+    }
+
+    /// The pool's acquire timeout bounds only a wait at a key's cap: a
+    /// process that takes longer than it to start and stage still serves
+    /// the action, which the action's own timeout bounds.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn spawn_not_bounded_by_acquire_timeout() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::with_pool(PoolConfig {
+            acquire_timeout: Duration::ZERO,
+            ..PoolConfig::default()
+        })
+        .await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        assert_eq!(
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
             ("1".into(), 0)
         );
         Ok(())
