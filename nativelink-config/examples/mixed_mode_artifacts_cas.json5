@@ -1,0 +1,272 @@
+// Mixed-mode NativeLink CAS: ephemeral build cache + explicitly retained large
+// artifacts on the same server, isolated by REAPI `instance_name`.
+//
+// Two REAPI instances share one NativeLink deployment without interfering:
+//   - "main"      : Regular remote build cache (CAS + AC) with a 14-day LRU
+//                   eviction window. High-churn build outputs stay bounded.
+//   - "artifacts" : Dedicated store for large, checksum-addressed baselines
+//                   (e.g. multi-GiB regression test reference artifacts) with
+//                   explicit retention control. Build cache LRU pressure on
+//                   "main" can never evict blobs stored in "artifacts".
+//
+// Two listeners enforce write separation:
+//   - Port 50051 ("public") : Serves build traffic on "main" and read-only
+//                             artifact resolution/downloads on "artifacts"
+//                             (used by remote execution workers and tests).
+//   - Port 50052 ("ci_admin"): Internal/CI listener where main-branch merge
+//                             jobs push new baselines and update explicit
+//                             retention timestamps via `nativelink-artifacts`.
+//
+// In cloud production deployments, replace the filesystem slow tiers below with
+// `experimental_cloud_object_store` pointing at separate prefixes (for example
+// `cas/` with a 14-day bucket lifecycle rule, and `artifacts/` with no
+// automatic lifecycle expiry, pruned explicitly via `nativelink-artifacts gc`).
+//
+// Note on `dedup` vs direct object-store key GC:
+// `nativelink-artifacts gc --manifest ... --key-prefix artifacts/` emits
+// top-level `{key_prefix}{hash}-{size}` keys. On a non-`dedup` slow store
+// (`compression` -> `fast_slow` -> `experimental_cloud_object_store`), deleting
+// those keys directly reclaims the full artifact bytes. When `dedup` is enabled,
+// `{hash}-{size}` addresses the manifest in `index_store` while content chunks
+// live under chunk hashes in `content_store`, so reclaiming chunk storage
+// requires chunk-aware GC or a dedicated long-TTL lifecycle rule on chunks.
+{
+  stores: [
+    // =========================================================================
+    // Instance "main": Ephemeral build cache (2-week LRU eviction)
+    // =========================================================================
+    {
+      name: "CAS_EPHEMERAL_STORE",
+      verify: {
+        verify_size: true,
+        verify_hash: true,
+        backend: {
+          filesystem: {
+            content_path: "/tmp/nativelink-mixed/ephemeral/content-cas",
+            temp_path: "/tmp/nativelink-mixed/ephemeral/tmp-cas",
+            eviction_policy: {
+              max_bytes: "50gb",
+
+              // 14 days (2 weeks) LRU expiration for regular build blobs.
+              max_seconds: "14d",
+            },
+          },
+        },
+      },
+    },
+    {
+      name: "AC_EPHEMERAL_STORE",
+      filesystem: {
+        content_path: "/tmp/nativelink-mixed/ephemeral/content-ac",
+        temp_path: "/tmp/nativelink-mixed/ephemeral/tmp-ac",
+        eviction_policy: {
+          max_bytes: "2gb",
+          max_seconds: "14d",
+        },
+      },
+    },
+
+    // =========================================================================
+    // Instance "artifacts": Long-lived, explicitly retained large artifacts
+    // =========================================================================
+    // `dedup` (FastCDC) + `compression` (LZ4) dramatically reduces storage and
+    // transfer volume across consecutive main-branch baseline artifacts that
+    // share large unchanged regions. `eviction_policy` leaves `max_seconds: 0`
+    // and `max_bytes: 0` so blobs are never evicted behind the scenes by LRU;
+    // lifecycle is managed explicitly via `nativelink-artifacts`.
+    {
+      name: "CAS_ARTIFACTS_STORE",
+      verify: {
+        verify_size: true,
+        verify_hash: true,
+        backend: {
+          dedup: {
+            index_store: {
+              filesystem: {
+                content_path: "/tmp/nativelink-mixed/artifacts/content-index",
+                temp_path: "/tmp/nativelink-mixed/artifacts/tmp-index",
+                eviction_policy: {
+                  // Explicit eviction only (never auto-evict index entries).
+                  max_bytes: 0,
+                  max_seconds: 0,
+                },
+              },
+            },
+            content_store: {
+              compression: {
+                compression_algorithm: {
+                  lz4: {},
+                },
+                backend: {
+                  fast_slow: {
+                    // Local NVMe hot tier for fast worker reads.
+                    fast: {
+                      filesystem: {
+                        content_path: "/tmp/nativelink-mixed/artifacts/fast-content",
+                        temp_path: "/tmp/nativelink-mixed/artifacts/fast-tmp",
+                        eviction_policy: {
+                          max_bytes: "200gb",
+                        },
+                      },
+                    },
+
+                    // Durable origin tier with no automatic LRU eviction.
+                    // In cloud deployments, point this at S3/GCS/Azure with a
+                    // dedicated `artifacts/` prefix and no 14-day lifecycle rule.
+                    slow: {
+                      filesystem: {
+                        content_path: "/tmp/nativelink-mixed/artifacts/slow-content",
+                        temp_path: "/tmp/nativelink-mixed/artifacts/slow-tmp",
+                        eviction_policy: {
+                          max_bytes: 0,
+                          max_seconds: 0,
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    {
+      // Stores Remote Asset metadata (`urn:nativelink:artifact:<algo>:<hash>` ->
+      // CAS digest + explicit `expire_at` timestamp + qualifiers). Must NOT
+      // wrap in `verify` because keys are asset query hashes, not payload hashes.
+      name: "ASSET_ARTIFACTS_STORE",
+      filesystem: {
+        content_path: "/tmp/nativelink-mixed/artifacts/content-assets",
+        temp_path: "/tmp/nativelink-mixed/artifacts/tmp-assets",
+        eviction_policy: {
+          max_bytes: 0,
+          max_seconds: 0,
+        },
+      },
+    },
+  ],
+  servers: [
+    {
+      // Worker and developer-facing endpoint.
+      name: "public",
+      listener: {
+        http: {
+          socket_address: "0.0.0.0:50051",
+        },
+      },
+      services: {
+        cas: [
+          {
+            instance_name: "main",
+            cas_store: "CAS_EPHEMERAL_STORE",
+          },
+          {
+            instance_name: "artifacts",
+            cas_store: "CAS_ARTIFACTS_STORE",
+          },
+        ],
+        ac: [
+          {
+            instance_name: "main",
+            ac_store: "AC_EPHEMERAL_STORE",
+          },
+        ],
+        bytestream: [
+          {
+            instance_name: "main",
+            cas_store: "CAS_EPHEMERAL_STORE",
+          },
+          {
+            instance_name: "artifacts",
+            cas_store: "CAS_ARTIFACTS_STORE",
+          },
+        ],
+
+        // Workers resolve pure checksums (and optionally pull through from an
+        // HTTP origin such as Artifactory if `downloader` is configured).
+        fetch: [
+          {
+            instance_name: "artifacts",
+            fetch_store: "ASSET_ARTIFACTS_STORE",
+
+            // Optional during Artifactory migration: uncomment to enable
+            // server-side read-through from Artifactory into CAS_ARTIFACTS_STORE.
+            // downloader: {
+            //   cas_store: "CAS_ARTIFACTS_STORE",
+            //   require_checksum: true,
+            //   max_concurrent_downloads: 4,
+            //   timeout_s: "15m",
+            // },
+          },
+        ],
+
+        // Reject PushBlob mutations on the public/worker port.
+        push: [
+          {
+            instance_name: "artifacts",
+            push_store: "ASSET_ARTIFACTS_STORE",
+            read_only: true,
+          },
+        ],
+        capabilities: [
+          {
+            instance_name: "main",
+          },
+          {
+            instance_name: "artifacts",
+            remote_cache_compression: true,
+          },
+        ],
+        health: {},
+      },
+    },
+    {
+      // Internal CI endpoint (restrict with network policy / mTLS / API key)
+      // used by main-branch merge jobs to publish and pin new baseline artifacts.
+      name: "ci_admin",
+      listener: {
+        http: {
+          socket_address: "127.0.0.1:50052",
+        },
+      },
+      services: {
+        cas: [
+          {
+            instance_name: "artifacts",
+            cas_store: "CAS_ARTIFACTS_STORE",
+          },
+        ],
+        bytestream: [
+          {
+            instance_name: "artifacts",
+            cas_store: "CAS_ARTIFACTS_STORE",
+          },
+        ],
+        fetch: [
+          {
+            instance_name: "artifacts",
+            fetch_store: "ASSET_ARTIFACTS_STORE",
+          },
+        ],
+        push: [
+          {
+            instance_name: "artifacts",
+            push_store: "ASSET_ARTIFACTS_STORE",
+            read_only: false,
+          },
+        ],
+        capabilities: [
+          {
+            instance_name: "artifacts",
+            remote_cache_compression: true,
+          },
+        ],
+        health: {},
+      },
+    },
+  ],
+  global: {
+    max_open_files: 24576,
+  },
+}

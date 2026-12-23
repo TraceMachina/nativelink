@@ -1,0 +1,82 @@
+#:schema ../tools/cargo-with-detailed-deps.json
+lints.workspace = true
+
+[package]
+edition = "2024"
+name = "nativelink-artifacts"
+version = "1.10.3"
+
+[dependencies]
+nativelink-error = { path = "../nativelink-error" }
+nativelink-proto = { path = "../nativelink-proto" }
+nativelink-util = { path = "../nativelink-util" }
+
+base64 = { version = "0.22.1", default-features = false, features = ["std"] }
+bytes = { version = "1.10.1", default-features = false }
+clap = { version = "4.5.35", features = [
+  "derive",
+  "error-context",
+  "help",
+  "std",
+  "usage",
+], default-features = false }
+hex = { version = "0.4.3", default-features = false, features = ["std"] }
+parking_lot = { version = "0.12.3", default-features = false }
+prost-types = { version = "0.14.4", default-features = false, features = [
+  "std",
+] }
+reqwest = { version = "0.13", default-features = false, features = [
+  "rustls-no-provider",
+  "stream",
+] }
+rustls = { version = "0.23.27", default-features = false, features = ["ring"] }
+serde = { version = "1.0.219", default-features = false, features = ["derive"] }
+serde_json = { version = "1.0.157", default-features = false, features = [
+  "std",
+] }
+tokio = { version = "1.53.3", features = [
+  "fs",
+  "io-util",
+  "rt-multi-thread",
+  "sync",
+  "time",
+], default-features = false }
+tokio-stream = { version = "0.1.17", default-features = false }
+tonic = { version = "0.14.0", features = [
+  "tls-ring",
+  "transport",
+], default-features = false }
+tracing = { version = "0.1.41", default-features = false }
+uuid = { version = "1.16.0", default-features = false, features = ["v4"] }
+zstd = { version = "0.14.3", default-features = false }
+
+[dev-dependencies]
+nativelink-config = { path = "../nativelink-config" }
+nativelink-macro = { path = "../nativelink-macro" }
+nativelink-service = { path = "../nativelink-service" }
+nativelink-store = { path = "../nativelink-store" }
+
+axum = { version = "0.8.3", default-features = false, features = [
+  "http1",
+  "tokio",
+] }
+pretty_assertions = { version = "1.4.1", features = [
+  "std",
+], default-features = false }
+tempfile = { version = "3.20.0", default-features = false }
+tokio = { version = "1.53.3", features = [
+  "macros",
+  "net",
+  "rt-multi-thread",
+], default-features = false }
+tracing-test = { version = "0.2.5", default-features = false, features = [
+  "no-env-filter",
+] }
+
+[package.metadata.cargo-machete]
+# Used by nativelink_test macro
+ignored = ["tracing-test"]
+
+[[bin]]
+name = "nativelink-artifacts"
+path = "src/bin/nativelink_artifacts.rs"

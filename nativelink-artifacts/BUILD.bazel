@@ -1,0 +1,108 @@
+load(
+    "@rules_rust//rust:defs.bzl",
+    "rust_binary",
+    "rust_doc",
+    "rust_doc_test",
+    "rust_library",
+    "rust_test",
+    "rust_test_suite",
+)
+
+rust_library(
+    name = "nativelink-artifacts",
+    srcs = [
+        "src/cas_client.rs",
+        "src/digest.rs",
+        "src/disk_cache.rs",
+        "src/http_origin.rs",
+        "src/lib.rs",
+        "src/retention.rs",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//nativelink-error",
+        "//nativelink-proto",
+        "//nativelink-util",
+        "@crates//:base64",
+        "@crates//:bytes",
+        "@crates//:hex",
+        "@crates//:parking_lot",
+        "@crates//:prost-types",
+        "@crates//:reqwest",
+        "@crates//:rustls",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:tokio",
+        "@crates//:tokio-stream",
+        "@crates//:tonic",
+        "@crates//:tracing",
+        "@crates//:uuid",
+        "@crates//:zstd",
+    ],
+)
+
+rust_binary(
+    name = "nativelink-artifacts-cli",
+    srcs = ["src/bin/nativelink_artifacts.rs"],
+    deps = [
+        ":nativelink-artifacts",
+        "//nativelink-error",
+        "//nativelink-util",
+        "@crates//:clap",
+        "@crates//:serde_json",
+        "@crates//:tokio",
+        "@crates//:tracing",
+    ],
+)
+
+rust_test(
+    name = "unit_test",
+    timeout = "short",
+    crate = ":nativelink-artifacts",
+    proc_macro_deps = ["//nativelink-macro"],
+    deps = [
+        "@crates//:pretty_assertions",
+        "@crates//:tempfile",
+        "@crates//:tracing-test",
+    ],
+)
+
+rust_test_suite(
+    name = "integration",
+    timeout = "moderate",
+    srcs = [
+        "tests/artifacts_integration_test.rs",
+    ],
+    proc_macro_deps = [
+        "//nativelink-macro",
+    ],
+    deps = [
+        ":nativelink-artifacts",
+        "//nativelink-config",
+        "//nativelink-error",
+        "//nativelink-proto",
+        "//nativelink-service",
+        "//nativelink-store",
+        "//nativelink-util",
+        "@crates//:axum",
+        "@crates//:pretty_assertions",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+        "@crates//:tokio-stream",
+        "@crates//:tonic",
+        "@crates//:tracing",
+        "@crates//:tracing-test",
+    ],
+)
+
+rust_doc(
+    name = "docs",
+    crate = ":nativelink-artifacts",
+    visibility = ["//visibility:public"],
+)
+
+rust_doc_test(
+    name = "doc_test",
+    timeout = "short",
+    crate = ":nativelink-artifacts",
+)

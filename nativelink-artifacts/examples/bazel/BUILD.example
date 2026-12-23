@@ -1,0 +1,13 @@
+load("//nativelink-artifacts/examples/bazel:artifact_proximity_test.bzl", "artifact_proximity_test")
+
+# Only the checksum lives in the BUILD file — developer hosts never download
+# the 5 GiB artifact. The remote execution worker fetches it into its local
+# disk cache on demand during test execution.
+artifact_proximity_test(
+    name = "model_regression_proximity_test",
+    baseline_checksum = "sha256:4f8b9c1a2e3d4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a/5368709120",
+    max_distance = "0.005",
+    test_binary = "//tests/regression:compute_and_compare",
+    # Optional during Artifactory migration: remove once migration is complete.
+    # fallback_url = "https://artifactory.internal/artifactory/regression-baselines/4f8b9c...bin",
+)
