@@ -24,8 +24,9 @@
 //! - `spawn` → ready, never-used
 //! - `dispatch` writes the request, reads the response, updates `last_used`
 //!   and `request_count`
-//! - `shutdown` closes stdin, waits a grace period, then SIGKILLs the
-//!   process group; a drop SIGKILLs the group at once
+//! - `shutdown` closes stdin, waits a grace period, SIGKILLs the process
+//!   group and only then reaps the process, waiting at most the grace
+//!   again; a drop SIGKILLs the group at once
 //!
 //! v1 is single-request-per-worker (no multiplex). The pool serializes
 //! concurrent acquires of the same worker via its data structure.
@@ -59,6 +60,33 @@ const STDERR_TAIL_BYTES: usize = 4096;
 /// Beyond this we kill the worker and surface a `DeadlineExceeded` error.
 /// Callers may override via `LiveWorker::dispatch_with_timeout`.
 const DEFAULT_DISPATCH_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// How often a process's exit is checked while waiting for it unreaped.
+#[cfg(unix)]
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// `si_code` of a child that exited on its own, the same on every unix.
+#[cfg(unix)]
+const CLD_EXITED: i32 = 1;
+
+/// Waits for `exit` at most `grace`. Past it the process is stuck where even
+/// SIGKILL does not reach it yet (uninterruptible I/O); it is logged once and
+/// left for the runtime to reap, so it never holds up a drain or a slot.
+async fn within_grace<T>(
+    grace: Duration,
+    pid: Option<u32>,
+    exit: impl Future<Output = T>,
+) -> Option<T> {
+    let exited = tokio::time::timeout(grace, exit).await.ok();
+    if exited.is_none() {
+        warn!(
+            ?pid,
+            ?grace,
+            "Persistent worker did not exit after SIGKILL; no longer waiting for it"
+        );
+    }
+    exited
+}
 
 /// One persistent-worker child process.
 #[derive(Debug)]
@@ -246,27 +274,69 @@ impl LiveWorker {
 
     /// Whether the process was ended by a signal (the OOM killer, a node
     /// draining, anything outside it), as opposed to exiting on its own or
-    /// still running. Waits up to `wait` for it to be reaped, since the
-    /// pipes close a moment before the exit is reported.
+    /// still running. Waits up to `wait` for the exit, since the pipes close
+    /// a moment before it is reported.
     pub async fn ended_by_signal(&mut self, wait: Duration) -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::ExitStatusExt;
-            matches!(
-                tokio::time::timeout(wait, self.child.wait()).await,
-                Ok(Ok(status)) if status.signal().is_some()
-            )
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = wait;
-            false
-        }
+        self.wait_for_exit(wait).await == Some(true)
     }
 
     /// Returns true if the child process has already exited.
     pub fn is_dead(&mut self) -> bool {
+        #[cfg(unix)]
+        return self.peek_exit().is_some();
+        #[cfg(not(unix))]
         matches!(self.child.try_wait(), Ok(Some(_)) | Err(_))
+    }
+
+    /// Whether the process has exited, and whether by a signal, without
+    /// reaping it: until it is reaped its pid, and so its group id, cannot
+    /// be reused, and the group can still be killed safely.
+    #[cfg(unix)]
+    fn peek_exit(&self) -> Option<bool> {
+        let pid = libc::id_t::try_from(self.pid?).ok()?;
+        // SAFETY: waitid writes only into `info`, and WNOWAIT leaves the
+        // child to be reaped later.
+        let mut info: libc::siginfo_t = unsafe { core::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &raw mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc != 0 {
+            // Reaped already: gone, by whatever means.
+            return Some(false);
+        }
+        // SAFETY: waitid fills `si_pid` for a child that has exited and
+        // leaves it zero otherwise.
+        (unsafe { info.si_pid() } != 0).then_some(info.si_code != CLD_EXITED)
+    }
+
+    /// Waits up to `within` for the process to exit, without reaping it:
+    /// `Some(by_signal)` once it has, `None` if it is still running.
+    // Windows waits on the child itself.
+    #[cfg_attr(unix, allow(clippy::needless_pass_by_ref_mut))]
+    async fn wait_for_exit(&mut self, within: Duration) -> Option<bool> {
+        #[cfg(unix)]
+        {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                if let Some(by_signal) = self.peek_exit() {
+                    return Some(by_signal);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::time::sleep(EXIT_POLL_INTERVAL).await;
+            }
+        }
+        #[cfg(not(unix))]
+        tokio::time::timeout(within, self.child.wait())
+            .await
+            .ok()
+            .map(|_| false)
     }
 
     /// Send a single `WorkRequest` and read the matching `WorkResponse`. On
@@ -333,7 +403,7 @@ impl LiveWorker {
                 ?timeout,
                 "Persistent worker did not respond before deadline; killing child"
             );
-            self.kill().await;
+            self.kill();
             return Err(make_err!(
                 Code::DeadlineExceeded,
                 "Persistent worker did not respond within {timeout:?}"
@@ -357,10 +427,10 @@ impl LiveWorker {
     }
 
     /// SIGKILL to the process group, as for a one-shot action, so what the
-    /// tool forked goes with it; then the process itself is reaped.
-    async fn kill(&mut self) {
+    /// tool forked goes with it. The process is reaped when it is ended.
+    fn kill(&mut self) {
         self.kill_group();
-        drop(self.child.kill().await);
+        drop(self.child.start_kill());
     }
 
     fn kill_group(&mut self) {
@@ -375,24 +445,33 @@ impl LiveWorker {
     }
 
     /// Gracefully drain: close stdin so the worker observes EOF and exits on
-    /// its own, then wait up to `grace`, then SIGKILL if still alive. Anything
-    /// left in its group after that is killed too. Always consumes the worker.
-    pub async fn shutdown(mut self, grace: Duration) {
+    /// its own, wait up to `grace`, then SIGKILL the group: whether or not
+    /// the process left by itself, what it forked goes too. The process is
+    /// not reaped yet, so its group id is still its own; see [`Self::reap`].
+    pub async fn stop(&mut self, grace: Duration) {
         // Dropping stdin closes the pipe, which most well-behaved workers
         // interpret as "no more work, please exit".
         drop(self.stdin.take());
-
-        match tokio::time::timeout(grace, self.child.wait()).await {
-            Ok(Ok(status)) => debug!(?status, "Persistent worker exited cleanly"),
-            Ok(Err(err)) => warn!(?err, "Error waiting for persistent worker exit"),
-            Err(_) => {
-                warn!(
-                    ?grace,
-                    "Persistent worker did not exit within grace; SIGKILLing"
-                );
-            }
+        if self.wait_for_exit(grace).await.is_some() {
+            debug!(pid = ?self.pid, "Persistent worker exited cleanly");
+        } else {
+            warn!(
+                ?grace,
+                "Persistent worker did not exit within grace; SIGKILLing"
+            );
         }
-        self.kill().await;
+        self.kill();
+    }
+
+    /// Reaps the process after [`Self::stop`], waiting at most `grace`.
+    pub async fn reap(mut self, grace: Duration) {
+        drop(within_grace(grace, self.pid, self.child.wait()).await);
+    }
+
+    /// [`Self::stop`], then [`Self::reap`].
+    pub async fn shutdown(mut self, grace: Duration) {
+        self.stop(grace).await;
+        self.reap(grace).await;
     }
 }
 
@@ -642,7 +721,7 @@ mod tests {
             .await;
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().code, Code::DeadlineExceeded);
-        assert!(worker.is_dead());
+        assert!(worker.ended_by_signal(Duration::from_secs(5)).await);
     }
 
     /// Whether `pid` has exited; a zombie counts, since its parent may be
@@ -814,6 +893,51 @@ mod tests {
                 "the helper outlived {how} ({after_request}), namespaced"
             );
         }
+    }
+
+    /// `stop` kills the group while the leader is still unreaped, so the
+    /// group id cannot have been reused; only `reap` lets the pid go.
+    #[cfg(unix)]
+    #[nativelink_test]
+    async fn stop_kills_the_group_before_reaping_its_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = echo_script(dir.path(), "exit 0\n", "");
+        let mut worker = LiveWorker::spawn(
+            &script.executable,
+            script.startup_args(),
+            WireFormat::Json,
+            dir.path(),
+            &path_env(),
+            false,
+        )
+        .unwrap();
+        let pid = i32::try_from(worker.pid().unwrap()).unwrap();
+        worker.stop(Duration::from_secs(5)).await;
+        // SAFETY: signal 0 only checks that the process exists.
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "reaped before its group was killed"
+        );
+        worker.reap(Duration::from_secs(5)).await;
+        // SAFETY: as above.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+    }
+
+    /// A process that does not go even after SIGKILL (stuck in the kernel)
+    /// is waited for at most the grace.
+    #[nativelink_test]
+    async fn a_stuck_exit_is_not_awaited_past_the_grace() {
+        let waited = tokio::time::timeout(
+            Duration::from_secs(5),
+            within_grace(
+                Duration::from_millis(100),
+                Some(1),
+                core::future::pending::<()>(),
+            ),
+        )
+        .await;
+        assert_eq!(waited, Ok(None));
     }
 
     #[nativelink_test]
