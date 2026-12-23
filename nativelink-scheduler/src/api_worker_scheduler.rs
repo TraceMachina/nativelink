@@ -174,7 +174,7 @@ fn attempt_end_reason(update: &UpdateOperationType) -> Option<(AttemptEndReason,
         UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(result)) => {
             match result.error.as_ref() {
                 Some(err) if err.code == Code::DeadlineExceeded => {
-                    Some((AttemptEndReason::Timeout, err.message_string()))
+                    Some((AttemptEndReason::CommandTimeout, err.message_string()))
                 }
                 Some(err) if err.code == Code::FailedPrecondition => {
                     let message = err.message_string();
@@ -3741,6 +3741,19 @@ impl ApiWorkerScheduler {
         inner.workers.is_empty()
             && inner.peer_census_trusted(now)
             && inner.peer_fleet.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    /// Why no worker here or on a peer could run an action with these
+    /// properties even when idle; `None` when one could, or while the peer
+    /// census cannot be trusted, as when matching.
+    pub async fn unsatisfiable_reason(
+        &self,
+        platform_properties: &PlatformProperties,
+        now: SystemTime,
+    ) -> Option<Arc<UnsatisfiableReason>> {
+        let mut inner = self.inner.lock().await;
+        let reason = inner.cached_static_verdict(platform_properties, None, false)?;
+        inner.peer_census_trusted(now).then_some(reason)
     }
 
     /// The capacity generation as of now; see `find_worker_for_action_observed`.

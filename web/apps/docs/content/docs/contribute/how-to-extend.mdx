@@ -255,9 +255,9 @@ every convention in it.
   </li>
 </Steps>
 
-If the service needs new protos: add the package to `PROTO_NAMES` **and** to
-the `gen_rs_protos` `srcs` list in `nativelink-proto/BUILD.bazel`, then
-regenerate and commit the output:
+If the service needs new protos, add the `.proto` files to the `bindings_proto`
+`srcs` list in `nativelink-proto/BUILD.bazel` and any new packages to
+`PROTO_NAMES`. Then regenerate and commit the output.
 
 ```bash
 bazel run nativelink-proto:update_protos

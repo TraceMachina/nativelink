@@ -147,6 +147,33 @@ pub struct SimpleSpec {
     /// enforce stricter matching.
     pub supported_platform_properties: Option<HashMap<String, PropertyType>>,
 
+    /// Property requirements a queued action drops once it has waited. When
+    /// the scheduler matches a queued action that carries the property
+    /// `name` (with `value`, when that is set) and has been queued for
+    /// `after_s` seconds or more, it matches the action as if the property
+    /// were not there, so any worker that fits the rest of the action can
+    /// take it. Nothing is written back: the stored action and the demand
+    /// listing of the admin API keep the property.
+    ///
+    /// The wait runs from when the action was first queued, the time
+    /// `unsatisfiable_action_timeout_s` also measures from, so an action
+    /// queued again after its worker was lost is usually past it. While one
+    /// of these requirements holds, `unsatisfiable_action_timeout_s` judges
+    /// the action as if it had lapsed, so the property alone never fails it.
+    ///
+    /// Meant for a property that a `property_modifier` adds and that is not
+    /// listed in `supported_platform_properties`: until the requirement
+    /// lapses, workers that advertise another value of the property do not
+    /// take the action, and workers that do not advertise it at all do.
+    /// Once it lapses the action can run on any pool that fits the rest of
+    /// it, so a property used here must not also be what fences other pools.
+    ///
+    /// Example: `[{ "name": "pool-role", "value": "persistent-workers", "after_s": 180 }]`
+    ///
+    /// Default: empty (no requirement lapses)
+    #[serde(default)]
+    pub expiring_requirements: Vec<ExpiringRequirement>,
+
     /// The amount of time to retain completed actions for in case
     /// a `WaitExecution` is called after the action has completed.
     /// Default: 60 seconds
@@ -577,6 +604,18 @@ pub struct PlatformPropertyReplacement {
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct PlatformPropertyConditionalAddition {
+    /// The property whose presence is the condition. It is left as it is.
+    pub when_present: String,
+    /// The name of the property to add.
+    pub name: String,
+    /// The value to assign to the property.
+    pub value: String,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub enum PropertyModification {
@@ -585,6 +624,13 @@ pub enum PropertyModification {
     /// Add a property only when the action does not set it, keeping the
     /// action's own value when it does.
     Default(PlatformPropertyAddition),
+    /// Add a property, overwriting the action's own value, when the action
+    /// carries `when_present` with a value that is not empty. For example,
+    /// `{ "when_present": "persistentWorkerKey", "name": "pool-role",
+    /// "value": "persistent-workers" }` followed by a `default` of
+    /// `pool-role` to `general` marks every action with the kind of worker
+    /// it should go to.
+    AddWhenPresent(PlatformPropertyConditionalAddition),
     /// Remove a named property from the action.
     Remove(String),
     /// If a property is found, then replace it with another one.
@@ -612,6 +658,10 @@ const fn default_historical_resource_refresh_interval_s() -> u64 {
 
 const fn default_historical_resource_headroom_percent() -> u64 {
     20
+}
+
+const fn default_historical_resource_mnemonic_fallback() -> bool {
+    true
 }
 
 const fn default_historical_resource_window_days() -> u64 {
@@ -709,6 +759,40 @@ const fn default_memory_escalation_max_steps() -> u64 {
 
 const fn default_memory_escalation_percent() -> u64 {
     200
+}
+
+/// A property requirement that a queued action drops once it has waited.
+/// See `expiring_requirements`.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct ExpiringRequirement {
+    /// The name of the property.
+    pub name: String,
+    /// Only this value of the property lapses.
+    /// Default: unset (any value lapses)
+    #[serde(default)]
+    pub value: Option<String>,
+    /// Seconds from when the action was queued until the requirement lapses.
+    /// At most ten years.
+    #[serde(deserialize_with = "convert_expiring_after_s")]
+    pub after_s: u64,
+}
+
+/// The longest `after_s`: far beyond any queue wait, and far short of
+/// overflowing a timestamp.
+const MAX_EXPIRING_AFTER_S: u64 = 10 * 365 * 24 * 60 * 60;
+
+fn convert_expiring_after_s<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u64, D::Error> {
+    let after_s: u64 = convert_duration_with_shellexpand(deserializer)?;
+    if after_s > MAX_EXPIRING_AFTER_S {
+        return Err(serde::de::Error::custom(format!(
+            "after_s of {after_s} is above the limit of {MAX_EXPIRING_AFTER_S} seconds (ten years)"
+        )));
+    }
+    Ok(after_s)
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, Copy)]
@@ -945,6 +1029,20 @@ pub struct HistoricalResourceSpec {
     /// interval. In learning mode the file is only a startup seed.
     #[serde(default)]
     pub learn_from_workers: bool,
+
+    /// Whether an action that nothing more specific sizes takes the size of
+    /// its mnemonic alone, across every target. For a broad mnemonic such as
+    /// `TestRunner` that is the size of the heaviest targets, which a new
+    /// target reserves until it has been measured itself. False skips that
+    /// step, in the learned sizes and in `hints_file` alike: the action goes
+    /// to `class_by_mnemonic`, `class_by_timeout`, `default_class` or
+    /// `cold_start`. Set one of those with it, or the action reserves
+    /// nothing. An action whose client names a mnemonic and no target is
+    /// learned by its mnemonic only, so with false it always takes those
+    /// rules.
+    /// Default: true
+    #[serde(default = "default_historical_resource_mnemonic_fallback")]
+    pub mnemonic_fallback: bool,
 
     /// JSON hints file. With learning disabled, reload it at `refresh_interval_s`
     /// and preserve the last usable hints if a reload fails. In learning mode,

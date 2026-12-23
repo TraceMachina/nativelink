@@ -4,7 +4,7 @@ lints.workspace = true
 [package]
 edition = "2024"
 name = "nativelink-util"
-version = "1.10.0"
+version = "1.10.3"
 
 [dependencies]
 nativelink-config = { path = "../nativelink-config" }
@@ -17,6 +17,7 @@ base64 = { version = "0.22.1", default-features = false, features = ["std"] }
 bitflags = { version = "2.9.0", default-features = false }
 blake3 = { version = "1.8.0", features = ["mmap"], default-features = false }
 bytes = { version = "1.10.1", default-features = false }
+fastcdc = { version = "3.2.1", default-features = false }
 futures = { version = "0.3.31", features = [
   "async-await",
 ], default-features = false }
@@ -129,3 +130,7 @@ tracing-test = { version = "0.2.5", default-features = false, features = [
 [package.metadata.cargo-machete]
 # Used by nativelink_test macro
 ignored = ["tracing-test"]
+
+[[bin]]
+name = "cdc-bench"
+path = "src/bin/cdc_bench.rs"

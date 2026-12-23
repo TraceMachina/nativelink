@@ -20,8 +20,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
-use nativelink_config::cas_server::WithInstanceName;
-use nativelink_config::stores::{CommonObjectSpec, ExperimentalAwsSpec, MemorySpec, StoreSpec};
+use nativelink_config::cas_server::{CasChunkingFunction, WithInstanceName};
+use nativelink_config::stores::{
+    CommonObjectSpec, ExperimentalAwsSpec, MemorySpec, StoreSpec, VerifySpec,
+};
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
@@ -43,17 +45,26 @@ use nativelink_store::s3_store::S3Store;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
-use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
+use nativelink_util::digest_hasher::{
+    DigestHasher, DigestHasherFunc, digest_hasher_func_from_context, make_ctx_for_hash_func,
+};
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
+use opentelemetry::context::FutureExt;
+use opentelemetry::trace::{SpanContext, TraceContextExt, TracerProvider};
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use pretty_assertions::assert_eq;
 use prost::Message;
 use prost_types::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tonic::{Code, Request};
+use tracing::Instrument;
+use tracing::instrument::WithSubscriber;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing_subscriber::layer::SubscriberExt;
 
 const INSTANCE_NAME: &str = "foo_instance_name";
 const HASH1: &str = "0123456789abcdef000000000000000000000000000000000123456789abcdef";
@@ -1286,8 +1297,11 @@ fn make_chunking_cas_server_with_avg(
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: Some(nativelink_config::cas_server::CasChunkingConfig {
                     index_store: Some("chunk_index".to_string()),
+                    chunking_function: CasChunkingFunction::default(),
                     avg_chunk_size_bytes,
                     max_chunk_count: 0,
+                    min_chunk_size_bytes: 0,
+                    horizon_size_bytes: None,
                 }),
             },
         )],
@@ -1880,8 +1894,11 @@ async fn chunking_rejects_index_store_same_as_cas_store() -> Result<(), Box<dyn 
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: Some(nativelink_config::cas_server::CasChunkingConfig {
                     index_store: Some("main_cas".to_string()),
+                    chunking_function: CasChunkingFunction::default(),
                     avg_chunk_size_bytes: 0,
                     max_chunk_count: 0,
+                    min_chunk_size_bytes: 0,
+                    horizon_size_bytes: None,
                 }),
             },
         )],
@@ -1940,8 +1957,11 @@ async fn chunking_on_grpc_store_forbids_index_store() -> Result<(), Box<dyn core
                 cas_store: "grpc_cas".to_string(),
                 experimental_chunking: Some(nativelink_config::cas_server::CasChunkingConfig {
                     index_store,
+                    chunking_function: CasChunkingFunction::default(),
                     avg_chunk_size_bytes: 0,
                     max_chunk_count: 0,
+                    min_chunk_size_bytes: 0,
+                    horizon_size_bytes: None,
                 }),
             },
         )]
@@ -1984,8 +2004,11 @@ async fn max_chunk_count_limits_split_and_splice() -> Result<(), Box<dyn core::e
                 cas_store: "main_cas".to_string(),
                 experimental_chunking: Some(nativelink_config::cas_server::CasChunkingConfig {
                     index_store: Some("chunk_index".to_string()),
+                    chunking_function: CasChunkingFunction::default(),
                     avg_chunk_size_bytes: AVG_CHUNK_SIZE,
                     max_chunk_count: 2,
+                    min_chunk_size_bytes: 0,
+                    horizon_size_bytes: None,
                 }),
             },
         )],
@@ -2052,10 +2075,10 @@ async fn max_chunk_count_limits_split_and_splice() -> Result<(), Box<dyn core::e
     Ok(())
 }
 
-// Bazel 9.1.1 with --digest_function=blake3 leaves `digest_function` unset in
-// SplitBlob/SpliceBlob requests, which is length-ambiguous (SHA256 and
-// BLAKE3 are both 32 bytes). The server must infer the function instead of
-// assuming the default.
+// Bazel sets `digest_function` in SplitBlob/SpliceBlob requests, but another
+// client may leave it unset, which is length-ambiguous (SHA256 and BLAKE3 are
+// both 32 bytes). The server must infer the function instead of assuming the
+// default.
 #[nativelink_test]
 async fn chunking_infers_blake3_when_digest_function_unset()
 -> Result<(), Box<dyn core::error::Error>> {
@@ -2107,5 +2130,406 @@ async fn chunking_infers_blake3_when_digest_function_unset()
         .await?
         .into_inner();
     assert_eq!(split_response.chunk_digests, vec![other_digest]);
+    Ok(())
+}
+
+// The same, with the CAS behind a verify store that checks hashes, as a
+// deployed CAS usually is. The verify store checks a write against the
+// function in context, and an unset request leaves the global default
+// (SHA256) there, so chunks of a BLAKE3 blob were rejected unless the
+// server writes them under the function it inferred.
+#[nativelink_test]
+async fn chunking_writes_blake3_through_a_hash_verifying_cas()
+-> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = Arc::new(StoreManager::new());
+    store_manager.add_store(
+        "main_cas",
+        store_factory(
+            &StoreSpec::Verify(Box::new(VerifySpec {
+                verify_size: true,
+                verify_hash: true,
+                backend: StoreSpec::Memory(MemorySpec::default()),
+            })),
+            &store_manager,
+            None,
+        )
+        .await?,
+    )?;
+    store_manager.add_store(
+        "chunk_index",
+        store_factory(
+            &StoreSpec::Memory(MemorySpec::default()),
+            &store_manager,
+            None,
+        )
+        .await?,
+    )?;
+    // The smallest average chunk size, so the blob below splits into many
+    // chunks that are not yet in the CAS.
+    let cas_server = make_chunking_cas_server_with_avg(&store_manager, 1024)?;
+    let store = store_manager.get_store("main_cas").unwrap();
+    let blake3 = || make_ctx_for_hash_func(DigestHasherFunc::Blake3);
+    let blake3_digest = |data: &[u8]| -> Digest {
+        let mut hasher = DigestHasherFunc::Blake3.hasher();
+        hasher.update(data);
+        hasher.finalize_digest().into()
+    };
+
+    // A blob that does not repeat, so FastCDC finds real boundaries.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let blob: Vec<u8> = (0..20_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect();
+    let blob_digest = blake3_digest(&blob);
+    store
+        .update_oneshot(
+            DigestInfo::try_from(blob_digest.clone())?,
+            blob.clone().into(),
+        )
+        .with_context(blake3()?)
+        .await?;
+
+    // Split with `digest_function` unset: the chunks are written through the
+    // verifying CAS and come back as BLAKE3 digests.
+    let split_response = cas_server
+        .split_blob(Request::new(SplitBlobRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digest: Some(blob_digest.clone()),
+            digest_function: 0,
+            chunking_function: chunking_function::Value::FastCdc2020.into(),
+        }))
+        .await?
+        .into_inner();
+    assert!(split_response.chunk_digests.len() > 1);
+    let mut offset = 0;
+    for chunk_digest in &split_response.chunk_digests {
+        let size = usize::try_from(chunk_digest.size_bytes)?;
+        assert_eq!(chunk_digest, &blake3_digest(&blob[offset..offset + size]));
+        offset += size;
+    }
+    assert_eq!(offset, blob.len());
+
+    // Splice two chunks into a new blob with `digest_function` unset: the
+    // spliced blob is written through the verifying CAS too.
+    let spliced = &split_response.chunk_digests[..2];
+    let spliced_size = usize::try_from(spliced[0].size_bytes + spliced[1].size_bytes)?;
+    let spliced_digest = blake3_digest(&blob[..spliced_size]);
+    let splice_response = cas_server
+        .splice_blob(Request::new(SpliceBlobRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digest: Some(spliced_digest.clone()),
+            chunk_digests: spliced.to_vec(),
+            digest_function: 0,
+            chunking_function: chunking_function::Value::FastCdc2020.into(),
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(splice_response.blob_digest, Some(spliced_digest.clone()));
+    let spliced_data = store
+        .get_part_unchunked(DigestInfo::try_from(spliced_digest)?, 0, None)
+        .await?;
+    assert_eq!(&spliced_data[..], &blob[..spliced_size]);
+    Ok(())
+}
+
+/// Records the digest function and OpenTelemetry span each write runs under,
+/// and the span tracing says it runs in.
+#[derive(Debug, MetricsComponent)]
+struct ContextProbeStore {
+    inner: Store,
+    seen: Arc<parking_lot::Mutex<Vec<(DigestHasherFunc, SpanContext, SpanContext)>>>,
+}
+
+#[async_trait]
+impl StoreDriver for ContextProbeStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        self.inner.has_with_results(keys, results).await
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        self.seen.lock().push((
+            digest_hasher_func_from_context(),
+            opentelemetry::Context::current()
+                .span()
+                .span_context()
+                .clone(),
+            tracing::Span::current()
+                .context()
+                .span()
+                .span_context()
+                .clone(),
+        ));
+        self.inner.update(key, reader, size_info).await
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.inner.get_part(key, writer, offset, length).await
+    }
+
+    fn inner_store(&self, _digest: Option<StoreKey>) -> &'_ dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(ContextProbeStore);
+
+// Behind a verify store, as the Helm chart renders the CAS, and under the
+// OpenTelemetry layer the server runs with: entering a span makes the span's
+// own context current, so the request's digest function must be set inside it,
+// from the span's context, or spans made in the handler lose their parent.
+#[nativelink_test]
+async fn batch_update_blobs_runs_in_its_span_with_the_request_digest_function()
+-> Result<(), Box<dyn core::error::Error>> {
+    for func in [DigestHasherFunc::Sha256, DigestHasherFunc::Blake3] {
+        let store_manager = Arc::new(StoreManager::new());
+        let spec = StoreSpec::Verify(Box::new(VerifySpec {
+            verify_size: true,
+            verify_hash: true,
+            backend: StoreSpec::Memory(MemorySpec::default()),
+        }));
+        let seen = Arc::default();
+        store_manager.add_store(
+            "main_cas",
+            Store::new(Arc::new(ContextProbeStore {
+                inner: store_factory(&spec, &store_manager, None).await?,
+                seen: Arc::clone(&seen),
+            })),
+        )?;
+        let cas_server = make_cas_server(&store_manager)?;
+        let data = format!("a blob hashed with {func}").into_bytes();
+        let mut hasher = func.hasher();
+        hasher.update(&data);
+        let request = BatchUpdateBlobsRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            requests: vec![batch_update_blobs_request::Request {
+                digest: Some(hasher.finalize_digest().into()),
+                data: data.into(),
+                compressor: compressor::Value::Identity.into(),
+            }],
+            digest_function: func.proto_digest_func().into(),
+        };
+        let tracer = SdkTracerProvider::builder().build().tracer("test");
+        let (response, trace_id) = async {
+            let outer = tracing::info_span!("outer");
+            let trace_id = outer.context().span().span_context().trace_id();
+            let response = cas_server
+                .batch_update_blobs(Request::new(request))
+                .instrument(outer)
+                .await;
+            (response, trace_id)
+        }
+        .with_subscriber(
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer)),
+        )
+        .await;
+        assert_eq!(
+            response?.into_inner().responses[0].status,
+            Some(GrpcStatus::default()),
+            "{func}"
+        );
+        let (seen_func, otel_span, tracing_span) =
+            seen.lock().pop().expect("the store saw the write");
+        assert_eq!(seen_func, func);
+        assert_eq!(otel_span, tracing_span, "{func}");
+        assert_eq!(otel_span.trace_id(), trace_id, "{func}");
+    }
+    Ok(())
+}
+
+fn make_rep_max_cdc_cas_server(
+    store_manager: &StoreManager,
+    avg_chunk_size_bytes: u64,
+    min_chunk_size_bytes: u64,
+    horizon_size_bytes: Option<u64>,
+) -> Result<CasServer, Error> {
+    CasServer::new(
+        &[WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
+                cas_store: "main_cas".to_string(),
+                experimental_chunking: Some(nativelink_config::cas_server::CasChunkingConfig {
+                    index_store: Some("chunk_index".to_string()),
+                    chunking_function: CasChunkingFunction::RepMaxCdc,
+                    avg_chunk_size_bytes,
+                    min_chunk_size_bytes,
+                    horizon_size_bytes,
+                    max_chunk_count: 0,
+                }),
+            },
+        )],
+        store_manager,
+        &RemoteCacheCompressionInstances::default(),
+    )
+}
+
+/// On-demand chunking with `RepMaxCDC` must cut exactly where the REAPI test
+/// vectors (`MinSize=4096 HorizonSize=32768` on `SekienAkashita.jpg`) say,
+/// so the chunk digests match what clients compute.
+#[nativelink_test]
+async fn split_blob_on_demand_with_rep_max_cdc_matches_test_vectors()
+-> Result<(), Box<dyn core::error::Error>> {
+    const TEST_INPUT: &[u8] = include_bytes!("../../nativelink-util/tests/data/SekienAkashita.jpg");
+    #[rustfmt::skip]
+    const EXPECTED_CHUNKS: [(i64, &str); 19] = [
+        (7026, "3c386537b8c3200dd2ab6623f6096a576d07844a4a0d5d2994d13e24887dae46"),
+        (5198, "cc7fb08694b471e3ba660b700b347775d1e7a55db8f308c176e2eb6776b5222c"),
+        (5310, "096a3e0e42f0a8b7a5a3a337e9b5b4c7fc59abcd6f69486fb68fe4c5c156300f"),
+        (4271, "3f4a0b00f9a04959806c9ce9e530fa5d761930ef6c8477117b58eb93196342e8"),
+        (5278, "d0c2f82664d8887bd2d289a75baea1d5688e6ee586f8767149bfef9c6df8fe63"),
+        (5588, "558e6b58c659f7463c846a0d18c155a86520d1ca69102f102635c08e8b0897e2"),
+        (5017, "c3c66478eb8e1632768e6e13dc31e492ac78befca38e9db85525b4b274c5b5d7"),
+        (6761, "a5ce22ca3a02323451ddca6db5319c26b5fc1abc5621a033c98cd3de154cd29d"),
+        (5541, "ec4752962eda083bf78b24cb087e07451ced85d8c0d719f32c474f7dae8fd764"),
+        (7612, "3d9e8dc0a5f14dee7db5eabf99bb636352081423f122a84fdb160cecc2ad01bb"),
+        (5501, "f8c747a292f7fd6433945356ee314b978b423ac4c3d248c8fdf36c0693eb6006"),
+        (4695, "71249e1031dc237ab6393381a30a10ef90d9a93f532c135b11cc0df60a767b5f"),
+        (4362, "95c42ec307be0ce1efde6de814c668f05a31887fde9501b478faca225cf9b8c7"),
+        (6221, "8869f4871a0f3fb63775e0fb7f10e170a59b71a6fa0a91a18fa3cf5fff987eba"),
+        (7190, "d2f91644457863f716071e76e9b1046408820aa95b36471d5e70ee5c91b611a2"),
+        (5858, "3507024624db4ff48ee546e984d7c60461d6a526aba7e4aa33833b162785e79e"),
+        (4382, "9b19e98bc5d9b6f486c7c7281fd61044b8e5333363048b20ce3dcb2ee0172980"),
+        (8022, "e56dbfa2a82695fed3c565857dbc644af91c983b55c13fe20d9e03bb89e009e2"),
+        (5633, "7d76fde9af9a911c4e580db9227e5109c5de28101f3f26637c527e80215aad38"),
+    ];
+
+    let store_manager = make_chunking_store_manager().await?;
+    let cas_server = make_rep_max_cdc_cas_server(&store_manager, 0, 4096, Some(32768))?;
+    let store = store_manager.get_store("main_cas").unwrap();
+
+    let mut hasher = DigestHasherFunc::Sha256.hasher();
+    hasher.update(TEST_INPUT);
+    let blob_digest: Digest = hasher.finalize_digest().into();
+    store
+        .update_oneshot(
+            DigestInfo::try_from(blob_digest.clone())?,
+            Bytes::from_static(TEST_INPUT),
+        )
+        .await?;
+
+    let split_response = cas_server
+        .split_blob(Request::new(SplitBlobRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digest: Some(blob_digest),
+            digest_function: digest_function::Value::Sha256.into(),
+            chunking_function: chunking_function::Value::RepMaxCdc.into(),
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(
+        split_response.chunking_function,
+        i32::from(chunking_function::Value::RepMaxCdc)
+    );
+    let expected: Vec<Digest> = EXPECTED_CHUNKS
+        .iter()
+        .map(|(size_bytes, hash)| Digest {
+            hash: (*hash).to_string(),
+            size_bytes: *size_bytes,
+        })
+        .collect();
+    assert_eq!(split_response.chunk_digests, expected);
+
+    for digest in &split_response.chunk_digests {
+        let held = store.has(DigestInfo::try_from(digest.clone())?).await?;
+        assert!(held.is_some(), "chunk {} was not stored", digest.hash);
+    }
+    let metrics = cas_server.chunking_metrics();
+    assert_eq!(metrics.split_chunked_on_demand.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn chunking_rejects_invalid_rep_max_cdc_config() -> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = make_chunking_store_manager().await?;
+    let cases: [(u64, u64, Option<u64>, &str); 3] = [
+        (
+            524_288,
+            0,
+            None,
+            "'experimental_chunking.avg_chunk_size_bytes' only applies",
+        ),
+        (
+            0,
+            63,
+            None,
+            "'experimental_chunking.min_chunk_size_bytes' is 63",
+        ),
+        (
+            0,
+            4096,
+            Some(64 * 1024 * 1024 + 1),
+            "'experimental_chunking.horizon_size_bytes' is 67108865",
+        ),
+    ];
+    for (avg, min, horizon, expected) in cases {
+        let error = make_rep_max_cdc_cas_server(&store_manager, avg, min, horizon)
+            .expect_err("expected the config to be rejected");
+        assert!(
+            error.to_string().contains(expected),
+            "unexpected error: {error}"
+        );
+    }
+
+    // RepMaxCDC options are rejected when FastCDC is selected.
+    let error = CasServer::new(
+        &[WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            nativelink_config::cas_server::CasStoreConfig {
+                cas_store: "main_cas".to_string(),
+                experimental_chunking: Some(nativelink_config::cas_server::CasChunkingConfig {
+                    index_store: Some("chunk_index".to_string()),
+                    chunking_function: CasChunkingFunction::FastCdc2020,
+                    avg_chunk_size_bytes: 0,
+                    min_chunk_size_bytes: 4096,
+                    horizon_size_bytes: None,
+                    max_chunk_count: 0,
+                }),
+            },
+        )],
+        &store_manager,
+        &RemoteCacheCompressionInstances::default(),
+    )
+    .expect_err("expected the config to be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("only apply when 'chunking_function' is 'rep_max_cdc'"),
+        "unexpected error: {error}"
+    );
     Ok(())
 }

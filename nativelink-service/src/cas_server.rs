@@ -22,7 +22,9 @@ use bytes::Bytes;
 use fastcdc::v2020::{AsyncStreamCDC, Normalization};
 use futures::stream::{FuturesUnordered, Stream};
 use futures::{StreamExt, TryStreamExt};
-use nativelink_config::cas_server::{CasStoreConfig, InstanceName, WithInstanceName};
+use nativelink_config::cas_server::{
+    CasChunkingParams, CasStoreConfig, InstanceName, WithInstanceName,
+};
 use nativelink_error::{Code, Error, ResultExt, error_if, make_err, make_input_err};
 use nativelink_metric::{
     MetricFieldData, MetricKind, MetricPublishKnownKindData, MetricsComponent, group, publish,
@@ -45,10 +47,12 @@ use nativelink_store::store_manager::StoreManager;
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, make_ctx_for_hash_func};
+use nativelink_util::rep_max_cdc::RepMaxCdc;
 use nativelink_util::spawn_blocking;
 use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo, blob_presence};
 use opentelemetry::context::FutureExt;
 use prost::Message;
+use tokio_util::codec::FramedRead;
 use tokio_util::io::StreamReader;
 use tonic::{Request, Response, Status};
 use tracing::{Instrument, Level, debug, error_span, instrument, warn};
@@ -152,13 +156,49 @@ impl MetricsComponent for ChunkingMetrics {
     }
 }
 
+/// Chunking function and parameters used for server-side chunking.
+#[derive(Debug, Clone, Copy)]
+enum Chunker {
+    FastCdc2020 { avg_size: u32 },
+    RepMaxCdc { min_size: u32, horizon_size: u32 },
+}
+
+impl Chunker {
+    fn new(params: CasChunkingParams) -> Result<Self, Error> {
+        Ok(match params {
+            CasChunkingParams::FastCdc2020 {
+                avg_chunk_size_bytes,
+            } => Self::FastCdc2020 {
+                avg_size: u32::try_from(avg_chunk_size_bytes)
+                    .err_tip(|| "avg_chunk_size_bytes did not fit in u32")?,
+            },
+            CasChunkingParams::RepMaxCdc {
+                min_chunk_size_bytes,
+                horizon_size_bytes,
+            } => Self::RepMaxCdc {
+                min_size: u32::try_from(min_chunk_size_bytes)
+                    .err_tip(|| "min_chunk_size_bytes did not fit in u32")?,
+                horizon_size: u32::try_from(horizon_size_bytes)
+                    .err_tip(|| "horizon_size_bytes did not fit in u32")?,
+            },
+        })
+    }
+
+    const fn chunking_function(self) -> chunking_function::Value {
+        match self {
+            Self::FastCdc2020 { .. } => chunking_function::Value::FastCdc2020,
+            Self::RepMaxCdc { .. } => chunking_function::Value::RepMaxCdc,
+        }
+    }
+}
+
 /// Per-instance state for the experimental chunking RPCs.
 #[derive(Debug, Clone)]
 struct ChunkingInstance {
     /// Store holding blob-digest -> chunk-layout mappings.
     index_store: Store,
-    /// Average chunk size used for server-side `FastCDC` 2020 chunking.
-    avg_chunk_size_bytes: u32,
+    /// Chunking function used for on-demand chunking in `SplitBlob`.
+    chunker: Chunker,
     /// Maximum number of chunks accepted in a `SpliceBlob` request or
     /// produced by on-demand chunking.
     max_chunk_count: usize,
@@ -229,9 +269,8 @@ impl CasServer {
                 make_input_err!("'cas_store': '{}' does not exist", config.cas_store)
             })?;
             if let Some(chunking_config) = &config.experimental_chunking {
-                let avg_chunk_size_bytes = chunking_config
-                    .validated_avg_chunk_size_bytes()
-                    .err_tip(|| {
+                let chunking_params =
+                    chunking_config.validated_chunking_params().err_tip(|| {
                         format!(
                             "In 'experimental_chunking' of instance '{}'",
                             config.instance_name
@@ -270,15 +309,14 @@ impl CasServer {
                         "'experimental_chunking.index_store': '{index_store_name}' does not exist"
                     )
                 })?;
-                let avg_chunk_size_bytes = u32::try_from(avg_chunk_size_bytes)
-                    .err_tip(|| "avg_chunk_size_bytes did not fit in u32")?;
+                let chunker = Chunker::new(chunking_params)?;
                 let max_chunk_count = usize::try_from(chunking_config.resolved_max_chunk_count())
                     .err_tip(|| "max_chunk_count did not fit in usize")?;
                 chunking_instances.insert(
                     config.instance_name.clone(),
                     ChunkingInstance {
                         index_store,
-                        avg_chunk_size_bytes,
+                        chunker,
                         max_chunk_count,
                     },
                 );
@@ -639,9 +677,8 @@ impl CasServer {
     /// Returns the digest function explicitly requested by the client, or
     /// `None` when the field was left unset. REAPI's length-based inference
     /// cannot be used as a fallback here: SHA256 and BLAKE3 digests are both
-    /// 32 bytes, and `NativeLink` announces support for both. Notably Bazel
-    /// (9.1.1) leaves this field unset even when running with
-    /// `--digest_function=blake3`.
+    /// 32 bytes, and `NativeLink` announces support for both. Bazel sets the
+    /// field; this covers clients that do not.
     fn explicit_hasher_func(digest_function_value: i32) -> Option<DigestHasherFunc> {
         digest_function::Value::try_from(digest_function_value)
             .ok()
@@ -812,8 +849,9 @@ impl CasServer {
             return Ok(Response::new(layout));
         }
 
-        // No usable layout: chunk the blob on demand with FastCDC 2020,
-        // store the chunks and the layout, and serve the result. This is the
+        // No usable layout: chunk the blob on demand with the configured
+        // chunking function, store the chunks and the layout, and serve the
+        // result. This is the
         // path taken for blobs that were uploaded whole (e.g. outputs
         // produced by remote execution workers).
         let split_response = self
@@ -833,10 +871,11 @@ impl CasServer {
         Ok(Response::new(split_response))
     }
 
-    /// Chunks the blob with `FastCDC` 2020 (normalization level 2, parameters
-    /// derived from the configured average chunk size per the REAPI spec),
-    /// uploads any missing chunks to the CAS, registers the layout in the
-    /// index store, and returns it.
+    /// Chunks the blob with the instance's chunking function (`FastCDC` 2020
+    /// with normalization level 2 and sizes derived from the configured
+    /// average per the REAPI spec, or `RepMaxCDC`), uploads any missing
+    /// chunks to the CAS, registers the layout in the index store, and
+    /// returns it.
     async fn chunk_blob_on_demand(
         &self,
         store: &Store,
@@ -844,8 +883,7 @@ impl CasServer {
         blob_digest: DigestInfo,
         digest_function_value: i32,
     ) -> Result<SplitBlobResponse, Error> {
-        let avg_size = chunking_instance.avg_chunk_size_bytes;
-        let (min_size, max_size) = (avg_size / 4, avg_size * 4);
+        let chunker = chunking_instance.chunker;
         // Chunk digests MUST use the blob's digest function. When the client
         // leaves the field unset it has to be inferred from the blob content
         // (an extra read pass) since the hash length alone is ambiguous.
@@ -869,48 +907,76 @@ impl CasServer {
         // which aborts the in-flight read instead of leaving it blocked.
         let chunk_fut = async move {
             let mut bytes_reader = StreamReader::new(rx);
-            let mut cdc = AsyncStreamCDC::with_level(
-                &mut bytes_reader,
-                min_size,
-                avg_size,
-                max_size,
-                Normalization::Level2,
-            );
+            let store_chunk = move |chunk_result: Result<Bytes, std::io::Error>| async move {
+                let chunk = chunk_result
+                    .map_err(|e| make_err!(Code::Internal, "Failed to chunk blob: {e:?}"))
+                    .err_tip(|| "In chunk_blob_on_demand")?;
+                let mut hasher = hasher_func.hasher();
+                hasher.update(&chunk);
+                let chunk_digest = hasher.finalize_digest();
+                // The existence check also touches pre-existing chunks,
+                // extending their lifetimes (best effort). Chunking is
+                // deterministic, so repeated splits of similar blobs
+                // mostly find their chunks present.
+                let held = store
+                    .has(chunk_digest)
+                    .await
+                    .err_tip(|| "In chunk_blob_on_demand")?;
+                if blob_presence(&chunk_digest, held).is_none() {
+                    store
+                        .update_oneshot(chunk_digest, chunk)
+                        .await
+                        .err_tip(|| {
+                            format!("Failed to store chunk {chunk_digest} in chunk_blob_on_demand")
+                        })?;
+                }
+                Ok::<Digest, Error>(chunk_digest.into())
+            };
             // Chunks are hashed and stored CHUNK_CONCURRENCY at a time while
             // the blob keeps streaming; `buffered` preserves chunk order.
-            let chunk_digests: Vec<Digest> = pin!(cdc.as_stream())
-                .map(|chunk_result| async {
-                    let chunk = chunk_result
-                        .map_err(|e| make_err!(Code::Internal, "Failed to chunk blob: {e:?}"))
-                        .err_tip(|| "In chunk_blob_on_demand")?;
-                    let mut hasher = hasher_func.hasher();
-                    hasher.update(&chunk.data);
-                    let chunk_digest = hasher.finalize_digest();
-                    // The existence check also touches pre-existing chunks,
-                    // extending their lifetimes (best effort). FastCDC is
-                    // deterministic, so repeated splits of similar blobs
-                    // mostly find their chunks present.
-                    let held = store
-                        .has(chunk_digest)
+            match chunker {
+                Chunker::FastCdc2020 { avg_size } => {
+                    let mut cdc = AsyncStreamCDC::with_level(
+                        &mut bytes_reader,
+                        avg_size / 4,
+                        avg_size,
+                        avg_size * 4,
+                        Normalization::Level2,
+                    );
+                    pin!(cdc.as_stream())
+                        .map(|chunk_result| {
+                            chunk_result
+                                .map(|chunk| Bytes::from(chunk.data))
+                                .map_err(std::io::Error::other)
+                        })
+                        .map(store_chunk)
+                        .buffered(CHUNK_CONCURRENCY)
+                        .try_collect::<Vec<Digest>>()
                         .await
-                        .err_tip(|| "In chunk_blob_on_demand")?;
-                    if blob_presence(&chunk_digest, held).is_none() {
-                        store
-                            .update_oneshot(chunk_digest, chunk.data.into())
-                            .await
-                            .err_tip(|| {
-                                format!(
-                                    "Failed to store chunk {chunk_digest} in chunk_blob_on_demand"
-                                )
-                            })?;
-                    }
-                    Ok::<Digest, Error>(chunk_digest.into())
-                })
-                .buffered(CHUNK_CONCURRENCY)
-                .try_collect()
-                .await?;
-            Ok::<Vec<Digest>, Error>(chunk_digests)
+                }
+                Chunker::RepMaxCdc {
+                    min_size,
+                    horizon_size,
+                } => {
+                    let rep_max_cdc = RepMaxCdc::new(min_size as usize, horizon_size as usize);
+                    let capacity = usize::try_from(blob_digest.size_bytes())
+                        .unwrap_or(usize::MAX)
+                        .min(rep_max_cdc.peek_size());
+                    FramedRead::with_capacity(bytes_reader, rep_max_cdc, capacity)
+                        .map(store_chunk)
+                        .buffered(CHUNK_CONCURRENCY)
+                        .try_collect::<Vec<Digest>>()
+                        .await
+                }
+            }
         };
+        // The chunks are written under the resolved function, not the
+        // request's: a verify store in the CAS checks a write against the
+        // function in context, and an unset request leaves the global
+        // default there, which rejects chunks of a BLAKE3 blob.
+        let chunk_fut = chunk_fut.with_context(
+            make_ctx_for_hash_func(hasher_func).err_tip(|| "In chunk_blob_on_demand")?,
+        );
         let (read_res, chunk_res) = futures::join!(read_fut, chunk_fut);
         // Prefer the read error (the chunker error is usually a consequence
         // of it); merge keeps both messages when both fail.
@@ -928,7 +994,7 @@ impl CasServer {
 
         let split_response = SplitBlobResponse {
             chunk_digests,
-            chunking_function: chunking_function::Value::FastCdc2020.into(),
+            chunking_function: chunker.chunking_function().into(),
         };
         Self::write_chunk_layout(&chunking_instance.index_store, blob_digest, &split_response)
             .await?;
@@ -1025,13 +1091,16 @@ impl CasServer {
         // commits it.
         // When the client sets the digest function, verify with exactly that
         // function. When it is unset the hash length is ambiguous (SHA256
-        // and BLAKE3 are both 32 bytes), so hash with both candidates and
-        // accept whichever reproduces the expected digest.
-        let candidate_hasher_funcs: Vec<DigestHasherFunc> =
-            match Self::explicit_hasher_func(request.digest_function) {
-                Some(hasher_func) => vec![hasher_func],
-                None => vec![DigestHasherFunc::Sha256, DigestHasherFunc::Blake3],
-            };
+        // and BLAKE3 are both 32 bytes), and chunks share the blob's
+        // function, so infer it from the first chunk. The blob is then
+        // written under that function, since a verify store in the CAS
+        // checks against the function in context.
+        let hasher_func = match Self::explicit_hasher_func(request.digest_function) {
+            Some(hasher_func) => hasher_func,
+            None => Self::infer_blob_hasher_func(&store, chunk_digests[0])
+                .await
+                .err_tip(|| "Inferring the digest function in splice_blob")?,
+        };
         let verification_failed = AtomicBool::new(false);
         let verification_failed_ref = &verification_failed;
         let (tx, rx) = make_buf_channel_pair();
@@ -1041,10 +1110,7 @@ impl CasServer {
         // of leaving it waiting for more data.
         let send_fut = async move {
             let mut tx = tx;
-            let mut hashers: Vec<_> = candidate_hasher_funcs
-                .iter()
-                .map(DigestHasherFunc::hasher)
-                .collect();
+            let mut hasher = hasher_func.hasher();
             let mut fetch_stream = futures::stream::iter(chunk_digests.into_iter().map(
                 move |chunk_digest| {
                     let store = send_store.clone();
@@ -1070,28 +1136,18 @@ impl CasServer {
             .buffered(CHUNK_CONCURRENCY);
             while let Some(data) = fetch_stream.next().await {
                 let data = data?;
-                for hasher in &mut hashers {
-                    hasher.update(&data);
-                }
+                hasher.update(&data);
                 tx.send(data)
                     .await
                     .err_tip(|| "Failed to send chunk data in splice_blob")?;
             }
             drop(fetch_stream);
-            let computed_digests: Vec<DigestInfo> = hashers
-                .iter_mut()
-                .map(DigestHasher::finalize_digest)
-                .collect();
-            if !computed_digests.contains(&blob_digest) {
+            let computed_digest = hasher.finalize_digest();
+            if computed_digest != blob_digest {
                 verification_failed_ref.store(true, Ordering::Relaxed);
                 return Err(make_err!(
                     Code::InvalidArgument,
-                    "Digest of spliced blob ({}) does not match the expected digest ({blob_digest}) in splice_blob",
-                    computed_digests
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(" / ")
+                    "Digest of spliced blob ({computed_digest}) does not match the expected digest ({blob_digest}) in splice_blob"
                 ));
             }
             tx.send_eof()
@@ -1103,7 +1159,9 @@ impl CasServer {
             rx,
             UploadSizeInfo::ExactSize(blob_digest.size_bytes()),
         );
-        let (send_res, update_res) = futures::join!(send_fut, update_fut);
+        let (send_res, update_res) = async { futures::join!(send_fut, update_fut) }
+            .with_context(make_ctx_for_hash_func(hasher_func).err_tip(|| "In splice_blob")?)
+            .await;
         if verification_failed.load(Ordering::Relaxed) {
             self.chunking_metrics
                 .splice_verification_failures
@@ -1153,12 +1211,13 @@ impl ContentAddressableStorage for CasServer {
     ) -> Result<Response<FindMissingBlobsResponse>, Status> {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
+        let span = error_span!("cas_server_find_missing_blobs");
         self.inner_find_missing_blobs(request)
-            .instrument(error_span!("cas_server_find_missing_blobs"))
             .with_context(
-                make_ctx_for_hash_func(digest_function)
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
                     .err_tip(|| "In CasServer::find_missing_blobs")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on find_missing_blobs() command")
             .map_err(Into::into)
@@ -1178,12 +1237,13 @@ impl ContentAddressableStorage for CasServer {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
 
+        let span = error_span!("cas_server_batch_update_blobs");
         self.inner_batch_update_blobs(request)
-            .instrument(error_span!("cas_server_batch_update_blobs"))
             .with_context(
-                make_ctx_for_hash_func(digest_function)
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
                     .err_tip(|| "In CasServer::batch_update_blobs")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on batch_update_blobs() command")
             .map_err(Into::into)
@@ -1203,12 +1263,13 @@ impl ContentAddressableStorage for CasServer {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
 
+        let span = error_span!("cas_server_batch_read_blobs");
         self.inner_batch_read_blobs(request)
-            .instrument(error_span!("cas_server_batch_read_blobs"))
             .with_context(
-                make_ctx_for_hash_func(digest_function)
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
                     .err_tip(|| "In CasServer::batch_read_blobs")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on batch_read_blobs() command")
             .map_err(Into::into)
@@ -1227,12 +1288,14 @@ impl ContentAddressableStorage for CasServer {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
 
+        let span = error_span!("cas_server_get_tree");
         let resp = self
             .inner_get_tree(request)
-            .instrument(error_span!("cas_server_get_tree"))
             .with_context(
-                make_ctx_for_hash_func(digest_function).err_tip(|| "In CasServer::get_tree")?,
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
+                    .err_tip(|| "In CasServer::get_tree")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on get_tree() command")
             .map(|stream| -> Response<Self::GetTreeStream> { Response::new(Box::pin(stream)) })
@@ -1261,11 +1324,13 @@ impl ContentAddressableStorage for CasServer {
     ) -> Result<Response<SplitBlobResponse>, Status> {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
+        let span = error_span!("cas_server_split_blob");
         self.inner_split_blob(request)
-            .instrument(error_span!("cas_server_split_blob"))
             .with_context(
-                make_ctx_for_hash_func(digest_function).err_tip(|| "In CasServer::split_blob")?,
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
+                    .err_tip(|| "In CasServer::split_blob")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on split_blob() command")
             .map_err(Into::into)
@@ -1289,11 +1354,13 @@ impl ContentAddressableStorage for CasServer {
     ) -> Result<Response<SpliceBlobResponse>, Status> {
         let request = grpc_request.into_inner();
         let digest_function = request.digest_function;
+        let span = error_span!("cas_server_splice_blob");
         self.inner_splice_blob(request)
-            .instrument(error_span!("cas_server_splice_blob"))
             .with_context(
-                make_ctx_for_hash_func(digest_function).err_tip(|| "In CasServer::splice_blob")?,
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
+                    .err_tip(|| "In CasServer::splice_blob")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on splice_blob() command")
             .map_err(Into::into)

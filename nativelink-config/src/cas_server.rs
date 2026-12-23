@@ -371,8 +371,9 @@ pub struct CasStoreConfig {
     /// Optional and experimental: enables the REAPI `SplitBlob`/`SpliceBlob`
     /// RPCs used by content-defined chunking clients (e.g. Bazel's
     /// `--experimental_remote_cache_chunking`). When set, the capabilities
-    /// service advertises blob split/splice support and `FastCDC` 2020
-    /// parameters for this instance. When `cas_store` is a grpc store the
+    /// service advertises blob split/splice support and the parameters of
+    /// the configured chunking function (`FastCDC` 2020 or `RepMaxCDC`) for
+    /// this instance. When `cas_store` is a grpc store the
     /// RPCs are forwarded to the backend (which must support chunking with
     /// matching parameters); otherwise they are served locally.
     ///
@@ -404,15 +405,45 @@ pub struct CasChunkingConfig {
     #[serde(default, deserialize_with = "convert_optional_string_with_shellexpand")]
     pub index_store: Option<StoreRefName>,
 
-    /// The average chunk size in bytes advertised to clients through the
-    /// `FastCDC` 2020 capability parameters and used for server-side
-    /// chunking in `SplitBlob`. Clients derive the minimum and maximum
-    /// chunk sizes from this value (avg / 4 and avg * 4). The value must
-    /// be between 1 KiB and 1 MiB.
+    /// The content-defined chunking function advertised to clients and
+    /// used for server-side chunking in `SplitBlob`. Clients only chunk
+    /// with a function the server advertises, and chunks only match between
+    /// clients and servers using the same function and parameters.
+    /// Bazel supports `rep_max_cdc` from 9.3.0 and 8.9.0, and picks it up
+    /// automatically when it is the only function advertised.
+    ///
+    /// Default: `fast_cdc_2020`
+    #[serde(default)]
+    pub chunking_function: CasChunkingFunction,
+
+    /// `FastCDC` 2020 only: the average chunk size in bytes advertised to
+    /// clients and used for server-side chunking in `SplitBlob`. Clients
+    /// derive the minimum and maximum chunk sizes from this value (avg / 4
+    /// and avg * 4). The value must be between 1 KiB and 1 MiB.
     ///
     /// Default: 524288 (512 KiB)
     #[serde(default)]
     pub avg_chunk_size_bytes: u64,
+
+    /// `RepMaxCDC` only: the minimum chunk size in bytes. All chunks are in
+    /// the range `[min, 2 * min)`, except the last chunk of a blob smaller
+    /// than `2 * min`, and average about `1.34 * min`. The value must be
+    /// between 64 bytes and 8 MiB.
+    ///
+    /// Default: 262144 (256 KiB)
+    #[serde(default)]
+    pub min_chunk_size_bytes: u64,
+
+    /// `RepMaxCDC` only: how far in bytes the chunker looks ahead when
+    /// selecting cutting points. Larger values make cutting points more
+    /// stable across edits, with diminishing returns. Zero produces
+    /// fixed-size chunks of `min_chunk_size_bytes`. On-demand chunking
+    /// buffers `2 * min_chunk_size_bytes + horizon_size_bytes` per request.
+    /// The value must be at most 64 MiB.
+    ///
+    /// Default: 8 * `min_chunk_size_bytes`
+    #[serde(default)]
+    pub horizon_size_bytes: Option<u64>,
 
     /// Maximum number of chunks accepted in a `SpliceBlob` request or
     /// produced by on-demand chunking in `SplitBlob`. Blobs that would
@@ -439,6 +470,17 @@ impl CasChunkingConfig {
     pub const MAX_AVG_CHUNK_SIZE_BYTES: u64 = 1024 * 1024;
     /// Default for `max_chunk_count`.
     pub const DEFAULT_MAX_CHUNK_COUNT: u64 = 50_000;
+    /// Default for `min_chunk_size_bytes`, the value recommended by the
+    /// REAPI spec for `RepMaxCdcParams`.
+    pub const DEFAULT_MIN_CHUNK_SIZE_BYTES: u64 = 256 * 1024;
+    /// Bounds for `min_chunk_size_bytes`. The lower bound is the Gear hash
+    /// window mandated by the REAPI spec. The upper bound keeps the largest
+    /// chunk (just under `2 * min`) within what `SpliceBlob` accepts.
+    pub const MIN_MIN_CHUNK_SIZE_BYTES: u64 = 64;
+    pub const MAX_MIN_CHUNK_SIZE_BYTES: u64 = 8 * 1024 * 1024;
+    /// Upper bound for `horizon_size_bytes`, which bounds the memory used
+    /// by on-demand chunking.
+    pub const MAX_HORIZON_SIZE_BYTES: u64 = 64 * 1024 * 1024;
 
     /// Returns `avg_chunk_size_bytes` with the default applied.
     #[must_use]
@@ -476,6 +518,88 @@ impl CasChunkingConfig {
         }
         Ok(avg_chunk_size_bytes)
     }
+
+    /// Returns the configured chunking function and its parameters with
+    /// defaults applied, or an error when a value is out of bounds or an
+    /// option of the other chunking function is set.
+    pub fn validated_chunking_params(&self) -> Result<CasChunkingParams, Error> {
+        match self.chunking_function {
+            CasChunkingFunction::FastCdc2020 => {
+                if self.min_chunk_size_bytes != 0 || self.horizon_size_bytes.is_some() {
+                    return Err(make_err!(
+                        Code::InvalidArgument,
+                        "'experimental_chunking.min_chunk_size_bytes' and 'horizon_size_bytes' only apply when 'chunking_function' is 'rep_max_cdc'"
+                    ));
+                }
+                Ok(CasChunkingParams::FastCdc2020 {
+                    avg_chunk_size_bytes: self.validated_avg_chunk_size_bytes()?,
+                })
+            }
+            CasChunkingFunction::RepMaxCdc => {
+                if self.avg_chunk_size_bytes != 0 {
+                    return Err(make_err!(
+                        Code::InvalidArgument,
+                        "'experimental_chunking.avg_chunk_size_bytes' only applies when 'chunking_function' is 'fast_cdc_2020'"
+                    ));
+                }
+                let min_chunk_size_bytes = if self.min_chunk_size_bytes == 0 {
+                    Self::DEFAULT_MIN_CHUNK_SIZE_BYTES
+                } else {
+                    self.min_chunk_size_bytes
+                };
+                if !(Self::MIN_MIN_CHUNK_SIZE_BYTES..=Self::MAX_MIN_CHUNK_SIZE_BYTES)
+                    .contains(&min_chunk_size_bytes)
+                {
+                    return Err(make_err!(
+                        Code::InvalidArgument,
+                        "'experimental_chunking.min_chunk_size_bytes' is {min_chunk_size_bytes}, must be between {} and {}",
+                        Self::MIN_MIN_CHUNK_SIZE_BYTES,
+                        Self::MAX_MIN_CHUNK_SIZE_BYTES
+                    ));
+                }
+                let horizon_size_bytes =
+                    self.horizon_size_bytes.unwrap_or(8 * min_chunk_size_bytes);
+                if horizon_size_bytes > Self::MAX_HORIZON_SIZE_BYTES {
+                    return Err(make_err!(
+                        Code::InvalidArgument,
+                        "'experimental_chunking.horizon_size_bytes' is {horizon_size_bytes}, must be at most {}",
+                        Self::MAX_HORIZON_SIZE_BYTES
+                    ));
+                }
+                Ok(CasChunkingParams::RepMaxCdc {
+                    min_chunk_size_bytes,
+                    horizon_size_bytes,
+                })
+            }
+        }
+    }
+}
+
+/// Content-defined chunking functions supported by `experimental_chunking`.
+#[derive(Deserialize, Serialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub enum CasChunkingFunction {
+    /// `FastCDC` 2020 with normalization level 2, as specified by
+    /// `FastCdc2020Params` in the REAPI.
+    #[default]
+    #[serde(rename = "fast_cdc_2020")]
+    FastCdc2020,
+    /// `RepMaxCDC`, as specified by `RepMaxCdcParams` in the REAPI.
+    RepMaxCdc,
+}
+
+/// A chunking function with its validated parameters, as returned by
+/// [`CasChunkingConfig::validated_chunking_params`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CasChunkingParams {
+    FastCdc2020 {
+        avg_chunk_size_bytes: u64,
+    },
+    RepMaxCdc {
+        min_chunk_size_bytes: u64,
+        horizon_size_bytes: u64,
+    },
 }
 
 #[derive(Deserialize, Serialize, Debug, Default)]
@@ -1382,7 +1506,9 @@ pub struct ResourceEnforcementConfig {
     /// ends the action instead, as a memory kill, so the scheduler requeues
     /// it with a larger reservation. The kill lands on the action furthest
     /// over its reservation, or the largest when none is over, and never
-    /// on one that reserves the whole worker. It does not check that the
+    /// on one that reserves the whole worker. Idle persistent workers are
+    /// ended first, and an action only if the pressure then lasts
+    /// `memory_pressure_kill_after_s` again. It does not check that the
     /// actions caused the pressure: pressure from the worker itself (page
     /// cache from the filesystem store, a large upload) still kills an
     /// action. Needs `memory: soft`, which supplies the per-action samples
@@ -1581,16 +1707,19 @@ pub struct UploadActionResultConfig {
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub struct PersistentWorkersConfig {
-    /// Run an action whose platform properties carry `supports-workers=1`
-    /// in a pooled worker process that outlives it and serves the next
-    /// action with the same executable, startup arguments and environment.
-    /// Off, every such action runs as a one-shot process like any other.
+    /// Run an action whose platform carries `persistentWorkerKey` (which
+    /// Bazel adds, with `--experimental_remote_mark_tool_inputs`, to the
+    /// actions whose rules say they support workers) in a pooled worker
+    /// process that outlives it and serves the next action with the same
+    /// tool (by that key), executable, startup arguments and environment.
+    /// `supports-workers=1` alone, as set on a whole execution platform,
+    /// does not. Off, every action runs as a one-shot process.
     /// Default: true
     #[serde(default = "default_true")]
     pub enabled: bool,
 
-    /// Most worker processes kept per key (executable, startup arguments,
-    /// environment, protocol). An action whose key is at the cap and has
+    /// Most worker processes kept per key (tool, executable, startup
+    /// arguments, environment, protocol). An action whose key is at the cap and has
     /// no idle process waits `acquire_timeout_s` for one to come back, then
     /// runs one-shot. 0 takes the default.
     /// Default: 4
@@ -1616,12 +1745,26 @@ pub struct PersistentWorkersConfig {
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub shutdown_grace_ms: u64,
 
-    /// Seconds an action waits for a worker process to come back when its
-    /// key is at `max_workers_per_key` with none idle, before it runs
-    /// one-shot instead. 0 takes the default.
+    /// Seconds an action waits for a worker process before it runs one-shot
+    /// instead: for one to come back when its key is at
+    /// `max_workers_per_key` with none idle, or for the key's first request
+    /// to be answered, since only one process starts for a key until then.
+    /// Lower it if first requests take long. An action with its own timeout
+    /// waits at most 5 seconds, so that the worker reports a timeout before
+    /// the scheduler gives up on the action. 0 takes the default.
     /// Default: 30
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub acquire_timeout_s: u64,
+
+    /// Most worker processes kept across every key, idle and busy, counting
+    /// one being shut down until it has exited. An action that needs a new
+    /// process when the pool is full first ends the least recently used idle
+    /// process of any key; with none idle it waits as at
+    /// `max_workers_per_key`. 0 takes the default; with `max_inflight_tasks`
+    /// 0 (no limit) there is none, and no bound across keys.
+    /// Default: `max_inflight_tasks + max_workers_per_key`
+    #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
+    pub max_processes: usize,
 }
 
 /// The same as an absent block: the pool on, every size at its default.
@@ -1634,6 +1777,7 @@ impl Default for PersistentWorkersConfig {
             max_requests_per_worker: 0,
             shutdown_grace_ms: 0,
             acquire_timeout_s: 0,
+            max_processes: 0,
         }
     }
 }
@@ -1936,8 +2080,8 @@ pub struct LocalWorkerConfig {
     #[serde(default = "default_true")]
     pub set_tmpdir: bool,
 
-    /// Bazel persistent workers: how an action whose platform properties
-    /// carry `supports-workers=1` is run and how the pool of worker
+    /// Bazel persistent workers: how an action whose platform carries
+    /// Bazel's `persistentWorkerKey` is run and how the pool of worker
     /// processes is sized. Unset takes every default below.
     #[serde(default)]
     pub persistent_workers: Option<PersistentWorkersConfig>,
