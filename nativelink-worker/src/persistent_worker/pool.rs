@@ -61,8 +61,9 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
 /// dropped on `release` (helps recycle accumulated JVM state).
 pub const DEFAULT_MAX_REQUESTS_PER_WORKER: u64 = 200;
 
-/// How many keys the pool remembers as not being persistent workers.
-const MAX_REMEMBERED_NON_WORKERS: usize = 4096;
+/// How many keys the pool remembers as persistent workers, and as many as
+/// not being one.
+const MAX_REMEMBERED_KEYS: usize = 4096;
 
 /// How long a key is remembered as not being a persistent worker.
 const NON_WORKER_MEMORY: Duration = Duration::from_mins(15);
@@ -351,10 +352,6 @@ struct KeyState {
     /// Total live workers for this key (idle + leased). Used to enforce
     /// `max_workers_per_key`.
     total_count: usize,
-    /// One of its processes has answered a request: the tool is a
-    /// persistent worker, and a process failing its first request later is
-    /// that process's failure, not the tool's.
-    proven: bool,
     /// Not proven, and one process is serving the first request. Nothing
     /// else starts for the key until it answers or ends.
     probing: bool,
@@ -365,7 +362,6 @@ impl KeyState {
         Self {
             idle: Vec::new(),
             total_count: 0,
-            proven: false,
             probing: false,
         }
     }
@@ -374,6 +370,12 @@ impl KeyState {
 #[derive(Debug, Default)]
 struct PoolState {
     keys: HashMap<WorkerKey, KeyState>,
+    /// Keys one of whose processes has answered a request: the tool is a
+    /// persistent worker, and a process failing its first request later is
+    /// that process's failure, not the tool's. Outlives the key's entry;
+    /// bounded, and cleared wholesale when full, which costs one more probe
+    /// per key.
+    proven: HashSet<WorkerKey>,
     /// Keys whose process failed before its first response, and when:
     /// tools that are not persistent workers. Forgotten after
     /// `NON_WORKER_MEMORY`, so a real worker that crashed on its first
@@ -439,9 +441,15 @@ impl PoolInner {
 
     /// A process of `key` answered: the key is proven.
     fn prove(&self, key: &WorkerKey) {
-        if let Some(entry) = self.state.lock().keys.get_mut(key) {
-            entry.proven = true;
-            entry.probing = false;
+        {
+            let mut state = self.state.lock();
+            if state.proven.len() >= MAX_REMEMBERED_KEYS {
+                state.proven.clear();
+            }
+            state.proven.insert(key.clone());
+            if let Some(entry) = state.keys.get_mut(key) {
+                entry.probing = false;
+            }
         }
         self.returned.notify_waiters();
     }
@@ -554,10 +562,10 @@ impl PersistentWorkerPool {
     pub fn mark_non_worker(&self, key: &WorkerKey) -> bool {
         {
             let mut state = self.inner.state.lock();
-            if state.keys.get(key).is_some_and(|entry| entry.proven) {
+            if state.proven.contains(key) {
                 return false;
             }
-            if state.non_workers.len() >= MAX_REMEMBERED_NON_WORKERS {
+            if state.non_workers.len() >= MAX_REMEMBERED_KEYS {
                 state.non_workers.clear();
             }
             state
@@ -698,10 +706,11 @@ impl PersistentWorkerPool {
                     if let Some(victim) = room {
                         // Reserve a slot before releasing the lock so a
                         // concurrent acquire can't over-commit.
+                        let probe = !state.proven.contains(&key);
                         let entry = state.keys.entry(key.clone()).or_insert_with(KeyState::new);
                         entry.total_count += 1;
-                        entry.probing = !entry.proven;
-                        break (entry.probing, victim);
+                        entry.probing = probe;
+                        break (probe, victim);
                     }
                 }
                 // At the cap with nothing idle, or a probe running: wait for
@@ -1530,6 +1539,35 @@ mod tests {
         }
         pool.sweep_idle();
         assert_eq!(pool.key_entries(), 0);
+    }
+
+    /// A tool stays proven once its processes have ended and its entry is
+    /// swept: a later process failing its first request does not condemn it.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn proven_key_outlives_its_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = shell_worker_key(&shell_script(dir.path(), ANSWERS));
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let (lease, _) = answered(&pool, key.clone(), dir.path()).await;
+        lease.release(false).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while pool.live_workers() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        pool.sweep_idle();
+        assert_eq!(pool.key_entries(), 0);
+
+        let next = pool
+            .acquire(key.clone(), dir.path(), &action_dir(dir.path()))
+            .await
+            .unwrap();
+        assert!(!next.is_probe());
+        assert!(!pool.mark_non_worker(&key));
+        next.release(false).await;
     }
 
     /// With `max_processes` at the number of slots, an action holding a
