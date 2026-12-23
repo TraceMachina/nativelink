@@ -88,6 +88,11 @@ async fn within_grace<T>(
     exited
 }
 
+/// How long an idle process stays promised to the action admitted to run in
+/// it. One that has not taken it by then was cancelled, ran one-shot or is
+/// still fetching its inputs, and another may.
+const PROMISE_LASTS: Duration = Duration::from_mins(1);
+
 /// One persistent-worker child process.
 #[derive(Debug)]
 pub struct LiveWorker {
@@ -108,6 +113,11 @@ pub struct LiveWorker {
     request_count: u64,
     /// When the last `dispatch` finished. Used by the pool's idle eviction.
     last_used: Instant,
+    /// The process's memory at the end of its last request, in KiB.
+    memory_kb: u64,
+    /// When, while idle, its memory was last counted for an action admitted
+    /// to run in it.
+    promised_at: Option<Instant>,
     /// Working directory the child runs in.
     working_dir: PathBuf,
     /// The exec root the pool made for this process, when it made one; it
@@ -225,6 +235,8 @@ impl LiveWorker {
             wire_format,
             request_count: 0,
             last_used: Instant::now(),
+            memory_kb: 0,
+            promised_at: None,
             working_dir: working_dir.to_path_buf(),
             exec_root: None,
             stderr_tail,
@@ -266,6 +278,25 @@ impl LiveWorker {
 
     pub const fn last_used(&self) -> Instant {
         self.last_used
+    }
+
+    pub const fn memory_kb(&self) -> u64 {
+        self.memory_kb
+    }
+
+    pub(crate) const fn set_memory_kb(&mut self, memory_kb: u64) {
+        self.memory_kb = memory_kb;
+    }
+
+    /// Whether an action admitted to run in this idle process has yet to
+    /// take it.
+    pub(crate) fn is_promised(&self) -> bool {
+        self.promised_at
+            .is_some_and(|at| at.elapsed() < PROMISE_LASTS)
+    }
+
+    pub(crate) fn set_promised(&mut self, promised: bool) {
+        self.promised_at = promised.then(Instant::now);
     }
 
     pub fn working_dir(&self) -> &Path {

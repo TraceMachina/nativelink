@@ -114,7 +114,7 @@ const PERSISTENT_WORKER_PROTOCOL_PROPERTY: &str = "persistentWorkerProtocol";
 /// What Bazel (`--experimental_remote_mark_tool_inputs`) puts on the
 /// platform of a spawn that supports workers, and only on such a spawn: a
 /// hash of the tool's files, startup arguments and environment.
-const PERSISTENT_WORKER_KEY_PROPERTY: &str = "persistentWorkerKey";
+pub(crate) const PERSISTENT_WORKER_KEY_PROPERTY: &str = "persistentWorkerKey";
 /// How deep `@flagfile` lines may name further flagfiles; Bazel has no
 /// limit, but a file that names itself must not hang the worker.
 const MAX_FLAGFILE_DEPTH: usize = 16;
@@ -402,6 +402,67 @@ pub struct PressureCandidate<T> {
     /// Its memory reservation, 0 when it has none.
     pub reserved_kb: u64,
     pub kill_requested: bool,
+}
+
+/// What the pressure monitor does once pressure has lasted its window.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PressureResponse<T> {
+    /// This many idle persistent workers were ended instead.
+    EndedIdle(usize),
+    Kill(T),
+    Nothing,
+}
+
+/// The pressure monitor's judgement from one sample to the next. Once
+/// pressure has lasted the window, idle persistent workers go first: their
+/// memory is no action's, and ending them may be enough. They take a moment
+/// to exit and the reading is an average, so it gets one more window to
+/// fall. If it has not, an action is picked (see [`pick_pressure_victim`])
+/// whatever is idle by then, so warm processes coming back cannot put the
+/// kill off again.
+#[derive(Debug, Clone, Copy)]
+pub struct PressureResponder {
+    window: PressureWindow,
+    /// This spell of pressure has ended the idle processes once.
+    ended_idle: bool,
+}
+
+impl PressureResponder {
+    pub const fn new(threshold_percent: u64, after: Duration) -> Self {
+        Self {
+            window: PressureWindow::new(threshold_percent, after),
+            ended_idle: false,
+        }
+    }
+
+    /// The response to one sample; `None` while pressure has not lasted
+    /// the window.
+    pub fn observe<T>(
+        &mut self,
+        reading: f64,
+        now: Instant,
+        pool: &PersistentWorkerPool,
+        candidates: impl IntoIterator<Item = PressureCandidate<T>>,
+        whole_worker_kb: Option<u64>,
+    ) -> Option<PressureResponse<T>> {
+        if reading < self.window.threshold_percent {
+            self.ended_idle = false;
+        }
+        if !self.window.observe(reading, now) {
+            return None;
+        }
+        if !core::mem::take(&mut self.ended_idle) {
+            let ended = pool.end_idle();
+            if ended > 0 {
+                self.ended_idle = true;
+                return Some(PressureResponse::EndedIdle(ended));
+            }
+        }
+        Some(
+            pick_pressure_victim(candidates, whole_worker_kb)
+                .map_or(PressureResponse::Nothing, PressureResponse::Kill),
+        )
+    }
 }
 
 /// Picks the action a memory pressure kill lands on, among those with a
@@ -4281,6 +4342,7 @@ impl RunningActionImpl {
             ),
             input_bytes: fetched_input.0,
             input_cached_bytes: fetched_input.1,
+            pooled: true,
             ..Default::default()
         }
     }
@@ -4501,6 +4563,7 @@ impl RunningActionImpl {
                                             lease.release(false).await;
                                             return Err(err);
                                         }
+                                        lease.record_memory(sampled_usage.last_memory_kb);
                                         lease.release(true).await;
                                         response
                                     }
@@ -6051,6 +6114,22 @@ pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
         Vec::new()
     }
 
+    /// Memory held by idle persistent worker processes, by their last
+    /// sample, in KiB: no action is using it, and ending them gives it back.
+    fn idle_memory_kb(&self) -> u64 {
+        0
+    }
+
+    /// Finds `want_kb` for an action in the memory [`Self::idle_memory_kb`]
+    /// reports: the process of its own tool, `own_tool_key`, that it will
+    /// run in, and for the rest by ending others. Returns how much, 0 when
+    /// they cannot cover it, unless the action is `admitted` anyway and
+    /// takes what there is.
+    fn reclaim_idle_memory(&self, want_kb: u64, own_tool_key: Option<&str>, admitted: bool) -> u64 {
+        let _ = (want_kb, own_tool_key, admitted);
+        0
+    }
+
     /// Ends the persistent worker processes as the worker shuts down: the
     /// idle ones when it starts draining, and everything, with their exec
     /// roots, when `exiting`.
@@ -7227,8 +7306,10 @@ impl RunningActionsManagerImpl {
 
 /// Reads the worker cgroup's `memory.pressure` every few seconds and, once
 /// its `full avg10` has stayed at or above the policy's percent for the
-/// policy's duration, asks the running action with the largest last sample
-/// to end (see [`PressureWindow`] and [`pick_pressure_victim`]). The kill
+/// policy's duration, ends the idle persistent workers, or when there are
+/// none, or the pressure lasts that long again, asks the running action
+/// with the largest last sample to end (see
+/// [`PressureResponder`]). The kill
 /// reaches the scheduler as a memory kill, so the action comes back with a
 /// larger reservation instead of thrashing this worker until it is evicted.
 /// On a kernel without PSI it reads `memory.events` instead, and a sample
@@ -7272,7 +7353,7 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
             );
         }
     }
-    let mut window = PressureWindow::new(policy.full_avg10_percent, policy.after);
+    let mut responder = PressureResponder::new(policy.full_avg10_percent, policy.after);
     loop {
         tokio::time::sleep(MEMORY_PRESSURE_SAMPLE_INTERVAL).await;
         let Some(manager) = manager.upgrade() else {
@@ -7299,9 +7380,6 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
                 (if at_limit { 100.0 } else { 0.0 }, pinned_percent)
             }
         };
-        if !window.observe(reading, Instant::now()) {
-            continue;
-        }
         let running: Vec<Arc<RunningActionImpl>> = manager
             .running_actions
             .lock()
@@ -7309,7 +7387,10 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
             .filter_map(Weak::upgrade)
             .collect();
         let without_psi = matches!(source, PressureSource::Events { .. });
-        let Some(victim) = pick_pressure_victim(
+        let Some(response) = responder.observe(
+            reading,
+            Instant::now(),
+            &manager.persistent_worker_pool,
             running.iter().map(|action| PressureCandidate {
                 item: action,
                 last_kb: action.memory_watch.last_memory_kb(),
@@ -7320,13 +7401,28 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
                 .largest_reservation_kb
                 .or(manager.pod_memory_limit_kb),
         ) else {
-            warn!(
-                percent,
-                without_psi,
-                running = running.len(),
-                "Worker under sustained memory pressure with no sampled action to kill"
-            );
             continue;
+        };
+        let victim = match response {
+            PressureResponse::Kill(victim) => victim,
+            PressureResponse::EndedIdle(ended) => {
+                warn!(
+                    ended,
+                    percent,
+                    without_psi,
+                    "Worker under sustained memory pressure; ended its idle persistent workers before any action"
+                );
+                continue;
+            }
+            PressureResponse::Nothing => {
+                warn!(
+                    percent,
+                    without_psi,
+                    running = running.len(),
+                    "Worker under sustained memory pressure with no sampled action to kill"
+                );
+                continue;
+            }
         };
         warn!(
             operation_id = ?victim.operation_id,
@@ -7577,6 +7673,16 @@ impl RunningActionsManager for RunningActionsManagerImpl {
     #[inline]
     fn metrics(&self) -> &Arc<Metrics> {
         &self.metrics
+    }
+
+    fn idle_memory_kb(&self) -> u64 {
+        self.persistent_worker_pool.idle_memory_kb()
+    }
+
+    fn reclaim_idle_memory(&self, want_kb: u64, own_tool_key: Option<&str>, admitted: bool) -> u64 {
+        self.persistent_worker_pool
+            .reclaim(want_kb, own_tool_key, admitted)
+            .1
     }
 
     async fn shutdown_persistent_workers(&self, exiting: bool) {
@@ -8045,5 +8151,140 @@ mod tests {
         drop(child.kill());
         drop(child.wait());
         assert!(ended.is_ok(), "the sampler outlived its action");
+    }
+
+    /// A pool with an idle process of a worker that answers every request.
+    #[cfg(target_family = "unix")]
+    struct IdleWorkers {
+        dir: tempfile::TempDir,
+        pool: PersistentWorkerPool,
+        key: WorkerKey,
+    }
+
+    #[cfg(target_family = "unix")]
+    impl IdleWorkers {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("worker.sh");
+            std::fs::write(
+                &script,
+                "while IFS= read -r line; do echo '{\"exitCode\":0}'; done\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(dir.path().join("action")).unwrap();
+            let key = WorkerKey {
+                executable: PathBuf::from("/bin/sh"),
+                startup_args: vec![script.display().to_string()],
+                wire_format: WireFormat::Json,
+                env: vec![("PATH".to_string(), env::var("PATH").unwrap_or_default())],
+                tool_key: "tool".to_string(),
+            };
+            let pool = PersistentWorkerPool::new(PoolConfig {
+                shutdown_grace: Duration::from_millis(100),
+                ..PoolConfig::default()
+            });
+            Self { dir, pool, key }
+        }
+
+        /// One more idle process, as a finished pooled action leaves.
+        async fn add(&self) {
+            let mut lease = self
+                .pool
+                .acquire(
+                    self.key.clone(),
+                    self.dir.path(),
+                    &self.dir.path().join("action"),
+                )
+                .await
+                .unwrap();
+            lease
+                .dispatch(&WorkRequest::default(), Duration::from_secs(5))
+                .await
+                .unwrap();
+            lease.release(true).await;
+        }
+    }
+
+    #[cfg(target_family = "unix")]
+    fn large_action() -> [PressureCandidate<&'static str>; 1] {
+        [PressureCandidate {
+            item: "action",
+            last_kb: 8 * 1024 * 1024,
+            reserved_kb: 1024,
+            kill_requested: false,
+        }]
+    }
+
+    /// Under sustained pressure the monitor ends idle persistent workers
+    /// before it kills any action, and kills one only when none is idle.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn pressure_ends_idle_before_actions() {
+        let idle = IdleWorkers::new();
+        idle.add().await;
+        let mut responder = PressureResponder::new(50, Duration::ZERO);
+        let now = Instant::now();
+        assert_eq!(
+            responder.observe(80.0, now, &idle.pool, large_action(), None),
+            Some(PressureResponse::EndedIdle(1))
+        );
+        assert_eq!(
+            responder.observe(80.0, now, &idle.pool, large_action(), None),
+            Some(PressureResponse::Kill("action"))
+        );
+    }
+
+    /// The reading is an average over ten seconds, so it stays high for a
+    /// few samples after ending the idle workers has worked: no action is
+    /// killed while it falls.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn pressure_that_ending_idle_workers_relieves_kills_nothing() {
+        let idle = IdleWorkers::new();
+        idle.add().await;
+        let mut responder = PressureResponder::new(20, Duration::from_secs(30));
+        let start = Instant::now();
+        let mut reading = 90.0;
+        let mut ended_at = None;
+        for sample in 0..40u32 {
+            let now = start + Duration::from_secs(2) * sample;
+            match responder.observe(reading, now, &idle.pool, large_action(), None) {
+                Some(PressureResponse::EndedIdle(1)) => ended_at = Some(sample),
+                None => {}
+                other => panic!("sample {sample}, reading {reading}: {other:?}"),
+            }
+            if ended_at.is_some() {
+                reading *= (-0.2_f64).exp();
+            }
+        }
+        assert_eq!(ended_at, Some(15));
+    }
+
+    /// Idle workers that come back between samples, as pooled actions
+    /// finish, cannot put the kill off: pressure that lasts a second window
+    /// after they were ended kills the action.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn pressure_kill_is_not_put_off_by_returning_idle_workers() {
+        const SAMPLE: Duration = Duration::from_secs(2);
+        const WINDOW: Duration = Duration::from_secs(10);
+        let idle = IdleWorkers::new();
+        let mut responder = PressureResponder::new(50, WINDOW);
+        let start = Instant::now();
+        let mut killed_at = None;
+        for sample in 0..20u32 {
+            idle.add().await;
+            let now = start + SAMPLE * sample;
+            if let Some(PressureResponse::Kill(_)) =
+                responder.observe(80.0, now, &idle.pool, large_action(), None)
+            {
+                killed_at = Some(now - start);
+                break;
+            }
+        }
+        assert!(
+            killed_at.is_some_and(|at| at <= (WINDOW + SAMPLE) * 2),
+            "killed at {killed_at:?}"
+        );
     }
 }

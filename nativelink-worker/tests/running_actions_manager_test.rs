@@ -11809,6 +11809,56 @@ done
         Ok(())
     }
 
+    /// What the keepalive reports free counts an idle persistent worker's
+    /// memory, by its last sample, on top of the worker's reading, and
+    /// stops counting it once the process is ended. The reading is fixed
+    /// here, so nothing else on the host moves the figures.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn idle_memory_reads_as_free() -> Result<(), Box<dyn core::error::Error>> {
+        use nativelink_worker::capacity::free_memory_with_idle_kb;
+        const HELD_KB: u64 = 128 * 1024;
+        const READ_KB: u64 = 4 * 1024 * 1024;
+        let harness = PersistentWorkerHarness::new().await?;
+        // Holds 128 MiB for as long as it lives.
+        let worker = COUNTING_WORKER.replace(
+            "PERSISTENT_EXIT",
+            &format!("held=$(head -c {} /dev/zero | tr '\\0' x)", HELD_KB * 1024),
+        );
+        assert_eq!(
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        let idle_kb = harness.manager.idle_memory_kb();
+        assert!(idle_kb >= HELD_KB, "idle process sampled at {idle_kb} KiB");
+        assert_eq!(
+            free_memory_with_idle_kb(Some(READ_KB), harness.manager.idle_memory_kb()),
+            Some(READ_KB + idle_kb)
+        );
+        harness.manager.shutdown_persistent_workers(false).await;
+        assert_eq!(
+            free_memory_with_idle_kb(Some(READ_KB), harness.manager.idle_memory_kb()),
+            Some(READ_KB)
+        );
+        assert_eq!(free_memory_with_idle_kb(None, idle_kb), None);
+        Ok(())
+    }
+
+    /// A pooled action's usage says so: its peak is the whole warm
+    /// process. A one-shot run of the same tool's is not marked.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn pooled_usage_is_marked() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        let (_, usage) = Box::pin(harness.run_full(&worker, &WORKER_PROPERTIES, None)).await?;
+        assert!(usage.is_some_and(|usage| usage.pooled));
+        let one_shot = [("supports-workers", "1")];
+        let (_, usage) = Box::pin(harness.run_full(&worker, &one_shot, None)).await?;
+        assert!(usage.is_some_and(|usage| !usage.pooled));
+        Ok(())
+    }
+
     /// A pooled action that runs out of time ends the way a one-shot one
     /// does: a completed attempt that carries `DeadlineExceeded`, which the
     /// scheduler reports instead of retrying. A hang is no proof the tool is
@@ -11837,6 +11887,7 @@ done
                 ResourceOutcome::KilledTimeout as i32,
                 "{usage:?}"
             );
+            assert!(usage.pooled, "{usage:?}");
         }
         Ok(())
     }

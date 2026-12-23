@@ -255,6 +255,29 @@ impl Refusal {
     }
 }
 
+/// The memory side of admission for an action reserving `needed_kb`, with
+/// `free_kb` what the worker reads free. Idle persistent workers hold
+/// memory no action is using: when the action does not fit, `reclaim` finds
+/// the difference there, if they can cover it: in the process the action
+/// will run in, and by ending others. One admitted unread gets what there
+/// is, even short of the difference. Their exits are not awaited, so the
+/// run loop goes on reading the scheduler's stream.
+fn admit_memory(
+    needed_kb: u64,
+    admits_unread: bool,
+    free_kb: Option<u64>,
+    reclaim: impl FnOnce(u64, bool) -> u64,
+) -> Option<Refusal> {
+    let reclaimed_kb = free_kb
+        .filter(|free_kb| *free_kb < needed_kb)
+        .map_or(0, |free_kb| reclaim(needed_kb - free_kb, admits_unread));
+    if admits_unread {
+        return None;
+    }
+    let free_kb = free_kb?.saturating_add(reclaimed_kb);
+    (free_kb < needed_kb).then_some(Refusal::Load { needed_kb, free_kb })
+}
+
 /// The memory reservation an action carries under `property`, in KiB, if
 /// it declares one. An empty property name is a scheduler that does not
 /// veto on memory, so nothing is ever read.
@@ -376,6 +399,14 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         }
         // The cgroup is read only for an action that reserves memory.
         let needed_kb = memory_reservation_kb(start_execute, &self.memory.property)?;
+        // An idle process of the action's own tool is what it will run in.
+        let tool_key = start_execute.platform.as_ref().and_then(|platform| {
+            platform
+                .properties
+                .iter()
+                .find(|p| p.name == crate::running_actions_manager::PERSISTENT_WORKER_KEY_PROPERTY)
+                .map(|p| p.value.as_str())
+        });
         // With nothing else in flight under a cgroup limit, waiting frees
         // nothing: what the worker reads free now is the most it will ever
         // read, since its own process, its hot page cache and the kernel
@@ -385,15 +416,16 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         // runs, and if it truly does not fit, the memory kill escalates or
         // fails it. Without a limit, free memory is the host's, which other
         // processes can give back, so waiting can help and the check stands.
-        if in_flight == 0 && self.memory.admits_when_idle {
-            return None;
-        }
-        if let Some(free_kb) = crate::capacity::free_memory_kb()
-            && free_kb < needed_kb
-        {
-            return Some(Refusal::Load { needed_kb, free_kb });
-        }
-        None
+        let admits_unread = in_flight == 0 && self.memory.admits_when_idle;
+        admit_memory(
+            needed_kb,
+            admits_unread,
+            crate::capacity::free_memory_kb(),
+            |want_kb, admitted| {
+                self.running_actions_manager
+                    .reclaim_idle_memory(want_kb, tool_key, admitted)
+            },
+        )
     }
 
     /// Tells the scheduler the action is refused; only meaningful when it
@@ -480,8 +512,13 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                 // What the worker has to spare rides on the keepalive, so a
                 // scheduler with `live_memory_veto` can skip a worker whose
                 // actions declared less than they use.
-                let load = crate::capacity::free_memory_kb()
-                    .map(|free_memory_kb| WorkerLoad { free_memory_kb });
+                // Idle persistent workers count as free: ending them gives
+                // their memory to whatever action needs it.
+                let load = crate::capacity::free_memory_with_idle_kb(
+                    crate::capacity::free_memory_kb(),
+                    running_actions_manager.idle_memory_kb(),
+                )
+                .map(|free_memory_kb| WorkerLoad { free_memory_kb });
                 let operation_ids = running_operations.lock().iter().cloned().collect();
                 // Each running action's sampled peak, so a scheduler that
                 // loses this worker can tell which action outgrew its
@@ -2006,6 +2043,37 @@ mod tests {
     use nativelink_config::cas_server::PersistentWorkersConfig;
 
     use super::*;
+
+    #[test]
+    fn admission_reclaims_before_veto() {
+        // Does not fit in what is free: idle persistent workers are ended
+        // for the difference, and the action is admitted.
+        let mut asked = None;
+        let refusal = admit_memory(1000, false, Some(400), |want_kb, admitted| {
+            asked = Some((want_kb, admitted));
+            700
+        });
+        assert!(refusal.is_none());
+        assert_eq!(asked, Some((600, false)));
+        // Every idle one is not enough: refused, counting what they gave.
+        assert!(matches!(
+            admit_memory(1000, false, Some(400), |_, _| 100),
+            Some(Refusal::Load {
+                needed_kb: 1000,
+                free_kb: 500
+            })
+        ));
+        // Fits already: nothing is ended.
+        assert!(admit_memory(300, false, Some(400), |_, _| unreachable!()).is_none());
+        // Admitted whatever it reads, and still given the room.
+        let mut asked = None;
+        let refusal = admit_memory(1000, true, Some(400), |want_kb, admitted| {
+            asked = Some((want_kb, admitted));
+            0
+        });
+        assert!(refusal.is_none());
+        assert_eq!(asked, Some((600, true)));
+    }
 
     #[test]
     fn max_processes_default_leaves_room_for_every_slot() {

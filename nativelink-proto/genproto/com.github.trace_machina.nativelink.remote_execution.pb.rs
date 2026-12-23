@@ -234,6 +234,11 @@ pub struct ActionResourceUsage {
     /// / that does.
     #[prost(uint64, tag = "16")]
     pub peak_gpu_memory_kb: u64,
+    /// / The action ran in a persistent worker process that served others
+    /// / before it: `peak_memory_kb` is that whole process, not what this
+    /// / action added to it.
+    #[prost(bool, tag = "17")]
+    pub pooled: bool,
 }
 /// / One attempt at an action ended without the result it was run for.
 /// / Published as an origin event whose parent is the attempt's
