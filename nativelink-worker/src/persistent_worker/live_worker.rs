@@ -110,6 +110,9 @@ pub struct LiveWorker {
     last_used: Instant,
     /// The process's memory at the end of its last request, in KiB.
     memory_kb: u64,
+    /// When, while idle, its memory was last counted for an action admitted
+    /// to run in it.
+    promised_at: Option<Instant>,
     /// Working directory the child runs in.
     working_dir: PathBuf,
     /// The exec root the pool made for this process, when it made one; it
@@ -228,6 +231,7 @@ impl LiveWorker {
             request_count: 0,
             last_used: Instant::now(),
             memory_kb: 0,
+            promised_at: None,
             working_dir: working_dir.to_path_buf(),
             exec_root: None,
             stderr_tail,
@@ -277,6 +281,14 @@ impl LiveWorker {
 
     pub(crate) const fn set_memory_kb(&mut self, memory_kb: u64) {
         self.memory_kb = memory_kb;
+    }
+
+    pub(crate) const fn promised_at(&self) -> Option<Instant> {
+        self.promised_at
+    }
+
+    pub(crate) const fn set_promised_at(&mut self, promised_at: Option<Instant>) {
+        self.promised_at = promised_at;
     }
 
     pub fn working_dir(&self) -> &Path {

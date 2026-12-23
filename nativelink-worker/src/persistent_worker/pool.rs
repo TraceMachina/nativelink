@@ -72,6 +72,11 @@ const NON_WORKER_MEMORY: Duration = Duration::from_mins(15);
 /// restaging may take. Worker-side work: past it the action runs one-shot.
 pub const STARTUP_TIMEOUT: Duration = Duration::from_mins(2);
 
+/// How long an idle process's memory stays counted for the action admitted
+/// to run in it. One that has not taken it by then was cancelled, ran
+/// one-shot or is still fetching its inputs, and the next may count it.
+const PROMISE_LASTS: Duration = Duration::from_mins(1);
+
 /// Default wait for a worker to come back when a key is at its cap.
 pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -552,14 +557,13 @@ impl PoolInner {
     }
 
     /// Ends `victims`; each keeps its place until it has exited. Returns how
-    /// many, and their memory.
-    fn retire_all(self: &Arc<Self>, victims: Vec<(WorkerKey, LiveWorker)>) -> (usize, u64) {
-        let freed_kb = victims.iter().map(|(_, worker)| worker.memory_kb()).sum();
+    /// many.
+    fn retire_all(self: &Arc<Self>, victims: Vec<(WorkerKey, LiveWorker)>) -> usize {
         let ended = victims.len();
         for (key, worker) in victims {
             drop(self.retire(key, worker));
         }
-        (ended, freed_kb)
+        ended
     }
 
     /// Ends idle processes found dead; each keeps its place until reaped.
@@ -735,6 +739,7 @@ impl PersistentWorkerPool {
                         }
                         continue;
                     }
+                    worker.set_promised_at(None);
                     let lease = Lease {
                         inner: Some(LeaseInner {
                             worker,
@@ -884,14 +889,16 @@ impl PersistentWorkerPool {
         }))
     }
 
-    /// Ends idle processes, least recently used first, until `want_kb` of
-    /// their memory is on its way back, but only when all of it would cover
-    /// `want_kb`: ending some and still falling short gains nothing. The
-    /// processes of `spare_tool_key`, the tool the memory is wanted for,
-    /// are left alone. Each keeps its place until it has exited. Returns
-    /// how many were ended, and their memory.
+    /// Finds `want_kb` for an action, in memory idle processes hold. One of
+    /// `spare_tool_key`, the action's own tool, is what the action will run
+    /// in: it is kept, and its memory counts, for one action at a time. For
+    /// the rest, processes of other tools are ended, least recently used
+    /// first; each keeps its place until it has exited. Nothing is ended or
+    /// counted unless together they cover `want_kb`: ending some and still
+    /// falling short gains nothing. Returns how many were ended, and the
+    /// memory found.
     pub fn reclaim(&self, want_kb: u64, spare_tool_key: Option<&str>) -> (usize, u64) {
-        let mut freed_kb = 0;
+        let mut found_kb = 0;
         let (dead, victims): (_, Vec<_>) = {
             let mut state = self.inner.state.lock();
             let dead = state.take_dead_idle();
@@ -902,33 +909,50 @@ impl PersistentWorkerPool {
                 .flat_map(|(_, entry)| &entry.idle)
                 .map(LiveWorker::memory_kb)
                 .sum();
-            let victims = if reclaimable_kb < want_kb {
+            // From the end, as an acquire takes them.
+            let own = state
+                .keys
+                .iter_mut()
+                .filter(|(key, _)| spare_tool_key == Some(key.tool_key.as_str()))
+                .flat_map(|(_, entry)| entry.idle.iter_mut().rev())
+                .find(|worker| {
+                    worker
+                        .promised_at()
+                        .is_none_or(|at| at.elapsed() >= PROMISE_LASTS)
+                });
+            let own_kb = own.as_ref().map_or(0, |worker| worker.memory_kb());
+            let victims = if own_kb.saturating_add(reclaimable_kb) < want_kb {
                 Vec::new()
             } else {
+                if let Some(own) = own {
+                    own.set_promised_at(Some(std::time::Instant::now()));
+                }
+                found_kb = own_kb;
                 core::iter::from_fn(|| {
-                    (freed_kb < want_kb)
+                    (found_kb < want_kb)
                         .then(|| state.take_lru_idle(spare_tool_key))
                         .flatten()
-                        .inspect(|(_, worker)| freed_kb += worker.memory_kb())
+                        .inspect(|(_, worker)| found_kb += worker.memory_kb())
                 })
                 .collect()
             };
             (dead, victims)
         };
         self.inner.retire_dead(dead);
-        self.inner.retire_all(victims)
+        (self.inner.retire_all(victims), found_kb)
     }
 
-    /// Ends every idle process. Returns how many.
+    /// Ends every idle process. Returns how many, without those that had
+    /// died already and give nothing back.
     pub fn end_idle(&self) -> usize {
-        let victims: Vec<_> = {
+        let (dead, victims): (_, Vec<_>) = {
             let mut state = self.inner.state.lock();
             let dead = state.take_dead_idle();
-            core::iter::from_fn(|| state.take_lru_idle(None))
-                .chain(dead)
-                .collect()
+            let victims = core::iter::from_fn(|| state.take_lru_idle(None)).collect();
+            (dead, victims)
         };
-        self.inner.retire_all(victims).0
+        self.inner.retire_dead(dead);
+        self.inner.retire_all(victims)
     }
 
     /// The idle processes' memory by their last sample, in KiB, after
@@ -1830,7 +1854,7 @@ mod tests {
     }
 
     /// Reclaim ends idle processes only when all of their memory would cover
-    /// what is wanted, and never those of the tool it is wanted for.
+    /// what is wanted.
     #[nativelink_test]
     #[cfg(unix)]
     async fn reclaim_only_when_idle_memory_covers_the_need() {
@@ -1848,15 +1872,69 @@ mod tests {
             pids.push(pid);
         }
         assert_eq!(pool.reclaim(200, None), (0, 0), "160 KiB cannot cover 200");
+        assert!(!gone(pids[0]) && !gone(pids[1]));
+        assert_eq!(pool.reclaim(50, Some("another tool")), (1, 100));
+        assert!(exited(pids[0]).await);
+        assert!(!gone(pids[1]));
+    }
+
+    /// An action whose tool has a warm process runs in it, so that process's
+    /// memory counts for the action and is not ended; it counts for one
+    /// action at a time, until it has been used.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn reclaim_counts_the_tools_own_idle_process_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let mut pids = Vec::new();
+        for (tool_key, memory_kb) in [("a", 100), ("b", 60)] {
+            let (mut lease, pid) = answered(&pool, tool(&script, tool_key), dir.path()).await;
+            lease.record_memory(memory_kb);
+            lease.release(true).await;
+            pids.push(pid);
+        }
+        assert_eq!(pool.reclaim(170, Some("a")), (0, 0), "160 KiB in all");
+        assert_eq!(pool.reclaim(80, Some("a")), (0, 100));
         assert_eq!(
             pool.reclaim(80, Some("a")),
             (0, 0),
-            "`a` is spared, `b` is short"
+            "the first action has it, and `b` is short"
         );
         assert!(!gone(pids[0]) && !gone(pids[1]));
-        assert_eq!(pool.reclaim(50, Some("a")), (1, 60));
+
+        let (lease, pid) = answered(&pool, tool(&script, "a"), dir.path()).await;
+        assert_eq!(pid, pids[0]);
+        lease.release(true).await;
+        assert_eq!(pool.reclaim(130, Some("a")), (1, 160));
         assert!(exited(pids[1]).await);
         assert!(!gone(pids[0]));
+    }
+
+    /// An idle process that had already died gives nothing back, so ending
+    /// the idle ones does not count it.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn end_idle_counts_only_live_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        for (tool_key, ended) in [("a", 1), ("b", 0)] {
+            let (lease, pid) = answered(&pool, tool(&script, tool_key), dir.path()).await;
+            lease.release(true).await;
+            if ended == 0 {
+                // SAFETY: a plain signal to the test's own child.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            assert_eq!(pool.end_idle(), ended, "{tool_key}");
+        }
     }
 
     /// An idle process that died (an OOM kill while idle) stops counting as

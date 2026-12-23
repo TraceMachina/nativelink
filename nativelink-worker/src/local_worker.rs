@@ -257,10 +257,10 @@ impl Refusal {
 
 /// The memory side of admission for an action reserving `needed_kb`, with
 /// `free_kb` what the worker reads free. Idle persistent workers hold
-/// memory no action is using: when the action does not fit, `reclaim` ends
-/// them for the difference if, all together, they would cover it. Their
-/// exits are not awaited, so the run loop goes on reading the scheduler's
-/// stream.
+/// memory no action is using: when the action does not fit, `reclaim` finds
+/// the difference there, if they can cover it: in the process the action
+/// will run in, and by ending others. Their exits are not awaited, so the
+/// run loop goes on reading the scheduler's stream.
 fn admit_memory(
     needed_kb: u64,
     admits_unread: bool,
@@ -407,7 +407,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         // runs, and if it truly does not fit, the memory kill escalates or
         // fails it. Without a limit, free memory is the host's, which other
         // processes can give back, so waiting can help and the check stands.
-        // Idle processes of the action's own tool are what it will run on.
+        // An idle process of the action's own tool is what it will run in.
         let tool_key = start_execute.platform.as_ref().and_then(|platform| {
             platform
                 .properties
