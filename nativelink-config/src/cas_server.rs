@@ -1767,12 +1767,12 @@ pub struct PersistentWorkersConfig {
     pub max_processes: usize,
 
     /// Most memory the idle worker processes may hold together, each by its
-    /// memory at the end of its last request. A busy process belongs to an
-    /// action, which reserves its memory, and is not counted. Checked when
-    /// a process is returned: above it, idle processes are ended, least
-    /// recently used first. A size such as `"8GiB"`, or a byte count. 0: no
-    /// limit; idle processes are still ended for an action that needs their
-    /// memory.
+    /// memory at the end of its last request. A busy process, or one an
+    /// admitted action is about to use, belongs to that action, which
+    /// reserves its memory, and is not counted. Checked when a process is
+    /// returned: above it, idle processes are ended, least recently used
+    /// first. A size such as `"8GiB"`, or a byte count. 0: no limit; idle
+    /// processes are still ended for an action that needs their memory.
     /// Default: 0
     #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
     pub max_idle_memory: u64,

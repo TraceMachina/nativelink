@@ -428,11 +428,12 @@ impl PoolState {
     }
 
     /// Idle processes to end, least recently used first, until their
-    /// memory is back under `limit_kb`; nothing when it is 0.
+    /// memory is back under `limit_kb`; nothing when it is 0. One promised
+    /// to an action is as good as busy: not counted, not ended.
     fn over_idle_memory(&mut self, limit_kb: u64) -> Vec<(WorkerKey, LiveWorker)> {
         core::iter::from_fn(|| {
-            (limit_kb > 0 && self.idle_memory_kb > limit_kb)
-                .then(|| self.take_lru_idle(|_, _| true))
+            (limit_kb > 0 && self.unpromised_idle_kb() > limit_kb)
+                .then(|| self.take_lru_idle(|_, worker| !worker.is_promised()))
                 .flatten()
         })
         .collect()
@@ -2150,6 +2151,33 @@ mod tests {
         }
         assert_eq!(pool.idle_memory_kb(), 0);
         assert_eq!(pool.reclaim(50, None, false), (0, 0));
+    }
+
+    /// A process promised to an admitted action is about to be busy, so
+    /// `max_idle_memory` neither counts it nor ends it.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn max_idle_memory_leaves_a_promised_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            max_idle_memory_kb: 100,
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let mut pids = Vec::new();
+        for (tool_key, memory_kb) in [("a", 80), ("b", 90), ("c", 30)] {
+            let (mut lease, pid) = answered(&pool, tool(&script, tool_key), dir.path()).await;
+            lease.record_memory(memory_kb);
+            lease.release(true).await;
+            pids.push(pid);
+            if tool_key == "a" {
+                assert_eq!(pool.reclaim(50, Some("a"), false), (0, 80));
+            }
+        }
+        assert!(exited(pids[1]).await, "`b` and `c` are over the limit");
+        assert!(!gone(pids[0]) && !gone(pids[2]));
+        assert_eq!(pool.idle_memory_kb(), 30);
     }
 
     /// 0 is no limit, as everywhere else in the pool's settings.
