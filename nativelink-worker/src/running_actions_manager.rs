@@ -6123,9 +6123,10 @@ pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
     /// Finds `want_kb` for an action in the memory [`Self::idle_memory_kb`]
     /// reports: the process of its own tool, `own_tool_key`, that it will
     /// run in, and for the rest by ending others. Returns how much, 0 when
-    /// they cannot cover it.
-    fn reclaim_idle_memory(&self, want_kb: u64, own_tool_key: Option<&str>) -> u64 {
-        let _ = (want_kb, own_tool_key);
+    /// they cannot cover it, unless the action is `admitted` anyway and
+    /// takes what there is.
+    fn reclaim_idle_memory(&self, want_kb: u64, own_tool_key: Option<&str>, admitted: bool) -> u64 {
+        let _ = (want_kb, own_tool_key, admitted);
         0
     }
 
@@ -7678,8 +7679,10 @@ impl RunningActionsManager for RunningActionsManagerImpl {
         self.persistent_worker_pool.idle_memory_kb()
     }
 
-    fn reclaim_idle_memory(&self, want_kb: u64, own_tool_key: Option<&str>) -> u64 {
-        self.persistent_worker_pool.reclaim(want_kb, own_tool_key).1
+    fn reclaim_idle_memory(&self, want_kb: u64, own_tool_key: Option<&str>, admitted: bool) -> u64 {
+        self.persistent_worker_pool
+            .reclaim(want_kb, own_tool_key, admitted)
+            .1
     }
 
     async fn shutdown_persistent_workers(&self, exiting: bool) {

@@ -259,17 +259,18 @@ impl Refusal {
 /// `free_kb` what the worker reads free. Idle persistent workers hold
 /// memory no action is using: when the action does not fit, `reclaim` finds
 /// the difference there, if they can cover it: in the process the action
-/// will run in, and by ending others. Their exits are not awaited, so the
+/// will run in, and by ending others. One admitted unread gets what there
+/// is, even short of the difference. Their exits are not awaited, so the
 /// run loop goes on reading the scheduler's stream.
 fn admit_memory(
     needed_kb: u64,
     admits_unread: bool,
     free_kb: Option<u64>,
-    reclaim: impl FnOnce(u64) -> u64,
+    reclaim: impl FnOnce(u64, bool) -> u64,
 ) -> Option<Refusal> {
     let reclaimed_kb = free_kb
         .filter(|free_kb| *free_kb < needed_kb)
-        .map_or(0, |free_kb| reclaim(needed_kb - free_kb));
+        .map_or(0, |free_kb| reclaim(needed_kb - free_kb, admits_unread));
     if admits_unread {
         return None;
     }
@@ -398,6 +399,14 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         }
         // The cgroup is read only for an action that reserves memory.
         let needed_kb = memory_reservation_kb(start_execute, &self.memory.property)?;
+        // An idle process of the action's own tool is what it will run in.
+        let tool_key = start_execute.platform.as_ref().and_then(|platform| {
+            platform
+                .properties
+                .iter()
+                .find(|p| p.name == crate::running_actions_manager::PERSISTENT_WORKER_KEY_PROPERTY)
+                .map(|p| p.value.as_str())
+        });
         // With nothing else in flight under a cgroup limit, waiting frees
         // nothing: what the worker reads free now is the most it will ever
         // read, since its own process, its hot page cache and the kernel
@@ -407,21 +416,14 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         // runs, and if it truly does not fit, the memory kill escalates or
         // fails it. Without a limit, free memory is the host's, which other
         // processes can give back, so waiting can help and the check stands.
-        // An idle process of the action's own tool is what it will run in.
-        let tool_key = start_execute.platform.as_ref().and_then(|platform| {
-            platform
-                .properties
-                .iter()
-                .find(|p| p.name == crate::running_actions_manager::PERSISTENT_WORKER_KEY_PROPERTY)
-                .map(|p| p.value.as_str())
-        });
+        let admits_unread = in_flight == 0 && self.memory.admits_when_idle;
         admit_memory(
             needed_kb,
-            in_flight == 0 && self.memory.admits_when_idle,
+            admits_unread,
             crate::capacity::free_memory_kb(),
-            |want_kb| {
+            |want_kb, admitted| {
                 self.running_actions_manager
-                    .reclaim_idle_memory(want_kb, tool_key)
+                    .reclaim_idle_memory(want_kb, tool_key, admitted)
             },
         )
     }
@@ -2047,30 +2049,30 @@ mod tests {
         // Does not fit in what is free: idle persistent workers are ended
         // for the difference, and the action is admitted.
         let mut asked = None;
-        let refusal = admit_memory(1000, false, Some(400), |want_kb| {
-            asked = Some(want_kb);
+        let refusal = admit_memory(1000, false, Some(400), |want_kb, admitted| {
+            asked = Some((want_kb, admitted));
             700
         });
         assert!(refusal.is_none());
-        assert_eq!(asked, Some(600));
+        assert_eq!(asked, Some((600, false)));
         // Every idle one is not enough: refused, counting what they gave.
         assert!(matches!(
-            admit_memory(1000, false, Some(400), |_| 100),
+            admit_memory(1000, false, Some(400), |_, _| 100),
             Some(Refusal::Load {
                 needed_kb: 1000,
                 free_kb: 500
             })
         ));
         // Fits already: nothing is ended.
-        assert!(admit_memory(300, false, Some(400), |_| unreachable!()).is_none());
+        assert!(admit_memory(300, false, Some(400), |_, _| unreachable!()).is_none());
         // Admitted whatever it reads, and still given the room.
         let mut asked = None;
-        let refusal = admit_memory(1000, true, Some(400), |want_kb| {
-            asked = Some(want_kb);
+        let refusal = admit_memory(1000, true, Some(400), |want_kb, admitted| {
+            asked = Some((want_kb, admitted));
             0
         });
         assert!(refusal.is_none());
-        assert_eq!(asked, Some(600));
+        assert_eq!(asked, Some((600, true)));
     }
 
     #[test]

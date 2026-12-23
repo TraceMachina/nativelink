@@ -435,6 +435,20 @@ impl PoolState {
         )
     }
 
+    /// An action of `tool_key` got a process other than one promised, so one
+    /// promise made for the tool, if there is any, is over.
+    fn end_promise(&mut self, tool_key: &str) {
+        if let Some(worker) = self
+            .keys
+            .iter_mut()
+            .filter(|(key, _)| key.tool_key == tool_key)
+            .flat_map(|(_, entry)| &mut entry.idle)
+            .find(|worker| worker.is_promised())
+        {
+            worker.set_promised(false);
+        }
+    }
+
     /// Takes the least recently used idle process that `may_end` allows, to
     /// be ended, leaving every count as it is. O(idle processes), at most
     /// `max_processes`.
@@ -749,7 +763,11 @@ impl PersistentWorkerPool {
                         }
                         continue;
                     }
-                    worker.set_promised(false);
+                    if worker.is_promised() {
+                        worker.set_promised(false);
+                    } else {
+                        state.end_promise(&key.tool_key);
+                    }
                     let lease = Lease {
                         inner: Some(LeaseInner {
                             worker,
@@ -780,6 +798,7 @@ impl PersistentWorkerPool {
                         let entry = state.keys.entry(key.clone()).or_insert_with(KeyState::new);
                         entry.total_count += 1;
                         entry.probing = probe;
+                        state.end_promise(&key.tool_key);
                         break (probe, victim);
                     }
                 }
@@ -905,16 +924,28 @@ impl PersistentWorkerPool {
     /// its memory counts. For the rest, idle processes are ended, other
     /// tools' first, least recently used first; each keeps its place until
     /// it has exited. When all of it would not cover `want_kb` nothing is
-    /// ended or promised: falling short gains nothing. Returns how many were
-    /// ended, and the memory found.
-    pub fn reclaim(&self, want_kb: u64, own_tool_key: Option<&str>) -> (usize, u64) {
+    /// ended or promised: falling short gains nothing. Unless the action is
+    /// `admitted` whatever this finds, with nothing else in flight: any room
+    /// helps it then, and promises to earlier actions are stale. Returns how
+    /// many were ended, and the memory found.
+    pub fn reclaim(
+        &self,
+        want_kb: u64,
+        own_tool_key: Option<&str>,
+        admitted: bool,
+    ) -> (usize, u64) {
         let is_own = |key: &WorkerKey| own_tool_key == Some(key.tool_key.as_str());
         let mut found_kb = 0;
         let (dead, victims): (_, Vec<_>) = {
             let mut state = self.inner.state.lock();
             let dead = state.take_dead_idle();
             let mut victims = Vec::new();
-            if state.unpromised_idle_kb() >= want_kb {
+            if admitted {
+                for worker in state.keys.values_mut().flat_map(|entry| &mut entry.idle) {
+                    worker.set_promised(false);
+                }
+            }
+            if admitted || state.unpromised_idle_kb() >= want_kb {
                 // From the end, as an acquire takes them.
                 if let Some(own) = state
                     .keys
@@ -1673,7 +1704,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, Code::ResourceExhausted, "{err}");
         assert_eq!(pool.end_idle(), 0);
-        assert_eq!(pool.reclaim(1, None), (0, 0));
+        assert_eq!(pool.reclaim(1, None, false), (0, 0));
         assert!(!gone(a_pid) && !gone(b_pid));
         a.release(false).await;
         b.release(false).await;
@@ -1806,7 +1837,7 @@ mod tests {
                     lease.release(next() % 3 != 0).await;
                 }
                 3 if next() % 3 == 0 => pool.sweep_idle(),
-                3 => drop(pool.reclaim(next() % 1500, None)),
+                3 => drop(pool.reclaim(next() % 1500, None, false)),
                 _ => {}
             }
             let (tracked, actual) = pool.idle_sums();
@@ -1873,9 +1904,13 @@ mod tests {
             lease.release(true).await;
             pids.push(pid);
         }
-        assert_eq!(pool.reclaim(200, None), (0, 0), "160 KiB cannot cover 200");
+        assert_eq!(
+            pool.reclaim(200, None, false),
+            (0, 0),
+            "160 KiB cannot cover 200"
+        );
         assert!(!gone(pids[0]) && !gone(pids[1]));
-        assert_eq!(pool.reclaim(50, Some("another tool")), (1, 100));
+        assert_eq!(pool.reclaim(50, Some("another tool"), false), (1, 100));
         assert!(exited(pids[0]).await);
         assert!(!gone(pids[1]));
     }
@@ -1899,10 +1934,14 @@ mod tests {
             lease.release(true).await;
             pids.push(pid);
         }
-        assert_eq!(pool.reclaim(170, Some("a")), (0, 0), "160 KiB in all");
-        assert_eq!(pool.reclaim(80, Some("a")), (0, 100));
         assert_eq!(
-            pool.reclaim(80, Some("a")),
+            pool.reclaim(170, Some("a"), false),
+            (0, 0),
+            "160 KiB in all"
+        );
+        assert_eq!(pool.reclaim(80, Some("a"), false), (0, 100));
+        assert_eq!(
+            pool.reclaim(80, Some("a"), false),
             (0, 0),
             "the first action has it, and `b` is short"
         );
@@ -1911,7 +1950,7 @@ mod tests {
         let (lease, pid) = answered(&pool, tool(&script, "a"), dir.path()).await;
         assert_eq!(pid, pids[0]);
         lease.release(true).await;
-        assert_eq!(pool.reclaim(130, Some("a")), (1, 160));
+        assert_eq!(pool.reclaim(130, Some("a"), false), (1, 160));
         assert!(exited(pids[1]).await);
         assert!(!gone(pids[0]));
     }
@@ -1939,13 +1978,70 @@ mod tests {
             lease.release(true).await;
         }
         assert_eq!(pool.idle_memory_kb(), 300);
-        assert_eq!(pool.reclaim(301, Some("a")), (0, 0));
-        assert_eq!(pool.reclaim(150, Some("a")), (1, 200));
+        assert_eq!(pool.reclaim(301, Some("a"), false), (0, 0));
+        assert_eq!(pool.reclaim(150, Some("a"), false), (1, 200));
         assert_eq!(pool.idle_memory_kb(), 100, "one ended, one promised");
-        assert_eq!(pool.reclaim(101, Some("b")), (0, 0));
-        assert_eq!(pool.reclaim(100, Some("b")), (1, 100));
+        assert_eq!(pool.reclaim(101, Some("b"), false), (0, 0));
+        assert_eq!(pool.reclaim(100, Some("b"), false), (1, 100));
         assert_eq!(pool.idle_memory_kb(), 0);
         assert_eq!(pool.end_idle(), 1, "pressure ends a promised one too");
+    }
+
+    /// An action admitted whatever is found gets all the room there is, even
+    /// when that falls short. Nothing else is in flight then, so a promise to
+    /// an earlier action is stale and keeps nothing.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn reclaim_for_an_admitted_action_ends_all_it_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let mut pids = Vec::new();
+        for tool_key in ["a", "b", "c"] {
+            let (mut lease, pid) = answered(&pool, tool(&script, tool_key), dir.path()).await;
+            lease.record_memory(100);
+            lease.release(true).await;
+            pids.push(pid);
+        }
+        assert_eq!(pool.reclaim(50, Some("a"), false), (0, 100));
+        assert_eq!(pool.reclaim(1000, Some("b"), false), (0, 0));
+        assert_eq!(pool.reclaim(1000, Some("b"), true), (2, 300));
+        assert!(exited(pids[0]).await && exited(pids[2]).await);
+        assert!(!gone(pids[1]), "the action runs in its own tool's process");
+    }
+
+    /// The action a process is promised to may get another one: one of its
+    /// tool released since, or a new one. Its promise ends either way, or the
+    /// process would stay out of the idle figure with nobody coming for it.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn a_promise_ends_when_its_action_gets_another_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig::default());
+        let (mut busy, busy_pid) = answered(&pool, tool(&script, "a"), dir.path()).await;
+        busy.record_memory(10);
+        let (mut idle, _) = answered(&pool, tool(&script, "a"), dir.path()).await;
+        idle.record_memory(100);
+        idle.release(true).await;
+
+        assert_eq!(pool.reclaim(50, Some("a"), false), (0, 100));
+        assert_eq!(pool.idle_memory_kb(), 0);
+        busy.release(true).await;
+        let (lease, pid) = answered(&pool, tool(&script, "a"), dir.path()).await;
+        assert_eq!(pid, busy_pid);
+        assert_eq!(pool.idle_memory_kb(), 100, "released since");
+
+        assert_eq!(pool.reclaim(50, Some("a"), false), (0, 100));
+        assert_eq!(pool.idle_memory_kb(), 0);
+        let other_env = tool(&script, "a").with_env(vec![("A".to_string(), "1".to_string())]);
+        let (new, _) = answered(&pool, other_env, dir.path()).await;
+        assert_eq!(pool.idle_memory_kb(), 100, "newly started");
+        lease.release(false).await;
+        new.release(false).await;
     }
 
     /// An idle process that had already died gives nothing back, so ending
@@ -1993,7 +2089,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(pool.idle_memory_kb(), 0);
-        assert_eq!(pool.reclaim(50, None), (0, 0));
+        assert_eq!(pool.reclaim(50, None, false), (0, 0));
     }
 
     #[nativelink_test]
