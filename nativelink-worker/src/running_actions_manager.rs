@@ -176,6 +176,13 @@ fn tag_missing_input(err: Error) -> Error {
 /// left behind is read to the end.
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Longest an action with its own timeout waits for a persistent worker
+/// before it runs one-shot. The scheduler counts that timeout from the
+/// assignment and ends the attempt, to run it again, `worker_timeout_s` (10 s
+/// by default) past it, so a longer wait would keep the worker from
+/// reporting the timeout first.
+const TIMED_ACTION_ACQUIRE_BOUND: Duration = Duration::from_secs(5);
+
 /// Whether a signal is one a process dies of by its own fault: a crash, an
 /// abort or a write to a closed pipe.
 const fn is_own_fault_signal(signal: i32) -> bool {
@@ -4329,6 +4336,9 @@ impl RunningActionImpl {
             .canonicalise_path(args[0], &command_proto.working_directory)
             .err_tip(|| format!("Canonicalisation failure. Command={args:#?}"))?;
         let requested_timeout = self.requested_timeout();
+        // The action's own timeout, for its one-shot run. Less only the time
+        // a persistent worker spent on this very action's request.
+        let mut one_shot_timeout = self.timeout;
         if let Some(worker_request) = self.persistent_worker_request() {
             // The key and the request, or why this action runs one-shot.
             let prepared = match worker_request.and_then(|worker_request| {
@@ -4374,13 +4384,17 @@ impl RunningActionImpl {
                             PathBuf::from(&self.running_actions_manager.root_action_directory);
                         let action_directory = PathBuf::from(&self.work_directory);
 
-                        // Getting a process, the pool's wait at a cap and a
-                        // spawn and its staging alike, is bounded by the
-                        // action's own timeout and raced against the kill: a
-                        // cancelled action must not hold a slot, and a short
-                        // action cannot wait longer than it may run.
-                        let acquire_started = Instant::now();
-                        let acquire_bound = self.timeout;
+                        // Getting a process is the worker's time, bounded by
+                        // the pool (its acquire timeout for the waits, a
+                        // startup bound for a spawn and its staging), not by
+                        // the action's timeout, which measures only its
+                        // request. Raced against the kill: a cancelled action
+                        // must not hold a slot.
+                        let acquire_bound = if self.action_info.timeout.is_zero() {
+                            Duration::MAX
+                        } else {
+                            TIMED_ACTION_ACQUIRE_BOUND
+                        };
                         let acquired = {
                             // Boxed, as is everything awaited on this
                             // path: inline, these futures would grow every
@@ -4396,8 +4410,8 @@ impl RunningActionImpl {
                                 result = &mut acquire_fut => Some(result),
                                 _ = &mut kill_channel_rx => None,
                                 () = tokio::time::sleep(acquire_bound) => Some(Err(make_err!(
-                                    Code::DeadlineExceeded,
-                                    "No persistent worker was ready within the action's timeout ({acquire_bound:?})"
+                                    Code::ResourceExhausted,
+                                    "No persistent worker was ready within {acquire_bound:?} for an action with its own timeout"
                                 ))),
                             }
                         };
@@ -4455,10 +4469,8 @@ impl RunningActionImpl {
                                     )
                                 });
                                 let dispatch_result = {
-                                    let remaining =
-                                        self.timeout.saturating_sub(acquire_started.elapsed());
                                     let mut dispatch_fut =
-                                        Box::pin(lease.dispatch(&request, remaining));
+                                        Box::pin(lease.dispatch(&request, self.timeout));
                                     tokio::select! {
                                         result = &mut dispatch_fut => Some(result),
                                         _ = &mut kill_channel_rx => None,
@@ -4549,6 +4561,10 @@ impl RunningActionImpl {
                                         }
                                         lease.release(false).await;
                                         self.metrics().persistent_worker_fallbacks.inc();
+                                        // That request was the action's own.
+                                        one_shot_timeout = self
+                                            .timeout
+                                            .saturating_sub(execution_started.elapsed());
                                         break 'persistent;
                                     }
                                     // Out of time, on any request: the
@@ -4960,7 +4976,8 @@ impl RunningActionImpl {
         let execution_started = std::time::Instant::now();
 
         let timer = self.metrics().child_process.begin_timer();
-        let mut sleep_fut = (self.running_actions_manager.callbacks.sleep_fn)(self.timeout).fuse();
+        let mut sleep_fut =
+            (self.running_actions_manager.callbacks.sleep_fn)(one_shot_timeout).fuse();
         loop {
             tokio::select! {
                 () = &mut sleep_fut => {

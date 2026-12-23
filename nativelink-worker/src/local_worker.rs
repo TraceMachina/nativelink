@@ -1474,6 +1474,7 @@ pub async fn new_local_worker(
                 persistent_workers: persistent_worker_settings(
                     config.persistent_workers.as_ref(),
                     persistent_workers_namespaced,
+                    config.max_inflight_tasks,
                 ),
                 buck2_file_capture: config.experimental_buck2_file_capture.clone(),
                 entrypoint,
@@ -1948,6 +1949,7 @@ impl Metrics {
 fn persistent_worker_settings(
     config: Option<&nativelink_config::cas_server::PersistentWorkersConfig>,
     namespaced: bool,
+    max_inflight_tasks: u64,
 ) -> crate::running_actions_manager::PersistentWorkersSettings {
     use crate::persistent_worker::PoolConfig;
     let defaults = PoolConfig::default();
@@ -1976,10 +1978,58 @@ fn persistent_worker_settings(
                 defaults.acquire_timeout.as_secs(),
             )),
             namespaced,
+            ..defaults
         }
     });
+    // Room for one busy process per slot, so an action never waits on
+    // another key's, and one key's worth of idle ones. With no slot limit
+    // there is nothing to derive it from, and no bound.
+    let max_processes = match config.map_or(0, |c| c.max_processes) {
+        0 if max_inflight_tasks == 0 => usize::MAX,
+        0 => usize::try_from(max_inflight_tasks)
+            .unwrap_or(usize::MAX)
+            .saturating_add(pool.max_workers_per_key),
+        configured => configured,
+    };
     crate::running_actions_manager::PersistentWorkersSettings {
         enabled: config.is_none_or(|c| c.enabled),
-        pool: PoolConfig { namespaced, ..pool },
+        pool: PoolConfig {
+            max_processes,
+            namespaced,
+            ..pool
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nativelink_config::cas_server::PersistentWorkersConfig;
+
+    use super::*;
+
+    #[test]
+    fn max_processes_default_leaves_room_for_every_slot() {
+        let max_processes = |config: Option<&PersistentWorkersConfig>, slots| {
+            persistent_worker_settings(config, false, slots)
+                .pool
+                .max_processes
+        };
+        assert_eq!(max_processes(None, 24), 28);
+        assert_eq!(
+            max_processes(None, 0),
+            usize::MAX,
+            "no slot limit, no bound"
+        );
+        let wide = PersistentWorkersConfig {
+            max_workers_per_key: 24,
+            ..Default::default()
+        };
+        assert_eq!(max_processes(Some(&wide), 0), usize::MAX);
+        assert_eq!(max_processes(Some(&wide), 24), 48);
+        let set = PersistentWorkersConfig {
+            max_processes: 5,
+            ..Default::default()
+        };
+        assert_eq!(max_processes(Some(&set), 24), 5);
     }
 }
