@@ -185,6 +185,14 @@ impl StoreDriver for DedupStore {
         Ok(())
     }
 
+    async fn shutdown(self: Pin<&Self>) -> Result<(), Error> {
+        try_join!(
+            self.index_store.as_store_driver_pin().shutdown(),
+            self.content_store.as_store_driver_pin().shutdown(),
+        )?;
+        Ok(())
+    }
+
     async fn has_with_results(
         self: Pin<&Self>,
         digests: &[StoreKey<'_>],

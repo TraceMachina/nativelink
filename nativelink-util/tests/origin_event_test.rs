@@ -432,3 +432,45 @@ fn origin_event_kinds_are_the_three_the_scheduler_emits_and_other() {
     assert_eq!(origin_event_kind(Some(&Event { event: None })), "other");
     assert_eq!(origin_event_kind(None), "other");
 }
+
+// Regression test for the shutdown race where both `main` and
+// `OriginEventPublisher` waited at `Priority::P0`: the publisher must hold a
+// `Priority::P1` guard while flushing its final batch so a `Priority::P0`
+// waiter cannot exit early before the store upload completes.
+#[nativelink_test]
+async fn origin_event_publisher_holds_p1_until_final_batch_flushes() {
+    use nativelink_util::shutdown_guard::{Priority, ShutdownGuard};
+
+    let store = Arc::new(FlakyStore {
+        fail_until: 1, // Forces a retry sleep so flush takes noticeable time.
+        attempts: AtomicUsize::new(0),
+    });
+    let (tx, rx) = mpsc::channel(16);
+    let (shutdown_tx, unused_rx) = broadcast::channel(4);
+
+    let publisher = OriginEventPublisher::new(Store::new(store.clone()), rx, shutdown_tx.clone());
+    let pub_handle = tokio::spawn(publisher.run());
+    // Drop the unused initial receiver so the broadcast slot releases its
+    // `ShutdownGuard` as soon as the publisher receives it.
+    drop(unused_rx);
+    // Yield once so the publisher task subscribes to `shutdown_tx` before we send.
+    tokio::task::yield_now().await;
+
+    // Queue an event and immediately trigger shutdown (keeping `tx` alive like
+    // a scheduler would until shutdown finishes).
+    tx.send(test_event_with_id("flush-before-exit"))
+        .await
+        .unwrap();
+    let mut main_guard = ShutdownGuard::default();
+    shutdown_tx.send(main_guard.clone()).unwrap();
+
+    // `main` waits at Priority::P0; it must not wake until the publisher has
+    // finished retrying and uploading its final batch.
+    main_guard.wait_for(Priority::P0).await;
+    assert!(
+        store.attempts.load(Ordering::SeqCst) >= 2,
+        "main P0 waiter returned before OriginEventPublisher flushed its final batch"
+    );
+    drop(tx);
+    pub_handle.await.unwrap();
+}

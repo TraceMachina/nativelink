@@ -199,6 +199,10 @@ impl StoreDriver for VerifyStore {
         Ok(())
     }
 
+    async fn shutdown(self: Pin<&Self>) -> Result<(), Error> {
+        self.inner_store.as_store_driver_pin().shutdown().await
+    }
+
     async fn has_with_results(
         self: Pin<&Self>,
         digests: &[StoreKey<'_>],
