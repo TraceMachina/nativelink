@@ -305,9 +305,16 @@ where
         // the action's input set) then fails the whole walk with ENOENT -
         // the cause of directory-cache actions falling back to the slow
         // download path.
-        let metadata = fs::symlink_metadata(&path)
-            .await
-            .err_tip(|| format!("Failed to get metadata for: {}", path.display()))?;
+        let metadata = match fs::symlink_metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(err) => {
+                return Err(err)
+                    .err_tip(|| format!("Failed to get metadata for: {}", path.display()));
+            }
+        };
 
         // Symlinks are skipped entirely: their own mode is not meaningful, a
         // `chmod` on the link path would follow it and touch the target, and
@@ -318,19 +325,37 @@ where
         }
 
         if metadata.is_dir() {
-            let mut entries = fs::read_dir(&path)
-                .await
-                .err_tip(|| format!("Failed to read directory: {}", path.display()))?;
+            let mut entries = match fs::read_dir(&path).await {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(());
+                }
+                Err(err) => {
+                    return Err(err)
+                        .err_tip(|| format!("Failed to read directory: {}", path.display()));
+                }
+            };
 
-            while let Some(entry) = entries
-                .next_entry()
-                .await
-                .err_tip(|| format!("Failed to get next entry in: {}", path.display()))?
-            {
-                set_perms_recursive_impl(entry.path(), perms_fn).await?;
+            loop {
+                match entries.next_entry().await {
+                    Ok(Some(entry)) => {
+                        set_perms_recursive_impl(entry.path(), perms_fn).await?;
+                    }
+                    Ok(None) => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(err) => {
+                        return Err(err).err_tip(|| {
+                            format!("Failed to get next entry in: {}", path.display())
+                        });
+                    }
+                }
             }
         }
-        perms_fn(path, metadata).await
+        match perms_fn(path, metadata).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.code == Code::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
     })
 }
 

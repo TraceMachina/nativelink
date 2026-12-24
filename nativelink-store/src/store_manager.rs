@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use nativelink_error::{Code, Error, make_err};
 use nativelink_metric::{MetricsComponent, RootMetricsComponent};
-use nativelink_util::store_trait::Store;
+use nativelink_util::store_trait::{Store, StoreLike};
 use parking_lot::RwLock;
 
 #[derive(Debug, Default, MetricsComponent)]
@@ -61,6 +61,25 @@ impl StoreManager {
             store.into_inner().post_init().await?;
         }
         Ok(())
+    }
+
+    /// Gracefully shuts down all registered stores, draining pending background
+    /// work (such as asynchronous file removals) before process exit.
+    pub async fn shutdown(&self) -> Result<(), Error> {
+        let stores = {
+            let lock = self.stores.read();
+            lock.values().cloned().collect::<Vec<_>>()
+        };
+        let mut first_err: Option<Error> = None;
+        for store in stores {
+            if let Err(err) = store.as_store_driver_pin().shutdown().await {
+                first_err = Some(match first_err {
+                    Some(prev) => prev.merge(err),
+                    None => err,
+                });
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 }
 

@@ -1109,11 +1109,21 @@ async fn construct_server(
     // The action schedulers own the matching tasks. A Worker API-only listener
     // holds only the worker scheduler, so keep the action schedulers alive here.
     let mut shutdown_rx = shutdown_tx.subscribe();
+    let shutdown_store_manager = store_manager.clone();
     root_futures.push(Box::pin(async move {
-        if let Ok(shutdown_guard) = shutdown_rx.recv().await {
+        if let Ok(mut shutdown_guard) = shutdown_rx.recv().await {
             let _ = scheduler_shutdown_tx.send(());
             for (_name, scheduler) in worker_schedulers {
                 scheduler.shutdown(shutdown_guard.clone()).await;
+            }
+            // Promote to P1 so `main` (waiting on P0) waits for store drain
+            // strictly after all LeastImportant listeners, workers, and
+            // schedulers have finished.
+            shutdown_guard
+                .wait_for(nativelink_util::shutdown_guard::Priority::P1)
+                .await;
+            if let Err(err) = shutdown_store_manager.shutdown().await {
+                error!(?err, "Error while shutting down stores");
             }
         }
         drop(action_schedulers);
