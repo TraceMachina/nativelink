@@ -804,6 +804,24 @@ fn http_listener_tcp_nodelay_defaults_and_overrides() {
 }
 
 #[test]
+fn persistent_workers_pool_bounds_default_and_parse() {
+    use nativelink_config::cas_server::PersistentWorkersConfig;
+
+    let config: PersistentWorkersConfig = serde_json5::from_str("{}").unwrap();
+    assert_eq!(config.max_processes, 0);
+    assert_eq!(config.max_idle_memory, 0);
+    for (input, max_processes, max_idle_memory) in [
+        ("{max_processes: 28, max_idle_memory: '8GiB'}", 28, 8 << 30),
+        ("{max_processes: '4', max_idle_memory: 1048576}", 4, 1 << 20),
+    ] {
+        let config: PersistentWorkersConfig = serde_json5::from_str(input).unwrap();
+        assert_eq!(config.max_processes, max_processes);
+        assert_eq!(config.max_idle_memory, max_idle_memory);
+    }
+    assert!(serde_json5::from_str::<PersistentWorkersConfig>("{max_idle_memory: 'lots'}").is_err());
+}
+
+#[test]
 fn directory_cache_clone_executables_defaults_and_overrides() {
     use nativelink_config::cas_server::DirectoryCacheConfig;
 
