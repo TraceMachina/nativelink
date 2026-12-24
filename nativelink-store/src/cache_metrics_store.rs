@@ -114,6 +114,10 @@ impl StoreDriver for CacheMetricsStore {
         Ok(())
     }
 
+    async fn shutdown(self: Pin<&Self>) -> Result<(), Error> {
+        self.backend.as_store_driver_pin().shutdown().await
+    }
+
     async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
         let start = Instant::now();
         // Backends such as memory and filesystem cannot infer whether their

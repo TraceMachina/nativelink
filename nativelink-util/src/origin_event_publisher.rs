@@ -87,13 +87,17 @@ impl OriginEventPublisher {
                         return;
                     };
                     shutdown_guard.set(async move {
-                        local_shutdown_guard.wait_for(Priority::P0).await;
+                        // Promote to P1 so `main` (waiting on P0) strictly waits for
+                        // this publisher to flush its final batch after all
+                        // LeastImportant listeners, schedulers, and workers drain.
+                        local_shutdown_guard.wait_for(Priority::P1).await;
+                        local_shutdown_guard
                     }
                     .right_future());
                 }
-                () = &mut shutdown_guard => {
+                _guard = &mut shutdown_guard => {
                     // All other services with less priority have completed.
-                    // We may still need to process any remaining events.
+                    // Hold `_guard` (at Priority::P1) until remaining events flush.
                     while !self.rx.is_empty() {
                         self.rx.recv_many(&mut batch, MAX_EVENTS_PER_BATCH).await;
                         self.handle_batch(&mut batch).await;
