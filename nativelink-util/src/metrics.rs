@@ -1166,31 +1166,119 @@ pub struct RpcMetrics {
 
 /// Records a served gRPC call.
 ///
-/// `full_path` is the HTTP path tonic routes on, `/package.Service/Method`.
+/// `full_path` is matched against the static allowlist of gRPC routes
+/// NativeLink registers, so untrusted or malformed client paths never create
+/// unbounded metric cardinality.
 pub fn record_rpc_served(full_path: &str, grpc_status: i32, duration_secs: f64) {
     let (service, method) = split_grpc_path(full_path);
     RPC_METRICS.rpc_server_duration.record(
         duration_secs,
         &[
-            KeyValue::new(RPC_SERVICE, service.to_string()),
-            KeyValue::new(RPC_METHOD, method.to_string()),
+            KeyValue::new(RPC_SERVICE, service),
+            KeyValue::new(RPC_METHOD, method),
             KeyValue::new(RPC_STATUS_CODE, i64::from(grpc_status)),
         ],
     );
 }
 
-/// Splits `/package.Service/Method` into its service and method halves.
+/// Validates and splits `/package.Service/Method` against the static set of
+/// gRPC services and methods NativeLink serves.
 ///
-/// Anything that does not look like a gRPC path is reported whole under an
-/// `unknown` method, so an unexpected route still shows up rather than
-/// silently vanishing. Both halves come from the route table, not user input,
-/// so the label set stays bounded.
+/// Because `OtlpMiddleware` wraps the Axum router before Tonic matches method
+/// names, arbitrary client paths (e.g. fuzzing or probes) must never be emitted
+/// directly as metric labels. Any path outside the allowlist maps to
+/// `("unknown", "unknown")` so metric cardinality stays strictly bounded.
 #[must_use]
-pub fn split_grpc_path(full_path: &str) -> (&str, &str) {
-    let trimmed = full_path.strip_prefix('/').unwrap_or(full_path);
-    trimmed
-        .split_once('/')
-        .map_or((trimmed, "unknown"), |(service, method)| (service, method))
+pub fn split_grpc_path(full_path: &str) -> (&'static str, &'static str) {
+    match full_path {
+        "/build.bazel.remote.execution.v2.ActionCache/GetActionResult" => (
+            "build.bazel.remote.execution.v2.ActionCache",
+            "GetActionResult",
+        ),
+        "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult" => (
+            "build.bazel.remote.execution.v2.ActionCache",
+            "UpdateActionResult",
+        ),
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs" => (
+            "build.bazel.remote.execution.v2.ContentAddressableStorage",
+            "FindMissingBlobs",
+        ),
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs" => (
+            "build.bazel.remote.execution.v2.ContentAddressableStorage",
+            "BatchUpdateBlobs",
+        ),
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs" => (
+            "build.bazel.remote.execution.v2.ContentAddressableStorage",
+            "BatchReadBlobs",
+        ),
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/GetTree" => (
+            "build.bazel.remote.execution.v2.ContentAddressableStorage",
+            "GetTree",
+        ),
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/SplitBlob" => (
+            "build.bazel.remote.execution.v2.ContentAddressableStorage",
+            "SplitBlob",
+        ),
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/SpliceBlob" => (
+            "build.bazel.remote.execution.v2.ContentAddressableStorage",
+            "SpliceBlob",
+        ),
+        "/build.bazel.remote.execution.v2.Execution/Execute" => {
+            ("build.bazel.remote.execution.v2.Execution", "Execute")
+        }
+        "/build.bazel.remote.execution.v2.Execution/WaitExecution" => {
+            ("build.bazel.remote.execution.v2.Execution", "WaitExecution")
+        }
+        "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities" => (
+            "build.bazel.remote.execution.v2.Capabilities",
+            "GetCapabilities",
+        ),
+        "/build.bazel.remote.asset.v1.Fetch/FetchBlob" => {
+            ("build.bazel.remote.asset.v1.Fetch", "FetchBlob")
+        }
+        "/build.bazel.remote.asset.v1.Fetch/FetchDirectory" => {
+            ("build.bazel.remote.asset.v1.Fetch", "FetchDirectory")
+        }
+        "/build.bazel.remote.asset.v1.Push/PushBlob" => {
+            ("build.bazel.remote.asset.v1.Push", "PushBlob")
+        }
+        "/build.bazel.remote.asset.v1.Push/PushDirectory" => {
+            ("build.bazel.remote.asset.v1.Push", "PushDirectory")
+        }
+        "/google.bytestream.ByteStream/Read" => ("google.bytestream.ByteStream", "Read"),
+        "/google.bytestream.ByteStream/Write" => ("google.bytestream.ByteStream", "Write"),
+        "/google.bytestream.ByteStream/QueryWriteStatus" => {
+            ("google.bytestream.ByteStream", "QueryWriteStatus")
+        }
+        "/google.devtools.build.v1.PublishBuildEvent/PublishLifecycleEvent" => (
+            "google.devtools.build.v1.PublishBuildEvent",
+            "PublishLifecycleEvent",
+        ),
+        "/google.devtools.build.v1.PublishBuildEvent/PublishBuildToolEventStream" => (
+            "google.devtools.build.v1.PublishBuildEvent",
+            "PublishBuildToolEventStream",
+        ),
+        "/google.longrunning.Operations/ListOperations" => {
+            ("google.longrunning.Operations", "ListOperations")
+        }
+        "/google.longrunning.Operations/GetOperation" => {
+            ("google.longrunning.Operations", "GetOperation")
+        }
+        "/google.longrunning.Operations/DeleteOperation" => {
+            ("google.longrunning.Operations", "DeleteOperation")
+        }
+        "/google.longrunning.Operations/CancelOperation" => {
+            ("google.longrunning.Operations", "CancelOperation")
+        }
+        "/google.longrunning.Operations/WaitOperation" => {
+            ("google.longrunning.Operations", "WaitOperation")
+        }
+        "/com.github.trace_machina.nativelink.remote_execution.WorkerApi/ConnectWorker" => (
+            "com.github.trace_machina.nativelink.remote_execution.WorkerApi",
+            "ConnectWorker",
+        ),
+        _ => ("unknown", "unknown"),
+    }
 }
 
 /// Global scheduler metrics.
