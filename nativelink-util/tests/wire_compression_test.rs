@@ -13,14 +13,15 @@
 // limitations under the License.
 
 use bytes::Bytes;
-use nativelink_error::Error;
+use nativelink_error::{Code, Error};
 use nativelink_macro::nativelink_test;
 use nativelink_proto::build::bazel::remote::execution::v2::compressor;
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use nativelink_util::wire_compression::{
-    ZSTD_COMPRESSION_LEVEL, stream_decode_compressed_upload, stream_encode_compressed_download,
+    ZSTD_COMPRESSION_LEVEL, ZSTD_DECODER_MAX_WINDOW_LOG, ZstdPool, ZstdPoolConfig,
+    stream_decode_compressed_upload, stream_encode_compressed_download,
 };
 use pretty_assertions::assert_eq;
 
@@ -128,5 +129,79 @@ async fn stream_encode_decode_round_trip() -> Result<(), Error> {
     let (decode_result, pump_result) = decode_chunks(frame, 1, digest).await;
     decode_result.expect("decode");
     assert_eq!(pump_result.expect("pump"), content.len());
+    Ok(())
+}
+
+// A crafted zstd frame declaring a window larger than `decoder_max_window_log`
+// must be rejected on both bulk and streaming decode paths so hostile headers
+// cannot trigger 128 MiB per-decoder allocations.
+#[nativelink_test]
+async fn zstd_pool_recycles_and_rejects_oversized_window_log() -> Result<(), Error> {
+    let pool = ZstdPool::new(ZstdPoolConfig {
+        max_encoders: 2,
+        max_decoders: 2,
+        decoder_max_window_log: 16, // 64 KiB cap for deterministic test.
+    });
+    assert_eq!(pool.idle_encoders(), 0);
+    assert_eq!(pool.idle_decoders(), 0);
+
+    // Normal small payload succeeds and returns contexts to the pool.
+    let small = Bytes::from_static(b"hello pooled zstd world");
+    let compressed = pool.compress(small.clone(), compressor::Value::Zstd)?;
+    assert_eq!(pool.idle_encoders(), 1);
+    let decompressed = pool.decompress(&compressed, compressor::Value::Zstd, small.len())?;
+    assert_eq!(decompressed, small);
+    assert_eq!(pool.idle_decoders(), 1);
+
+    // Build a frame with an explicit windowLog of 20 (1 MiB > 64 KiB cap) and a
+    // payload large enough that libzstd writes windowLog=20 into the frame header.
+    let (large_content, large_digest) = make_content_with_digest(0x7A, 256 * 1024);
+    let mut cctx = zstd::zstd_safe::CCtx::create();
+    cctx.set_parameter(zstd::zstd_safe::CParameter::WindowLog(20))
+        .expect("set WindowLog");
+    let mut oversized_frame = vec![0u8; zstd::zstd_safe::compress_bound(large_content.len())];
+    let n = cctx
+        .compress2(&mut oversized_frame, &large_content)
+        .expect("compress oversized window frame");
+    oversized_frame.truncate(n);
+
+    // Bulk decode must reject with InvalidArgument.
+    let bulk_err = pool
+        .decompress(
+            &oversized_frame,
+            compressor::Value::Zstd,
+            large_content.len(),
+        )
+        .expect_err("oversized windowLog must be rejected on bulk decode");
+    assert_eq!(bulk_err.code, Code::InvalidArgument);
+
+    // Streaming decode must also reject with InvalidArgument.
+    let (mut compressed_tx, compressed_rx) = make_buf_channel_pair();
+    let (decoded_tx, mut decoded_rx) = make_buf_channel_pair();
+    let frame_bytes = Bytes::from(oversized_frame);
+    let decode_fut = pool.stream_decode_compressed_upload(
+        compressed_rx,
+        compressor::Value::Zstd,
+        large_digest,
+        DigestHasherFunc::Sha256,
+        decoded_tx,
+    );
+    let feed_fut = async move {
+        drop(compressed_tx.send(frame_bytes).await);
+        drop(compressed_tx.send_eof());
+    };
+    let drain_fut = async move {
+        while let Ok(chunk) = decoded_rx.recv().await {
+            if chunk.is_empty() {
+                break;
+            }
+        }
+    };
+    let ((), decode_res, ()) = tokio::join!(feed_fut, decode_fut, drain_fut);
+    let stream_err = decode_res.expect_err("oversized windowLog must be rejected on stream decode");
+    assert_eq!(stream_err.code, Code::InvalidArgument);
+
+    // Default cap is 23 (8 MiB), so a 20-bit window frame succeeds under default cap.
+    assert_eq!(ZSTD_DECODER_MAX_WINDOW_LOG, 23);
     Ok(())
 }

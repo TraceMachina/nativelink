@@ -1236,6 +1236,14 @@ impl StoreDriver for FastSlowStore {
         Ok(())
     }
 
+    async fn shutdown(self: Pin<&Self>) -> Result<(), Error> {
+        try_join!(
+            self.fast_store.as_store_driver_pin().shutdown(),
+            self.slow_store.as_store_driver_pin().shutdown(),
+        )?;
+        Ok(())
+    }
+
     /// Both tiers drop their copy: the fast one is the cache this store
     /// keeps, the slow one may be a cache of its own.
     async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
