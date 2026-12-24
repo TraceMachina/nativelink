@@ -1116,9 +1116,10 @@ async fn construct_server(
             for (_name, scheduler) in worker_schedulers {
                 scheduler.shutdown(shutdown_guard.clone()).await;
             }
-            // Promote to P1 so `main` (waiting on P0) waits for store drain
-            // strictly after all LeastImportant listeners, workers, and
-            // schedulers have finished.
+            // Promote to P1 so store drain runs strictly after all
+            // LeastImportant listeners, workers, and schedulers AND P2
+            // origin-event publishers have finished, while strictly preceding
+            // `main` exit at P0.
             shutdown_guard
                 .wait_for(nativelink_util::shutdown_guard::Priority::P1)
                 .await;
