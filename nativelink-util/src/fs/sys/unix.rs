@@ -71,21 +71,46 @@ pub(crate) fn set_file_mode_readonly_sync(path: &Path, executable: bool) -> std:
 
 /// Removes `path` recursively, repairing read-only directory modes (`0o700`)
 /// without touching file permissions so shared CAS-hardlinked inodes are never
-/// mutated.
+/// mutated, and tolerating entries that disappear concurrently (`ENOENT`).
 pub(crate) fn remove_dir_all(path: &Path) -> Result<(), Error> {
     for entry in WalkDir::new(path) {
         let Ok(entry) = &entry else {
             debug!(?entry, "Can't get entry, assuming already deleted");
             continue;
         };
-        let metadata = entry.metadata()?;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(err)
+                if err
+                    .io_error()
+                    .is_some_and(|io_err| io_err.kind() == ErrorKind::NotFound) =>
+            {
+                debug!(path = %entry.path().display(), "Entry disappeared during cleanup");
+                continue;
+            }
+            Err(err) => {
+                return Err(err).err_tip(|| {
+                    format!(
+                        "Reading metadata for {} during cleanup",
+                        entry.path().display()
+                    )
+                });
+            }
+        };
         if metadata.is_dir() {
             match std::fs::remove_dir_all(entry.path()) {
                 Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-                    std::fs::set_permissions(entry.path(), Permissions::from_mode(0o700)).err_tip(
-                        || format!("Setting permissions for {}", entry.path().display()),
-                    )?;
+                    match std::fs::set_permissions(entry.path(), Permissions::from_mode(0o700)) {
+                        Ok(()) => {}
+                        Err(perm_err) if perm_err.kind() == ErrorKind::NotFound => {}
+                        Err(perm_err) => {
+                            return Err(perm_err).err_tip(|| {
+                                format!("Setting permissions for {}", entry.path().display())
+                            });
+                        }
+                    }
                 }
                 e @ Err(_) => e.err_tip(|| format!("Removing {}", entry.path().display()))?,
             }
