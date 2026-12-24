@@ -515,3 +515,4 @@ Tcl
 [Pp]ostsubmit
 [Pp]resubmit
 [Uu]ncached
+Artifactory

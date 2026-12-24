@@ -5,7 +5,7 @@ exclude = [
   "nativelink-test/fuzz",
   "tools/generate-bazel-rc",
 ]
-members = ["nativelink-sim"]
+members = ["nativelink-artifacts", "nativelink-sim"]
 resolver = "2"
 
 [package]

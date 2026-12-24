@@ -191,8 +191,8 @@ speaks the Remote Execution API works without modification.`,
 with no limit on cores or machines: the distributed scheduler, remote
 cache and remote execution, every supported build system (${BUILD_SYSTEMS_SENTENCE}),
 on AWS, GCP, Azure or your own hardware, with community support on Slack. Most
-of the repository is FSL-1.1-Apache-2.0; metrics, remote persistent workers and
-worker affinity are Business Source Licensed, so sharing one deployment across a team in
+of the repository is FSL-1.1-Apache-2.0; metrics, remote persistent workers,
+worker affinity, and nativelink-artifacts are Business Source Licensed, so sharing one deployment across a team in
 production needs an Enterprise licence (${SITE}/license). Start at ${DOCS}.
 
 **Enterprise: unlimited cores and machines.** It runs entirely in your
@@ -452,7 +452,8 @@ security@tracemachina.com.`,
 - **Individual cache use needs no commercial licence.** Run the cache locally
   or on infrastructure you control, point the build tool at it, and keep the
   loop fast.
-- **Metrics and remote persistent workers** are Business Source License
+- **Metrics, remote persistent workers, worker affinity, and
+  nativelink-artifacts** are Business Source License
   modules. Teams using them in shared, production or commercial settings
   should use NativeLink Enterprise or a separate commercial licence, which is
   intentionally very inexpensive.

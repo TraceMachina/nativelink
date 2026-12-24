@@ -2983,6 +2983,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "nativelink-artifacts"
+version = "1.10.3"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "hex",
+ "nativelink-config",
+ "nativelink-error",
+ "nativelink-macro",
+ "nativelink-proto",
+ "nativelink-service",
+ "nativelink-store",
+ "nativelink-util",
+ "parking_lot",
+ "pretty_assertions",
+ "prost-types",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tracing-test",
+ "uuid",
+ "zstd",
+]
+
+[[package]]
 name = "nativelink-config"
 version = "1.10.3"
 dependencies = [
