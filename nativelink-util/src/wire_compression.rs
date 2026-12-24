@@ -18,11 +18,16 @@
 //! client-side `GrpcStore` transfers (nativelink-store). This is orthogonal
 //! to at-rest compression (`CompressionStore` with LZ4).
 
-use std::io::Read;
+use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_proto::build::bazel::remote::execution::v2::compressor;
+use parking_lot::{Condvar, Mutex};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use zstd::zstd_safe::{
+    self, CCtx, CParameter, DCtx, DParameter, InBuffer, OutBuffer, ResetDirective,
+};
 
 use crate::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use crate::common::DigestInfo;
@@ -34,6 +39,14 @@ use crate::store_trait::UploadSizeInfo;
 /// We use an explicit level for clarity.
 pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
+/// Maximum zstd decoder window log (2^23 = 8 MiB).
+///
+/// Without an explicit `ZSTD_d_windowLogMax`, libzstd defaults to windowLog 27
+/// (128 MiB), allowing a crafted zstd frame header to force a 128 MiB ring-buffer
+/// allocation per active decoder regardless of `expected_size`. 8 MiB covers all
+/// standard zstd compression levels (levels 1–19) while bounding per-decoder memory.
+pub const ZSTD_DECODER_MAX_WINDOW_LOG: u32 = 23;
+
 /// Upper bound on the buffer `decompress` reserves up front for a zstd blob.
 /// `expected_size` comes from the client's claimed digest, so it must never be
 /// used as an allocation hint directly: a small payload claiming a huge size
@@ -44,23 +57,662 @@ pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 /// only caller of this bulk path; large blobs stream through `ByteStream`).
 const ZSTD_DECOMPRESS_PREALLOC_CAP: usize = 1024 * 1024;
 
+/// Configuration for a bounded, recyclable ZSTD encoder/decoder pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZstdPoolConfig {
+    /// Maximum concurrent ZSTD encoding operations.
+    pub max_encoders: usize,
+    /// Maximum concurrent ZSTD decoding operations.
+    pub max_decoders: usize,
+    /// Maximum `windowLog` accepted by ZSTD decoders (`1 << window_log` bytes).
+    pub decoder_max_window_log: u32,
+}
+
+impl Default for ZstdPoolConfig {
+    fn default() -> Self {
+        let cores = std::thread::available_parallelism()
+            .map(core::num::NonZeroUsize::get)
+            .unwrap_or(4);
+        let default_concurrency = (cores.saturating_mul(4)).clamp(16, 256);
+        let max_encoders = std::env::var("NL_ZSTD_MAX_ENCODERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(default_concurrency);
+        let max_decoders = std::env::var("NL_ZSTD_MAX_DECODERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(default_concurrency);
+        let decoder_max_window_log = std::env::var("NL_ZSTD_DECODER_MAX_WINDOW_LOG")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| (10..=31).contains(&v))
+            .unwrap_or(ZSTD_DECODER_MAX_WINDOW_LOG);
+        Self {
+            max_encoders,
+            max_decoders,
+            decoder_max_window_log,
+        }
+    }
+}
+
+struct PooledEncoderState {
+    cctx: CCtx<'static>,
+    out_buf: Vec<u8>,
+}
+
+struct PooledDecoderState {
+    dctx: DCtx<'static>,
+    out_buf: Vec<u8>,
+}
+
+struct SyncConcurrencyGate {
+    active: Mutex<usize>,
+    cvar: Condvar,
+    limit: usize,
+}
+
+impl SyncConcurrencyGate {
+    const fn new(limit: usize) -> Self {
+        Self {
+            active: Mutex::new(0),
+            cvar: Condvar::new(),
+            limit,
+        }
+    }
+
+    fn acquire(&self) -> SyncGatePermit<'_> {
+        let mut active = self.active.lock();
+        while *active >= self.limit {
+            self.cvar.wait(&mut active);
+        }
+        *active += 1;
+        SyncGatePermit { gate: self }
+    }
+}
+
+struct SyncGatePermit<'a> {
+    gate: &'a SyncConcurrencyGate,
+}
+
+impl Drop for SyncGatePermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self.gate.active.lock();
+        *active = active.saturating_sub(1);
+        self.gate.cvar.notify_one();
+    }
+}
+
+/// Bounded pool of reusable ZSTD `CCtx`/`DCtx` instances and scratch output
+/// buffers, enforcing concurrency limits and `ZSTD_d_windowLogMax` memory caps.
+pub struct ZstdPool {
+    config: ZstdPoolConfig,
+    async_encoder_sem: Arc<Semaphore>,
+    async_decoder_sem: Arc<Semaphore>,
+    sync_encoder_gate: SyncConcurrencyGate,
+    sync_decoder_gate: SyncConcurrencyGate,
+    encoders: Mutex<Vec<PooledEncoderState>>,
+    decoders: Mutex<Vec<PooledDecoderState>>,
+}
+
+impl core::fmt::Debug for ZstdPool {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ZstdPool")
+            .field("config", &self.config)
+            .field("idle_encoders", &self.encoders.lock().len())
+            .field("idle_decoders", &self.decoders.lock().len())
+            .finish()
+    }
+}
+
+impl ZstdPool {
+    /// Creates a new bounded ZSTD pool with the given configuration.
+    #[must_use]
+    pub fn new(config: ZstdPoolConfig) -> Self {
+        let max_encoders = config.max_encoders.max(1);
+        let max_decoders = config.max_decoders.max(1);
+        let config = ZstdPoolConfig {
+            max_encoders,
+            max_decoders,
+            decoder_max_window_log: config.decoder_max_window_log,
+        };
+        Self {
+            config,
+            async_encoder_sem: Arc::new(Semaphore::new(max_encoders)),
+            async_decoder_sem: Arc::new(Semaphore::new(max_decoders)),
+            sync_encoder_gate: SyncConcurrencyGate::new(max_encoders),
+            sync_decoder_gate: SyncConcurrencyGate::new(max_decoders),
+            encoders: Mutex::new(Vec::new()),
+            decoders: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Returns the pool's active configuration.
+    #[must_use]
+    pub const fn config(&self) -> ZstdPoolConfig {
+        self.config
+    }
+
+    /// Number of currently idle cached encoders in the pool.
+    #[must_use]
+    pub fn idle_encoders(&self) -> usize {
+        self.encoders.lock().len()
+    }
+
+    /// Number of currently idle cached decoders in the pool.
+    #[must_use]
+    pub fn idle_decoders(&self) -> usize {
+        self.decoders.lock().len()
+    }
+
+    fn take_encoder(&self, compression_level: i32) -> Result<PooledEncoderState, Error> {
+        let mut state = self
+            .encoders
+            .lock()
+            .pop()
+            .unwrap_or_else(|| PooledEncoderState {
+                cctx: CCtx::create(),
+                out_buf: vec![0u8; CCtx::out_size()],
+            });
+        state
+            .cctx
+            .reset(ResetDirective::SessionAndParameters)
+            .map_err(|code| {
+                make_err!(
+                    Code::Internal,
+                    "Zstd encoder reset failed: {}",
+                    zstd_safe::get_error_name(code)
+                )
+            })?;
+        state
+            .cctx
+            .set_parameter(CParameter::CompressionLevel(compression_level))
+            .map_err(|code| {
+                make_err!(
+                    Code::Internal,
+                    "Zstd encoder set compression level failed: {}",
+                    zstd_safe::get_error_name(code)
+                )
+            })?;
+        Ok(state)
+    }
+
+    fn return_encoder(&self, state: PooledEncoderState) {
+        let mut pool = self.encoders.lock();
+        if pool.len() < self.config.max_encoders {
+            pool.push(state);
+        }
+    }
+
+    fn take_decoder(&self) -> Result<PooledDecoderState, Error> {
+        let mut state = self
+            .decoders
+            .lock()
+            .pop()
+            .unwrap_or_else(|| PooledDecoderState {
+                dctx: DCtx::create(),
+                out_buf: vec![0u8; DCtx::out_size()],
+            });
+        state
+            .dctx
+            .reset(ResetDirective::SessionAndParameters)
+            .map_err(|code| {
+                make_err!(
+                    Code::InvalidArgument,
+                    "Zstd decoder reset failed: {}",
+                    zstd_safe::get_error_name(code)
+                )
+            })?;
+        state
+            .dctx
+            .set_parameter(DParameter::WindowLogMax(self.config.decoder_max_window_log))
+            .map_err(|code| {
+                make_err!(
+                    Code::Internal,
+                    "Zstd decoder set windowLogMax failed: {}",
+                    zstd_safe::get_error_name(code)
+                )
+            })?;
+        Ok(state)
+    }
+
+    fn return_decoder(&self, state: PooledDecoderState) {
+        let mut pool = self.decoders.lock();
+        if pool.len() < self.config.max_decoders {
+            pool.push(state);
+        }
+    }
+
+    /// Acquires a pooled encoder for asynchronous streaming, applying semaphore
+    /// backpressure when `max_encoders` are already active.
+    async fn acquire_async_encoder(
+        &self,
+        compression_level: i32,
+    ) -> Result<AsyncPooledEncoder<'_>, Error> {
+        let permit = self
+            .async_encoder_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| make_err!(Code::Internal, "Zstd encoder semaphore closed: {e}"))?;
+        let state = self.take_encoder(compression_level)?;
+        Ok(AsyncPooledEncoder {
+            pool: self,
+            state: Some(state),
+            _permit: permit,
+        })
+    }
+
+    /// Acquires a pooled decoder for asynchronous streaming, applying semaphore
+    /// backpressure when `max_decoders` are already active.
+    async fn acquire_async_decoder(&self) -> Result<AsyncPooledDecoder<'_>, Error> {
+        let permit = self
+            .async_decoder_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| make_err!(Code::Internal, "Zstd decoder semaphore closed: {e}"))?;
+        let state = self.take_decoder()?;
+        Ok(AsyncPooledDecoder {
+            pool: self,
+            state: Some(state),
+            _permit: permit,
+        })
+    }
+
+    /// Compresses a single buffer using a pooled `CCtx` bounded by `max_encoders`.
+    pub fn compress(
+        &self,
+        data: Bytes,
+        compressor_value: compressor::Value,
+    ) -> Result<Bytes, Error> {
+        match compressor_value {
+            compressor::Value::Identity => Ok(data),
+            compressor::Value::Zstd => {
+                let _permit = self.sync_encoder_gate.acquire();
+                let mut state = self.take_encoder(ZSTD_COMPRESSION_LEVEL)?;
+                let bound = zstd_safe::compress_bound(data.len());
+                let mut output = vec![0u8; bound];
+                let res = state.cctx.compress2(&mut output, &data);
+                self.return_encoder(state);
+                let written = res.map_err(|code| {
+                    make_err!(
+                        Code::Internal,
+                        "Zstd compression failed: {}",
+                        zstd_safe::get_error_name(code)
+                    )
+                })?;
+                output.truncate(written);
+                Ok(Bytes::from(output))
+            }
+            _ => Err(make_input_err!(
+                "Unsupported wire compressor for compression: {:?}",
+                compressor_value
+            )),
+        }
+    }
+
+    /// Decompresses a single buffer using a pooled `DCtx` with `ZSTD_d_windowLogMax`
+    /// enforced and output size hard-capped at `expected_size`.
+    pub fn decompress(
+        &self,
+        data: &[u8],
+        compressor_value: compressor::Value,
+        expected_size: usize,
+    ) -> Result<Bytes, Error> {
+        match compressor_value {
+            compressor::Value::Identity => {
+                if data.len() != expected_size {
+                    return Err(make_err!(
+                        Code::InvalidArgument,
+                        "Identity data size {} does not match expected size {}",
+                        data.len(),
+                        expected_size
+                    ));
+                }
+                Ok(Bytes::copy_from_slice(data))
+            }
+            compressor::Value::Zstd => {
+                let _permit = self.sync_decoder_gate.acquire();
+                let mut state = self.take_decoder()?;
+                let res = decompress_with_state(&mut state, data, expected_size);
+                self.return_decoder(state);
+                res
+            }
+            _ => Err(make_input_err!(
+                "Unsupported wire compressor for decompression: {:?}",
+                compressor_value
+            )),
+        }
+    }
+
+    /// Streaming upload decompression using this pool's concurrency limit and
+    /// `decoder_max_window_log`.
+    pub async fn stream_decode_compressed_upload(
+        &self,
+        mut compressed_rx: DropCloserReadHalf,
+        wire_compressor: compressor::Value,
+        digest: DigestInfo,
+        digest_function: DigestHasherFunc,
+        mut tx: DropCloserWriteHalf,
+    ) -> Result<(), Error> {
+        if wire_compressor != compressor::Value::Zstd {
+            return Err(make_input_err!(
+                "Streaming upload decompression only supports zstd, got {:?}",
+                wire_compressor
+            ));
+        }
+
+        let expected_size = digest.size_bytes();
+        let mut hasher = digest_function.hasher();
+        let mut decoded_size = 0u64;
+        let mut pooled = self.acquire_async_decoder().await?;
+        let state = pooled.state_mut();
+        // Last input-size hint from the decoder: nonzero at input EOF means the
+        // stream ended in the middle of a frame and must be rejected.
+        let mut frame_input_hint = 0usize;
+        loop {
+            let chunk = compressed_rx.recv().await.err_tip(
+                || "Failed to receive compressed data in stream_decode_compressed_upload",
+            )?;
+            if chunk.is_empty() {
+                break; // EOF.
+            }
+            let mut in_buffer = InBuffer::around(&chunk);
+            loop {
+                let mut out_buffer = OutBuffer::around(state.out_buf.as_mut_slice());
+                frame_input_hint = state
+                    .dctx
+                    .decompress_stream(&mut out_buffer, &mut in_buffer)
+                    .map_err(|code| {
+                        make_err!(
+                            Code::InvalidArgument,
+                            "Zstd decompression failed: {}",
+                            zstd_safe::get_error_name(code)
+                        )
+                    })?;
+                let produced = Bytes::copy_from_slice(out_buffer.as_slice());
+                // A completely full output buffer means the decoder may still
+                // have buffered output to flush, even with no input left.
+                let output_was_full = produced.len() == state.out_buf.len();
+                if !produced.is_empty() {
+                    let produced_u64 = u64::try_from(produced.len())
+                        .err_tip(|| "Decoded chunk size was not convertible to u64")?;
+                    decoded_size = decoded_size.checked_add(produced_u64).ok_or_else(|| {
+                        make_err!(
+                            Code::InvalidArgument,
+                            "Decoded compressed upload size overflow"
+                        )
+                    })?;
+                    if decoded_size > expected_size {
+                        return Err(make_err!(
+                            Code::InvalidArgument,
+                            "Decoded compressed upload size {} bytes exceeds digest size {} bytes",
+                            decoded_size,
+                            expected_size
+                        ));
+                    }
+                    hasher.update(&produced);
+                    tx.send(produced).await?;
+                }
+                // `hint == 0` means the frame is completely decoded AND fully
+                // flushed. It must terminate the loop even when the output
+                // buffer was filled exactly: polling the decoder again after
+                // frame end would return the input-size hint for a NEW frame
+                // header, and the post-EOF `frame_input_hint != 0` check would
+                // then misreport a fully-decoded stream as truncated. This is
+                // deterministic for blobs whose decompressed size is an exact
+                // multiple of the decoder output buffer size.
+                if in_buffer.pos() == in_buffer.src.len()
+                    && (frame_input_hint == 0 || !output_was_full)
+                {
+                    break;
+                }
+            }
+        }
+        drop(pooled);
+        if frame_input_hint != 0 {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "Compressed upload stream ended in the middle of a zstd frame"
+            ));
+        }
+
+        if decoded_size != expected_size {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "Decompressed size {} does not match expected size {}",
+                decoded_size,
+                expected_size
+            ));
+        }
+        let actual_digest = hasher.finalize_digest();
+        if actual_digest != digest {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "Decompressed digest {} does not match expected digest {}",
+                actual_digest,
+                digest
+            ));
+        }
+
+        tx.send_eof()
+            .err_tip(|| "Failed to send decompressed upload EOF")?;
+        Ok(())
+    }
+
+    /// Streaming download/upload compression using this pool's concurrency limit.
+    pub async fn stream_encode_from_reader(
+        &self,
+        raw_rx: &mut DropCloserReadHalf,
+        wire_compressor: compressor::Value,
+        compression_level: i32,
+        mut tx: DropCloserWriteHalf,
+        size_info: Option<UploadSizeInfo>,
+    ) -> Result<(), Error> {
+        if wire_compressor != compressor::Value::Zstd {
+            return Err(make_input_err!(
+                "Streaming download compression only supports zstd, got {:?}",
+                wire_compressor
+            ));
+        }
+
+        let mut pooled = self.acquire_async_encoder(compression_level).await?;
+        let state = pooled.state_mut();
+        let mut received = 0;
+        loop {
+            let chunk = raw_rx
+                .recv()
+                .await
+                .err_tip(|| "Failed to receive raw data in stream_encode_compressed_download")?;
+            if chunk.is_empty() {
+                break; // EOF.
+            }
+            received += chunk.len() as u64;
+            let mut in_buffer = InBuffer::around(&chunk);
+            while in_buffer.pos() < in_buffer.src.len() {
+                let mut out_buffer = OutBuffer::around(state.out_buf.as_mut_slice());
+                state
+                    .cctx
+                    .compress_stream2(
+                        &mut out_buffer,
+                        &mut in_buffer,
+                        zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_continue,
+                    )
+                    .map_err(|code| {
+                        make_err!(
+                            Code::Internal,
+                            "Zstd compression failed: {}",
+                            zstd_safe::get_error_name(code)
+                        )
+                    })?;
+                let produced = out_buffer.as_slice();
+                if !produced.is_empty() {
+                    tx.send(Bytes::copy_from_slice(produced)).await?;
+                }
+            }
+        }
+
+        if let Some(size_info) = size_info {
+            size_info.validate_size(received)?;
+        }
+
+        // Finish the frame: flush any internally buffered compressed data plus
+        // the frame epilogue. `compress_stream2(ZSTD_e_end)` reports the bytes
+        // still pending, so loop until it reports zero.
+        let mut empty_in = InBuffer::around(&[]);
+        loop {
+            let mut out_buffer = OutBuffer::around(state.out_buf.as_mut_slice());
+            let remaining = state
+                .cctx
+                .compress_stream2(
+                    &mut out_buffer,
+                    &mut empty_in,
+                    zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_end,
+                )
+                .map_err(|code| {
+                    make_err!(
+                        Code::Internal,
+                        "Zstd compression failed: {}",
+                        zstd_safe::get_error_name(code)
+                    )
+                })?;
+            let produced = out_buffer.as_slice();
+            if !produced.is_empty() {
+                tx.send(Bytes::copy_from_slice(produced)).await?;
+            }
+            if remaining == 0 {
+                break;
+            }
+        }
+        drop(pooled);
+
+        tx.send_eof()
+            .err_tip(|| "Failed to send compressed download EOF")?;
+        Ok(())
+    }
+}
+
+struct AsyncPooledEncoder<'a> {
+    pool: &'a ZstdPool,
+    state: Option<PooledEncoderState>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsyncPooledEncoder<'_> {
+    fn state_mut(&mut self) -> &mut PooledEncoderState {
+        self.state.as_mut().expect("pooled encoder state present")
+    }
+}
+
+impl Drop for AsyncPooledEncoder<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            self.pool.return_encoder(state);
+        }
+    }
+}
+
+struct AsyncPooledDecoder<'a> {
+    pool: &'a ZstdPool,
+    state: Option<PooledDecoderState>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsyncPooledDecoder<'_> {
+    fn state_mut(&mut self) -> &mut PooledDecoderState {
+        self.state.as_mut().expect("pooled decoder state present")
+    }
+}
+
+impl Drop for AsyncPooledDecoder<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            self.pool.return_decoder(state);
+        }
+    }
+}
+
+fn decompress_with_state(
+    state: &mut PooledDecoderState,
+    data: &[u8],
+    expected_size: usize,
+) -> Result<Bytes, Error> {
+    // Decode incrementally so `expected_size` (which is attacker
+    // controlled — it is the client's claimed digest size) can bound
+    // the output without being trusted as an allocation size. We
+    // reserve only `min(expected_size, ZSTD_DECOMPRESS_PREALLOC_CAP)`
+    // and reject immediately if decoded bytes ever exceed `expected_size`.
+    let mut output = Vec::with_capacity(expected_size.min(ZSTD_DECOMPRESS_PREALLOC_CAP));
+    let mut in_buffer = InBuffer::around(data);
+    let out_buf_len = state.out_buf.len();
+    let mut frame_input_hint;
+    loop {
+        let mut out_buffer = OutBuffer::around(state.out_buf.as_mut_slice());
+        frame_input_hint = state
+            .dctx
+            .decompress_stream(&mut out_buffer, &mut in_buffer)
+            .map_err(|code| {
+                make_err!(
+                    Code::InvalidArgument,
+                    "Zstd decompression failed: {}",
+                    zstd_safe::get_error_name(code)
+                )
+            })?;
+        let produced = out_buffer.as_slice();
+        let output_was_full = produced.len() == out_buf_len;
+        if !produced.is_empty() {
+            let new_len = output
+                .len()
+                .checked_add(produced.len())
+                .ok_or_else(|| make_err!(Code::InvalidArgument, "Decompressed size overflow"))?;
+            if new_len > expected_size {
+                return Err(make_err!(
+                    Code::InvalidArgument,
+                    "Decompressed size {} exceeds expected size {}",
+                    new_len,
+                    expected_size
+                ));
+            }
+            output.extend_from_slice(produced);
+        }
+        if in_buffer.pos() == in_buffer.src.len() && (frame_input_hint == 0 || !output_was_full) {
+            break;
+        }
+    }
+    if frame_input_hint != 0 {
+        return Err(make_err!(
+            Code::InvalidArgument,
+            "Zstd decompression failed: truncated frame"
+        ));
+    }
+    if output.len() != expected_size {
+        return Err(make_err!(
+            Code::InvalidArgument,
+            "Decompressed size {} does not match expected size {}",
+            output.len(),
+            expected_size
+        ));
+    }
+    Ok(Bytes::from(output))
+}
+
+static GLOBAL_ZSTD_POOL: LazyLock<ZstdPool> =
+    LazyLock::new(|| ZstdPool::new(ZstdPoolConfig::default()));
+
+/// Returns the process-wide bounded ZSTD encoder/decoder pool.
+#[must_use]
+pub fn global_zstd_pool() -> &'static ZstdPool {
+    &GLOBAL_ZSTD_POOL
+}
+
 /// Compress data using the specified wire compressor.
 ///
 /// `data` is the raw (uncompressed) bytes from the store.
 /// Returns the compressed bytes suitable for sending on the wire.
 pub fn compress(data: Bytes, compressor_value: compressor::Value) -> Result<Bytes, Error> {
-    match compressor_value {
-        compressor::Value::Identity => Ok(data),
-        compressor::Value::Zstd => {
-            let compressed = zstd::bulk::compress(&data, ZSTD_COMPRESSION_LEVEL)
-                .map_err(|e| make_err!(Code::Internal, "Zstd compression failed: {}", e))?;
-            Ok(Bytes::from(compressed))
-        }
-        _ => Err(make_input_err!(
-            "Unsupported wire compressor for compression: {:?}",
-            compressor_value
-        )),
-    }
+    global_zstd_pool().compress(data, compressor_value)
 }
 
 /// Decompress data using the specified wire compressor.
@@ -76,54 +728,7 @@ pub fn decompress(
     compressor_value: compressor::Value,
     expected_size: usize,
 ) -> Result<Bytes, Error> {
-    match compressor_value {
-        compressor::Value::Identity => {
-            if data.len() != expected_size {
-                return Err(make_err!(
-                    Code::InvalidArgument,
-                    "Identity data size {} does not match expected size {}",
-                    data.len(),
-                    expected_size
-                ));
-            }
-            Ok(Bytes::copy_from_slice(data))
-        }
-        compressor::Value::Zstd => {
-            // Decode incrementally so `expected_size` (which is attacker
-            // controlled — it is the client's claimed digest size) can bound
-            // the output without being trusted as an allocation size. We
-            // reserve only `min(expected_size, ZSTD_DECOMPRESS_PREALLOC_CAP)`,
-            // then `take(expected_size + 1)` hard-caps the decoder so a
-            // decompression bomb is rejected as soon as it overshoots. This
-            // mirrors the real-byte-count validation the identity arm and the
-            // streaming upload path already perform.
-            let decoder = zstd::stream::read::Decoder::new(data)
-                .map_err(|e| make_err!(Code::InvalidArgument, "Zstd decompression failed: {e}"))?;
-            let mut output = Vec::with_capacity(expected_size.min(ZSTD_DECOMPRESS_PREALLOC_CAP));
-            // `+ 1` lets an oversized stream produce one byte past the cap so
-            // the size check below rejects it rather than silently truncating.
-            let cap = u64::try_from(expected_size)
-                .err_tip(|| "expected_size did not fit in u64")?
-                .saturating_add(1);
-            decoder
-                .take(cap)
-                .read_to_end(&mut output)
-                .map_err(|e| make_err!(Code::InvalidArgument, "Zstd decompression failed: {e}"))?;
-            if output.len() != expected_size {
-                return Err(make_err!(
-                    Code::InvalidArgument,
-                    "Decompressed size {} does not match expected size {}",
-                    output.len(),
-                    expected_size
-                ));
-            }
-            Ok(Bytes::from(output))
-        }
-        _ => Err(make_input_err!(
-            "Unsupported wire compressor for decompression: {:?}",
-            compressor_value
-        )),
-    }
+    global_zstd_pool().decompress(data, compressor_value, expected_size)
 }
 
 /// Decode a client's zstd wire stream into raw bytes on `tx`, asynchronously.
@@ -142,112 +747,21 @@ pub fn decompress(
 /// a decompression bomb is rejected as soon as it overshoots), the final
 /// count must equal it exactly, and the decoded bytes must hash to `digest`.
 pub async fn stream_decode_compressed_upload(
-    mut compressed_rx: DropCloserReadHalf,
+    compressed_rx: DropCloserReadHalf,
     wire_compressor: compressor::Value,
     digest: DigestInfo,
     digest_function: DigestHasherFunc,
-    mut tx: DropCloserWriteHalf,
+    tx: DropCloserWriteHalf,
 ) -> Result<(), Error> {
-    use zstd::stream::raw::{Decoder, InBuffer, Operation, OutBuffer};
-
-    if wire_compressor != compressor::Value::Zstd {
-        return Err(make_input_err!(
-            "Streaming upload decompression only supports zstd, got {:?}",
-            wire_compressor
-        ));
-    }
-
-    let expected_size = digest.size_bytes();
-    let mut hasher = digest_function.hasher();
-    let mut decoded_size = 0u64;
-    let mut decoder = Decoder::new()
-        .map_err(|e| make_err!(Code::InvalidArgument, "Zstd decompression failed: {}", e))?;
-    // `DCtx::out_size()` guarantees a full decompressed block always fits, so
-    // the decoder never stalls for lack of output space within one `run`.
-    let mut out_buf = vec![0u8; zstd::zstd_safe::DCtx::out_size()];
-    // Last input-size hint from the decoder: nonzero at input EOF means the
-    // stream ended in the middle of a frame and must be rejected.
-    let mut frame_input_hint = 0usize;
-    loop {
-        let chunk = compressed_rx
-            .recv()
-            .await
-            .err_tip(|| "Failed to receive compressed data in stream_decode_compressed_upload")?;
-        if chunk.is_empty() {
-            break; // EOF.
-        }
-        let mut in_buffer = InBuffer::around(&chunk);
-        loop {
-            let mut out_buffer = OutBuffer::around(out_buf.as_mut_slice());
-            frame_input_hint = decoder.run(&mut in_buffer, &mut out_buffer).map_err(|e| {
-                make_err!(Code::InvalidArgument, "Zstd decompression failed: {}", e)
-            })?;
-            let produced = Bytes::copy_from_slice(out_buffer.as_slice());
-            // A completely full output buffer means the decoder may still
-            // have buffered output to flush, even with no input left.
-            let output_was_full = produced.len() == out_buf.len();
-            if !produced.is_empty() {
-                let produced_u64 = u64::try_from(produced.len())
-                    .err_tip(|| "Decoded chunk size was not convertible to u64")?;
-                decoded_size = decoded_size.checked_add(produced_u64).ok_or_else(|| {
-                    make_err!(
-                        Code::InvalidArgument,
-                        "Decoded compressed upload size overflow"
-                    )
-                })?;
-                if decoded_size > expected_size {
-                    return Err(make_err!(
-                        Code::InvalidArgument,
-                        "Decoded compressed upload size {} bytes exceeds digest size {} bytes",
-                        decoded_size,
-                        expected_size
-                    ));
-                }
-                hasher.update(&produced);
-                tx.send(produced).await?;
-            }
-            // `hint == 0` means the frame is completely decoded AND fully
-            // flushed. It must terminate the loop even when the output
-            // buffer was filled exactly: polling the decoder again after
-            // frame end would return the input-size hint for a NEW frame
-            // header, and the post-EOF `frame_input_hint != 0` check would
-            // then misreport a fully-decoded stream as truncated. This is
-            // deterministic for blobs whose decompressed size is an exact
-            // multiple of the decoder output buffer size.
-            if in_buffer.pos() == in_buffer.src.len() && (frame_input_hint == 0 || !output_was_full)
-            {
-                break;
-            }
-        }
-    }
-    if frame_input_hint != 0 {
-        return Err(make_err!(
-            Code::InvalidArgument,
-            "Compressed upload stream ended in the middle of a zstd frame"
-        ));
-    }
-
-    if decoded_size != expected_size {
-        return Err(make_err!(
-            Code::InvalidArgument,
-            "Decompressed size {} does not match expected size {}",
-            decoded_size,
-            expected_size
-        ));
-    }
-    let actual_digest = hasher.finalize_digest();
-    if actual_digest != digest {
-        return Err(make_err!(
-            Code::InvalidArgument,
-            "Decompressed digest {} does not match expected digest {}",
-            actual_digest,
-            digest
-        ));
-    }
-
-    tx.send_eof()
-        .err_tip(|| "Failed to send decompressed upload EOF")?;
-    Ok(())
+    global_zstd_pool()
+        .stream_decode_compressed_upload(
+            compressed_rx,
+            wire_compressor,
+            digest,
+            digest_function,
+            tx,
+        )
+        .await
 }
 
 /// Encode a raw byte stream into a single zstd frame on `tx`, asynchronously.
@@ -292,7 +806,9 @@ pub async fn stream_encode_compressed_download_from_reader(
     compression_level: i32,
     tx: DropCloserWriteHalf,
 ) -> Result<(), Error> {
-    stream_encode_from_reader(raw_rx, wire_compressor, compression_level, tx, None).await
+    global_zstd_pool()
+        .stream_encode_from_reader(raw_rx, wire_compressor, compression_level, tx, None)
+        .await
 }
 
 /// Encode an upload without finishing the compressed frame or committing EOF
@@ -304,82 +820,13 @@ pub async fn stream_encode_compressed_upload_from_reader(
     tx: DropCloserWriteHalf,
     size_info: UploadSizeInfo,
 ) -> Result<(), Error> {
-    stream_encode_from_reader(
-        raw_rx,
-        wire_compressor,
-        compression_level,
-        tx,
-        Some(size_info),
-    )
-    .await
-}
-
-async fn stream_encode_from_reader(
-    raw_rx: &mut DropCloserReadHalf,
-    wire_compressor: compressor::Value,
-    compression_level: i32,
-    mut tx: DropCloserWriteHalf,
-    size_info: Option<UploadSizeInfo>,
-) -> Result<(), Error> {
-    use zstd::stream::raw::{Encoder, InBuffer, Operation, OutBuffer};
-
-    if wire_compressor != compressor::Value::Zstd {
-        return Err(make_input_err!(
-            "Streaming download compression only supports zstd, got {:?}",
-            wire_compressor
-        ));
-    }
-
-    let mut encoder = Encoder::new(compression_level)
-        .map_err(|e| make_err!(Code::Internal, "Zstd compression failed: {}", e))?;
-    // `CCtx::out_size()` guarantees a full compressed block always fits, so
-    // the encoder never stalls for lack of output space within one `run`.
-    let mut out_buf = vec![0u8; zstd::zstd_safe::CCtx::out_size()];
-    let mut received = 0;
-    loop {
-        let chunk = raw_rx
-            .recv()
-            .await
-            .err_tip(|| "Failed to receive raw data in stream_encode_compressed_download")?;
-        if chunk.is_empty() {
-            break; // EOF.
-        }
-        received += chunk.len() as u64;
-        let mut in_buffer = InBuffer::around(&chunk);
-        while in_buffer.pos() < in_buffer.src.len() {
-            let mut out_buffer = OutBuffer::around(out_buf.as_mut_slice());
-            encoder
-                .run(&mut in_buffer, &mut out_buffer)
-                .map_err(|e| make_err!(Code::Internal, "Zstd compression failed: {}", e))?;
-            let produced = out_buffer.as_slice();
-            if !produced.is_empty() {
-                tx.send(Bytes::copy_from_slice(produced)).await?;
-            }
-        }
-    }
-
-    if let Some(size_info) = size_info {
-        size_info.validate_size(received)?;
-    }
-
-    // Finish the frame: flush any internally buffered compressed data plus
-    // the frame epilogue. `finish` reports the bytes still pending, so loop
-    // until it reports none.
-    loop {
-        let mut out_buffer = OutBuffer::around(out_buf.as_mut_slice());
-        let remaining = encoder
-            .finish(&mut out_buffer, true)
-            .map_err(|e| make_err!(Code::Internal, "Zstd compression failed: {}", e))?;
-        let produced = out_buffer.as_slice();
-        if !produced.is_empty() {
-            tx.send(Bytes::copy_from_slice(produced)).await?;
-        }
-        if remaining == 0 {
-            break;
-        }
-    }
-
-    tx.send_eof()
-        .err_tip(|| "Failed to send compressed download EOF")?;
-    Ok(())
+    global_zstd_pool()
+        .stream_encode_from_reader(
+            raw_rx,
+            wire_compressor,
+            compression_level,
+            tx,
+            Some(size_info),
+        )
+        .await
 }
