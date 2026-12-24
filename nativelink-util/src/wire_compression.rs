@@ -18,13 +18,13 @@
 //! client-side `GrpcStore` transfers (nativelink-store). This is orthogonal
 //! to at-rest compression (`CompressionStore` with LZ4).
 
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use bytes::Bytes;
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_proto::build::bazel::remote::execution::v2::compressor;
 use parking_lot::{Condvar, Mutex};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Notify;
 use zstd::zstd_safe::{
     self, CCtx, CParameter, DCtx, DParameter, InBuffer, OutBuffer, ResetDirective,
 };
@@ -105,51 +105,83 @@ struct PooledDecoderState {
     out_buf: Vec<u8>,
 }
 
-struct SyncConcurrencyGate {
+/// Single shared concurrency gate enforcing `limit` across both synchronous
+/// (`compress`/`decompress`) and asynchronous (`stream_*`) callers.
+struct UnifiedGate {
     active: Mutex<usize>,
     cvar: Condvar,
+    notify: Notify,
     limit: usize,
 }
 
-impl SyncConcurrencyGate {
+impl UnifiedGate {
     const fn new(limit: usize) -> Self {
         Self {
             active: Mutex::new(0),
             cvar: Condvar::new(),
+            notify: Notify::const_new(),
             limit,
         }
     }
 
-    fn acquire(&self) -> SyncGatePermit<'_> {
+    fn active(&self) -> usize {
+        *self.active.lock()
+    }
+
+    fn acquire_sync(&self) -> UnifiedGatePermit<'_> {
         let mut active = self.active.lock();
         while *active >= self.limit {
             self.cvar.wait(&mut active);
         }
         *active += 1;
-        SyncGatePermit { gate: self }
+        UnifiedGatePermit { gate: self }
+    }
+
+    async fn acquire_async(&self) -> UnifiedGatePermit<'_> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register as a waiter before checking `active` under the mutex so
+            // any concurrent release after we drop the lock cannot lose a
+            // wakeup.
+            notified.as_mut().enable();
+            {
+                let mut active = self.active.lock();
+                if *active < self.limit {
+                    *active += 1;
+                    return UnifiedGatePermit { gate: self };
+                }
+            }
+            notified.await;
+        }
     }
 }
 
-struct SyncGatePermit<'a> {
-    gate: &'a SyncConcurrencyGate,
+struct UnifiedGatePermit<'a> {
+    gate: &'a UnifiedGate,
 }
 
-impl Drop for SyncGatePermit<'_> {
+impl Drop for UnifiedGatePermit<'_> {
     fn drop(&mut self) {
-        let mut active = self.gate.active.lock();
-        *active = active.saturating_sub(1);
+        {
+            let mut active = self.gate.active.lock();
+            *active = active.saturating_sub(1);
+        }
+        // Wake one synchronous waiter and one asynchronous waiter (if any).
+        // Both re-check `active < limit` under the mutex, preventing lost
+        // wakeups or starvation between sync and async callers.
         self.gate.cvar.notify_one();
+        self.gate.notify.notify_one();
     }
 }
 
 /// Bounded pool of reusable ZSTD `CCtx`/`DCtx` instances and scratch output
-/// buffers, enforcing concurrency limits and `ZSTD_d_windowLogMax` memory caps.
+/// buffers, enforcing unified concurrency limits across bulk (sync) and
+/// streaming (async) callers as well as `ZSTD_d_windowLogMax` memory caps.
 pub struct ZstdPool {
     config: ZstdPoolConfig,
-    async_encoder_sem: Arc<Semaphore>,
-    async_decoder_sem: Arc<Semaphore>,
-    sync_encoder_gate: SyncConcurrencyGate,
-    sync_decoder_gate: SyncConcurrencyGate,
+    encoder_gate: UnifiedGate,
+    decoder_gate: UnifiedGate,
     encoders: Mutex<Vec<PooledEncoderState>>,
     decoders: Mutex<Vec<PooledDecoderState>>,
 }
@@ -158,6 +190,8 @@ impl core::fmt::Debug for ZstdPool {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ZstdPool")
             .field("config", &self.config)
+            .field("active_encoders", &self.encoder_gate.active())
+            .field("active_decoders", &self.decoder_gate.active())
             .field("idle_encoders", &self.encoders.lock().len())
             .field("idle_decoders", &self.decoders.lock().len())
             .finish()
@@ -167,9 +201,17 @@ impl core::fmt::Debug for ZstdPool {
 impl ZstdPool {
     /// Creates a new bounded ZSTD pool with the given configuration.
     #[must_use]
-    pub fn new(config: ZstdPoolConfig) -> Self {
-        let max_encoders = config.max_encoders.max(1);
-        let max_decoders = config.max_decoders.max(1);
+    pub const fn new(config: ZstdPoolConfig) -> Self {
+        let max_encoders = if config.max_encoders == 0 {
+            1
+        } else {
+            config.max_encoders
+        };
+        let max_decoders = if config.max_decoders == 0 {
+            1
+        } else {
+            config.max_decoders
+        };
         let config = ZstdPoolConfig {
             max_encoders,
             max_decoders,
@@ -177,10 +219,8 @@ impl ZstdPool {
         };
         Self {
             config,
-            async_encoder_sem: Arc::new(Semaphore::new(max_encoders)),
-            async_decoder_sem: Arc::new(Semaphore::new(max_decoders)),
-            sync_encoder_gate: SyncConcurrencyGate::new(max_encoders),
-            sync_decoder_gate: SyncConcurrencyGate::new(max_decoders),
+            encoder_gate: UnifiedGate::new(max_encoders),
+            decoder_gate: UnifiedGate::new(max_decoders),
             encoders: Mutex::new(Vec::new()),
             decoders: Mutex::new(Vec::new()),
         }
@@ -190,6 +230,18 @@ impl ZstdPool {
     #[must_use]
     pub const fn config(&self) -> ZstdPoolConfig {
         self.config
+    }
+
+    /// Number of currently active encoders across sync and async callers.
+    #[must_use]
+    pub fn active_encoders(&self) -> usize {
+        self.encoder_gate.active()
+    }
+
+    /// Number of currently active decoders across sync and async callers.
+    #[must_use]
+    pub fn active_decoders(&self) -> usize {
+        self.decoder_gate.active()
     }
 
     /// Number of currently idle cached encoders in the pool.
@@ -282,37 +334,51 @@ impl ZstdPool {
         }
     }
 
-    /// Acquires a pooled encoder for asynchronous streaming, applying semaphore
-    /// backpressure when `max_encoders` are already active.
-    async fn acquire_async_encoder(
-        &self,
-        compression_level: i32,
-    ) -> Result<AsyncPooledEncoder<'_>, Error> {
-        let permit = self
-            .async_encoder_sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|e| make_err!(Code::Internal, "Zstd encoder semaphore closed: {e}"))?;
+    /// Acquires a pooled encoder synchronously, sharing the `max_encoders`
+    /// limit with async streaming callers.
+    fn acquire_sync_encoder(&self, compression_level: i32) -> Result<PooledEncoder<'_>, Error> {
+        let permit = self.encoder_gate.acquire_sync();
         let state = self.take_encoder(compression_level)?;
-        Ok(AsyncPooledEncoder {
+        Ok(PooledEncoder {
             pool: self,
             state: Some(state),
             _permit: permit,
         })
     }
 
-    /// Acquires a pooled decoder for asynchronous streaming, applying semaphore
-    /// backpressure when `max_decoders` are already active.
-    async fn acquire_async_decoder(&self) -> Result<AsyncPooledDecoder<'_>, Error> {
-        let permit = self
-            .async_decoder_sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|e| make_err!(Code::Internal, "Zstd decoder semaphore closed: {e}"))?;
+    /// Acquires a pooled decoder synchronously, sharing the `max_decoders`
+    /// limit with async streaming callers.
+    fn acquire_sync_decoder(&self) -> Result<PooledDecoder<'_>, Error> {
+        let permit = self.decoder_gate.acquire_sync();
         let state = self.take_decoder()?;
-        Ok(AsyncPooledDecoder {
+        Ok(PooledDecoder {
+            pool: self,
+            state: Some(state),
+            _permit: permit,
+        })
+    }
+
+    /// Acquires a pooled encoder for asynchronous streaming, sharing the
+    /// `max_encoders` limit with sync bulk callers.
+    async fn acquire_async_encoder(
+        &self,
+        compression_level: i32,
+    ) -> Result<PooledEncoder<'_>, Error> {
+        let permit = self.encoder_gate.acquire_async().await;
+        let state = self.take_encoder(compression_level)?;
+        Ok(PooledEncoder {
+            pool: self,
+            state: Some(state),
+            _permit: permit,
+        })
+    }
+
+    /// Acquires a pooled decoder for asynchronous streaming, sharing the
+    /// `max_decoders` limit with sync bulk callers.
+    async fn acquire_async_decoder(&self) -> Result<PooledDecoder<'_>, Error> {
+        let permit = self.decoder_gate.acquire_async().await;
+        let state = self.take_decoder()?;
+        Ok(PooledDecoder {
             pool: self,
             state: Some(state),
             _permit: permit,
@@ -328,19 +394,20 @@ impl ZstdPool {
         match compressor_value {
             compressor::Value::Identity => Ok(data),
             compressor::Value::Zstd => {
-                let _permit = self.sync_encoder_gate.acquire();
-                let mut state = self.take_encoder(ZSTD_COMPRESSION_LEVEL)?;
+                let mut pooled = self.acquire_sync_encoder(ZSTD_COMPRESSION_LEVEL)?;
                 let bound = zstd_safe::compress_bound(data.len());
                 let mut output = vec![0u8; bound];
-                let res = state.cctx.compress2(&mut output, &data);
-                self.return_encoder(state);
-                let written = res.map_err(|code| {
-                    make_err!(
-                        Code::Internal,
-                        "Zstd compression failed: {}",
-                        zstd_safe::get_error_name(code)
-                    )
-                })?;
+                let written = pooled
+                    .state_mut()
+                    .cctx
+                    .compress2(&mut output, &data)
+                    .map_err(|code| {
+                        make_err!(
+                            Code::Internal,
+                            "Zstd compression failed: {}",
+                            zstd_safe::get_error_name(code)
+                        )
+                    })?;
                 output.truncate(written);
                 Ok(Bytes::from(output))
             }
@@ -372,11 +439,8 @@ impl ZstdPool {
                 Ok(Bytes::copy_from_slice(data))
             }
             compressor::Value::Zstd => {
-                let _permit = self.sync_decoder_gate.acquire();
-                let mut state = self.take_decoder()?;
-                let res = decompress_with_state(&mut state, data, expected_size);
-                self.return_decoder(state);
-                res
+                let mut pooled = self.acquire_sync_decoder()?;
+                decompress_with_state(pooled.state_mut(), data, expected_size)
             }
             _ => Err(make_input_err!(
                 "Unsupported wire compressor for decompression: {:?}",
@@ -592,19 +656,19 @@ impl ZstdPool {
     }
 }
 
-struct AsyncPooledEncoder<'a> {
+struct PooledEncoder<'a> {
     pool: &'a ZstdPool,
     state: Option<PooledEncoderState>,
-    _permit: OwnedSemaphorePermit,
+    _permit: UnifiedGatePermit<'a>,
 }
 
-impl AsyncPooledEncoder<'_> {
+impl PooledEncoder<'_> {
     const fn state_mut(&mut self) -> &mut PooledEncoderState {
         self.state.as_mut().expect("pooled encoder state present")
     }
 }
 
-impl Drop for AsyncPooledEncoder<'_> {
+impl Drop for PooledEncoder<'_> {
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
             self.pool.return_encoder(state);
@@ -612,19 +676,19 @@ impl Drop for AsyncPooledEncoder<'_> {
     }
 }
 
-struct AsyncPooledDecoder<'a> {
+struct PooledDecoder<'a> {
     pool: &'a ZstdPool,
     state: Option<PooledDecoderState>,
-    _permit: OwnedSemaphorePermit,
+    _permit: UnifiedGatePermit<'a>,
 }
 
-impl AsyncPooledDecoder<'_> {
+impl PooledDecoder<'_> {
     const fn state_mut(&mut self) -> &mut PooledDecoderState {
         self.state.as_mut().expect("pooled decoder state present")
     }
 }
 
-impl Drop for AsyncPooledDecoder<'_> {
+impl Drop for PooledDecoder<'_> {
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
             self.pool.return_decoder(state);

@@ -205,3 +205,148 @@ async fn zstd_pool_recycles_and_rejects_oversized_window_log() -> Result<(), Err
     assert_eq!(ZSTD_DECODER_MAX_WINDOW_LOG, 23);
     Ok(())
 }
+
+// Regression test: sync (`compress`/`decompress`) and async (`stream_*`)
+// callers must share the same concurrency limit so combined active codecs
+// never exceed `max_encoders` or `max_decoders`.
+#[nativelink_test]
+async fn zstd_pool_enforces_unified_sync_and_async_concurrency_limit() -> Result<(), Error> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::time::Duration;
+    use std::sync::Arc;
+
+    let pool = Arc::new(ZstdPool::new(ZstdPoolConfig {
+        max_encoders: 1,
+        max_decoders: 1,
+        decoder_max_window_log: ZSTD_DECODER_MAX_WINDOW_LOG,
+    }));
+
+    // --- Decoders: async stream holds the sole slot; sync decompress must wait ---
+    let (content, digest) = make_content_with_digest(0x55, 16 * 1024);
+    let frame = pool.compress(content.clone(), compressor::Value::Zstd)?;
+
+    let (mut compressed_tx, compressed_rx) = make_buf_channel_pair();
+    let (decoded_tx, mut decoded_rx) = make_buf_channel_pair();
+    let pool_for_async = Arc::clone(&pool);
+    let decode_task = tokio::spawn(async move {
+        pool_for_async
+            .stream_decode_compressed_upload(
+                compressed_rx,
+                compressor::Value::Zstd,
+                digest,
+                DigestHasherFunc::Sha256,
+                decoded_tx,
+            )
+            .await
+    });
+    let drain_task = tokio::spawn(async move {
+        while let Ok(chunk) = decoded_rx.recv().await {
+            if chunk.is_empty() {
+                break;
+            }
+        }
+    });
+
+    // Wait until the async decoder has acquired the single decoder slot.
+    while pool.active_decoders() < 1 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(pool.active_decoders(), 1);
+
+    let sync_started = Arc::new(AtomicBool::new(false));
+    let sync_finished = Arc::new(AtomicBool::new(false));
+    let pool_for_sync = Arc::clone(&pool);
+    let frame_for_sync = frame.clone();
+    let expected_len = content.len();
+    let started_clone = Arc::clone(&sync_started);
+    let finished_clone = Arc::clone(&sync_finished);
+    let sync_thread = std::thread::spawn(move || {
+        started_clone.store(true, Ordering::SeqCst);
+        let res = pool_for_sync.decompress(&frame_for_sync, compressor::Value::Zstd, expected_len);
+        finished_clone.store(true, Ordering::SeqCst);
+        res
+    });
+
+    while !sync_started.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        !sync_finished.load(Ordering::SeqCst),
+        "sync decompress bypassed async decoder concurrency limit"
+    );
+    assert_eq!(pool.active_decoders(), 1);
+
+    // Release the async decoder by completing its stream.
+    compressed_tx.send(frame).await?;
+    compressed_tx.send_eof()?;
+    decode_task.await.expect("decode task join")?;
+    drain_task.await.expect("drain task join");
+
+    let sync_decoded = sync_thread.join().expect("sync decoder thread join")?;
+    assert_eq!(sync_decoded, content);
+    assert_eq!(pool.active_decoders(), 0);
+    assert_eq!(pool.idle_decoders(), 1);
+
+    // --- Encoders: async stream holds the sole slot; sync compress must wait ---
+    let (mut raw_tx, mut raw_rx) = make_buf_channel_pair();
+    let (enc_tx, mut enc_rx) = make_buf_channel_pair();
+    let pool_for_enc = Arc::clone(&pool);
+    let encode_task = tokio::spawn(async move {
+        pool_for_enc
+            .stream_encode_from_reader(
+                &mut raw_rx,
+                compressor::Value::Zstd,
+                ZSTD_COMPRESSION_LEVEL,
+                enc_tx,
+                None,
+            )
+            .await
+    });
+    let enc_drain = tokio::spawn(async move {
+        while let Ok(chunk) = enc_rx.recv().await {
+            if chunk.is_empty() {
+                break;
+            }
+        }
+    });
+
+    while pool.active_encoders() < 1 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(pool.active_encoders(), 1);
+
+    let enc_started = Arc::new(AtomicBool::new(false));
+    let enc_finished = Arc::new(AtomicBool::new(false));
+    let pool_for_sync_enc = Arc::clone(&pool);
+    let content_for_sync_enc = content.clone();
+    let enc_started_clone = Arc::clone(&enc_started);
+    let enc_finished_clone = Arc::clone(&enc_finished);
+    let sync_enc_thread = std::thread::spawn(move || {
+        enc_started_clone.store(true, Ordering::SeqCst);
+        let res = pool_for_sync_enc.compress(content_for_sync_enc, compressor::Value::Zstd);
+        enc_finished_clone.store(true, Ordering::SeqCst);
+        res
+    });
+
+    while !enc_started.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        !enc_finished.load(Ordering::SeqCst),
+        "sync compress bypassed async encoder concurrency limit"
+    );
+    assert_eq!(pool.active_encoders(), 1);
+
+    raw_tx.send(content).await?;
+    raw_tx.send_eof()?;
+    encode_task.await.expect("encode task join")?;
+    enc_drain.await.expect("encode drain join");
+
+    let sync_encoded = sync_enc_thread.join().expect("sync encoder thread join")?;
+    assert!(!sync_encoded.is_empty());
+    assert_eq!(pool.active_encoders(), 0);
+    assert_eq!(pool.idle_encoders(), 1);
+    Ok(())
+}
