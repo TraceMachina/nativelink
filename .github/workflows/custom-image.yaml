@@ -138,6 +138,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      id-token: write
       issues: write
       pull-requests: write
     timeout-minutes: 45
@@ -167,6 +168,7 @@ jobs:
           GHCR_USERNAME: ${{ vars.GHCR_PUBLISH_USER }}
           GHCR_PASSWORD: ${{ secrets.GHCR_PUBLISH_TOKEN }}
           force-push: true
+          skip-signing: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_signing || true }}
 
       - name: Output image info
         run: |

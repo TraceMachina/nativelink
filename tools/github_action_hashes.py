@@ -1,10 +1,16 @@
 # Check all Github workflow actions uses hashes, not version pins
 
 import os
+import re
 import sys
 from types import NoneType
 from typing import Any
 import yaml
+
+# slsa-verifier validates the reusable-workflow ref as a semver tag and rejects
+# commit-SHA pins for slsa-framework/slsa-github-generator workflows.
+SLSA_GENERATOR_PREFIX = "slsa-framework/slsa-github-generator/.github/workflows/"
+SEMVER_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 
 def walk_yaml(top: Any) -> bool:
     errors = False
@@ -15,10 +21,12 @@ def walk_yaml(top: Any) -> bool:
                 if ".github/actions/" in value:
                     continue
                 try:
-                    _, version = value.strip().split("@")
+                    ref, version = value.strip().split("@")
                 except ValueError:
                     print(value)
                     raise
+                if ref.startswith(SLSA_GENERATOR_PREFIX) and SEMVER_TAG_RE.match(version):
+                    continue
                 if len(version) != 40:
                     print(f"Version not a hash!: {value}")
                     errors = True
