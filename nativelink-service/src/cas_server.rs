@@ -1011,7 +1011,7 @@ impl CasServer {
             return grpc_store.splice_blob(Request::new(request)).await;
         }
         let (store, chunking_instance) = self.chunking_instance(&request.instance_name)?;
-        let index_store = chunking_instance.index_store;
+        let index_store = chunking_instance.index_store.clone();
         self.chunking_metrics
             .splice_requests_total
             .fetch_add(1, Ordering::Relaxed);
@@ -1071,10 +1071,16 @@ impl CasServer {
                 missing_chunks.join(", ")
             ));
         }
-        // Fast path: if the blob and its chunk layout are already registered
-        // this request is a no-op.
+        // Fast path: if the blob is already present AND the stored chunk layout
+        // matches the exact chunk digests submitted by the client, the mapping
+        // has already been verified and this request is a no-op. If the client
+        // submitted a different decomposition, fall through so its concatenation
+        // is still verified against `blob_digest`.
         if blob_presence(&blob_digest, blob_exists.err_tip(|| "In splice_blob")?).is_some()
             && layout_exists.err_tip(|| "In splice_blob")?.is_some()
+            && let Some(stored_layout) =
+                Self::read_chunk_layout(&chunking_instance, blob_digest).await
+            && stored_layout.chunk_digests == request.chunk_digests
         {
             self.chunking_metrics
                 .splice_already_exists
