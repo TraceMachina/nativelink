@@ -160,8 +160,8 @@ The store never lists or deletes blobs.
 
 **Set the Workload Identity variables** (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`,
 `AZURE_FEDERATED_TOKEN_FILE`) in the process environment, unless you use
-`sas_url`. Uncommitted blocks left by a process killed mid-upload are discarded
-by Azure after a week on their own.
+`sas_url`. Uncommitted blocks left by a failed or interrupted upload are
+discarded by Azure after a week on their own.
 
 </li>
 
@@ -187,7 +187,6 @@ a local [filesystem store](/how-to/stores/filesystem).
   proves reads fall through to the container.
 - Container request counts are far lower than blob counts, which proves the
   fast tier is absorbing repeat reads.
-- No uncommitted blocks accumulate between builds.
 
 </VerifyBlock>
 
