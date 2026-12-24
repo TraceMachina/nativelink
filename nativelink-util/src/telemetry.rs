@@ -25,7 +25,7 @@ use hyper::http::Response;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use opentelemetry::propagation::{Injector, TextMapCompositePropagator, TextMapPropagator};
-use opentelemetry::trace::{TraceContextExt, Tracer, TracerProvider};
+use opentelemetry::trace::{TraceContextExt, TracerProvider};
 use opentelemetry::{KeyValue, global};
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_http::HeaderExtractor;
@@ -40,9 +40,9 @@ use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_semantic_conventions::attribute::ENDUSER_ID;
 use prost::Message;
 use tonic::transport::{Certificate, ClientTlsConfig, Identity};
-use tracing::debug;
 use tracing::metadata::LevelFilter;
-use tracing_opentelemetry::{MetricsLayer, layer};
+use tracing::{Instrument, debug, info_span};
+use tracing_opentelemetry::{MetricsLayer, OpenTelemetrySpanExt, layer};
 use tracing_subscriber::filter::Directive;
 use tracing_subscriber::prelude::__tracing_subscriber_SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -179,20 +179,21 @@ pub async fn init_tracing() -> Result<(), Error> {
         channels.traces,
         "TRACES",
     )?;
-    let otlp_trace_layer = layer()
-        .with_tracer(
-            SdkTracerProvider::builder()
-                .with_resource(resource.clone())
-                .with_batch_exporter(
-                    span_exporter_builder
-                        .with_protocol(Protocol::Grpc)
-                        .build()
-                        .map_err(|e| make_err!(Code::Internal, "{e}"))
-                        .err_tip(|| "While creating OpenTelemetry OTLP Span exporter")?,
-                )
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_resource(resource.clone())
+        .with_batch_exporter(
+            span_exporter_builder
+                .with_protocol(Protocol::Grpc)
                 .build()
-                .tracer(NATIVELINK_SERVICE_NAME),
+                .map_err(|e| make_err!(Code::Internal, "{e}"))
+                .err_tip(|| "While creating OpenTelemetry OTLP Span exporter")?,
         )
+        .build();
+
+    global::set_tracer_provider(tracer_provider.clone());
+
+    let otlp_trace_layer = layer()
+        .with_tracer(tracer_provider.tracer(NATIVELINK_SERVICE_NAME))
         .with_filter(otlp_filter());
 
     // Metrics
@@ -602,13 +603,10 @@ NativeLink instance configured to require this OpenTelemetry Baggage header:
             debug!("Baggage enduser.id: {identity}");
         }
 
-        let tracer = global::tracer("origin_middleware");
-        let span = tracer
-            .span_builder("origin_request")
-            .with_kind(opentelemetry::trace::SpanKind::Server)
-            .start_with_context(&tracer, &parent_cx);
+        let span = info_span!("origin_request", otel.kind = "server");
+        drop(span.set_parent(parent_cx.clone()));
 
-        let mut cx = parent_cx.with_span(span);
+        let mut cx = parent_cx;
 
         if let Some(bazel_header) = req.headers().get(BAZEL_REQUESTMETADATA_HEADER)
             && let Ok(decoded) = decode_binary_header(bazel_header.as_bytes())
@@ -628,7 +626,10 @@ NativeLink instance configured to require this OpenTelemetry Baggage header:
         let route = req.uri().path().to_string();
         let started = std::time::Instant::now();
         Box::pin(async move {
-            let result = inner.call(req).with_context(cx).await;
+            let result = async move { inner.call(req).await }
+                .instrument(span)
+                .with_context(cx)
+                .await;
             if let Ok(response) = &result {
                 record_rpc_served(
                     &route,
@@ -748,10 +749,30 @@ pub fn inject_context_with<T>(
     propagator.inject_context(context, &mut MetadataInjector(request.metadata_mut()));
 }
 
+/// Returns the current `OpenTelemetry` context merged with the active
+/// `tracing` span's span context when one is valid.
+///
+/// Preserves task-local baggage and values from
+/// [`opentelemetry::Context::current`] while using the innermost active
+/// `tracing::Span` as the parent span for outbound propagation.
+pub fn current_otel_context() -> opentelemetry::Context {
+    let current_cx = opentelemetry::Context::current();
+    let span_cx = tracing::Span::current().context();
+    if span_cx.has_active_span() {
+        let span_ref = span_cx.span();
+        let span_context = span_ref.span_context();
+        if span_context.is_valid() {
+            return current_cx.with_remote_span_context(span_context.clone());
+        }
+    }
+    current_cx
+}
+
 /// [`inject_context_with`] for the current context and the global propagator.
 pub fn inject_context<T>(request: &mut tonic::Request<T>) {
+    let context = current_otel_context();
     global::get_text_map_propagator(|propagator| {
-        inject_context_with(propagator, &opentelemetry::Context::current(), request);
+        inject_context_with(propagator, &context, request);
     });
 }
 
@@ -1265,5 +1286,256 @@ mod tests {
             .unwrap();
         let forwarded = RequestMetadata::decode(value.as_ref()).unwrap();
         assert_eq!(forwarded.tool_invocation_id, "inv-1");
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct RecordingSpanExporter {
+        spans: Arc<parking_lot::Mutex<Vec<opentelemetry_sdk::trace::SpanData>>>,
+    }
+
+    impl opentelemetry_sdk::trace::SpanExporter for RecordingSpanExporter {
+        fn export(
+            &self,
+            batch: Vec<opentelemetry_sdk::trace::SpanData>,
+        ) -> impl Future<Output = opentelemetry_sdk::error::OTelSdkResult> + Send {
+            self.spans.lock().extend(batch);
+            core::future::ready(Ok(()))
+        }
+    }
+
+    #[derive(Clone)]
+    struct OutboundCaptureService {
+        captured: Arc<parking_lot::Mutex<OutboundHeaders>>,
+    }
+
+    #[derive(Default)]
+    struct OutboundHeaders {
+        traceparent: Option<String>,
+        tracestate: Option<String>,
+        baggage: Option<String>,
+    }
+
+    impl tower::Service<hyper::http::Request<()>> for OutboundCaptureService {
+        type Response = Response<String>;
+        type Error = core::convert::Infallible;
+        type Future = core::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<Result<(), Self::Error>> {
+            core::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _req: hyper::http::Request<()>) -> Self::Future {
+            let span = info_span!("downstream_rpc");
+            span.in_scope(|| {
+                let mut outgoing = tonic::Request::new(());
+                inject_context(&mut outgoing);
+                let mut captured = self.captured.lock();
+                captured.traceparent = outgoing
+                    .metadata()
+                    .get("traceparent")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                captured.tracestate = outgoing
+                    .metadata()
+                    .get("tracestate")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                captured.baggage = outgoing
+                    .metadata()
+                    .get("baggage")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+            });
+            core::future::ready(Ok(Response::new(String::new())))
+        }
+    }
+
+    #[serial(propagator)]
+    #[nativelink_test("crate")]
+    async fn otlp_middleware_links_tracing_spans_to_inbound_traceparent() {
+        use opentelemetry::trace::{SpanId, SpanKind, TraceId};
+        use tower::{Layer as _, Service as _};
+        use tracing::instrument::WithSubscriber as _;
+
+        init_propagator();
+        let exporter = RecordingSpanExporter::default();
+        let tracer_provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber =
+            registry().with(layer().with_tracer(tracer_provider.tracer("test-tracer")));
+
+        let captured = Arc::new(parking_lot::Mutex::new(OutboundHeaders::default()));
+        let mut svc = OtlpLayer::new(false).layer(OutboundCaptureService {
+            captured: Arc::clone(&captured),
+        });
+
+        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let parent_span_id = "1122334455667788";
+        let request = hyper::http::Request::builder()
+            .method("GET")
+            .uri("/demo")
+            .header("traceparent", format!("00-{trace_id}-{parent_span_id}-01"))
+            .header("tracestate", "rojo=1122334455667788")
+            .header("baggage", "enduser.id=alice")
+            .body(())
+            .unwrap();
+
+        async move {
+            svc.call(request).await.unwrap();
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        drop(tracer_provider.shutdown());
+
+        let spans = exporter.spans.lock();
+        let origin_span = spans
+            .iter()
+            .find(|span| span.name == "origin_request")
+            .expect("origin_request span should be exported");
+        let downstream_span = spans
+            .iter()
+            .find(|span| span.name == "downstream_rpc")
+            .expect("downstream_rpc span should be exported");
+
+        assert_eq!(origin_span.span_kind, SpanKind::Server);
+        assert_eq!(
+            origin_span.span_context.trace_id(),
+            TraceId::from_hex(trace_id).unwrap()
+        );
+        assert_eq!(
+            origin_span.parent_span_id,
+            SpanId::from_hex(parent_span_id).unwrap()
+        );
+        assert_eq!(
+            downstream_span.span_context.trace_id(),
+            origin_span.span_context.trace_id()
+        );
+        assert_eq!(
+            downstream_span.parent_span_id,
+            origin_span.span_context.span_id()
+        );
+
+        let expected_traceparent = format!(
+            "00-{trace_id}-{}-01",
+            downstream_span.span_context.span_id()
+        );
+        let captured = captured.lock();
+        assert_eq!(
+            captured.traceparent.as_deref(),
+            Some(expected_traceparent.as_str())
+        );
+        assert_eq!(
+            captured.tracestate.as_deref(),
+            Some("rojo=1122334455667788")
+        );
+        assert!(
+            captured
+                .baggage
+                .as_deref()
+                .is_some_and(|baggage| baggage.contains("enduser.id=alice")),
+            "expected baggage to preserve enduser.id"
+        );
+    }
+
+    #[serial(propagator)]
+    #[nativelink_test("crate")]
+    async fn current_otel_context_preserves_unsampled_flags_and_baggage() {
+        use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceId, TraceState};
+        use tower::{Layer as _, Service as _};
+        use tracing::instrument::WithSubscriber as _;
+
+        init_propagator();
+        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let parent_span_id = "1122334455667788";
+
+        // 1. Without an active tracing-opentelemetry layer, current_otel_context
+        // preserves the attached unsampled SpanContext and baggage.
+        let unsampled_parent = SpanContext::new(
+            TraceId::from_hex(trace_id).unwrap(),
+            SpanId::from_hex(parent_span_id).unwrap(),
+            TraceFlags::default(),
+            true,
+            TraceState::default(),
+        );
+        let otel_cx = opentelemetry::Context::new()
+            .with_remote_span_context(unsampled_parent)
+            .with_baggage(vec![KeyValue::new(ENDUSER_ID, "bob")]);
+        let mut direct_outgoing = tonic::Request::new(());
+        async {
+            inject_context(&mut direct_outgoing);
+        }
+        .with_context(otel_cx)
+        .await;
+        let expected_direct_traceparent = format!("00-{trace_id}-{parent_span_id}-00");
+        assert_eq!(
+            direct_outgoing
+                .metadata()
+                .get("traceparent")
+                .and_then(|value| value.to_str().ok()),
+            Some(expected_direct_traceparent.as_str())
+        );
+        assert!(
+            direct_outgoing
+                .metadata()
+                .get("baggage")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|baggage| baggage.contains("enduser.id=bob"))
+        );
+
+        // 2. With a tracing-opentelemetry layer, an unsampled inbound
+        // traceparent is not exported and keeps the unsampled flag on outbound calls.
+        let exporter = RecordingSpanExporter::default();
+        let tracer_provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber =
+            registry().with(layer().with_tracer(tracer_provider.tracer("test-tracer")));
+
+        let captured = Arc::new(parking_lot::Mutex::new(OutboundHeaders::default()));
+        let mut svc = OtlpLayer::new(false).layer(OutboundCaptureService {
+            captured: Arc::clone(&captured),
+        });
+
+        let request = hyper::http::Request::builder()
+            .method("GET")
+            .uri("/demo")
+            .header("traceparent", format!("00-{trace_id}-{parent_span_id}-00"))
+            .header("baggage", "enduser.id=bob")
+            .body(())
+            .unwrap();
+
+        async move {
+            svc.call(request).await.unwrap();
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        drop(tracer_provider.shutdown());
+
+        assert!(
+            exporter.spans.lock().is_empty(),
+            "unsampled traceparent should not export spans"
+        );
+        let expected_prefix = format!("00-{trace_id}-");
+        let captured = captured.lock();
+        assert!(
+            captured
+                .traceparent
+                .as_deref()
+                .is_some_and(|tp| tp.starts_with(&expected_prefix) && tp.ends_with("-00")),
+            "expected unsampled traceparent to be preserved"
+        );
+        assert!(
+            captured
+                .baggage
+                .as_deref()
+                .is_some_and(|baggage| baggage.contains("enduser.id=bob")),
+            "expected baggage to preserve enduser.id"
+        );
     }
 }
