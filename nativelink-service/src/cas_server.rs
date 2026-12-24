@@ -54,7 +54,7 @@ use prost::Message;
 use tokio_util::codec::FramedRead;
 use tokio_util::io::StreamReader;
 use tonic::{Request, Response, Status};
-use tracing::{Instrument, Level, debug, error_span, instrument};
+use tracing::{Instrument, Level, debug, error_span, instrument, warn};
 
 use crate::wire_compression::RemoteCacheCompressionInstances;
 
@@ -746,18 +746,31 @@ impl CasServer {
     }
 
     /// Reads the chunk layout registered for a blob. Returns `None` when no
-    /// usable layout exists: not registered, undecodable, or inconsistent
-    /// with the blob size (which also rejects entries truncated by the read
-    /// cap below).
+    /// usable layout exists: not registered, unreadable, undecodable, or
+    /// inconsistent with the blob size (which also rejects entries truncated
+    /// by the read cap below). Non-`NotFound` read errors are logged and
+    /// treated as missing so callers can fall through to re-chunking or
+    /// reassembling and rewrite damaged entries.
     async fn read_chunk_layout(
         chunking_instance: &ChunkingInstance,
         blob_digest: DigestInfo,
     ) -> Option<SplitBlobResponse> {
-        let layout_bytes = chunking_instance
+        let layout_bytes = match chunking_instance
             .index_store
             .get_part_unchunked(blob_digest, 0, Some(chunking_instance.max_layout_size()))
             .await
-            .ok()?;
+        {
+            Ok(bytes) => bytes,
+            Err(err) if err.code == Code::NotFound => return None,
+            Err(err) => {
+                warn!(
+                    %blob_digest,
+                    ?err,
+                    "Failed to read chunk layout from index store; treating as missing"
+                );
+                return None;
+            }
+        };
         let layout = SplitBlobResponse::decode(layout_bytes).ok()?;
         // A usable layout must reproduce the blob exactly, so the chunk
         // sizes have to add up to the blob size.
@@ -1042,13 +1055,14 @@ impl CasServer {
             ));
         }
 
-        // One round of existence checks: the chunks (which also touches
-        // them, best-effort extending their lifetimes), the blob, and the
-        // registered layout.
-        let (missing_chunks, blob_exists, layout_exists) = futures::join!(
+        // One round of existence and layout checks: the chunks (which also
+        // touches them, best-effort extending their lifetimes), the blob, and
+        // the registered layout (folded into this join so the fast path avoids
+        // an extra sequential round-trip to the index store).
+        let (missing_chunks, blob_exists, stored_layout) = futures::join!(
             Self::missing_chunks(&store, &request.chunk_digests),
             store.has(blob_digest),
-            index_store.has(blob_digest),
+            Self::read_chunk_layout(&chunking_instance, blob_digest),
         );
         let missing_chunks = missing_chunks.err_tip(|| "In splice_blob")?;
         if !missing_chunks.is_empty() {
@@ -1061,13 +1075,10 @@ impl CasServer {
         // Fast path: if the blob is already present AND the stored chunk layout
         // matches the exact chunk digests submitted by the client, the mapping
         // has already been verified and this request is a no-op. If the client
-        // submitted a different decomposition, fall through so its concatenation
-        // is still verified against `blob_digest`.
+        // submitted a different decomposition, or the layout could not be read,
+        // fall through so concatenation is verified and the layout is written.
         if blob_presence(&blob_digest, blob_exists.err_tip(|| "In splice_blob")?).is_some()
-            && layout_exists.err_tip(|| "In splice_blob")?.is_some()
-            && let Some(stored_layout) =
-                Self::read_chunk_layout(&chunking_instance, blob_digest).await
-            && stored_layout.chunk_digests == request.chunk_digests
+            && stored_layout.is_some_and(|layout| layout.chunk_digests == request.chunk_digests)
         {
             self.chunking_metrics
                 .splice_already_exists
