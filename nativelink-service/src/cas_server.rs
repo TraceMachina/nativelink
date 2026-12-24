@@ -758,6 +758,41 @@ impl CasServer {
             .collect())
     }
 
+    /// Reads the chunk layout registered for a blob, propagating store I/O
+    /// errors other than `NotFound`. Returns `Ok(None)` when no usable layout
+    /// exists: not registered, undecodable, or inconsistent with the blob size
+    /// (which also rejects entries truncated by the read cap below).
+    async fn read_chunk_layout_or_err(
+        chunking_instance: &ChunkingInstance,
+        blob_digest: DigestInfo,
+    ) -> Result<Option<SplitBlobResponse>, Error> {
+        let layout_bytes = match chunking_instance
+            .index_store
+            .get_part_unchunked(blob_digest, 0, Some(chunking_instance.max_layout_size()))
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) if err.code == Code::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let Ok(layout) = SplitBlobResponse::decode(layout_bytes) else {
+            return Ok(None);
+        };
+        // A usable layout must reproduce the blob exactly, so the chunk
+        // sizes have to add up to the blob size.
+        let mut total_size: u64 = 0;
+        for digest in &layout.chunk_digests {
+            let Ok(size_bytes) = u64::try_from(digest.size_bytes) else {
+                return Ok(None);
+            };
+            let Some(sum) = total_size.checked_add(size_bytes) else {
+                return Ok(None);
+            };
+            total_size = sum;
+        }
+        Ok((total_size == blob_digest.size_bytes()).then_some(layout))
+    }
+
     /// Reads the chunk layout registered for a blob. Returns `None` when no
     /// usable layout exists: not registered, undecodable, or inconsistent
     /// with the blob size (which also rejects entries truncated by the read
@@ -766,19 +801,10 @@ impl CasServer {
         chunking_instance: &ChunkingInstance,
         blob_digest: DigestInfo,
     ) -> Option<SplitBlobResponse> {
-        let layout_bytes = chunking_instance
-            .index_store
-            .get_part_unchunked(blob_digest, 0, Some(chunking_instance.max_layout_size()))
+        Self::read_chunk_layout_or_err(chunking_instance, blob_digest)
             .await
-            .ok()?;
-        let layout = SplitBlobResponse::decode(layout_bytes).ok()?;
-        // A usable layout must reproduce the blob exactly, so the chunk
-        // sizes have to add up to the blob size.
-        let mut total_size: u64 = 0;
-        for digest in &layout.chunk_digests {
-            total_size = total_size.checked_add(u64::try_from(digest.size_bytes).ok()?)?;
-        }
-        (total_size == blob_digest.size_bytes()).then_some(layout)
+            .ok()
+            .flatten()
     }
 
     /// Writes the chunk layout for a blob to the index store. This is the
@@ -1055,13 +1081,14 @@ impl CasServer {
             ));
         }
 
-        // One round of existence checks: the chunks (which also touches
-        // them, best-effort extending their lifetimes), the blob, and the
-        // registered layout.
-        let (missing_chunks, blob_exists, layout_exists) = futures::join!(
+        // One round of existence and layout checks: the chunks (which also
+        // touches them, best-effort extending their lifetimes), the blob, and
+        // the registered layout (folded into this join so the fast path avoids
+        // an extra sequential round-trip to the index store).
+        let (missing_chunks, blob_exists, stored_layout) = futures::join!(
             Self::missing_chunks(&store, &request.chunk_digests),
             store.has(blob_digest),
-            index_store.has(blob_digest),
+            Self::read_chunk_layout_or_err(&chunking_instance, blob_digest),
         );
         let missing_chunks = missing_chunks.err_tip(|| "In splice_blob")?;
         if !missing_chunks.is_empty() {
@@ -1071,16 +1098,15 @@ impl CasServer {
                 missing_chunks.join(", ")
             ));
         }
+        let blob_exists = blob_exists.err_tip(|| "In splice_blob")?;
+        let stored_layout = stored_layout.err_tip(|| "In splice_blob")?;
         // Fast path: if the blob is already present AND the stored chunk layout
         // matches the exact chunk digests submitted by the client, the mapping
         // has already been verified and this request is a no-op. If the client
         // submitted a different decomposition, fall through so its concatenation
         // is still verified against `blob_digest`.
-        if blob_presence(&blob_digest, blob_exists.err_tip(|| "In splice_blob")?).is_some()
-            && layout_exists.err_tip(|| "In splice_blob")?.is_some()
-            && let Some(stored_layout) =
-                Self::read_chunk_layout(&chunking_instance, blob_digest).await
-            && stored_layout.chunk_digests == request.chunk_digests
+        if blob_presence(&blob_digest, blob_exists).is_some()
+            && stored_layout.is_some_and(|layout| layout.chunk_digests == request.chunk_digests)
         {
             self.chunking_metrics
                 .splice_already_exists

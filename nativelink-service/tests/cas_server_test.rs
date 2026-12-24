@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use core::pin::Pin;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -1448,6 +1448,160 @@ async fn splice_blob_rejects_mismatched_chunks_even_when_blob_and_layout_exist()
         .await
         .expect_err("wrong chunk order must be rejected even when blob+layout exist");
     assert_eq!(err.code(), Code::InvalidArgument);
+    Ok(())
+}
+
+#[derive(Debug, MetricsComponent)]
+struct CountingIndexStore {
+    inner: Store,
+    has_calls: Arc<AtomicUsize>,
+    get_calls: Arc<AtomicUsize>,
+    fail_reads: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl StoreDriver for CountingIndexStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        self.has_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.has_with_results(keys, results).await
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        self.inner.update(key, reader, size_info).await
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.get_calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail_reads.load(Ordering::Relaxed) {
+            return Err(nativelink_error::make_err!(
+                Code::Unavailable,
+                "injected index store read error"
+            ));
+        }
+        self.inner.get_part(key, writer, offset, length).await
+    }
+
+    fn inner_store(&self, _digest: Option<StoreKey>) -> &'_ dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(CountingIndexStore);
+
+#[nativelink_test]
+async fn splice_blob_fast_path_folds_layout_read_and_propagates_index_errors()
+-> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = Arc::new(StoreManager::new());
+    store_manager.add_store(
+        "main_cas",
+        store_factory(
+            &StoreSpec::Memory(MemorySpec::default()),
+            &store_manager,
+            None,
+        )
+        .await?,
+    )?;
+    let has_calls = Arc::new(AtomicUsize::new(0));
+    let get_calls = Arc::new(AtomicUsize::new(0));
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let index_inner = store_factory(
+        &StoreSpec::Memory(MemorySpec::default()),
+        &store_manager,
+        None,
+    )
+    .await?;
+    store_manager.add_store(
+        "chunk_index",
+        Store::new(Arc::new(CountingIndexStore {
+            inner: index_inner,
+            has_calls: Arc::clone(&has_calls),
+            get_calls: Arc::clone(&get_calls),
+            fail_reads: Arc::clone(&fail_reads),
+        })),
+    )?;
+
+    let cas_server = make_chunking_cas_server(&store_manager)?;
+    let store = store_manager.get_store("main_cas").unwrap();
+    let (chunk1_digest, chunk2_digest, blob_digest) = upload_test_chunks(&store).await?;
+
+    // First splice misses the layout and registers both blob and layout.
+    cas_server
+        .splice_blob(Request::new(SpliceBlobRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digest: Some(blob_digest.clone()),
+            chunk_digests: vec![chunk1_digest.clone(), chunk2_digest.clone()],
+            digest_function: digest_function::Value::Sha256.into(),
+            chunking_function: chunking_function::Value::FastCdc2020.into(),
+        }))
+        .await?;
+    assert_eq!(has_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(get_calls.load(Ordering::Relaxed), 1);
+
+    // Second splice hits the fast path with a single folded get_part (no has call).
+    cas_server
+        .splice_blob(Request::new(SpliceBlobRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digest: Some(blob_digest.clone()),
+            chunk_digests: vec![chunk1_digest.clone(), chunk2_digest.clone()],
+            digest_function: digest_function::Value::Sha256.into(),
+            chunking_function: chunking_function::Value::FastCdc2020.into(),
+        }))
+        .await?;
+    assert_eq!(has_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(get_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        cas_server
+            .chunking_metrics()
+            .splice_already_exists
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    // Non-NotFound index store errors propagate immediately instead of being
+    // treated as a cache miss.
+    fail_reads.store(true, Ordering::Relaxed);
+    let err = cas_server
+        .splice_blob(Request::new(SpliceBlobRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digest: Some(blob_digest),
+            chunk_digests: vec![chunk1_digest, chunk2_digest],
+            digest_function: digest_function::Value::Sha256.into(),
+            chunking_function: chunking_function::Value::FastCdc2020.into(),
+        }))
+        .await
+        .expect_err("index store I/O error must propagate");
+    assert_eq!(err.code(), Code::Unavailable);
     Ok(())
 }
 
