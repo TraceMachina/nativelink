@@ -71,7 +71,9 @@ rust_library(
 
 rust_test_suite(
     name = "integration",
-    timeout = "short",
+    # "moderate" (300s) rather than "short" (60s), matching the
+    # nativelink-service integration suite under AddressSanitizer.
+    timeout = "moderate",
     srcs = [
         "tests/capacity_test.rs",
         "tests/directory_cache_stress_test.rs",
