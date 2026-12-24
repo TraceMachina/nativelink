@@ -48,14 +48,13 @@ use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, make_ctx_for_hash_func};
 use nativelink_util::rep_max_cdc::RepMaxCdc;
-use nativelink_util::spawn_blocking;
 use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo, blob_presence};
 use opentelemetry::context::FutureExt;
 use prost::Message;
 use tokio_util::codec::FramedRead;
 use tokio_util::io::StreamReader;
 use tonic::{Request, Response, Status};
-use tracing::{Instrument, Level, debug, error_span, instrument, warn};
+use tracing::{Instrument, Level, debug, error_span, instrument};
 
 use crate::wire_compression::RemoteCacheCompressionInstances;
 
@@ -503,20 +502,8 @@ impl CasServer {
                     let (status, data, response_compressor) = match result {
                         Ok(raw_data) => {
                             let (output_data, chosen_compressor) = if client_accepts_zstd {
-                                let data_for_compression = raw_data.clone();
-                                match spawn_blocking!("cas_encode_compressed_download", move || {
-                                    crate::wire_compression::compress_for_batch_read(
-                                        data_for_compression,
-                                    )
-                                })
-                                .await
-                                {
-                                    Ok(compressed_result) => compressed_result,
-                                    Err(e) => {
-                                        warn!("Wire compression task failed for digest {:?}, falling back to identity: {}", digest, e);
-                                        (raw_data, compressor::Value::Identity)
-                                    }
-                                }
+                                crate::wire_compression::compress_for_batch_read_async(raw_data)
+                                    .await
                             } else {
                                 (raw_data, compressor::Value::Identity)
                             };
