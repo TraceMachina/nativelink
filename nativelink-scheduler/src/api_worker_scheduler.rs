@@ -3963,10 +3963,29 @@ impl ApiWorkerScheduler {
             .0
     }
 
+    /// Number of active hold cooldown entries tracked for expired holds.
+    pub async fn hold_cooldown_count_for_test(&self) -> usize {
+        self.inner.lock().await.hold_cooldowns.len()
+    }
+
     /// A matching pass is about to read the queue; returns the pass, for
     /// `end_pass_holds`.
     pub async fn begin_pass_holds(&self) -> u64 {
         self.inner.lock().await.begin_pass_holds()
+    }
+
+    /// Records that queued actions were read in the current matching pass even
+    /// though placement skipped them (for example after shape-level contention
+    /// backoff), keeping their holds and cooldowns alive in `end_pass_holds`
+    /// without marking the listing incomplete.
+    pub async fn note_held_actions_seen(
+        &self,
+        actions: impl IntoIterator<Item = (ActionUniqueQualifier, Option<OperationId>)>,
+    ) {
+        let mut inner = self.inner.lock().await;
+        for (action, operation_id) in actions {
+            inner.note_held_action_seen(&action, operation_id.as_ref());
+        }
     }
 
     /// Unexpired, non-dispatched holds that no pass since `pass` began has met.

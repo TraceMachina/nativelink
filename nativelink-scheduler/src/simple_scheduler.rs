@@ -506,6 +506,11 @@ impl SimpleScheduler {
         self.worker_scheduler.waiting_turn_for_test().await
     }
 
+    /// Number of active hold cooldown entries tracked for expired holds.
+    pub async fn hold_cooldown_count_for_test(&self) -> usize {
+        self.worker_scheduler.hold_cooldown_count_for_test().await
+    }
+
     /// Number of actions successfully sent to workers.
     pub fn actions_dispatched_for_test(&self) -> u64 {
         self.worker_scheduler
@@ -953,32 +958,47 @@ impl SimpleScheduler {
         /// Bound assignments independently of queue depth. Reservations are
         /// acquired in queue order; store writes may finish in any order.
         const MAX_DISPATCHES: usize = 32;
+        /// After this many consecutive `LostRace` outcomes for the same
+        /// `PropertyShape` in a single pass, skip remaining actions of that
+        /// shape until the next pass so competing scheduler replicas do not
+        /// stampede through the same queue. A single isolated race still
+        /// proceeds so one peer win does not stall this pass.
+        const MAX_CONSECUTIVE_LOST_RACES_PER_SHAPE: usize = 2;
+        type DispatchOutcome = (Result<Dispatch, Error>, PropertyShape, bool);
         #[derive(Default)]
         struct Dispatches<'a> {
-            pending: FuturesUnordered<BoxFuture<'a, (Result<Dispatch, Error>, bool)>>,
+            pending: FuturesUnordered<BoxFuture<'a, DispatchOutcome>>,
             dispatched: u64,
             placement: Placement,
+            consecutive_lost_races: HashMap<PropertyShape, usize>,
+            contended: HashSet<PropertyShape>,
         }
         impl<'a> Dispatches<'a> {
+            fn is_contended(&self, shape: &PropertyShape) -> bool {
+                self.contended.contains(shape)
+            }
+
             fn push(
                 &mut self,
                 dispatch: impl Future<Output = Result<Dispatch, Error>> + Send + 'a,
+                shape: PropertyShape,
                 parked: bool,
             ) {
                 if parked {
                     self.placement.attempted += 1;
                 }
                 self.pending
-                    .push(async move { (dispatch.await, parked) }.boxed());
+                    .push(async move { (dispatch.await, shape, parked) }.boxed());
             }
 
             async fn next(&mut self) -> Result<(), Error> {
-                let Some((result, parked)) = self.pending.next().await else {
+                let Some((result, shape, parked)) = self.pending.next().await else {
                     return Ok(());
                 };
                 match result {
                     Ok(Dispatch::Sent) => {
                         self.dispatched += 1;
+                        self.consecutive_lost_races.remove(&shape);
                         if parked {
                             self.placement.dispatched += 1;
                         }
@@ -987,6 +1007,14 @@ impl SimpleScheduler {
                     Ok(Dispatch::LostRace) => {
                         if parked {
                             self.placement.lost_race += 1;
+                        }
+                        let streak = self
+                            .consecutive_lost_races
+                            .entry(shape.clone())
+                            .or_insert(0);
+                        *streak += 1;
+                        if *streak >= MAX_CONSECUTIVE_LOST_RACES_PER_SHAPE {
+                            self.contended.insert(shape);
                         }
                         Ok(())
                     }
@@ -1050,7 +1078,7 @@ impl SimpleScheduler {
             let mut blocked: HashSet<PropertyShape> = HashSet::new();
             let mut still_parked = VecDeque::with_capacity(parked.queue.len());
             while let Some((shape, loaded)) = parked.queue.pop_front() {
-                if blocked.contains(&shape) {
+                if blocked.contains(&shape) || dispatches.is_contended(&shape) {
                     still_parked.push_back((shape, loaded));
                     continue;
                 }
@@ -1073,6 +1101,11 @@ impl SimpleScheduler {
                     ))
                     .await;
                 result = result.merge(completed);
+                if dispatches.is_contended(&shape) {
+                    drop(reservation);
+                    still_parked.push_back((shape, loaded));
+                    continue;
+                }
                 let (MatchOutcome::Matched(worker_id), Some(reservation)) = (&outcome, reservation)
                 else {
                     // An action waiting for a worker that holds its inputs
@@ -1101,6 +1134,7 @@ impl SimpleScheduler {
                         )
                         .await
                     },
+                    shape,
                     true,
                 );
                 if dispatches.pending.len() >= MAX_DISPATCHES {
@@ -1163,6 +1197,7 @@ impl SimpleScheduler {
         let maybe_origin_event_tx = self.maybe_origin_event_tx.as_ref();
         let mut parked = Parked::default();
         let mut dispatches = Dispatches::default();
+        let mut skipped_contended = Vec::new();
         let mut oldest_queued = Vec::new();
         let hold_pass = workers.begin_pass_holds().await;
         let mut capacity_seen = workers.capacity_generation();
@@ -1176,7 +1211,7 @@ impl SimpleScheduler {
         // How long until the first expiring requirement keeping an action
         // queued lapses.
         let mut requirement_lapses_in: Option<Duration> = None;
-        loop {
+        'actions: loop {
             let action_state_result = tokio::select! {
                 biased;
                 completed = dispatches.next(), if !dispatches.pending.is_empty() => {
@@ -1218,6 +1253,14 @@ impl SimpleScheduler {
                 oldest_queued.sort_unstable_by_key(|action| action.insert_timestamp);
                 oldest_queued.truncate(5);
             }
+            let shape = PropertyShape::from(&loaded.action_info.platform_properties);
+            if dispatches.is_contended(&shape) {
+                skipped_contended.push((
+                    loaded.action_info.inner.unique_qualifier.clone(),
+                    loaded.operation_id.clone(),
+                ));
+                continue;
+            }
             // Room that opened since the pass last placed anything belongs
             // to the oldest action still waiting, not to this one, which is
             // newer than everything parked. The generation is read under the
@@ -1245,6 +1288,14 @@ impl SimpleScheduler {
                     ))
                     .await;
                 result = result.merge(completed);
+                if dispatches.is_contended(&shape) {
+                    drop(reservation);
+                    skipped_contended.push((
+                        loaded.action_info.inner.unique_qualifier.clone(),
+                        loaded.operation_id.clone(),
+                    ));
+                    continue 'actions;
+                }
                 if generation == capacity_seen || parked.is_empty() {
                     capacity_seen = generation;
                     break (outcome, reservation);
@@ -1266,6 +1317,13 @@ impl SimpleScheduler {
                     )
                     .await,
                 );
+                if dispatches.is_contended(&shape) {
+                    skipped_contended.push((
+                        loaded.action_info.inner.unique_qualifier.clone(),
+                        loaded.operation_id.clone(),
+                    ));
+                    continue 'actions;
+                }
             };
 
             if !matches!(
@@ -1293,6 +1351,7 @@ impl SimpleScheduler {
                             )
                             .await
                         },
+                        shape,
                         false,
                     );
                 }
@@ -1404,6 +1463,9 @@ impl SimpleScheduler {
         // held action directly in the store (at most `max_held_workers` point
         // reads) so actions placed by a peer or cancelled still release their
         // holds promptly while actions merely skipped by the listing keep theirs.
+        if !skipped_contended.is_empty() {
+            workers.note_held_actions_seen(skipped_contended).await;
+        }
         let listing_complete = !stream_had_error && listing_completeness.is_complete();
         let mut confirmed_gone = HashSet::new();
         if !listing_complete {

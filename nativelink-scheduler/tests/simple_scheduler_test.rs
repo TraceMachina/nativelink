@@ -17,7 +17,7 @@ use core::ops::Bound;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -5861,6 +5861,570 @@ async fn lost_assignment_skips_only_the_lost_action() -> Result<(), Error> {
 #[nativelink_test]
 async fn lost_parked_assignment_skips_only_the_lost_action() -> Result<(), Error> {
     check_lost_assignment_skips_only_the_action(true).await
+}
+
+#[nativelink_test]
+async fn consecutive_lost_assignments_back_off_contended_shape() -> Result<(), Error> {
+    #[derive(MetricsComponent)]
+    struct MultiRaceDb<A: AwaitedActionDb> {
+        inner: A,
+        contended_digests: HashSet<DigestInfo>,
+    }
+
+    impl<A: AwaitedActionDb> AwaitedActionDb for MultiRaceDb<A> {
+        type Subscriber = A::Subscriber;
+
+        async fn get_awaited_action_by_id(
+            &self,
+            client_operation_id: &OperationId,
+        ) -> Result<Option<Self::Subscriber>, Error> {
+            self.inner
+                .get_awaited_action_by_id(client_operation_id)
+                .await
+        }
+
+        async fn get_all_awaited_actions(
+            &self,
+        ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+            self.inner.get_all_awaited_actions().await
+        }
+
+        async fn get_by_operation_id(
+            &self,
+            operation_id: &OperationId,
+        ) -> Result<Option<Self::Subscriber>, Error> {
+            self.inner.get_by_operation_id(operation_id).await
+        }
+
+        async fn get_range_of_actions(
+            &self,
+            state: SortedAwaitedActionState,
+            start: Bound<SortedAwaitedAction>,
+            end: Bound<SortedAwaitedAction>,
+            desc: bool,
+        ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+            self.inner
+                .get_range_of_actions(state, start, end, desc)
+                .await
+        }
+
+        async fn update_awaited_action(&self, mut action: AwaitedAction) -> Result<(), Error> {
+            if action.state().stage == ActionStage::Executing
+                && self
+                    .contended_digests
+                    .contains(&action.action_info().digest())
+            {
+                action.set_worker_id(
+                    Some(WorkerId("peer-worker".to_string())),
+                    make_system_time(0),
+                );
+                self.inner.update_awaited_action(action).await?;
+                return Err(make_err!(
+                    Code::Aborted,
+                    "Another scheduler won the assignment"
+                ));
+            }
+            self.inner.update_awaited_action(action).await
+        }
+
+        async fn add_action(
+            &self,
+            client_operation_id: OperationId,
+            action_info: Arc<ActionInfo>,
+            no_event_action_timeout: Duration,
+        ) -> Result<Self::Subscriber, Error> {
+            self.inner
+                .add_action(client_operation_id, action_info, no_event_action_timeout)
+                .await
+        }
+    }
+
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let notify = Arc::new(Notify::new());
+    let listing_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let digests = [
+        DigestInfo::new([211; 32], 512),
+        DigestInfo::new([212; 32], 512),
+        DigestInfo::new([213; 32], 512),
+        DigestInfo::new([214; 32], 512),
+    ];
+    let (pass_tx, mut pass_rx) = mpsc::unbounded_channel();
+    let (scheduler, _workers) = SimpleScheduler::new_with_callback(
+        &SimpleSpec {
+            supported_platform_properties: Some(HashMap::from([(
+                "cpu_count".to_string(),
+                PropertyType::Minimum,
+            )])),
+            executing_sweep_interval_s: -1,
+            fallback_match_interval_s: -1,
+            worker_match_logging_interval_s: -1,
+            ..Default::default()
+        },
+        GatedQueueDb {
+            inner: MultiRaceDb {
+                inner: memory_awaited_action_db_factory(0, &notify, MockInstantWrapped::default),
+                contended_digests: HashSet::from([digests[0], digests[1]]),
+            },
+            gate: gate.clone(),
+            listing_gate: Some(listing_gate.clone()),
+        },
+        move || {
+            let pass_tx = pass_tx.clone();
+            async move {
+                pass_tx.send(()).unwrap();
+            }
+        },
+        notify,
+        MockInstantWrapped::default,
+        None,
+    );
+    let mut worker_rx = setup_new_worker(
+        &scheduler,
+        WorkerId("local-worker".to_string()),
+        PlatformProperties::new(HashMap::from([(
+            "cpu_count".to_string(),
+            PlatformPropertyValue::Minimum(10),
+        )])),
+    )
+    .await?;
+    let mut listeners = Vec::new();
+    for (i, digest) in digests.into_iter().enumerate() {
+        listeners.push(
+            setup_action(
+                &scheduler,
+                digest,
+                HashMap::from([(
+                    "cpu_count".to_string(),
+                    if i == 3 { "2" } else { "1" }.to_string(),
+                )]),
+                make_system_time(i as u64),
+            )
+            .await?,
+        );
+    }
+    listing_gate.add_permits(1);
+    // Release the first two actions so both lose their CAS race and mark
+    // cpu_count=1 contended before the third action is read.
+    gate.add_permits(2);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    gate.add_permits(2);
+    tokio::time::timeout(Duration::from_secs(5), pass_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // The third action shares the contended shape and is skipped for this pass;
+    // the fourth action has a different shape and still dispatches normally.
+    assert_eq!(
+        start_execute_digest(worker_rx.try_recv().unwrap()).1,
+        digests[3]
+    );
+    assert_eq!(worker_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert_eq!(listeners[2].as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(
+        listeners[3].as_state().await?.0.stage,
+        ActionStage::Executing
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn contended_pass_cleans_expired_cooldown_for_gone_action() -> Result<(), Error> {
+    #[derive(MetricsComponent)]
+    struct ContendedDb<A: AwaitedActionDb> {
+        inner: A,
+        contended_digests: HashSet<DigestInfo>,
+    }
+
+    impl<A: AwaitedActionDb> AwaitedActionDb for ContendedDb<A> {
+        type Subscriber = A::Subscriber;
+
+        async fn get_awaited_action_by_id(
+            &self,
+            client_operation_id: &OperationId,
+        ) -> Result<Option<Self::Subscriber>, Error> {
+            self.inner
+                .get_awaited_action_by_id(client_operation_id)
+                .await
+        }
+
+        async fn get_all_awaited_actions(
+            &self,
+        ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+            self.inner.get_all_awaited_actions().await
+        }
+
+        async fn get_by_operation_id(
+            &self,
+            operation_id: &OperationId,
+        ) -> Result<Option<Self::Subscriber>, Error> {
+            self.inner.get_by_operation_id(operation_id).await
+        }
+
+        async fn get_range_of_actions(
+            &self,
+            state: SortedAwaitedActionState,
+            start: Bound<SortedAwaitedAction>,
+            end: Bound<SortedAwaitedAction>,
+            desc: bool,
+        ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+            self.inner
+                .get_range_of_actions(state, start, end, desc)
+                .await
+        }
+
+        async fn update_awaited_action(&self, mut action: AwaitedAction) -> Result<(), Error> {
+            if action.state().stage == ActionStage::Executing
+                && self
+                    .contended_digests
+                    .contains(&action.action_info().digest())
+            {
+                action.set_worker_id(
+                    Some(WorkerId("peer-worker".to_string())),
+                    make_system_time(0),
+                );
+                self.inner.update_awaited_action(action).await?;
+                return Err(make_err!(
+                    Code::Aborted,
+                    "Another scheduler won the assignment"
+                ));
+            }
+            self.inner.update_awaited_action(action).await
+        }
+
+        async fn add_action(
+            &self,
+            client_operation_id: OperationId,
+            action_info: Arc<ActionInfo>,
+            no_event_action_timeout: Duration,
+        ) -> Result<Self::Subscriber, Error> {
+            self.inner
+                .add_action(client_operation_id, action_info, no_event_action_timeout)
+                .await
+        }
+    }
+
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let notify = Arc::new(Notify::new());
+    let contended_digests = [
+        DigestInfo::new([221; 32], 512),
+        DigestInfo::new([222; 32], 512),
+        DigestInfo::new([223; 32], 512),
+    ];
+    let db = ContendedDb {
+        inner: memory_awaited_action_db_factory(100_000, &notify, MockInstantWrapped::default),
+        contended_digests: HashSet::from([contended_digests[0], contended_digests[1]]),
+    };
+    let (scheduler, _workers) = SimpleScheduler::new_with_callback(
+        &SimpleSpec {
+            supported_platform_properties: Some(HashMap::from([(
+                "cpu_count".to_string(),
+                PropertyType::Minimum,
+            )])),
+            reservation_hold: Some(nativelink_config::schedulers::ReservationHoldSpec {
+                hold_after_s: 10,
+                max_hold_s: 20,
+                max_held_workers: 1,
+            }),
+            client_action_timeout_s: 100_000,
+            executing_sweep_interval_s: -1,
+            fallback_match_interval_s: -1,
+            worker_match_logging_interval_s: -1,
+            ..Default::default()
+        },
+        db,
+        || async move {},
+        notify,
+        MockInstantWrapped::default,
+        None,
+    );
+    let mut worker_rx = setup_new_worker(
+        &scheduler,
+        WorkerId("local-worker".to_string()),
+        PlatformProperties::new(HashMap::from([(
+            "cpu_count".to_string(),
+            PlatformPropertyValue::Minimum(10),
+        )])),
+    )
+    .await?;
+
+    // Occupy 8 of 10 CPUs across two running actions so a 10-CPU action needs
+    // an idle worker and acquires a reservation hold once it has waited 10s.
+    let _blocker1 = setup_action(
+        &scheduler,
+        DigestInfo::new([218; 32], 512),
+        HashMap::from([("cpu_count".to_string(), "4".to_string())]),
+        make_system_time(0),
+    )
+    .await?;
+    let _blocker2 = setup_action(
+        &scheduler,
+        DigestInfo::new([219; 32], 512),
+        HashMap::from([("cpu_count".to_string(), "4".to_string())]),
+        make_system_time(1),
+    )
+    .await?;
+    scheduler.do_try_match_for_test().await?;
+    let (blocker1_op, _) = start_execute_digest(worker_rx.try_recv().unwrap());
+    let (blocker2_op, _) = start_execute_digest(worker_rx.try_recv().unwrap());
+
+    let large_listener = setup_action(
+        &scheduler,
+        DigestInfo::new([220; 32], 512),
+        HashMap::from([("cpu_count".to_string(), "10".to_string())]),
+        make_system_time(2),
+    )
+    .await?;
+    MockClock::advance(Duration::from_secs(15));
+    scheduler.do_try_match_for_test().await?;
+    assert_eq!(scheduler.held_workers_for_test().await.len(), 1);
+
+    // Expire the hold so only its cooldown entry remains.
+    MockClock::advance(Duration::from_secs(21));
+    scheduler.do_try_match_for_test().await?;
+    assert!(scheduler.held_workers_for_test().await.is_empty());
+    assert_eq!(scheduler.hold_cooldown_count_for_test().await, 1);
+
+    // Complete blockers, let the large action dispatch and finish so it leaves
+    // the queue while its expired cooldown entry is still present.
+    let worker_id = WorkerId("local-worker".to_string());
+    for op in [blocker1_op, blocker2_op] {
+        scheduler
+            .update_action(
+                &worker_id,
+                &OperationId::from(op),
+                UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(
+                    completed_result(&worker_id),
+                )),
+            )
+            .await?;
+    }
+    scheduler.do_try_match_for_test().await?;
+    let (large_op, _) = start_execute_digest(worker_rx.try_recv().unwrap());
+    scheduler
+        .update_action(
+            &worker_id,
+            &OperationId::from(large_op),
+            UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(completed_result(
+                &worker_id,
+            ))),
+        )
+        .await?;
+    drop(large_listener);
+    assert_eq!(scheduler.hold_cooldown_count_for_test().await, 1);
+
+    // Enqueue a contended shape in the next pass; the gone large action's
+    // expired cooldown must still be pruned because listing_complete is true.
+    let mut contended_listeners = Vec::new();
+    for (i, digest) in contended_digests.into_iter().enumerate() {
+        contended_listeners.push(
+            setup_action(
+                &scheduler,
+                digest,
+                HashMap::from([("cpu_count".to_string(), "1".to_string())]),
+                make_system_time(100 + i as u64),
+            )
+            .await?,
+        );
+    }
+    scheduler.do_try_match_for_test().await?;
+    assert_eq!(contended_listeners.len(), 3);
+    assert_eq!(scheduler.hold_cooldown_count_for_test().await, 0);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn parked_contended_shape_backs_off_after_consecutive_lost_races() -> Result<(), Error> {
+    #[derive(MetricsComponent)]
+    struct ParkedRaceDb<A: AwaitedActionDb> {
+        inner: A,
+        contended_digests: HashSet<DigestInfo>,
+    }
+
+    impl<A: AwaitedActionDb> AwaitedActionDb for ParkedRaceDb<A> {
+        type Subscriber = A::Subscriber;
+
+        async fn get_awaited_action_by_id(
+            &self,
+            client_operation_id: &OperationId,
+        ) -> Result<Option<Self::Subscriber>, Error> {
+            self.inner
+                .get_awaited_action_by_id(client_operation_id)
+                .await
+        }
+
+        async fn get_all_awaited_actions(
+            &self,
+        ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+            self.inner.get_all_awaited_actions().await
+        }
+
+        async fn get_by_operation_id(
+            &self,
+            operation_id: &OperationId,
+        ) -> Result<Option<Self::Subscriber>, Error> {
+            self.inner.get_by_operation_id(operation_id).await
+        }
+
+        async fn get_range_of_actions(
+            &self,
+            state: SortedAwaitedActionState,
+            start: Bound<SortedAwaitedAction>,
+            end: Bound<SortedAwaitedAction>,
+            desc: bool,
+        ) -> Result<impl Stream<Item = Result<Self::Subscriber, Error>> + Send, Error> {
+            self.inner
+                .get_range_of_actions(state, start, end, desc)
+                .await
+        }
+
+        async fn update_awaited_action(&self, mut action: AwaitedAction) -> Result<(), Error> {
+            if action.state().stage == ActionStage::Executing
+                && self
+                    .contended_digests
+                    .contains(&action.action_info().digest())
+            {
+                action.set_worker_id(
+                    Some(WorkerId("peer-worker".to_string())),
+                    make_system_time(0),
+                );
+                self.inner.update_awaited_action(action).await?;
+                return Err(make_err!(
+                    Code::Aborted,
+                    "Another scheduler won the assignment"
+                ));
+            }
+            self.inner.update_awaited_action(action).await
+        }
+
+        async fn add_action(
+            &self,
+            client_operation_id: OperationId,
+            action_info: Arc<ActionInfo>,
+            no_event_action_timeout: Duration,
+        ) -> Result<Self::Subscriber, Error> {
+            self.inner
+                .add_action(client_operation_id, action_info, no_event_action_timeout)
+                .await
+        }
+    }
+
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let notify = Arc::new(Notify::new());
+    let listing_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let digests = [
+        DigestInfo::new([231; 32], 512),
+        DigestInfo::new([232; 32], 512),
+        DigestInfo::new([233; 32], 512),
+        DigestInfo::new([234; 32], 512),
+    ];
+    let (pass_tx, mut pass_rx) = mpsc::unbounded_channel();
+    let (scheduler, _workers) = SimpleScheduler::new_with_callback(
+        &SimpleSpec {
+            supported_platform_properties: Some(HashMap::from([(
+                "cpu_count".to_string(),
+                PropertyType::Minimum,
+            )])),
+            executing_sweep_interval_s: -1,
+            fallback_match_interval_s: -1,
+            worker_match_logging_interval_s: -1,
+            ..Default::default()
+        },
+        GatedQueueDb {
+            inner: ParkedRaceDb {
+                inner: memory_awaited_action_db_factory(0, &notify, MockInstantWrapped::default),
+                contended_digests: HashSet::from([digests[0], digests[1]]),
+            },
+            gate: gate.clone(),
+            listing_gate: Some(listing_gate.clone()),
+        },
+        move || {
+            let pass_tx = pass_tx.clone();
+            async move {
+                pass_tx.send(()).unwrap();
+            }
+        },
+        notify,
+        MockInstantWrapped::default,
+        None,
+    );
+    let mut worker_rx = setup_new_worker(
+        &scheduler,
+        WorkerId("local-worker".to_string()),
+        PlatformProperties::new(HashMap::from([(
+            "cpu_count".to_string(),
+            PlatformPropertyValue::Minimum(2),
+        )])),
+    )
+    .await?;
+    let _blocker = setup_action(
+        &scheduler,
+        DigestInfo::new([230; 32], 512),
+        HashMap::from([("cpu_count".to_string(), "2".to_string())]),
+        make_system_time(0),
+    )
+    .await?;
+    let mut listeners = Vec::new();
+    for (i, digest) in digests.into_iter().enumerate() {
+        listeners.push(
+            setup_action(
+                &scheduler,
+                digest,
+                HashMap::from([(
+                    "cpu_count".to_string(),
+                    if i == 3 { "2" } else { "1" }.to_string(),
+                )]),
+                make_system_time(1 + i as u64),
+            )
+            .await?,
+        );
+    }
+
+    listing_gate.add_permits(1);
+    gate.add_permits(1);
+    let (blocker_op, _) = start_execute_digest(worker_rx.recv().await.unwrap());
+    // Park all three cpu_count=1 actions while the worker is full.
+    gate.add_permits(3);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(worker_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    // Free the worker, then release the fourth action to trigger place_parked.
+    let worker_id = WorkerId("local-worker".to_string());
+    scheduler
+        .update_action(
+            &worker_id,
+            &OperationId::from(blocker_op),
+            UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(completed_result(
+                &worker_id,
+            ))),
+        )
+        .await?;
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), pass_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // The first two parked cpu_count=1 actions lose their CAS race while
+    // place_parked awaits reservations; the third stays parked/queued and only
+    // the different-shape fourth action dispatches.
+    assert_eq!(
+        start_execute_digest(worker_rx.try_recv().unwrap()).1,
+        digests[3]
+    );
+    assert_eq!(worker_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert_eq!(listeners[2].as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(
+        listeners[3].as_state().await?.0.stage,
+        ActionStage::Executing
+    );
+    Ok(())
 }
 
 /// Drives `future` while the mock clock moves forward in 100 ms steps, for
