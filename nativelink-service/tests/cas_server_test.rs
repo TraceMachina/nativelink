@@ -1398,6 +1398,60 @@ async fn splice_and_split_round_trip() -> Result<(), Box<dyn core::error::Error>
 }
 
 #[nativelink_test]
+async fn splice_blob_rejects_mismatched_chunks_even_when_blob_and_layout_exist()
+-> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = make_chunking_store_manager().await?;
+    let cas_server = make_chunking_cas_server(&store_manager)?;
+    let store = store_manager.get_store("main_cas").unwrap();
+
+    let (chunk1_digest, chunk2_digest, blob_digest) = upload_test_chunks(&store).await?;
+
+    // First splice registers both the blob and its valid chunk layout.
+    cas_server
+        .splice_blob(Request::new(SpliceBlobRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digest: Some(blob_digest.clone()),
+            chunk_digests: vec![chunk1_digest.clone(), chunk2_digest.clone()],
+            digest_function: digest_function::Value::Sha256.into(),
+            chunking_function: chunking_function::Value::FastCdc2020.into(),
+        }))
+        .await?;
+
+    // Re-splicing with the exact same verified chunk layout hits the fast path.
+    cas_server
+        .splice_blob(Request::new(SpliceBlobRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digest: Some(blob_digest.clone()),
+            chunk_digests: vec![chunk1_digest.clone(), chunk2_digest.clone()],
+            digest_function: digest_function::Value::Sha256.into(),
+            chunking_function: chunking_function::Value::FastCdc2020.into(),
+        }))
+        .await?;
+    assert_eq!(
+        cas_server
+            .chunking_metrics()
+            .splice_already_exists
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    // Submitting a different chunk order that still sums to the same size must
+    // NOT bypass verification just because the blob and a layout already exist.
+    let err = cas_server
+        .splice_blob(Request::new(SpliceBlobRequest {
+            instance_name: INSTANCE_NAME.to_string(),
+            blob_digest: Some(blob_digest),
+            chunk_digests: vec![chunk2_digest, chunk1_digest],
+            digest_function: digest_function::Value::Sha256.into(),
+            chunking_function: chunking_function::Value::FastCdc2020.into(),
+        }))
+        .await
+        .expect_err("wrong chunk order must be rejected even when blob+layout exist");
+    assert_eq!(err.code(), Code::InvalidArgument);
+    Ok(())
+}
+
+#[nativelink_test]
 async fn splice_blob_rejects_digest_mismatch() -> Result<(), Box<dyn core::error::Error>> {
     let store_manager = make_chunking_store_manager().await?;
     let cas_server = make_chunking_cas_server(&store_manager)?;
