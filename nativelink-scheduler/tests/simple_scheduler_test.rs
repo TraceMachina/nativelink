@@ -6370,15 +6370,19 @@ async fn locally_held_action_is_not_skipped_when_same_shape_is_contended() -> Re
     // `held_digest` is visited, then free the blocker so the held worker can
     // run `held_digest`. Even though cpu_count=10 is contended, `held_digest`
     // owns the local hold and must still dispatch instead of sitting idle.
+    let mut contended_listeners = Vec::new();
     for (i, digest) in contended_digests.into_iter().enumerate() {
-        let _ = setup_action(
-            &scheduler,
-            digest,
-            HashMap::from([("cpu_count".to_string(), "10".to_string())]),
-            make_system_time(1 + i as u64),
-        )
-        .await?;
+        contended_listeners.push(
+            setup_action(
+                &scheduler,
+                digest,
+                HashMap::from([("cpu_count".to_string(), "10".to_string())]),
+                make_system_time(1 + i as u64),
+            )
+            .await?,
+        );
     }
+    assert_eq!(contended_listeners.len(), 2);
     let worker_id = WorkerId("local-worker".to_string());
     scheduler
         .update_action(
@@ -6490,7 +6494,7 @@ async fn parked_contended_shape_backs_off_after_consecutive_lost_races() -> Resu
     // Dispatch _blocker (4 CPUs), then digests[0..2] (2 CPUs reserved in-flight)
     // and digests[2] (parks because 6/6 CPUs are reserved).
     gate.add_permits(4);
-    let _ = start_execute_digest(
+    let _blocker_exec = start_execute_digest(
         tokio::time::timeout(Duration::from_secs(5), worker_rx.recv())
             .await
             .unwrap()
