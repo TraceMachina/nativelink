@@ -703,6 +703,19 @@ pub struct QueuedAction<'a> {
     pub affinity_key: Option<&'a SketchKey>,
 }
 
+/// Snapshot of hold state at the start of a matching pass.
+pub struct PassHolds {
+    /// Pass generation, passed to `end_pass_holds` and `note_held_actions_seen`.
+    pub pass: u64,
+    /// Actions currently owning an active local reservation hold. Must not be
+    /// skipped on shape-level contention so their held worker is not left idle.
+    pub active_holds: HashSet<ActionUniqueQualifier>,
+    /// Bounded set of actions tracked by either an active hold or a hold
+    /// cooldown. Only skipped actions in this set need to be reported back via
+    /// `note_held_actions_seen`.
+    pub tracked_actions: HashSet<ActionUniqueQualifier>,
+}
+
 /// Worker affinity for one match: where the action is preferred, and until
 /// when it may wait for one of those workers while another is free.
 #[derive(Debug, Clone, Copy)]
@@ -1925,14 +1938,23 @@ impl ApiWorkerSchedulerImpl {
         record_held_workers(self.holds.len());
     }
 
-    /// A matching pass begins; returns its generation, which the holds it
-    /// meets record and `end_pass_holds` compares against.
-    fn begin_pass_holds(&mut self) -> u64 {
+    /// A matching pass begins; returns its generation and a bounded snapshot
+    /// of active holds and cooldowns so the pass can protect locally held
+    /// actions without cloning every skipped queue entry.
+    fn begin_pass_holds(&mut self) -> PassHolds {
         self.pass_generation += 1;
         self.turn_watch.counting_for = self.pass_generation;
         self.turn_watch.waiting.clear();
         self.turn_watch.waiting_ages = AgeBuckets::default();
-        self.pass_generation
+        let active_holds: HashSet<ActionUniqueQualifier> =
+            self.holds_by_action.keys().cloned().collect();
+        let mut tracked_actions = active_holds.clone();
+        tracked_actions.extend(self.hold_cooldowns.keys().cloned());
+        PassHolds {
+            pass: self.pass_generation,
+            active_holds,
+            tracked_actions,
+        }
     }
 
     /// Unexpired, non-dispatched holds that no pass since `pass` began has met.
@@ -2027,23 +2049,23 @@ impl ApiWorkerSchedulerImpl {
         }
     }
 
-    /// Marks the hold and the cooldown for `action`, if any, as met by the
-    /// pass under way.
+    /// Marks the hold and the cooldown for `action`, if any, as met by `pass`.
     fn note_held_action_seen(
         &mut self,
         action: &ActionUniqueQualifier,
         operation_id: Option<&OperationId>,
+        pass: u64,
     ) {
         if let Some(worker_id) = self.holds_by_action.get(action)
             && let Some(hold) = self.holds.get_mut(worker_id)
         {
-            hold.seen_in = self.pass_generation;
+            hold.seen_in = hold.seen_in.max(pass);
             if let Some(operation_id) = operation_id {
                 hold.operation_id = Some(operation_id.clone());
             }
         }
         if let Some(cooldown) = self.hold_cooldowns.get_mut(action) {
-            cooldown.seen_in = self.pass_generation;
+            cooldown.seen_in = cooldown.seen_in.max(pass);
         }
     }
 
@@ -2372,7 +2394,7 @@ impl ApiWorkerSchedulerImpl {
         affinity_plan: Option<&AffinityPlan>,
     ) -> MatchOutcome {
         if let Some(action) = asking {
-            self.note_held_action_seen(action.unique_qualifier, action.operation_id);
+            self.note_held_action_seen(action.unique_qualifier, action.operation_id, action.pass);
         }
         let affinity = affinity_plan.map(|plan| Affinity {
             plan,
@@ -2409,7 +2431,7 @@ impl ApiWorkerSchedulerImpl {
         affinity: Option<Affinity<'_>>,
     ) -> MatchOutcome {
         if let Some(action) = asking {
-            self.note_held_action_seen(action, None);
+            self.note_held_action_seen(action, None, self.pass_generation);
         }
         if self.workers.is_empty() {
             if full_worker_logging {
@@ -3968,23 +3990,24 @@ impl ApiWorkerScheduler {
         self.inner.lock().await.hold_cooldowns.len()
     }
 
-    /// A matching pass is about to read the queue; returns the pass, for
-    /// `end_pass_holds`.
-    pub async fn begin_pass_holds(&self) -> u64 {
+    /// A matching pass is about to read the queue; returns its pass generation
+    /// and a bounded snapshot of active holds and cooldowns.
+    pub async fn begin_pass_holds(&self) -> PassHolds {
         self.inner.lock().await.begin_pass_holds()
     }
 
-    /// Records that queued actions were read in the current matching pass even
-    /// though placement skipped them (for example after shape-level contention
-    /// backoff), keeping their holds and cooldowns alive in `end_pass_holds`
-    /// without marking the listing incomplete.
+    /// Records that queued actions were read in `pass` even though placement
+    /// skipped them (for example after shape-level contention backoff),
+    /// keeping their holds and cooldowns alive in `end_pass_holds` without
+    /// marking the listing incomplete.
     pub async fn note_held_actions_seen(
         &self,
+        pass: u64,
         actions: impl IntoIterator<Item = (ActionUniqueQualifier, Option<OperationId>)>,
     ) {
         let mut inner = self.inner.lock().await;
         for (action, operation_id) in actions {
-            inner.note_held_action_seen(&action, operation_id.as_ref());
+            inner.note_held_action_seen(&action, operation_id.as_ref(), pass);
         }
     }
 

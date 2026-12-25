@@ -61,7 +61,9 @@ use tokio::time::Duration;
 use tracing::{debug, error, info, info_span, warn};
 use uuid::Uuid;
 
-use crate::api_worker_scheduler::{AVOID_FALLBACK_AFTER, ApiWorkerScheduler, QueuedAction};
+use crate::api_worker_scheduler::{
+    AVOID_FALLBACK_AFTER, ApiWorkerScheduler, PassHolds, QueuedAction,
+};
 use crate::awaited_action_db::{AwaitedActionDb, CLIENT_KEEPALIVE_DURATION, PeerScheduler};
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
 use crate::match_outcome::{MatchOutcome, PropertyShape, UnsatisfiableReason};
@@ -246,13 +248,13 @@ pub struct SimpleScheduler {
     /// fallback does not wait on some other event.
     avoid_fallback_due: Mutex<Option<SystemTime>>,
 
-    /// Typed platform properties by the hash of the raw ones. Typing is a
-    /// lookup and a parse per property per queued action per pass, and the
-    /// raw properties of a queued action rarely change (an escalation is
-    /// the exception, and it changes the hash), so the pass reuses the
-    /// typed set. Cleared when full rather than evicted, like
-    /// `static_verdicts`.
-    typed_properties: Mutex<HashMap<u64, PlatformProperties>>,
+    /// Typed platform properties and their canonical `PropertyShape` by the
+    /// hash of the raw properties. Typing is a lookup and a parse per property
+    /// per queued action per pass, and the raw properties of a queued action
+    /// rarely change (an escalation is the exception, and it changes the hash),
+    /// so the pass reuses both the typed set and its `Arc<PropertyShape>`.
+    /// Cleared when full rather than evicted, like `static_verdicts`.
+    typed_properties: Mutex<HashMap<u64, (PlatformProperties, Arc<PropertyShape>)>>,
 
     /// Property requirements a queued action drops once it has waited.
     expiring_requirements: Vec<ExpiringRequirement>,
@@ -292,13 +294,13 @@ impl core::fmt::Debug for SimpleScheduler {
 /// How many typed property sets the pass keeps before starting over.
 const MAX_TYPED_PROPERTIES: usize = 10_000;
 
-/// The typed form of an action's raw properties, from the cache when the
-/// same raw set was typed before.
+/// The typed form and cached `PropertyShape` of an action's raw properties,
+/// from the cache when the same raw set was typed before.
 fn typed_properties_for(
-    cache: &Mutex<HashMap<u64, PlatformProperties>>,
+    cache: &Mutex<HashMap<u64, (PlatformProperties, Arc<PropertyShape>)>>,
     manager: &PlatformPropertyManager,
     raw: &HashMap<String, String>,
-) -> Result<PlatformProperties, Error> {
+) -> Result<(PlatformProperties, Arc<PropertyShape>), Error> {
     use core::hash::{Hash, Hasher};
     let mut pairs: Vec<(&String, &String)> = raw.iter().collect();
     pairs.sort();
@@ -308,16 +310,17 @@ fn typed_properties_for(
         value.hash(&mut hasher);
     }
     let key = hasher.finish();
-    if let Some(typed) = cache.lock().get(&key) {
-        return Ok(typed.clone());
+    if let Some((typed, shape)) = cache.lock().get(&key) {
+        return Ok((typed.clone(), Arc::clone(shape)));
     }
     let typed = manager.make_platform_properties(raw.clone())?;
+    let shape = Arc::new(PropertyShape::from(&typed));
     let mut cache = cache.lock();
     if cache.len() >= MAX_TYPED_PROPERTIES {
         cache.clear();
     }
-    cache.insert(key, typed.clone());
-    Ok(typed)
+    cache.insert(key, (typed.clone(), Arc::clone(&shape)));
+    Ok((typed, shape))
 }
 
 /// The raw properties a pass matches an action on: a pair an expiring
@@ -439,7 +442,7 @@ impl SimpleScheduler {
     ) -> Option<(PlatformProperties, Arc<UnsatisfiableReason>)> {
         let (lapsed, _) = properties_in_force(raw, &self.expiring_requirements, Duration::MAX);
         // A subset of pairs the pass has already typed, so this cannot fail.
-        let typed = typed_properties_for(
+        let (typed, _) = typed_properties_for(
             &self.typed_properties,
             &self.platform_property_manager,
             &lapsed,
@@ -565,13 +568,21 @@ impl SimpleScheduler {
     // can create a map of capabilities of each worker and then try and match
     // the actions to the worker using the map lookup (ie. map reduce).
     async fn do_try_match(&self, full_worker_logging: bool) -> Result<(), Error> {
-        let match_started = Instant::now();
-        let result = self.do_try_match_inner(full_worker_logging).await;
-        record_matching_pass(match_started.elapsed().as_secs_f64(), result.is_ok());
-        result
+        self.do_try_match_with_outcome(full_worker_logging).await.0
     }
 
-    async fn do_try_match_inner(&self, full_worker_logging: bool) -> Result<(), Error> {
+    async fn do_try_match_with_outcome(
+        &self,
+        full_worker_logging: bool,
+    ) -> (Result<(), Error>, bool) {
+        let match_started = Instant::now();
+        let (result, contended_without_dispatch) =
+            self.do_try_match_inner(full_worker_logging).await;
+        record_matching_pass(match_started.elapsed().as_secs_f64(), result.is_ok());
+        (result, contended_without_dispatch)
+    }
+
+    async fn do_try_match_inner(&self, full_worker_logging: bool) -> (Result<(), Error>, bool) {
         struct UnsatisfiablePass<'a> {
             tracker: &'a Mutex<UnsatisfiableTracker>,
             now: SystemTime,
@@ -682,6 +693,8 @@ impl SimpleScheduler {
             operation_id: Option<OperationId>,
             action_state_result: Box<dyn ActionStateResult>,
             action_info: ActionInfoWithProps,
+            /// Cached canonical shape for `action_info.platform_properties`.
+            shape: Arc<PropertyShape>,
             /// Workers a retry of this action should not go back to, and
             /// their nodes.
             avoid: Vec<WorkerId>,
@@ -704,7 +717,7 @@ impl SimpleScheduler {
         async fn load_action(
             action_state_result: Box<dyn ActionStateResult>,
             platform_property_manager: &PlatformPropertyManager,
-            typed_properties: &Mutex<HashMap<u64, PlatformProperties>>,
+            typed_properties: &Mutex<HashMap<u64, (PlatformProperties, Arc<PropertyShape>)>>,
             expiring_requirements: &[ExpiringRequirement],
             now: SystemTime,
             worker_affinity: bool,
@@ -742,7 +755,7 @@ impl SimpleScheduler {
                 now.duration_since(action_info.insert_timestamp)
                     .unwrap_or_default(),
             );
-            let platform_properties =
+            let (platform_properties, shape) =
                 typed_properties_for(typed_properties, platform_property_manager, &in_force)
                     .err_tip(
                         || "Failed to make platform properties in SimpleScheduler::do_try_match",
@@ -765,6 +778,7 @@ impl SimpleScheduler {
                 operation_id: facts.operation_id,
                 action_state_result,
                 action_info,
+                shape,
                 avoid: facts.avoid_worker_ids,
                 avoid_nodes: facts.avoid_node_names,
                 queued_since,
@@ -797,6 +811,8 @@ impl SimpleScheduler {
             worker_id: WorkerId,
             reservation: DispatchReservation,
             action_info: ActionInfoWithProps,
+            /// Cached canonical shape for `action_info.platform_properties`.
+            shape: Arc<PropertyShape>,
             now_fn: &(dyn Fn() -> SystemTime + Send + Sync),
         ) -> Result<Dispatch, Error> {
             let origin_metadata = action_info.origin_metadata.clone();
@@ -903,8 +919,8 @@ impl SimpleScheduler {
         /// finds no room is skipped for the rest of that replay.
         #[derive(Default)]
         struct Parked {
-            /// Each with its shape, computed once at parking.
-            queue: VecDeque<(PropertyShape, Loaded)>,
+            /// Queued actions waiting for capacity, each carrying its cached shape.
+            queue: VecDeque<Loaded>,
             /// Actions that were not parked because the list was full.
             cap_dropped: u64,
             /// The earliest time an action this pass left waiting for a
@@ -926,8 +942,7 @@ impl SimpleScheduler {
                     self.cap_dropped += 1;
                     return;
                 }
-                let shape = PropertyShape::from(&loaded.action_info.platform_properties);
-                self.queue.push_back((shape, loaded));
+                self.queue.push_back(loaded);
             }
 
             /// Parks an action waiting, until `until`, for a worker that
@@ -964,24 +979,29 @@ impl SimpleScheduler {
         /// stampede through the same queue. A single isolated race still
         /// proceeds so one peer win does not stall this pass.
         const MAX_CONSECUTIVE_LOST_RACES_PER_SHAPE: usize = 2;
-        type DispatchOutcome = (Result<Dispatch, Error>, PropertyShape, bool);
+        type DispatchOutcome = (Result<Dispatch, Error>, Arc<PropertyShape>, bool);
         #[derive(Default)]
         struct Dispatches<'a> {
             pending: FuturesUnordered<BoxFuture<'a, DispatchOutcome>>,
             dispatched: u64,
             placement: Placement,
-            consecutive_lost_races: HashMap<PropertyShape, usize>,
-            contended: HashSet<PropertyShape>,
+            consecutive_lost_races: HashMap<Arc<PropertyShape>, usize>,
+            contended: HashSet<Arc<PropertyShape>>,
+            skipped_contended: bool,
         }
         impl<'a> Dispatches<'a> {
             fn is_contended(&self, shape: &PropertyShape) -> bool {
                 self.contended.contains(shape)
             }
 
+            fn note_skipped_contended(&mut self) {
+                self.skipped_contended = true;
+            }
+
             fn push(
                 &mut self,
                 dispatch: impl Future<Output = Result<Dispatch, Error>> + Send + 'a,
-                shape: PropertyShape,
+                shape: Arc<PropertyShape>,
                 parked: bool,
             ) {
                 if parked {
@@ -999,6 +1019,9 @@ impl SimpleScheduler {
                     Ok(Dispatch::Sent) => {
                         self.dispatched += 1;
                         self.consecutive_lost_races.remove(&shape);
+                        // Clear any contended flag set by faster-returning
+                        // `LostRace` completions from the same in-flight window.
+                        self.contended.remove(&shape);
                         if parked {
                             self.placement.dispatched += 1;
                         }
@@ -1010,7 +1033,7 @@ impl SimpleScheduler {
                         }
                         let streak = self
                             .consecutive_lost_races
-                            .entry(shape.clone())
+                            .entry(Arc::clone(&shape))
                             .or_insert(0);
                         *streak += 1;
                         if *streak >= MAX_CONSECUTIVE_LOST_RACES_PER_SHAPE {
@@ -1072,14 +1095,23 @@ impl SimpleScheduler {
             full_worker_logging: bool,
             now: SystemTime,
             now_fn: &'a (dyn Fn() -> SystemTime + Send + Sync),
-            hold_pass: u64,
+            pass_holds: &PassHolds,
+            capacity_seen: &mut u64,
         ) -> Result<(), Error> {
             let mut result = Ok(());
-            let mut blocked: HashSet<PropertyShape> = HashSet::new();
+            let mut blocked: HashSet<Arc<PropertyShape>> = HashSet::new();
             let mut still_parked = VecDeque::with_capacity(parked.queue.len());
-            while let Some((shape, loaded)) = parked.queue.pop_front() {
-                if blocked.contains(&shape) || dispatches.is_contended(&shape) {
-                    still_parked.push_back((shape, loaded));
+            while let Some(loaded) = parked.queue.pop_front() {
+                let has_local_hold = pass_holds
+                    .active_holds
+                    .contains(&loaded.action_info.inner.unique_qualifier);
+                if blocked.contains(&loaded.shape)
+                    || (dispatches.is_contended(&loaded.shape) && !has_local_hold)
+                {
+                    if dispatches.is_contended(&loaded.shape) && !has_local_hold {
+                        dispatches.note_skipped_contended();
+                    }
+                    still_parked.push_back(loaded);
                     continue;
                 }
                 let ((outcome, _, reservation), completed) = dispatches
@@ -1095,15 +1127,20 @@ impl SimpleScheduler {
                             avoid: &loaded.avoid,
                             avoid_nodes: &loaded.avoid_nodes,
                             queued_since: loaded.queued_since,
-                            pass: hold_pass,
+                            pass: pass_holds.pass,
                             affinity_key: loaded.affinity_key.as_ref(),
                         }),
                     ))
                     .await;
                 result = result.merge(completed);
-                if dispatches.is_contended(&shape) {
+                if matches!(outcome, MatchOutcome::Matched(_))
+                    && dispatches.is_contended(&loaded.shape)
+                    && !has_local_hold
+                {
                     drop(reservation);
-                    still_parked.push_back((shape, loaded));
+                    *capacity_seen = workers.capacity_generation();
+                    dispatches.note_skipped_contended();
+                    still_parked.push_back(loaded);
                     continue;
                 }
                 let (MatchOutcome::Matched(worker_id), Some(reservation)) = (&outcome, reservation)
@@ -1114,12 +1151,13 @@ impl SimpleScheduler {
                         parked.affinity_due =
                             Some(parked.affinity_due.map_or(until, |due| due.min(until)));
                     } else {
-                        blocked.insert(shape.clone());
+                        blocked.insert(Arc::clone(&loaded.shape));
                     }
-                    still_parked.push_back((shape, loaded));
+                    still_parked.push_back(loaded);
                     continue;
                 };
                 let worker_id = worker_id.clone();
+                let shape = Arc::clone(&loaded.shape);
                 dispatches.push(
                     async move {
                         dispatch_to_worker(
@@ -1142,6 +1180,7 @@ impl SimpleScheduler {
                 }
             }
             parked.queue = still_parked;
+            *capacity_seen = workers.capacity_generation();
             result
         }
 
@@ -1199,7 +1238,8 @@ impl SimpleScheduler {
         let mut dispatches = Dispatches::default();
         let mut skipped_contended = Vec::new();
         let mut oldest_queued = Vec::new();
-        let hold_pass = workers.begin_pass_holds().await;
+        let pass_holds = workers.begin_pass_holds().await;
+        let hold_pass = pass_holds.pass;
         let mut capacity_seen = workers.capacity_generation();
         let mut queued_seen: u64 = 0;
         let mut stream_had_error = false;
@@ -1253,12 +1293,20 @@ impl SimpleScheduler {
                 oldest_queued.sort_unstable_by_key(|action| action.insert_timestamp);
                 oldest_queued.truncate(5);
             }
-            let shape = PropertyShape::from(&loaded.action_info.platform_properties);
-            if dispatches.is_contended(&shape) {
-                skipped_contended.push((
-                    loaded.action_info.inner.unique_qualifier.clone(),
-                    loaded.operation_id.clone(),
-                ));
+            let has_local_hold = pass_holds
+                .active_holds
+                .contains(&loaded.action_info.inner.unique_qualifier);
+            if dispatches.is_contended(&loaded.shape) && !has_local_hold {
+                dispatches.note_skipped_contended();
+                if pass_holds
+                    .tracked_actions
+                    .contains(&loaded.action_info.inner.unique_qualifier)
+                {
+                    skipped_contended.push((
+                        loaded.action_info.inner.unique_qualifier.clone(),
+                        loaded.operation_id.clone(),
+                    ));
+                }
                 continue;
             }
             // Room that opened since the pass last placed anything belongs
@@ -1288,12 +1336,22 @@ impl SimpleScheduler {
                     ))
                     .await;
                 result = result.merge(completed);
-                if dispatches.is_contended(&shape) {
+                if matches!(outcome, MatchOutcome::Matched(_))
+                    && dispatches.is_contended(&loaded.shape)
+                    && !has_local_hold
+                {
                     drop(reservation);
-                    skipped_contended.push((
-                        loaded.action_info.inner.unique_qualifier.clone(),
-                        loaded.operation_id.clone(),
-                    ));
+                    capacity_seen = workers.capacity_generation();
+                    dispatches.note_skipped_contended();
+                    if pass_holds
+                        .tracked_actions
+                        .contains(&loaded.action_info.inner.unique_qualifier)
+                    {
+                        skipped_contended.push((
+                            loaded.action_info.inner.unique_qualifier.clone(),
+                            loaded.operation_id.clone(),
+                        ));
+                    }
                     continue 'actions;
                 }
                 if generation == capacity_seen || parked.is_empty() {
@@ -1313,15 +1371,22 @@ impl SimpleScheduler {
                         full_worker_logging,
                         unsatisfiable_pass.now,
                         self.now_fn.as_ref(),
-                        hold_pass,
+                        &pass_holds,
+                        &mut capacity_seen,
                     )
                     .await,
                 );
-                if dispatches.is_contended(&shape) {
-                    skipped_contended.push((
-                        loaded.action_info.inner.unique_qualifier.clone(),
-                        loaded.operation_id.clone(),
-                    ));
+                if dispatches.is_contended(&loaded.shape) && !has_local_hold {
+                    dispatches.note_skipped_contended();
+                    if pass_holds
+                        .tracked_actions
+                        .contains(&loaded.action_info.inner.unique_qualifier)
+                    {
+                        skipped_contended.push((
+                            loaded.action_info.inner.unique_qualifier.clone(),
+                            loaded.operation_id.clone(),
+                        ));
+                    }
                     continue 'actions;
                 }
             };
@@ -1337,6 +1402,7 @@ impl SimpleScheduler {
             match outcome {
                 MatchOutcome::Matched(worker_id) => {
                     let reservation = reservation.expect("a matched worker is reserved");
+                    let shape = Arc::clone(&loaded.shape);
                     dispatches.push(
                         async move {
                             dispatch_to_worker(
@@ -1434,7 +1500,8 @@ impl SimpleScheduler {
                     full_worker_logging,
                     unsatisfiable_pass.now,
                     self.now_fn.as_ref(),
-                    hold_pass,
+                    &pass_holds,
+                    &mut capacity_seen,
                 )
                 .await,
             );
@@ -1452,8 +1519,8 @@ impl SimpleScheduler {
         *self.avoid_fallback_due.lock() = parked
             .queue
             .iter()
-            .filter(|(_, loaded)| !loaded.avoid.is_empty() || !loaded.avoid_nodes.is_empty())
-            .filter_map(|(_, loaded)| loaded.queued_since.checked_add(AVOID_FALLBACK_AFTER))
+            .filter(|loaded| !loaded.avoid.is_empty() || !loaded.avoid_nodes.is_empty())
+            .filter_map(|loaded| loaded.queued_since.checked_add(AVOID_FALLBACK_AFTER))
             .chain(parked.affinity_due)
             .chain(requirement_lapses_in.and_then(|left| lapse_wake(unsatisfiable_pass.now, left)))
             .min();
@@ -1464,7 +1531,9 @@ impl SimpleScheduler {
         // reads) so actions placed by a peer or cancelled still release their
         // holds promptly while actions merely skipped by the listing keep theirs.
         if !skipped_contended.is_empty() {
-            workers.note_held_actions_seen(skipped_contended).await;
+            workers
+                .note_held_actions_seen(hold_pass, skipped_contended)
+                .await;
         }
         let listing_complete = !stream_had_error && listing_completeness.is_complete();
         let mut confirmed_gone = HashSet::new();
@@ -1552,7 +1621,8 @@ impl SimpleScheduler {
             );
         }
 
-        result
+        let contended_without_dispatch = dispatches.dispatched == 0 && dispatches.skipped_contended;
+        (result, contended_without_dispatch)
     }
 }
 
@@ -2060,43 +2130,59 @@ impl SimpleScheduler {
                             }
                         }
 
-                        let (result, full_fleet_now) = match weak_inner.upgrade() {
-                            Some(scheduler) => {
-                                let now = Instant::now();
-                                let full_worker_logging = {
-                                    match scheduler.worker_match_logging_interval {
-                                        None => false,
-                                        Some(duration) => match worker_match_logging_last {
-                                            None => true,
-                                            Some(when) => now.duration_since(when) >= duration,
-                                        },
-                                    }
-                                };
+                        let (result, full_fleet_now, contended_without_dispatch) =
+                            match weak_inner.upgrade() {
+                                Some(scheduler) => {
+                                    let now = Instant::now();
+                                    let full_worker_logging = {
+                                        match scheduler.worker_match_logging_interval {
+                                            None => false,
+                                            Some(duration) => match worker_match_logging_last {
+                                                None => true,
+                                                Some(when) => now.duration_since(when) >= duration,
+                                            },
+                                        }
+                                    };
 
-                                let res = scheduler.do_try_match(full_worker_logging).await;
-                                if full_worker_logging {
-                                    worker_match_logging_last.replace(now);
+                                    let (res, contended_without_dispatch) = scheduler
+                                        .do_try_match_with_outcome(full_worker_logging)
+                                        .await;
+                                    if full_worker_logging {
+                                        worker_match_logging_last.replace(now);
+                                    }
+                                    let full_fleet_now = if res.is_ok()
+                                        && !scheduler
+                                            .worker_scheduler
+                                            .any_worker_can_accept_work()
+                                            .await
+                                    {
+                                        Some((scheduler.now_fn)())
+                                    } else {
+                                        None
+                                    };
+                                    (res, full_fleet_now, contended_without_dispatch)
                                 }
-                                let full_fleet_now = if res.is_ok()
-                                    && !scheduler
-                                        .worker_scheduler
-                                        .any_worker_can_accept_work()
-                                        .await
-                                {
-                                    Some((scheduler.now_fn)())
-                                } else {
-                                    None
-                                };
-                                (res, full_fleet_now)
-                            }
-                            // If the inner went away it means the scheduler is shutting
-                            // down, so we need to resolve our future.
-                            None => return,
-                        };
+                                // If the inner went away it means the scheduler is shutting
+                                // down, so we need to resolve our future.
+                                None => return,
+                            };
                         last_match_successful = result.is_ok();
                         last_full_fleet_pass = full_fleet_now;
                         if let Err(err) = result {
                             error!(?err, "Error while running do_try_match");
+                        } else if contended_without_dispatch {
+                            // Brief jittered backoff when every attempted shape was
+                            // contended with zero dispatches, preventing replicas from
+                            // spinning full-queue listings every 1 ms via
+                            // `worker_change_notify` on dropped reservations.
+                            let jitter_ms = u64::from(
+                                SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .subsec_nanos()
+                                    % 35,
+                            );
+                            tokio::time::sleep(Duration::from_millis(15 + jitter_ms)).await;
                         }
 
                         on_matching_engine_run().await;
