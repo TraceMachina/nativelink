@@ -55,6 +55,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Streaming, async_trait};
 use tracing::{Instrument, Level, debug, error, event, info, info_span, instrument, trace, warn};
 
+use crate::persistent_worker::OwnTool;
 use crate::running_actions_manager::{
     ExecutionConfiguration, MISSING_INPUT_ERROR_TIP, Metrics as RunningActionManagerMetrics,
     ResourceEnforcement, RunningAction, RunningActionsManager, RunningActionsManagerArgs,
@@ -407,6 +408,13 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                 .find(|p| p.name == crate::running_actions_manager::PERSISTENT_WORKER_KEY_PROPERTY)
                 .map(|p| p.value.as_str())
         });
+        let own_tool = tool_key.map(|tool_key| OwnTool {
+            tool_key,
+            instance_name: start_execute
+                .execute_request
+                .as_ref()
+                .map_or("", |request| request.instance_name.as_str()),
+        });
         // With nothing else in flight under a cgroup limit, waiting frees
         // nothing: what the worker reads free now is the most it will ever
         // read, since its own process, its hot page cache and the kernel
@@ -423,7 +431,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
             crate::capacity::free_memory_kb(),
             |want_kb, admitted| {
                 self.running_actions_manager
-                    .reclaim_idle_memory(want_kb, tool_key, admitted)
+                    .reclaim_idle_memory(want_kb, own_tool, admitted)
             },
         )
     }

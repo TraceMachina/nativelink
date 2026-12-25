@@ -94,8 +94,8 @@ use uuid::Uuid;
 use crate::buck2_file_capture::Buck2FileCapture;
 use crate::input_mounts::InputMounts;
 use crate::persistent_worker::{
-    EXEC_ROOTS_DIR, Input as PersistentWorkerInput, PersistentWorkerPool, PoolConfig, WireFormat,
-    WorkRequest, WorkerKey, is_flagfile_arg,
+    EXEC_ROOTS_DIR, Input as PersistentWorkerInput, OwnTool, PersistentWorkerPool, PoolConfig,
+    WireFormat, WorkRequest, WorkerKey, is_flagfile_arg,
 };
 use crate::process_table::{
     EXACT_MEMORY_READ_WALKS_PAGES, ProcessTableCache, live_process_table, process_exists,
@@ -6123,12 +6123,17 @@ pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
     }
 
     /// Finds `want_kb` for an action in the memory [`Self::idle_memory_kb`]
-    /// reports: the process of its own tool, `own_tool_key`, that it will
+    /// reports: the process of its own tool, `own_tool`, that it will
     /// run in, and for the rest by ending others. Returns how much, 0 when
     /// they cannot cover it, unless the action is `admitted` anyway and
     /// takes what there is.
-    fn reclaim_idle_memory(&self, want_kb: u64, own_tool_key: Option<&str>, admitted: bool) -> u64 {
-        let _ = (want_kb, own_tool_key, admitted);
+    fn reclaim_idle_memory(
+        &self,
+        want_kb: u64,
+        own_tool: Option<OwnTool<'_>>,
+        admitted: bool,
+    ) -> u64 {
+        let _ = (want_kb, own_tool, admitted);
         0
     }
 
@@ -7681,9 +7686,14 @@ impl RunningActionsManager for RunningActionsManagerImpl {
         self.persistent_worker_pool.idle_memory_kb()
     }
 
-    fn reclaim_idle_memory(&self, want_kb: u64, own_tool_key: Option<&str>, admitted: bool) -> u64 {
+    fn reclaim_idle_memory(
+        &self,
+        want_kb: u64,
+        own_tool: Option<OwnTool<'_>>,
+        admitted: bool,
+    ) -> u64 {
         self.persistent_worker_pool
-            .reclaim(want_kb, own_tool_key, admitted)
+            .reclaim(want_kb, own_tool, admitted)
             .1
     }
 

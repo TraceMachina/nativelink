@@ -193,6 +193,16 @@ impl WorkerKey {
     }
 }
 
+/// The tool an action runs and the instance it belongs to: what tells, before
+/// the action has a [`WorkerKey`], which idle processes it could run in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnTool<'a> {
+    /// The action's `persistentWorkerKey`. See [`WorkerKey::tool_key`].
+    pub tool_key: &'a str,
+    /// Only compared when the pool isolates workers by instance name.
+    pub instance_name: &'a str,
+}
+
 /// Configuration knobs for a `PersistentWorkerPool`. Defaults are sensible for
 /// a JVM-heavy workload; operators can override in `nativelink-config`.
 #[derive(Clone, Copy, Debug)]
@@ -468,13 +478,16 @@ impl PoolState {
         )
     }
 
-    /// An action of `tool_key` got a process other than one promised, so one
-    /// promise made for the tool, if there is any, is over.
-    fn end_promise(&mut self, tool_key: &str) {
+    /// An action of `key` got a process other than one promised, so one
+    /// promise made for its tool and instance, if there is any, is over.
+    /// `key` is as the pool stores it, see `PersistentWorkerPool::pool_key`.
+    fn end_promise(&mut self, key: &WorkerKey) {
         if let Some(worker) = self
             .keys
             .iter_mut()
-            .filter(|(key, _)| key.tool_key == tool_key)
+            .filter(|(other, _)| {
+                other.tool_key == key.tool_key && other.instance_name == key.instance_name
+            })
             .flat_map(|(_, entry)| &mut entry.idle)
             .find(|worker| worker.is_promised())
         {
@@ -821,7 +834,7 @@ impl PersistentWorkerPool {
                     if worker.is_promised() {
                         worker.set_promised(false);
                     } else {
-                        state.end_promise(&key.tool_key);
+                        state.end_promise(&key);
                     }
                     let lease = Lease {
                         inner: Some(LeaseInner {
@@ -853,7 +866,7 @@ impl PersistentWorkerPool {
                         let entry = state.keys.entry(key.clone()).or_insert_with(KeyState::new);
                         entry.total_count += 1;
                         entry.probing = probe;
-                        state.end_promise(&key.tool_key);
+                        state.end_promise(&key);
                         break (probe, victim);
                     }
                 }
@@ -975,8 +988,9 @@ impl PersistentWorkerPool {
     }
 
     /// Finds `want_kb` for an action in the memory [`Self::idle_memory_kb`]
-    /// reports. An idle process of `own_tool_key`, the action's own tool, is
-    /// what the action will run in: it is kept, promised to the action, and
+    /// reports. An idle process of `own_tool`, the action's own tool, is
+    /// what the action will run in, unless workers are isolated by instance
+    /// name and it is another instance's: it is kept, promised to the action, and
     /// its memory counts. For the rest, idle processes are ended, other
     /// tools' first, least recently used first; each keeps its place until
     /// it has exited. When all of it would not cover `want_kb` nothing is
@@ -987,10 +1001,16 @@ impl PersistentWorkerPool {
     pub fn reclaim(
         &self,
         want_kb: u64,
-        own_tool_key: Option<&str>,
+        own_tool: Option<OwnTool<'_>>,
         admitted: bool,
     ) -> (usize, u64) {
-        let is_own = |key: &WorkerKey| own_tool_key == Some(key.tool_key.as_str());
+        let isolated = self.inner.config.isolate_by_instance_name;
+        let is_own = |key: &WorkerKey| {
+            own_tool.is_some_and(|own| {
+                own.tool_key == key.tool_key
+                    && (!isolated || own.instance_name == key.instance_name)
+            })
+        };
         let mut found_kb = 0;
         let (dead, victims): (_, Vec<_>) = {
             let mut state = self.inner.state.lock();
@@ -1807,6 +1827,21 @@ mod tests {
         }
     }
 
+    /// What an action of `tool_key` tells `reclaim`, in the instance `tool`
+    /// gives its keys.
+    #[cfg(unix)]
+    const fn own(tool_key: &str) -> OwnTool<'_> {
+        own_in(tool_key, INSTANCE_NAME)
+    }
+
+    #[cfg(unix)]
+    const fn own_in<'a>(tool_key: &'a str, instance_name: &'a str) -> OwnTool<'a> {
+        OwnTool {
+            tool_key,
+            instance_name,
+        }
+    }
+
     /// A process of `key` that has answered a request, so the key is proven.
     #[cfg(unix)]
     async fn answered(pool: &PersistentWorkerPool, key: WorkerKey, dir: &Path) -> (Lease, i32) {
@@ -2146,7 +2181,7 @@ mod tests {
             "160 KiB cannot cover 200"
         );
         assert!(!gone(pids[0]) && !gone(pids[1]));
-        assert_eq!(pool.reclaim(50, Some("another tool"), false), (1, 100));
+        assert_eq!(pool.reclaim(50, Some(own("another tool")), false), (1, 100));
         assert!(exited(pids[0]).await);
         assert!(!gone(pids[1]));
     }
@@ -2171,13 +2206,13 @@ mod tests {
             pids.push(pid);
         }
         assert_eq!(
-            pool.reclaim(170, Some("a"), false),
+            pool.reclaim(170, Some(own("a")), false),
             (0, 0),
             "160 KiB in all"
         );
-        assert_eq!(pool.reclaim(80, Some("a"), false), (0, 100));
+        assert_eq!(pool.reclaim(80, Some(own("a")), false), (0, 100));
         assert_eq!(
-            pool.reclaim(80, Some("a"), false),
+            pool.reclaim(80, Some(own("a")), false),
             (0, 0),
             "the first action has it, and `b` is short"
         );
@@ -2186,7 +2221,7 @@ mod tests {
         let (lease, pid) = answered(&pool, tool(&script, "a"), dir.path()).await;
         assert_eq!(pid, pids[0]);
         lease.release(true).await;
-        assert_eq!(pool.reclaim(130, Some("a"), false), (1, 160));
+        assert_eq!(pool.reclaim(130, Some(own("a")), false), (1, 160));
         assert!(exited(pids[1]).await);
         assert!(!gone(pids[0]));
     }
@@ -2214,11 +2249,11 @@ mod tests {
             lease.release(true).await;
         }
         assert_eq!(pool.idle_memory_kb(), 300);
-        assert_eq!(pool.reclaim(301, Some("a"), false), (0, 0));
-        assert_eq!(pool.reclaim(150, Some("a"), false), (1, 200));
+        assert_eq!(pool.reclaim(301, Some(own("a")), false), (0, 0));
+        assert_eq!(pool.reclaim(150, Some(own("a")), false), (1, 200));
         assert_eq!(pool.idle_memory_kb(), 100, "one ended, one promised");
-        assert_eq!(pool.reclaim(101, Some("b"), false), (0, 0));
-        assert_eq!(pool.reclaim(100, Some("b"), false), (1, 100));
+        assert_eq!(pool.reclaim(101, Some(own("b")), false), (0, 0));
+        assert_eq!(pool.reclaim(100, Some(own("b")), false), (1, 100));
         assert_eq!(pool.idle_memory_kb(), 0);
         assert_eq!(pool.end_idle(), 1, "pressure ends a promised one too");
     }
@@ -2242,9 +2277,9 @@ mod tests {
             lease.release(true).await;
             pids.push(pid);
         }
-        assert_eq!(pool.reclaim(50, Some("a"), false), (0, 100));
-        assert_eq!(pool.reclaim(1000, Some("b"), false), (0, 0));
-        assert_eq!(pool.reclaim(1000, Some("b"), true), (2, 300));
+        assert_eq!(pool.reclaim(50, Some(own("a")), false), (0, 100));
+        assert_eq!(pool.reclaim(1000, Some(own("b")), false), (0, 0));
+        assert_eq!(pool.reclaim(1000, Some(own("b")), true), (2, 300));
         assert!(exited(pids[0]).await && exited(pids[2]).await);
         assert!(!gone(pids[1]), "the action runs in its own tool's process");
     }
@@ -2264,20 +2299,87 @@ mod tests {
         idle.record_memory(100);
         idle.release(true).await;
 
-        assert_eq!(pool.reclaim(50, Some("a"), false), (0, 100));
+        assert_eq!(pool.reclaim(50, Some(own("a")), false), (0, 100));
         assert_eq!(pool.idle_memory_kb(), 0);
         busy.release(true).await;
         let (lease, pid) = answered(&pool, tool(&script, "a"), dir.path()).await;
         assert_eq!(pid, busy_pid);
         assert_eq!(pool.idle_memory_kb(), 100, "released since");
 
-        assert_eq!(pool.reclaim(50, Some("a"), false), (0, 100));
+        assert_eq!(pool.reclaim(50, Some(own("a")), false), (0, 100));
         assert_eq!(pool.idle_memory_kb(), 0);
         let other_env = tool(&script, "a").with_env(vec![("A".to_string(), "1".to_string())]);
         let (new, _) = answered(&pool, other_env, dir.path()).await;
         assert_eq!(pool.idle_memory_kb(), 100, "newly started");
         lease.release(false).await;
         new.release(false).await;
+    }
+
+    /// Another instance's idle process of the same tool is the action's own
+    /// only when instances share processes. When they do not, the action
+    /// cannot run in it, so it is ended for its memory like any other.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn reclaim_follows_instance_name_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        for isolate_by_instance_name in [false, true] {
+            let pool = PersistentWorkerPool::new(PoolConfig {
+                isolate_by_instance_name,
+                shutdown_grace: Duration::from_millis(100),
+                ..PoolConfig::default()
+            });
+            let key = tool(&script, "a").with_instance_name("instance_a".to_string());
+            let (mut lease, pid) = answered(&pool, key, dir.path()).await;
+            lease.record_memory(100);
+            lease.release(true).await;
+
+            let found = pool.reclaim(50, Some(own_in("a", "instance_b")), false);
+            if isolate_by_instance_name {
+                assert_eq!(found, (1, 100), "ended, not promised");
+                assert!(exited(pid).await);
+            } else {
+                assert_eq!(found, (0, 100), "kept and promised");
+                assert_eq!(pool.idle_memory_kb(), 0);
+                assert!(!gone(pid));
+            }
+        }
+    }
+
+    /// Isolated by instance name, an action still keeps its own instance's
+    /// process, and another instance's action starting one of the same tool
+    /// leaves that promise alone.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn a_promise_outlasts_another_instances_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            isolate_by_instance_name: true,
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let key = |instance: &str| tool(&script, "a").with_instance_name(instance.to_string());
+        let (mut lease, a_pid) = answered(&pool, key("instance_a"), dir.path()).await;
+        lease.record_memory(100);
+        lease.release(true).await;
+        assert_eq!(
+            pool.reclaim(50, Some(own_in("a", "instance_a")), false),
+            (0, 100)
+        );
+        assert_eq!(pool.idle_memory_kb(), 0);
+
+        // Once newly started, and once taken idle: each way a process is had.
+        for _ in 0..2 {
+            let (lease, b_pid) = answered(&pool, key("instance_b"), dir.path()).await;
+            assert_ne!(a_pid, b_pid);
+            assert_eq!(pool.idle_memory_kb(), 0, "still promised to instance_a");
+            lease.release(true).await;
+        }
+
+        let (lease, pid) = answered(&pool, key("instance_a"), dir.path()).await;
+        assert_eq!(pid, a_pid);
+        lease.release(false).await;
     }
 
     /// An idle process that had already died gives nothing back, so ending
@@ -2347,7 +2449,7 @@ mod tests {
             lease.release(true).await;
             pids.push(pid);
             if tool_key == "a" {
-                assert_eq!(pool.reclaim(50, Some("a"), false), (0, 80));
+                assert_eq!(pool.reclaim(50, Some(own("a")), false), (0, 80));
             }
         }
         assert!(exited(pids[1]).await, "`b` and `c` are over the limit");
