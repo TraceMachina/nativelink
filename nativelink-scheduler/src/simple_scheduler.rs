@@ -568,21 +568,19 @@ impl SimpleScheduler {
     // can create a map of capabilities of each worker and then try and match
     // the actions to the worker using the map lookup (ie. map reduce).
     async fn do_try_match(&self, full_worker_logging: bool) -> Result<(), Error> {
-        self.do_try_match_with_outcome(full_worker_logging).await.0
+        self.do_try_match_with_outcome(full_worker_logging)
+            .await
+            .map(|_| ())
     }
 
-    async fn do_try_match_with_outcome(
-        &self,
-        full_worker_logging: bool,
-    ) -> (Result<(), Error>, bool) {
+    async fn do_try_match_with_outcome(&self, full_worker_logging: bool) -> Result<bool, Error> {
         let match_started = Instant::now();
-        let (result, contended_without_dispatch) =
-            self.do_try_match_inner(full_worker_logging).await;
+        let result = self.do_try_match_inner(full_worker_logging).await;
         record_matching_pass(match_started.elapsed().as_secs_f64(), result.is_ok());
-        (result, contended_without_dispatch)
+        result
     }
 
-    async fn do_try_match_inner(&self, full_worker_logging: bool) -> (Result<(), Error>, bool) {
+    async fn do_try_match_inner(&self, full_worker_logging: bool) -> Result<bool, Error> {
         struct UnsatisfiablePass<'a> {
             tracker: &'a Mutex<UnsatisfiableTracker>,
             now: SystemTime,
@@ -811,8 +809,6 @@ impl SimpleScheduler {
             worker_id: WorkerId,
             reservation: DispatchReservation,
             action_info: ActionInfoWithProps,
-            /// Cached canonical shape for `action_info.platform_properties`.
-            shape: Arc<PropertyShape>,
             now_fn: &(dyn Fn() -> SystemTime + Send + Sync),
         ) -> Result<Dispatch, Error> {
             let origin_metadata = action_info.origin_metadata.clone();
@@ -1622,7 +1618,7 @@ impl SimpleScheduler {
         }
 
         let contended_without_dispatch = dispatches.dispatched == 0 && dispatches.skipped_contended;
-        (result, contended_without_dispatch)
+        result.map(|()| contended_without_dispatch)
     }
 }
 
@@ -2130,59 +2126,62 @@ impl SimpleScheduler {
                             }
                         }
 
-                        let (result, full_fleet_now, contended_without_dispatch) =
-                            match weak_inner.upgrade() {
-                                Some(scheduler) => {
-                                    let now = Instant::now();
-                                    let full_worker_logging = {
-                                        match scheduler.worker_match_logging_interval {
-                                            None => false,
-                                            Some(duration) => match worker_match_logging_last {
-                                                None => true,
-                                                Some(when) => now.duration_since(when) >= duration,
-                                            },
-                                        }
-                                    };
-
-                                    let (res, contended_without_dispatch) = scheduler
-                                        .do_try_match_with_outcome(full_worker_logging)
-                                        .await;
-                                    if full_worker_logging {
-                                        worker_match_logging_last.replace(now);
+                        let (result, full_fleet_now) = match weak_inner.upgrade() {
+                            Some(scheduler) => {
+                                let now = Instant::now();
+                                let full_worker_logging = {
+                                    match scheduler.worker_match_logging_interval {
+                                        None => false,
+                                        Some(duration) => match worker_match_logging_last {
+                                            None => true,
+                                            Some(when) => now.duration_since(when) >= duration,
+                                        },
                                     }
-                                    let full_fleet_now = if res.is_ok()
-                                        && !scheduler
-                                            .worker_scheduler
-                                            .any_worker_can_accept_work()
-                                            .await
-                                    {
-                                        Some((scheduler.now_fn)())
-                                    } else {
-                                        None
-                                    };
-                                    (res, full_fleet_now, contended_without_dispatch)
+                                };
+
+                                let res = scheduler
+                                    .do_try_match_with_outcome(full_worker_logging)
+                                    .await;
+                                if full_worker_logging {
+                                    worker_match_logging_last.replace(now);
                                 }
-                                // If the inner went away it means the scheduler is shutting
-                                // down, so we need to resolve our future.
-                                None => return,
-                            };
+                                let full_fleet_now = if res.is_ok()
+                                    && !scheduler
+                                        .worker_scheduler
+                                        .any_worker_can_accept_work()
+                                        .await
+                                {
+                                    Some((scheduler.now_fn)())
+                                } else {
+                                    None
+                                };
+                                (res, full_fleet_now)
+                            }
+                            // If the inner went away it means the scheduler is shutting
+                            // down, so we need to resolve our future.
+                            None => return,
+                        };
                         last_match_successful = result.is_ok();
                         last_full_fleet_pass = full_fleet_now;
-                        if let Err(err) = result {
-                            error!(?err, "Error while running do_try_match");
-                        } else if contended_without_dispatch {
-                            // Brief jittered backoff when every attempted shape was
-                            // contended with zero dispatches, preventing replicas from
-                            // spinning full-queue listings every 1 ms via
-                            // `worker_change_notify` on dropped reservations.
-                            let jitter_ms = u64::from(
-                                SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .subsec_nanos()
-                                    % 35,
-                            );
-                            tokio::time::sleep(Duration::from_millis(15 + jitter_ms)).await;
+                        match result {
+                            Err(err) => {
+                                error!(?err, "Error while running do_try_match");
+                            }
+                            Ok(true) => {
+                                // Brief jittered backoff when every attempted shape was
+                                // contended with zero dispatches, preventing replicas from
+                                // spinning full-queue listings every 1 ms via
+                                // `worker_change_notify` on dropped reservations.
+                                let jitter_ms = u64::from(
+                                    SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .subsec_nanos()
+                                        % 35,
+                                );
+                                tokio::time::sleep(Duration::from_millis(15 + jitter_ms)).await;
+                            }
+                            Ok(false) => {}
                         }
 
                         on_matching_engine_run().await;
