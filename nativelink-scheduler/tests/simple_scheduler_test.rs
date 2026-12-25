@@ -6344,16 +6344,25 @@ async fn locally_held_action_is_not_skipped_when_same_shape_is_contended() -> Re
     )
     .await?;
 
-    // Occupy 6 of 10 CPUs so a 10-CPU action acquires a reservation hold.
-    let _blocker = setup_action(
+    // Occupy 8 of 10 CPUs across two running actions so one finishing does not
+    // free enough room for a 10-CPU action, triggering a reservation hold.
+    let _blocker1 = setup_action(
         &scheduler,
         DigestInfo::new([228; 32], 512),
-        HashMap::from([("cpu_count".to_string(), "6".to_string())]),
+        HashMap::from([("cpu_count".to_string(), "4".to_string())]),
         make_system_time(0),
     )
     .await?;
+    let _blocker2 = setup_action(
+        &scheduler,
+        DigestInfo::new([229; 32], 512),
+        HashMap::from([("cpu_count".to_string(), "4".to_string())]),
+        make_system_time(1),
+    )
+    .await?;
     scheduler.do_try_match_for_test().await?;
-    let (blocker_op, _) = start_execute_digest(worker_rx.try_recv().unwrap());
+    let (blocker1_op, _) = start_execute_digest(worker_rx.try_recv().unwrap());
+    let (blocker2_op, _) = start_execute_digest(worker_rx.try_recv().unwrap());
 
     let held_listener = setup_action(
         &scheduler,
@@ -6399,15 +6408,17 @@ async fn locally_held_action_is_not_skipped_when_same_shape_is_contended() -> Re
     }
     assert_eq!(contended_listeners.len(), 2);
     let worker_id = WorkerId("local-worker".to_string());
-    scheduler
-        .update_action(
-            &worker_id,
-            &OperationId::from(blocker_op),
-            UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(completed_result(
+    for op in [blocker1_op, blocker2_op] {
+        scheduler
+            .update_action(
                 &worker_id,
-            ))),
-        )
-        .await?;
+                &OperationId::from(op),
+                UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(
+                    completed_result(&worker_id),
+                )),
+            )
+            .await?;
+    }
     scheduler.do_try_match_for_test().await?;
 
     assert_eq!(
