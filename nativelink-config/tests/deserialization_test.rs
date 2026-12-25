@@ -1063,3 +1063,89 @@ fn simple_spec_expiring_requirements() {
     let longer = r#"{ expiring_requirements: [{ name: "pool-role", after_s: 315360001 }] }"#;
     assert!(serde_json5::from_str::<SimpleSpec>(longer).is_err());
 }
+
+#[test]
+fn filesystem_spec_defaults_and_fs_type_variants_deserialize() {
+    use nativelink_config::stores::{FilesystemSpec, FilesystemSyncMode, FilesystemType};
+
+    let minimal: FilesystemSpec = serde_json5::from_str(
+        r#"{
+            content_path: "/mnt/lustre/cas",
+            temp_path: "/mnt/lustre/tmp",
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(minimal.filesystem_type, FilesystemType::Local);
+    assert_eq!(minimal.sync_mode, FilesystemSyncMode::Auto);
+    assert_eq!(minimal.directory_sharding_depth, None);
+    assert!(!minimal.shared_storage);
+
+    let cases = [
+        ("auto", FilesystemType::Auto),
+        ("local", FilesystemType::Local),
+        ("tmpfs", FilesystemType::Tmpfs),
+        ("lustre", FilesystemType::Lustre),
+        ("nfs", FilesystemType::Nfs),
+        ("cephfs", FilesystemType::CephFs),
+        ("gpfs", FilesystemType::Gpfs),
+        ("beegfs", FilesystemType::BeeGfs),
+        ("weka", FilesystemType::Weka),
+        ("fuse", FilesystemType::Fuse),
+        ("smb", FilesystemType::Smb),
+    ];
+    for (raw, expected) in cases {
+        let cfg = format!(
+            r#"{{
+                content_path: "/mnt/data/cas",
+                temp_path: "/mnt/data/tmp",
+                filesystem_type: "{raw}",
+                sync_mode: "data",
+                directory_sharding_depth: 2,
+                shared_storage: true,
+            }}"#
+        );
+        let parsed: FilesystemSpec = serde_json5::from_str(&cfg).unwrap();
+        assert_eq!(parsed.filesystem_type, expected, "variant {raw}");
+        assert_eq!(parsed.sync_mode, FilesystemSyncMode::Data);
+        assert_eq!(parsed.directory_sharding_depth, Some(2));
+        assert!(parsed.shared_storage);
+    }
+
+    for (raw, expected) in [
+        ("auto", FilesystemSyncMode::Auto),
+        ("full", FilesystemSyncMode::Full),
+        ("data", FilesystemSyncMode::Data),
+        ("none", FilesystemSyncMode::None),
+    ] {
+        let cfg = format!(
+            r#"{{
+                content_path: "/mnt/data/cas",
+                temp_path: "/mnt/data/tmp",
+                sync_mode: "{raw}",
+            }}"#
+        );
+        let parsed: FilesystemSpec = serde_json5::from_str(&cfg).unwrap();
+        assert_eq!(parsed.sync_mode, expected, "sync_mode {raw}");
+    }
+
+    assert!(
+        serde_json5::from_str::<FilesystemSpec>(
+            r#"{
+                content_path: "/a",
+                temp_path: "/b",
+                filesystem_type: "glusterfs",
+            }"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json5::from_str::<FilesystemSpec>(
+            r#"{
+                content_path: "/a",
+                temp_path: "/b",
+                sync_mode: "invalid",
+            }"#
+        )
+        .is_err()
+    );
+}

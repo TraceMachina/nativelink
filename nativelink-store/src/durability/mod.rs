@@ -25,37 +25,96 @@ mod sys;
 use nativelink_error::Error;
 use nativelink_util::fs::FileSlot;
 
+use crate::filesystem_profile::ResolvedSyncMode;
+
 /// Amortizes device-wide durability barriers on platforms that need it
 /// (macOS) and compiles to a zero-sized `sync_all` wrapper elsewhere.
+///
+/// Honors [`ResolvedSyncMode`]:
+/// - [`ResolvedSyncMode::Full`]: full durability (`sync_all`, or coalesced
+///   `F_FULLFSYNC` on macOS).
+/// - [`ResolvedSyncMode::Data`]: `sync_data` (`fdatasync`), without creating
+///   a macOS flush sentinel.
+/// - [`ResolvedSyncMode::None`]: no-op, without creating a flush sentinel.
 #[derive(Debug)]
-pub struct DurabilityBarrier(sys::DurabilityBarrierImpl);
+pub struct DurabilityBarrier {
+    sync_mode: ResolvedSyncMode,
+    inner: Option<sys::DurabilityBarrierImpl>,
+}
 
 impl DurabilityBarrier {
-    /// Initializes a durability barrier for a store rooted at `content_path`.
+    /// Initializes a durability barrier with full (`sync_all`) durability for
+    /// a store rooted at `content_path`.
+    pub async fn for_content_path(content_path: &str) -> Self {
+        Self::for_content_path_with_mode(content_path, ResolvedSyncMode::Full).await
+    }
+
+    /// Initializes a durability barrier for a store rooted at `content_path`
+    /// using the given [`ResolvedSyncMode`].
     ///
     /// Never fails store construction: if a platform optimization (such as a
     /// flush sentinel on a read-only volume) cannot be initialized, it logs a
     /// warning and degrades to per-file `sync_all`.
-    pub async fn for_content_path(content_path: &str) -> Self {
-        Self(sys::DurabilityBarrierImpl::for_content_path(content_path).await)
+    pub async fn for_content_path_with_mode(
+        content_path: &str,
+        sync_mode: ResolvedSyncMode,
+    ) -> Self {
+        let inner = match sync_mode {
+            ResolvedSyncMode::Full => {
+                Some(sys::DurabilityBarrierImpl::for_content_path(content_path).await)
+            }
+            ResolvedSyncMode::Data | ResolvedSyncMode::None => None,
+        };
+        Self { sync_mode, inner }
     }
 
-    /// Makes `file`'s contents durable with `sync_all` semantics.
+    /// Returns the active [`ResolvedSyncMode`].
+    #[must_use]
+    pub const fn sync_mode(&self) -> ResolvedSyncMode {
+        self.sync_mode
+    }
+
+    /// Makes `file`'s contents durable according to this barrier's
+    /// [`ResolvedSyncMode`].
     pub async fn flush_file(&self, file: &FileSlot) -> Result<(), Error> {
-        self.0.flush_file(file).await
+        match self.sync_mode {
+            ResolvedSyncMode::Full => {
+                if let Some(inner) = &self.inner {
+                    inner.flush_file(file).await
+                } else {
+                    file.as_ref().sync_all().await.map_err(Into::into)
+                }
+            }
+            ResolvedSyncMode::Data => sys::flush_file_data(file).await,
+            ResolvedSyncMode::None => Ok(()),
+        }
     }
 
     /// Flushes a regenerable published file (such as an executable variant) to
-    /// the device without paying a device-wide cache drain where not required.
+    /// the device using full publish semantics.
     pub fn sync_for_publish(file: &std::fs::File) -> std::io::Result<()> {
         sys::sync_for_publish(file)
+    }
+
+    /// Flushes a regenerable published file according to `sync_mode`.
+    pub fn sync_for_publish_with_mode(
+        file: &std::fs::File,
+        sync_mode: ResolvedSyncMode,
+    ) -> std::io::Result<()> {
+        match sync_mode {
+            ResolvedSyncMode::Full => sys::sync_for_publish(file),
+            ResolvedSyncMode::Data => sys::sync_data_for_publish(file),
+            ResolvedSyncMode::None => Ok(()),
+        }
     }
 
     /// Returns the number of device-wide durability barriers issued by a flush
     /// coalescer, or `None` on platforms / configurations without one.
     #[allow(clippy::missing_const_for_fn)]
     pub fn full_flush_count_for_test(&self) -> Option<u64> {
-        self.0.full_flush_count_for_test()
+        self.inner
+            .as_ref()
+            .and_then(sys::DurabilityBarrierImpl::full_flush_count_for_test)
     }
 }
 
@@ -67,6 +126,7 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     use super::DurabilityBarrier;
+    use crate::filesystem_profile::ResolvedSyncMode;
 
     #[nativelink_test]
     async fn flush_file_and_sync_for_publish_succeed() -> Result<(), Error> {
@@ -101,6 +161,35 @@ mod tests {
         // requires `GENERIC_WRITE` access on the handle.
         let std_file = std::fs::OpenOptions::new().write(true).open(&blob_path)?;
         DurabilityBarrier::sync_for_publish(&std_file)?;
+        Ok(())
+    }
+
+    #[nativelink_test]
+    async fn data_and_none_sync_modes_skip_flush_coalescer_and_succeed() -> Result<(), Error> {
+        let temp_dir = tempfile::tempdir()?;
+        let content_path = temp_dir.path().join("content");
+        fs::create_dir_all(&content_path).await?;
+        let content_str = content_path
+            .to_str()
+            .expect("tempdir path should be valid UTF-8");
+
+        for mode in [ResolvedSyncMode::Data, ResolvedSyncMode::None] {
+            let barrier = DurabilityBarrier::for_content_path_with_mode(content_str, mode).await;
+            assert_eq!(barrier.sync_mode(), mode);
+            assert_eq!(barrier.full_flush_count_for_test(), None);
+
+            let blob_path = content_path.join(format!("blob-{mode}.bin"));
+            let mut file = fs::create_file(&blob_path).await?;
+            file.as_mut().write_all(b"payload").await?;
+            barrier.flush_file(&file).await?;
+            drop(file);
+
+            let std_file = std::fs::OpenOptions::new().write(true).open(&blob_path)?;
+            DurabilityBarrier::sync_for_publish_with_mode(&std_file, mode)?;
+        }
+
+        // Neither Data nor None should create a macOS `.flush_sentinel` file.
+        assert!(!temp_dir.path().join("content.flush_sentinel").exists());
         Ok(())
     }
 

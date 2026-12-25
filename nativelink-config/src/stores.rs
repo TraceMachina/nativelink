@@ -872,6 +872,83 @@ pub struct RefSpec {
     pub name: String,
 }
 
+/// Filesystem profile controlling default I/O sizing, durability, directory
+/// sharding, and metadata-quirk handling for [`FilesystemSpec`].
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub enum FilesystemType {
+    /// Local block-backed filesystem (`ext4`, `XFS`, `Btrfs`, `ZFS`, `APFS`, `NTFS`).
+    /// Preserves the classic flat directory layout (`directory_sharding_depth: 0`),
+    /// `full` durability, and 32 KiB read buffers with zero automatic behavior
+    /// change on upgrade or rollback.
+    #[default]
+    Local,
+    /// Opt-in startup detection using OS probes (`statfs(2)` on Linux and macOS,
+    /// path inspection on Windows) to select matching I/O, durability, and
+    /// sharding defaults for the backing mount.
+    Auto,
+    /// In-memory filesystem (`tmpfs`, `ramfs`). Skips no-op `fsync` calls while
+    /// keeping a flat directory layout.
+    Tmpfs,
+    /// Lustre parallel filesystem (Amazon `FSx` for Lustre, Azure Managed Lustre,
+    /// GCP Managed Lustre, or on-prem Lustre). Enables hash-prefix sharding,
+    /// 1 MiB streaming buffers, `fdatasync` durability, bounded startup scans,
+    /// and non-fatal `chmod` handling.
+    Lustre,
+    /// NFS (`NFSv3`/`NFSv4`, Amazon EFS, GCP Filestore, Azure Files NFS).
+    /// Enables hash-prefix sharding, 1 MiB streaming buffers, skips redundant
+    /// `fsync` calls, ignores `.nfs*` silly-rename artifacts, and uses
+    /// non-fatal `chmod` handling.
+    Nfs,
+    /// `CephFS` distributed filesystem. Enables hash-prefix sharding, 1 MiB
+    /// streaming buffers, `fdatasync` durability, and bounded metadata scans.
+    #[serde(rename = "cephfs")]
+    CephFs,
+    /// IBM Storage Scale (`GPFS`). Enables hash-prefix sharding, 1 MiB
+    /// streaming buffers, `fdatasync` durability, and bounded metadata scans.
+    Gpfs,
+    /// `BeeGFS` parallel filesystem. Enables hash-prefix sharding, 1 MiB
+    /// streaming buffers, `fdatasync` durability, and bounded metadata scans.
+    #[serde(rename = "beegfs")]
+    BeeGfs,
+    /// WEKA (`WekaFS`) parallel filesystem. Enables hash-prefix sharding,
+    /// 512 KiB streaming buffers, `fdatasync` durability, and higher metadata
+    /// scan concurrency.
+    Weka,
+    /// FUSE, `virtiofs`, or `9p` mount (for example `JuiceFS`, `s3fs`,
+    /// `gcsfuse`). Enables hash-prefix sharding, 512 KiB streaming buffers,
+    /// `fdatasync` durability, and conservative metadata scan concurrency.
+    Fuse,
+    /// SMB / CIFS network share. Enables hash-prefix sharding, 256 KiB
+    /// streaming buffers, `fdatasync` durability, and conservative metadata
+    /// scan concurrency.
+    Smb,
+}
+
+/// Durability sync strategy used before publishing a newly written blob in
+/// [`FilesystemSpec`].
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub enum FilesystemSyncMode {
+    /// Choose durability semantics from the active `filesystem_type` profile
+    /// (`full` for local block storage, `data` for parallel and distributed
+    /// filesystems, `none` for `tmpfs` and NFS).
+    #[default]
+    Auto,
+    /// Flush both file data and metadata (`sync_all` or coalesced
+    /// `F_FULLFSYNC` on macOS) before publishing a blob.
+    Full,
+    /// Flush file data only (`sync_data` / `fdatasync`) before publishing a
+    /// blob. Avoids metadata-server sync storms on parallel filesystems such as
+    /// Lustre, `CephFS`, `GPFS`, and `BeeGFS`.
+    Data,
+    /// Skip `fsync` / `fdatasync` entirely and rely on close-to-open
+    /// consistency (NFS) or ephemeral memory (`tmpfs`).
+    None,
+}
+
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
@@ -879,8 +956,8 @@ pub struct FilesystemSpec {
     /// Path on the system where to store the actual content. This is where
     /// the bulk of the data will be placed.
     /// On service boot this folder will be scanned and all files will be
-    /// added to the cache. In the event one of the files doesn't match the
-    /// criteria, the file will be deleted.
+    /// added to the cache (unless `shared_storage` is true). In the event one
+    /// of the files doesn't match the criteria, the file will be deleted.
     #[serde(deserialize_with = "convert_string_with_shellexpand")]
     pub content_path: String,
 
@@ -888,13 +965,16 @@ pub struct FilesystemSpec {
     /// deleted will be placed while the content cannot be guaranteed to be
     /// accurate. This location must be on the same block device as
     /// `content_path` so atomic moves can happen (i.e. move without copy).
-    /// All files in this folder will be deleted on every startup.
+    /// All files in this folder will be deleted on every startup (or isolated
+    /// per instance when `shared_storage` is true).
     #[serde(deserialize_with = "convert_string_with_shellexpand")]
     pub temp_path: String,
 
-    /// Buffer size to use when reading files. Generally this should be left
-    /// to the default value except for testing.
-    /// Default: 32k.
+    /// Buffer size to use when reading files. When set to `0` (the default),
+    /// the buffer size is chosen from the active `filesystem_type` profile
+    /// (32 KiB for local/`tmpfs`, 256 KiB for SMB, 512 KiB for WEKA/FUSE,
+    /// and 1 MiB for NFS/Lustre/`CephFS`/`GPFS`/`BeeGFS`).
+    /// Default: 0 (auto from `filesystem_type`).
     #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
     pub read_buffer_size: u32,
 
@@ -911,8 +991,9 @@ pub struct FilesystemSpec {
     pub block_size: u64,
 
     /// Maximum number of concurrent write operations allowed.
-    /// Each write involves streaming data to a temp file and calling `sync_all()`,
-    /// which can saturate disk I/O when many writes happen simultaneously.
+    /// Each write involves streaming data to a temp file and syncing it
+    /// according to `sync_mode`, which can saturate disk I/O when many writes
+    /// happen simultaneously.
     /// Limiting concurrency prevents disk saturation from blocking the async
     /// runtime.
     /// A value of 0 means unlimited (no concurrency limit).
@@ -929,6 +1010,79 @@ pub struct FilesystemSpec {
     /// Default: false
     #[serde(default)]
     pub evict_page_cache: bool,
+
+    /// Filesystem profile controlling default read buffer size, durability
+    /// sync mode, directory sharding depth, startup metadata scan concurrency,
+    /// and filesystem-specific quirk handling (such as `.nfs*` silly-rename
+    /// entries and non-fatal `chmod` errors).
+    ///
+    /// Defaults to `"local"` so existing deployments keep identical flat-layout,
+    /// full-durability behavior with zero automatic behavior change on upgrade
+    /// or rollback. Set `"auto"` to opt into startup detection via `statfs(2)`
+    /// (Linux/macOS) or UNC path inspection (Windows), or name a specific
+    /// profile (`"tmpfs"`, `"lustre"`, `"nfs"`, `"cephfs"`, `"gpfs"`,
+    /// `"beegfs"`, `"weka"`, `"fuse"`, `"smb"`). Explicit `read_buffer_size`,
+    /// `sync_mode`, and `directory_sharding_depth` settings always override
+    /// the profile defaults.
+    ///
+    /// Default: `"local"`
+    #[serde(default)]
+    pub filesystem_type: FilesystemType,
+
+    /// Durability sync strategy used before publishing a newly written blob.
+    ///
+    /// - `"auto"`: Derived from the active `filesystem_type` profile.
+    /// - `"full"`: `sync_all` (or coalesced `F_FULLFSYNC` on macOS).
+    /// - `"data"`: `sync_data` (`fdatasync`), avoiding extra metadata flushes.
+    /// - `"none"`: Skip explicit `fsync`/`fdatasync` calls.
+    ///
+    /// Default: `"auto"`
+    #[serde(default)]
+    pub sync_mode: FilesystemSyncMode,
+
+    /// Number of two-hex-character hash-prefix directory levels under the
+    /// content directory (`0`, `1`, or `2`).
+    ///
+    /// - `0`: Flat layout (`d2/<key>`), default for local disks and `tmpfs`.
+    /// - `1`: 256 subdirectories (`d2/<ab>/<key>`), default for Lustre, NFS,
+    ///   `CephFS`, `GPFS`, `BeeGFS`, WEKA, FUSE, and SMB to avoid metadata
+    ///   server single-directory lock contention.
+    /// - `2`: 65,536 subdirectories (`d2/<ab>/<cd>/<key>`), created lazily on
+    ///   demand for very large multi-million-object parallel mounts.
+    ///
+    /// Values greater than `2` are rejected at startup. Existing flat files
+    /// remain readable if sharding depth is increased on a non-shared store.
+    /// Defaults to `0` for local/`tmpfs` and `1` for parallel and network
+    /// filesystems.
+    ///
+    /// Default: derived from `filesystem_type`
+    #[serde(
+        default,
+        deserialize_with = "convert_optional_numeric_with_shellexpand"
+    )]
+    pub directory_sharding_depth: Option<u8>,
+
+    /// Enable multi-node shared-mount mode for parallel or network filesystems
+    /// (such as Lustre, NFS/EFS, `CephFS`, `GPFS`, `BeeGFS`, or WEKA) mounted
+    /// concurrently by multiple `NativeLink` CAS servers or workers.
+    ///
+    /// When enabled:
+    /// - Blobs are stored under deterministic content-addressed paths (`sd2/`
+    ///   and `ss2/`) without per-process generation suffixes so peer nodes can
+    ///   discover and read blobs written by other nodes immediately.
+    /// - Startup does not scan `content_path`, giving fast boot times on large
+    ///   shared volumes; cache misses fall through to on-disk `stat` checks.
+    /// - Each instance isolates its temporary uploads and `.exec` executable
+    ///   variants under a per-instance directory so restarts never interfere
+    ///   with active peer nodes.
+    /// - Local `eviction_policy` bounds only this node's in-memory file index
+    ///   and never unlinks shared blobs out from under peer nodes; manage
+    ///   shared volume capacity with an external cleanup policy (for example
+    ///   Lustre Robinhood or periodic age-based pruning).
+    ///
+    /// Default: false
+    #[serde(default, deserialize_with = "convert_boolean_with_shellexpand")]
+    pub shared_storage: bool,
 }
 
 // NetApp ONTAP S3 Spec

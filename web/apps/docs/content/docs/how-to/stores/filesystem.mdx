@@ -1,6 +1,6 @@
 ---
 title: Filesystem store
-description: "Put the cache on local disk: the two paths that must share a block device, the eviction policy you cannot skip, and the tuning knobs that matter on real hardware."
+description: "Put the cache on local disk, tmpfs, or a parallel and network filesystem (Lustre, NFS, CephFS, GPFS, BeeGFS, WEKA, FUSE, or SMB): paths, sharding, sync modes, shared mounts, and eviction."
 ---
 
 {/* archetype: how-to, see /web/apps/docs/templates/how-to.mdx */}
@@ -115,12 +115,21 @@ significant underestimate of real disk use.
 ## Tuning that matters on real hardware [#tuning-that-matters-on-real-hardware]
 
 **`max_concurrent_writes`** (default `0`, unlimited). Every write streams into
-a temp file and calls `sync_all()`. Enough concurrent writes will saturate disk
-I/O and start blocking the async runtime. On a busy shared CAS, set this to
-something bounded (a few dozen) rather than leaving it open.
+a temp file and flushes according to `sync_mode`. Enough concurrent writes will
+saturate disk or metadata-server I/O and start blocking the async runtime. On a
+busy shared CAS, set this to something bounded (a few dozen) rather than
+leaving it open.
 
-**`read_buffer_size`** (default 32 KiB). Leave it alone unless you are
+**`read_buffer_size`** (default `0`, chosen by `filesystem_type`: 32 KiB for
+local disk and `tmpfs`, 256 KiB for SMB, 512 KiB for WEKA and FUSE, 1 MiB for
+NFS, Lustre, CephFS, GPFS, and BeeGFS). Leave it at `0` unless you are
 benchmarking.
+
+**`sync_mode`** (default `"auto"`). Controls durability before a blob is
+published: `"full"` (`sync_all` or coalesced `F_FULLFSYNC` on macOS), `"data"`
+(`fdatasync`, avoiding extra metadata-server syncs on parallel filesystems), or
+`"none"` (skipping `fsync`, used by default for `tmpfs` and NFS close-to-open
+consistency).
 
 **`evict_page_cache`** (default `false`). When true, the store advises the
 kernel to drop the page cache for each blob after it is read or written.
@@ -131,6 +140,86 @@ kernel to drop the page cache for each blob after it is read or written.
   makes a fast tier fast in the first place. It exists for deployments that
   specifically need this store's I/O kept out of the page cache.
 </Callout>
+
+## Parallel and network filesystems [#parallel-and-network-filesystems]
+
+For remote execution clusters backed by HPC or shared network storage —
+including **Lustre** (Amazon FSx for Lustre, Azure Managed Lustre, GCP Managed
+Lustre), **NFS** (Amazon EFS, GCP Filestore, Azure Files NFS), **CephFS**,
+**GPFS** (IBM Storage Scale), **BeeGFS**, **WEKA**, **FUSE** mounts, **SMB**,
+and **`tmpfs`** — `filesystem_type` defaults to `"local"` so existing
+deployments keep flat-layout, full-durability behavior with zero automatic
+change on upgrade or rollback. Set `filesystem_type: "auto"` to opt into
+startup OS detection (`statfs(2)` on Linux and macOS, UNC path detection on
+Windows), or name a specific profile explicitly.
+
+| `filesystem_type` | Default `sync_mode` | Default `read_buffer_size` | Default `directory_sharding_depth` | Special handling |
+| --- | --- | --- | --- | --- |
+| `local` | `full` | 32 KiB | `0` (flat) | Standard local disk (`ext4`, `XFS`, `Btrfs`, `ZFS`, `APFS`, `NTFS`) |
+| `tmpfs` | `none` | 32 KiB | `0` (flat) | Skips no-op `fsync` calls |
+| `lustre` | `data` | 1 MiB | `1` (256 buckets) | Bounded startup scan (32), tolerant `chmod`, skips `.lustre` |
+| `nfs` | `none` | 1 MiB | `1` (256 buckets) | Ignores `.nfs*` silly-renames, tolerant `chmod` |
+| `cephfs`, `gpfs`, `beegfs` | `data` | 1 MiB | `1` (256 buckets) | Bounded startup scan (64), tolerant `chmod` |
+| `weka` | `data` | 512 KiB | `1` (256 buckets) | Higher scan concurrency (128), tolerant `chmod` |
+| `fuse` | `data` | 512 KiB | `1` (256 buckets) | Conservative scan concurrency (32), tolerant `chmod` |
+| `smb` | `data` | 256 KiB | `1` (256 buckets) | Conservative scan concurrency (32), tolerant `chmod` |
+
+Explicit `sync_mode`, `read_buffer_size`, and `directory_sharding_depth`
+settings always override the profile defaults. Set `directory_sharding_depth: 2`
+(65,536 lazy leaf buckets) for multi-million-object parallel mounts where even
+256 directories see metadata contention. On non-shared stores, increasing
+`directory_sharding_depth` preserves existing flat files under `d2/` and `s2/`
+with no manual migration.
+
+### Multi-node shared mounts (`shared_storage`) [#multi-node-shared-mounts]
+
+When multiple NativeLink CAS servers or workers mount the same Lustre, NFS,
+CephFS, GPFS, BeeGFS, or WEKA volume concurrently, enable
+`shared_storage: true`:
+
+```json5
+stores: [
+  {
+    name: "CAS_SHARED_LUSTRE",
+    filesystem: {
+      content_path: "/mnt/lustre/nativelink/cas/content",
+      temp_path: "/mnt/lustre/nativelink/cas/tmp",
+      filesystem_type: "lustre",
+      shared_storage: true,
+      max_concurrent_writes: 64,
+      eviction_policy: {
+        max_count: 250000,
+      },
+    },
+  },
+],
+```
+
+With `shared_storage: true`:
+
+- Blobs live under deterministic content-addressed paths (`sd2/` and `ss2/`)
+  without per-process generation suffixes, so peer nodes discover and read
+  newly uploaded blobs immediately without restarting.
+- Startup skips scanning `content_path`, keeping boot fast on large parallel
+  volumes. `has` checks batch-stat the shared filesystem directly so external
+  cleanup never causes false-positive `FindMissingBlobs` responses.
+- Each instance isolates its in-flight uploads under
+  `temp_path/<instance_id>/` and executable variants under
+  `<content_path>.exec/<instance_id>/`, so restarting one node never deletes
+  files in use by peer nodes.
+- Local `eviction_policy` bounds only that process's in-memory index and never
+  unlinks shared blobs out from under peer nodes. Manage shared volume capacity
+  externally (for example with Lustre Robinhood or periodic age-based pruning).
+
+<Callout type="info" title="Caching `stat` checks on high-latency mounts">
+  If you want to reduce metadata `stat` RPCs on a shared mount and can tolerate
+  a short TTL window against external cleanup, wrap the shared `filesystem`
+  store in an `existence_cache` store with a bounded `max_seconds`.
+</Callout>
+
+See [the full `FilesystemSpec` reference](/reference/nativelink-config/main)
+and [`nativelink-config/examples/lustre_cas.json5`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-config/examples/lustre_cas.json5)
+for every field and a complete runnable server configuration.
 
 ## If this store feeds a worker [#if-this-store-feeds-a-worker]
 
@@ -252,6 +341,17 @@ Separately, switching the digest function between `sha256` and `blake3`
 (`default_digest_hash_function` on the server, `--digest_function` on the
 client) does not delete anything, but every lookup misses because clients now
 compute different digests. See [Stores](/configuration/stores).
+
+</Accordion>
+
+<Accordion title="Shared Lustre or NFS mount stops growing or shows stale errors across nodes" id="shared-mount-cross-node-issues">
+
+Make sure every node mounting the same `content_path` sets
+`shared_storage: true` and uses the same `directory_sharding_depth` (or the
+same `filesystem_type`, which defaults both nodes to depth `1`). Never mix
+`shared_storage: false` and `shared_storage: true` on the same directory, and
+ensure `content_path` and `temp_path` remain on the same mounted filesystem so
+atomic renames never cross device boundaries (`EXDEV`).
 
 </Accordion>
 
