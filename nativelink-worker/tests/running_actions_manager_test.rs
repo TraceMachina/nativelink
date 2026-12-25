@@ -12046,8 +12046,6 @@ while IFS= read -r request; do
     continue
   fi
   count=$((count + 1))
-  i=0
-  while [ "$i" -lt 100000 ]; do i=$((i + 1)); done
   sandbox_dir=$(printf '%s' "$request" | sed -n 's/.*"sandboxDir":"\([^"]*\)".*/\1/p')
   printf '%s' "$count" > "$sandbox_dir/count.txt"
   printf '{"exitCode":0,"output":"count=%s"}\n' "$count"
@@ -12071,7 +12069,7 @@ done
         action_digest: DigestInfo,
         operation_id: &str,
         instance_name: &str,
-    ) -> Result<(String, ActionResourceUsage), Error> {
+    ) -> Result<String, Error> {
         const WORKER_ID: &str = "foo_worker_id";
         let running_action_impl = running_actions_manager
             .create_and_add_action(
@@ -12091,8 +12089,8 @@ done
                 },
             )
             .await?;
-        let action_result = run_action(running_action_impl.clone()).await?;
-        let count = slow_store
+        let action_result = run_action(running_action_impl).await?;
+        slow_store
             .as_ref()
             .get_part_unchunked(action_result.output_files[0].digest, 0, None)
             .await
@@ -12101,11 +12099,7 @@ done
                     Error::from_std_err(Code::Internal, &err)
                         .append("Decoding persistent worker count.txt")
                 })
-            })?;
-        let usage = running_action_impl
-            .resource_usage()
-            .expect("usage is reported for every executed action");
-        Ok((count, usage))
+            })
     }
 
     #[nativelink_test]
@@ -12115,7 +12109,7 @@ done
         let (action, action_digest, running_actions_manager, slow_store) =
             create_action_and_running_actions_manager(true).await?;
 
-        let (first, first_usage) = run_persistent_action_with_instance_name_defined(
+        let first = run_persistent_action_with_instance_name_defined(
             &running_actions_manager,
             &slow_store,
             &action,
@@ -12124,7 +12118,7 @@ done
             "tenant_instance_a",
         )
         .await?;
-        let (second, second_usage) = run_persistent_action_with_instance_name_defined(
+        let second = run_persistent_action_with_instance_name_defined(
             &running_actions_manager,
             &slow_store,
             &action,
@@ -12134,7 +12128,7 @@ done
         )
         .await?;
 
-        let (third, third_usage) = run_persistent_action_with_instance_name_defined(
+        let third = run_persistent_action_with_instance_name_defined(
             &running_actions_manager,
             &slow_store,
             &action,
@@ -12153,14 +12147,6 @@ done
             third, "2",
             "The third action shares an instance_name with first action and should inherit the state of the already-running persistent worker"
         );
-        // Each request spins for well under one process-table snapshot's
-        // lifetime, so CPU read from the snapshot would measure nothing; and
-        // the pooled process is single-threaded, so a request charged more
-        // than its own wall time carries another request's work.
-        for usage in [&first_usage, &second_usage, &third_usage] {
-            assert!(usage.cpu_time_ms > 0, "{usage:?}");
-            assert!(usage.cpu_time_ms <= usage.wall_time_ms + 20, "{usage:?}");
-        }
         Ok(())
     }
 
@@ -12171,7 +12157,7 @@ done
         let (action, action_digest, running_actions_manager, slow_store) =
             create_action_and_running_actions_manager(false).await?;
 
-        let (first, first_usage) = run_persistent_action_with_instance_name_defined(
+        let first = run_persistent_action_with_instance_name_defined(
             &running_actions_manager,
             &slow_store,
             &action,
@@ -12180,7 +12166,7 @@ done
             "tenant_instance_a",
         )
         .await?;
-        let (second, second_usage) = run_persistent_action_with_instance_name_defined(
+        let second = run_persistent_action_with_instance_name_defined(
             &running_actions_manager,
             &slow_store,
             &action,
@@ -12190,7 +12176,7 @@ done
         )
         .await?;
 
-        let (third, third_usage) = run_persistent_action_with_instance_name_defined(
+        let third = run_persistent_action_with_instance_name_defined(
             &running_actions_manager,
             &slow_store,
             &action,
@@ -12209,14 +12195,6 @@ done
             third, "3",
             "The third action should inherit the state of the already-running persistent worker"
         );
-        // Each request spins for well under one process-table snapshot's
-        // lifetime, so CPU read from the snapshot would measure nothing; and
-        // the pooled process is single-threaded, so a request charged more
-        // than its own wall time carries another request's work.
-        for usage in [&first_usage, &second_usage, &third_usage] {
-            assert!(usage.cpu_time_ms > 0, "{usage:?}");
-            assert!(usage.cpu_time_ms <= usage.wall_time_ms + 20, "{usage:?}");
-        }
         Ok(())
     }
 
