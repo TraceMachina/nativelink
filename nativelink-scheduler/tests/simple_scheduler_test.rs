@@ -6299,6 +6299,7 @@ async fn contended_pass_cleans_expired_cooldown_for_gone_action() -> Result<(), 
 async fn locally_held_action_is_not_skipped_when_same_shape_is_contended() -> Result<(), Error> {
     MockClock::set_time(Duration::from_secs(NOW_TIME));
     let notify = Arc::new(Notify::new());
+    let notify_for_test = notify.clone();
     let listing_gate = Arc::new(tokio::sync::Semaphore::new(0));
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let lost_race_notify = Arc::new(tokio::sync::Semaphore::new(0));
@@ -6393,7 +6394,8 @@ async fn locally_held_action_is_not_skipped_when_same_shape_is_contended() -> Re
     )
     .await?;
     // held_digest has insert_timestamp = NOW_TIME + 10s, so advance 25s to
-    // exceed hold_after_s (10s) since its insert_timestamp.
+    // exceed hold_after_s (10s). Drain any pass that entered do_try_match_inner
+    // before the clock advanced, then run a fresh pass that reads the new clock.
     MockClock::advance(Duration::from_secs(25));
     listing_gate.add_permits(1);
     gate.add_permits(1);
@@ -6401,6 +6403,15 @@ async fn locally_held_action_is_not_skipped_when_same_shape_is_contended() -> Re
         .await
         .unwrap()
         .unwrap();
+    if scheduler.held_workers_for_test().await.is_empty() {
+        notify_for_test.notify_one();
+        listing_gate.add_permits(1);
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), pass_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
     assert_eq!(scheduler.held_workers_for_test().await.len(), 1);
 
     // Enqueue two earlier-timestamp 10-CPU actions, connect an unheld 10-CPU
