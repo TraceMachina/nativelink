@@ -990,7 +990,7 @@ impl SimpleScheduler {
                 self.contended.contains(shape)
             }
 
-            fn note_skipped_contended(&mut self) {
+            const fn note_skipped_contended(&mut self) {
                 self.skipped_contended = true;
             }
 

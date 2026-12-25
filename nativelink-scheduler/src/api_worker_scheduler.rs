@@ -704,6 +704,7 @@ pub struct QueuedAction<'a> {
 }
 
 /// Snapshot of hold state at the start of a matching pass.
+#[derive(Debug)]
 pub struct PassHolds {
     /// Pass generation, passed to `end_pass_holds` and `note_held_actions_seen`.
     pub pass: u64,
