@@ -6362,9 +6362,24 @@ async fn locally_held_action_is_not_skipped_when_same_shape_is_contended() -> Re
         make_system_time(10),
     )
     .await?;
-    MockClock::advance(Duration::from_secs(15));
+    // held_digest has insert_timestamp = NOW_TIME + 10s, so advance 25s to
+    // exceed hold_after_s (10s) since its insert_timestamp.
+    MockClock::advance(Duration::from_secs(25));
     scheduler.do_try_match_for_test().await?;
     assert_eq!(scheduler.held_workers_for_test().await.len(), 1);
+
+    // Connect a second unheld 10-CPU worker so the two earlier contended
+    // 10-CPU actions match it and lose their CAS races, marking cpu_count=10
+    // contended while `local-worker` remains held for `held_digest`.
+    let _other_worker_rx = setup_new_worker(
+        &scheduler,
+        WorkerId("other-worker".to_string()),
+        PlatformProperties::new(HashMap::from([(
+            "cpu_count".to_string(),
+            PlatformPropertyValue::Minimum(10),
+        )])),
+    )
+    .await?;
 
     // Enqueue two earlier-timestamp 10-CPU actions that lose CAS races before
     // `held_digest` is visited, then free the blocker so the held worker can
