@@ -1,0 +1,31 @@
+---
+# nativelink-deploy with DEPLOY=cargo-windows: CI / Cargo's Windows job, on
+# the deploy cluster's windows queue, an Elastic CI Stack instance per job.
+# Nightly on main; the upload step's NL_WINDOWS says the queue has agents.
+agents:
+  queue: windows
+
+steps:
+  - label: ":rust: Cargo on Windows"
+    key: cargo-windows
+    if: '"${NL_WINDOWS:-0}" == "1"'
+    command: powershell -NoProfile -ExecutionPolicy Bypass -File .buildkite/cargo-windows.ps1
+    timeout_in_minutes: 120
+    retry:
+      automatic:
+        # The agent was lost, stopped or refused the job, or the job couldn't start.
+        - exit_status: -1
+          signal_reason: none
+          limit: 2
+        - exit_status: "*"
+          signal_reason: agent_stop
+          limit: 2
+        - exit_status: "*"
+          signal_reason: agent_refused
+          limit: 2
+        - exit_status: "*"
+          signal_reason: process_run_error
+          limit: 2
+        - exit_status: "*"
+          signal_reason: stack_error
+          limit: 2

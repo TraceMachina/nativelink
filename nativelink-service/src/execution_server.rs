@@ -53,7 +53,7 @@ use nativelink_util::metrics::{record_execute_stream_drop, record_execute_stream
 use nativelink_util::operation_state_manager::{ActionStateResult, OperationFilter};
 use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_from_baggage};
 use nativelink_util::spawn;
-use nativelink_util::store_trait::{Store, StoreLike};
+use nativelink_util::store_trait::{Store, StoreLike, blob_presence};
 use nativelink_util::task::JoinHandleDropGuard;
 use opentelemetry::Context;
 use opentelemetry::baggage::BaggageExt;
@@ -718,7 +718,7 @@ impl ExecutionServer {
                 .zip(sizes.iter())
                 .zip(["Action.command_digest", "Action.input_root_digest"].iter())
             {
-                if present.is_none() {
+                if blob_presence(digest, *present).is_none() {
                     missing.push((*digest, label));
                 }
             }
@@ -834,13 +834,14 @@ impl Execution for ExecutionServer {
         let request = grpc_request.into_inner();
 
         let digest_function = request.digest_function;
+        let span = error_span!("execution_server_execute");
         let result = self
             .inner_execute(request)
-            .instrument(error_span!("execution_server_execute"))
             .with_context(
-                make_ctx_for_hash_func(digest_function)
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
                     .err_tip(|| "In ExecutionServer::execute")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on execute() command")?;
 

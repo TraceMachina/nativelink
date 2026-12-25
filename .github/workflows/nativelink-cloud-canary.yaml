@@ -169,7 +169,6 @@ jobs:
           file: ./deployment-examples/docker-compose/Dockerfile
           build-args: |
             OPT_LEVEL=fastbuild
-            ADDITIONAL_BAZEL_FLAGS=--extra_toolchains=@rust_toolchains//:all
           load: true # Brings the image into `docker images` for docker-compose.
           secret-files: |
             ci-metadata=ci-metadata.bazelrc

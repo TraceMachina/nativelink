@@ -1,0 +1,58 @@
+---
+name: CI / PR size
+
+# `pull_request_target` so a pull request from a fork can be labeled. Fork
+# pull requests are where a first contribution usually arrives, and the
+# pull_request event's token cannot write labels on them.
+#
+# The size is additions plus deletions from the event payload, which GitHub
+# has already computed. The checkout below is the base branch. Nothing from
+# the pull request head is checked out or executed.
+#
+# The buckets match the Kubernetes and Bazel scale:
+#   size:XS   0-9 lines
+#   size:S    10-29
+#   size:M    30-99
+#   size:L    100-499
+#   size:XL   500-999
+#   size:XXL  1000 or more
+on:
+  pull_request_target:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+# Jobs without their own permissions block only check out the repository;
+# read-all also implies scopes a GitHub App installation token cannot be
+# granted.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  label:
+    name: Label
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      # Checkout reads the base branch. Creating a missing size label is an
+      # issue operation; applying it to the pull request is not.
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: >- # v6.0.2
+          actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Label by lines changed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/ci/ci_pr_size.py

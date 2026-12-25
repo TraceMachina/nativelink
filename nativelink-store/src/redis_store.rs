@@ -17,7 +17,7 @@ use core::fmt::Debug;
 use core::marker::PhantomData;
 use core::ops::{Bound, RangeBounds};
 use core::pin::Pin;
-use core::str::FromStr;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -39,9 +39,10 @@ use nativelink_util::common::DigestInfo;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
 use nativelink_util::metrics::{record_connection_acquired, record_connection_reconnect};
 use nativelink_util::store_trait::{
-    BoolValue, RemoveCallback, SchedulerCurrentVersionProvider, SchedulerIndexProvider,
-    SchedulerStore, SchedulerStoreDataProvider, SchedulerStoreDecodeTo, SchedulerStoreKeyProvider,
-    SchedulerSubscription, SchedulerSubscriptionManager, StoreDriver, StoreKey, UploadSizeInfo,
+    BoolValue, ListingCompleteness, RemoveCallback, SchedulerCurrentVersionProvider,
+    SchedulerIndexProvider, SchedulerStore, SchedulerStoreDataProvider, SchedulerStoreDecodeTo,
+    SchedulerStoreKeyProvider, SchedulerSubscription, SchedulerSubscriptionManager, StoreDriver,
+    StoreKey, StoreOptimizations, UploadSizeInfo,
 };
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn};
@@ -72,8 +73,8 @@ use crate::redis_utils::index_migration::{
     is_out_of_memory, migrated_name,
 };
 use crate::redis_utils::{
-    FtAggregateCursor, FtAggregateOptions, FtCreateOptions, SearchSchema, ft_aggregate, ft_create,
-    ft_info, ft_info_indexing, ft_info_pair, ft_search_count,
+    FtAggregateCursor, FtAggregateItem, FtAggregateOptions, FtCreateOptions, SearchSchema,
+    ft_aggregate, ft_create, ft_info, ft_info_indexing, ft_info_pair, ft_search_count,
 };
 
 /// The default size of the read chunk when reading data from Redis.
@@ -112,6 +113,10 @@ const DEFAULT_CONNECTION_TIMEOUT_MS: u64 = 3000;
 /// The default command timeout in milliseconds if not specified.
 /// Note: If this changes it should be updated in the config documentation.
 const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 10_000;
+
+/// After a failed re-resolve of the master, how long callers get its error
+/// instead of starting another attempt.
+const RERESOLVE_RETRY_AFTER: Duration = Duration::from_secs(1);
 
 /// The default `check_health` PING ceiling in milliseconds if not specified.
 /// Note: If this changes it should be updated in the config documentation.
@@ -240,7 +245,9 @@ where
 }
 
 type RedisConnectFuture<C> = dyn Future<Output = Result<C, Error>> + Send;
-type RedisConnectFn<C> = dyn Fn() -> Pin<Box<RedisConnectFuture<C>>> + Send + Sync;
+/// Connects, and sets the flag it is given once that connection loses its
+/// server, if the connection is one that should then be resolved again.
+type RedisConnectFn<C> = dyn Fn(Arc<AtomicBool>) -> Pin<Box<RedisConnectFuture<C>>> + Send + Sync;
 
 pub struct StandardRedisManager<C>
 where
@@ -254,9 +261,10 @@ where
     /// data only if the version number matches the existing version number.
     update_if_version_matches_script: Script,
 
-    /// The client pool connecting to the backing Redis instance(s) and a Uuid
-    /// for this connection in order to avoid multiple reconnection attempts.
-    connection_manager: tokio::sync::RwLock<(C, Uuid)>,
+    /// The client pool connecting to the backing Redis instance(s), a Uuid
+    /// for this connection in order to avoid multiple reconnection attempts,
+    /// and whether this connection has lost its server since.
+    connection_manager: tokio::sync::RwLock<(C, Uuid, Arc<AtomicBool>)>,
 
     /// Serializes reconnect attempts so a Sentinel master failover triggers a
     /// single re-resolution instead of a thundering herd. Kept separate from
@@ -265,6 +273,11 @@ where
     /// keep using the existing handle and are never frozen behind a slow
     /// reconnect. See [`Self::reconnect`].
     reconnect_lock: tokio::sync::Mutex<()>,
+
+    /// The last failed reconnect: the connection it was replacing, when it
+    /// failed, and its error. The failed connection keeps its Uuid, so the
+    /// first caller after [`RERESOLVE_RETRY_AFTER`] tries again.
+    last_failed_reconnect: Mutex<Option<(Uuid, Instant, Error)>>,
 
     /// A list of subscription that should be performed on reconnect.
     subscriptions: Mutex<HashSet<String>>,
@@ -289,6 +302,17 @@ impl<C> StandardRedisManager<C>
 where
     C: ConnectionLike + Clone + Send + Sync,
 {
+    /// The error of a reconnect of `uuid` that failed within
+    /// [`RERESOLVE_RETRY_AFTER`].
+    fn recent_reconnect_failure(&self, uuid: Uuid) -> Option<Error> {
+        let last = self.last_failed_reconnect.lock();
+        let (failed_uuid, failed_at, err) = last.as_ref()?;
+        (*failed_uuid == uuid && failed_at.elapsed() < RERESOLVE_RETRY_AFTER).then(|| {
+            err.clone()
+                .append("Reconnecting to Redis failed under a second ago")
+        })
+    }
+
     async fn configure(&self, connection_manager: &mut C) -> Result<(), Error> {
         self.update_if_version_matches_script
             .load_async(connection_manager)
@@ -297,13 +321,19 @@ where
     }
 
     async fn new(connect_func: Box<RedisConnectFn<C>>) -> Result<Self, Error> {
-        let connection_manager = connect_func().await?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let connection_manager = connect_func(lost.clone()).await?;
         let update_if_version_matches_script = Script::new(LUA_VERSION_SET_SCRIPT);
         let connection = Self {
             connect_func,
             update_if_version_matches_script,
-            connection_manager: tokio::sync::RwLock::new((connection_manager, Uuid::new_v4())),
+            connection_manager: tokio::sync::RwLock::new((
+                connection_manager,
+                Uuid::new_v4(),
+                lost,
+            )),
             reconnect_lock: tokio::sync::Mutex::new(()),
+            last_failed_reconnect: Mutex::new(None),
             subscriptions: Mutex::new(HashSet::new()),
         };
         {
@@ -316,7 +346,14 @@ where
 
 impl RedisManager<ConnectionManager> for StandardRedisManager<ConnectionManager> {
     async fn get_connection(&self) -> Result<(ConnectionManager, Uuid), Error> {
-        Ok(self.connection_manager.read().await.clone())
+        let (connection_manager, uuid, lost) = self.connection_manager.read().await.clone();
+        // redis-rs reopens a dropped connection to the address it was given,
+        // which after a failover or a pod replacement may be a replica or an
+        // empty new node. Ask the sentinels again rather than read from it.
+        if lost.load(Ordering::Acquire) {
+            return self.reconnect(uuid).await;
+        }
+        Ok((connection_manager, uuid))
     }
 
     async fn reconnect(&self, uuid: Uuid) -> Result<(ConnectionManager, Uuid), Error> {
@@ -325,7 +362,7 @@ impl RedisManager<ConnectionManager> for StandardRedisManager<ConnectionManager>
         {
             let guard = self.connection_manager.read().await;
             if guard.1 != uuid {
-                return Ok(guard.clone());
+                return Ok((guard.0.clone(), guard.1));
             }
         }
         // Serialize reconnect attempts on a dedicated lock so a failover storm
@@ -334,51 +371,70 @@ impl RedisManager<ConnectionManager> for StandardRedisManager<ConnectionManager>
         // the `get_connection` readers that every Redis op needs — they keep
         // using the old (now-failing) handle and fail fast on their own
         // command timeout instead of all freezing behind one reconnect.
+        //
+        // A failed attempt is shared the same way: callers that waited on it,
+        // or arrive shortly after, get its error instead of each making their
+        // own attempt in turn while every sentinel is down.
+        if let Some(err) = self.recent_reconnect_failure(uuid) {
+            return Err(err);
+        }
         let _reconnect_guard = self.reconnect_lock.lock().await;
         // Re-check: a reconnect may have completed while we waited for the lock.
         {
             let guard = self.connection_manager.read().await;
             if guard.1 != uuid {
-                return Ok(guard.clone());
+                return Ok((guard.0.clone(), guard.1));
             }
+        }
+        if let Some(err) = self.recent_reconnect_failure(uuid) {
+            return Err(err);
         }
         record_connection_reconnect("redis");
-        let mut connection_manager = (self.connect_func)().await?;
-        let new_uuid = Uuid::new_v4();
-        self.configure(&mut connection_manager).await?;
-        let subscriptions = {
-            let guard = self.subscriptions.lock();
-            guard.iter().map(Clone::clone).collect::<Vec<_>>()
-        };
-        for subscription in &subscriptions {
-            connection_manager.psubscribe(subscription).await?;
-        }
-        let mut replayed = subscriptions.into_iter().collect::<HashSet<_>>();
-        // Publish the new handle under a brief exclusive lock. Before
-        // publishing, replay any patterns registered since the snapshot above:
-        // `psubscribe` records its pattern in `self.subscriptions` *before* it
-        // fetches a connection, so a pattern missing from this final delta was
-        // inserted while we hold the write lock, and its `get_connection` will
-        // block here and observe the new handle — it subscribes on the live
-        // connection itself. Either way there is no window where a pattern is
-        // recorded as active but subscribed only on the old connection.
-        {
-            let mut guard = self.connection_manager.write().await;
-            let missing = {
-                let subs = self.subscriptions.lock();
-                subs.iter()
-                    .filter(|s| !replayed.contains(*s))
-                    .cloned()
-                    .collect::<Vec<_>>()
+        let result = async {
+            let lost = Arc::new(AtomicBool::new(false));
+            let mut connection_manager = (self.connect_func)(lost.clone()).await?;
+            let new_uuid = Uuid::new_v4();
+            self.configure(&mut connection_manager).await?;
+            let subscriptions = {
+                let guard = self.subscriptions.lock();
+                guard.iter().map(Clone::clone).collect::<Vec<_>>()
             };
-            for subscription in missing {
-                connection_manager.psubscribe(&subscription).await?;
-                replayed.insert(subscription);
+            for subscription in &subscriptions {
+                connection_manager.psubscribe(subscription).await?;
             }
-            *guard = (connection_manager.clone(), new_uuid);
+            let mut replayed = subscriptions.into_iter().collect::<HashSet<_>>();
+            // Publish the new handle under a brief exclusive lock. Before
+            // publishing, replay any patterns registered since the snapshot
+            // above: `psubscribe` records its pattern in `self.subscriptions`
+            // *before* it fetches a connection, so a pattern missing from this
+            // final delta was inserted while we hold the write lock, and its
+            // `get_connection` will block here, observe the new handle, and
+            // subscribe on the live connection itself. Either way there is no
+            // window where a pattern is recorded as active but subscribed only
+            // on the old connection.
+            {
+                let mut guard = self.connection_manager.write().await;
+                let missing = {
+                    let subs = self.subscriptions.lock();
+                    subs.iter()
+                        .filter(|s| !replayed.contains(*s))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                for subscription in missing {
+                    connection_manager.psubscribe(&subscription).await?;
+                    replayed.insert(subscription);
+                }
+                *guard = (connection_manager.clone(), new_uuid, lost);
+            }
+            info!(old = %uuid, new = %new_uuid, "StandardRedisManager re-resolved the Redis master");
+            Ok::<_, Error>((connection_manager, new_uuid))
         }
-        info!(old = %uuid, new = %new_uuid, "StandardRedisManager re-resolved the Redis master");
-        Ok((connection_manager, new_uuid))
+        .await;
+        if let Err(err) = &result {
+            *self.last_failed_reconnect.lock() = Some((uuid, Instant::now(), err.clone()));
+        }
+        result
     }
 
     fn update_script(&self, key: &str) -> redis::ScriptInvocation<'_> {
@@ -853,9 +909,12 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
     async fn connect(
         spec: RedisSpec,
         tx: UnboundedSender<PushInfo>,
+        lost: Arc<AtomicBool>,
     ) -> Result<ConnectionManager, Error> {
         let connection_timeout = Duration::from_millis(spec.connection_timeout_ms);
         let command_timeout = Duration::from_millis(spec.command_timeout_ms);
+        // Only a sentinel's answer can go stale: a standard address is the server.
+        let resolved = matches!(spec.mode, RedisMode::Sentinel);
 
         let addr = &spec.addresses[0];
         let local_addr = addr.clone();
@@ -930,7 +989,12 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
                 .set_number_of_retries(spec.retry.max_retries)
                 .set_connection_timeout(Some(connection_timeout))
                 .set_response_timeout(Some(command_timeout))
-                .set_push_sender(tx)
+                .set_push_sender(move |info: PushInfo| {
+                    if resolved && info.kind == redis::PushKind::Disconnection {
+                        lost.store(true, Ordering::Release);
+                    }
+                    tx.send(info)
+                })
         };
 
         let mut connection_manager =
@@ -971,8 +1035,8 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
             Duration::from_millis(spec.health_check_timeout_ms),
             (spec.key_ttl_s > 0).then(|| Duration::from_secs(spec.key_ttl_s)),
             subscriber_channel,
-            StandardRedisManager::new(Box::new(move || {
-                Box::pin(Self::connect(spec.clone(), tx.clone()))
+            StandardRedisManager::new(Box::new(move |lost| {
+                Box::pin(Self::connect(spec.clone(), tx.clone(), lost))
             }))
             .await?,
         )
@@ -1404,6 +1468,10 @@ where
     C: ConnectionLike + Clone + Send + Sync + Unpin + 'static,
     M: RedisManager<C> + Unpin + Send + Sync + 'static,
 {
+    fn optimized_for(&self, optimization: StoreOptimizations) -> bool {
+        optimization == StoreOptimizations::CacheTier
+    }
+
     async fn post_init(self: Arc<Self>) -> Result<(), Error> {
         Ok(())
     }
@@ -1825,6 +1893,30 @@ where
             .err_tip(|| "Failed to write EOF in redis store get_part")
     }
 
+    /// Deletes a digest's value only while its length is not the digest's,
+    /// so it cannot be the blob. A store above that finds a short copy
+    /// (`VerifyStore`'s repair, a `FastSlowStore` with Redis as its fast
+    /// tier) drops it this way, and the next upload or fill writes it whole.
+    /// A value of the right length, and any other key, is kept, so a repair
+    /// never deletes a good copy; see [`LUA_DELETE_IF_NOT_LENGTH_SCRIPT`]
+    /// for where that does not hold.
+    async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        let StoreKey::Digest(digest) = key.borrow() else {
+            return Ok(false);
+        };
+        let encoded_key = self.encode_key(&key);
+        let mut client = self.get_client().await?;
+        let deleted: u64 = redis::cmd("EVAL")
+            .arg(LUA_DELETE_IF_NOT_LENGTH_SCRIPT)
+            .arg(1)
+            .arg(encoded_key.as_ref())
+            .arg(digest.size_bytes())
+            .query_async(&mut client.connection_manager)
+            .await
+            .err_tip(|| "In RedisStore::remove")?;
+        Ok(deleted > 0)
+    }
+
     fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
         self
     }
@@ -2009,6 +2101,15 @@ where
     }
 }
 
+/// Deletes `KEYS[1]` unless its length is `ARGV[1]`; returns how many keys
+/// it deleted. Atomic, so a whole copy written meanwhile is kept.
+///
+/// The guard holds only where the value under a digest is that digest's
+/// blob. Under a `CompressionStore` or a `DedupStore` over Redis it is not
+/// (compressed bytes, or an index of chunks), so there its length never
+/// matches and a copy is deleted whenever a read check above asks.
+pub const LUA_DELETE_IF_NOT_LENGTH_SCRIPT: &str = "if redis.call('STRLEN', KEYS[1]) ~= tonumber(ARGV[1]) then return redis.call('DEL', KEYS[1]) end return 0";
+
 // -------------------------------------------------------------------
 // Below this line are specific to the redis scheduler implementation.
 // -------------------------------------------------------------------
@@ -2027,7 +2128,8 @@ const VERSION_FIELD_NAME: &str = "version";
 ///   ARGV[1]: The expected version.
 ///   ARGV[2]: TTL in seconds, or 0 for forever
 ///   ARGV[3]: The new data.
-///   ARGV[4*]: Key-value pairs of additional data to include.
+///   ARGV[4]: Change-notice channel, or an empty string to disable notices.
+///   ARGV[5*]: Key-value pairs of additional data to include.
 /// Returns:
 ///   The new version if the version matches. nil is returned if the
 ///   value was not set.
@@ -2037,6 +2139,7 @@ local key = KEYS[1]
 local expected_version = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
 local new_data = ARGV[3]
+local channel = ARGV[4]
 local new_version = redis.call('HINCRBY', key, '{VERSION_FIELD_NAME}', 1)
 local i
 local indexes = {{}}
@@ -2055,10 +2158,10 @@ if new_version-1 ~= expected_version then
     end
     return {{ 0, new_version-1 }}
 end
--- Skip first 3 argvs, as they are known inputs.
+-- Skip first 4 argvs, as they are known inputs.
 -- Remember: Lua is 1-indexed.
-for i=4, #ARGV do
-    indexes[i-3] = ARGV[i]
+for i=5, #ARGV do
+    indexes[i-4] = ARGV[i]
 end
 
 -- In testing we witnessed redis sometimes not update our FT indexes
@@ -2069,6 +2172,11 @@ redis.call('HSET', key, '{DATA_FIELD_NAME}', new_data, '{VERSION_FIELD_NAME}', n
 
 if ttl ~= 0 then
     redis.call('EXPIRE', key, ttl)
+end
+-- The write has committed. A denied notification must not make its caller
+-- retry the write; subscribers also poll when a notice cannot be delivered.
+if channel ~= '' then
+    redis.pcall('PUBLISH', channel, key)
 end
 return {{ 1, new_version }}
 "
@@ -2706,34 +2814,53 @@ where
 
     /// Opens one aggregate read over `K`'s index for
     /// `search_by_index_prefix`: resolves which index to read, runs
-    /// `FT.AGGREGATE` on it, and recovers a stale resolved name, a moved
-    /// master and a missing index. The returned stream pages the cursor; an
-    /// error from a later page ends it.
+    /// `FT.AGGREGATE` on it (optionally bounded by `filter` for keyset
+    /// pagination past `MAXAGGREGATERESULTS`), and recovers a stale resolved
+    /// name, a moved master and a missing index. The returned stream pages
+    /// the cursor; an error from a later page ends it.
     async fn open_index_rows<K: SchedulerIndexProvider + Send>(
         &self,
         index_value: &str,
-    ) -> Result<Pin<Box<dyn Stream<Item = Result<Value, RedisError>> + Send>>, Error> {
+        filter: Option<String>,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<FtAggregateItem, RedisError>> + Send>>, Error>
+    {
         let index_name = self.read_index_name::<K>().await;
-        let run_ft_aggregate = |connection_manager: C, index_name: String| async {
-            ft_aggregate(
-                connection_manager,
-                index_name,
-                if index_value.is_empty() {
-                    "*".to_string()
-                } else {
-                    format!("@{}:{{ {} }}", K::INDEX_NAME, index_value)
-                },
-                FtAggregateOptions {
-                    load: vec![DATA_FIELD_NAME.into(), VERSION_FIELD_NAME.into()],
-                    cursor: FtAggregateCursor {
-                        count: self.max_count_per_cursor,
-                        max_idle: CURSOR_IDLE_MS,
+        let run_ft_aggregate = |connection_manager: C, index_name: String| {
+            let filter = filter.clone();
+            async move {
+                ft_aggregate(
+                    connection_manager,
+                    index_name,
+                    if index_value.is_empty() {
+                        "*".to_string()
+                    } else {
+                        format!("@{}:{{ {} }}", K::INDEX_NAME, index_value)
                     },
-                    sort_by: K::MAYBE_SORT_KEY.map_or_else(Vec::new, |v| vec![format!("@{v}")]),
-                    sort_desc: K::SORT_DESCENDING,
-                },
-            )
-            .await
+                    FtAggregateOptions {
+                        // Keep action bodies out of RediSearch's sort buffer by
+                        // loading `data` only as each cursor page is read.
+                        // On RediSearch 2.10.5, a record rewritten after the
+                        // sort phase (via LUA_VERSION_SET_SCRIPT's DEL+HSET or
+                        // an in-place HSET) comes back as a nil/empty row on
+                        // the later page and is dropped by the RESP parsers so
+                        // the action is skipped on this pass and seen on the
+                        // next. Keeping `version` before the sort also protects
+                        // against any RediSearch version that loads a newer
+                        // body onto an older sorted row, since a later CAS
+                        // using this earlier version will still reject it.
+                        load: vec![VERSION_FIELD_NAME.into()],
+                        load_after_sort: vec![DATA_FIELD_NAME.into()],
+                        filter,
+                        cursor: FtAggregateCursor {
+                            count: self.max_count_per_cursor,
+                            max_idle: CURSOR_IDLE_MS,
+                        },
+                        sort_by: K::MAYBE_SORT_KEY.map_or_else(Vec::new, |v| vec![format!("@{v}")]),
+                        sort_desc: K::SORT_DESCENDING,
+                    },
+                )
+                .await
+            }
         };
         let run_ft_create = |connection_manager: C, index_name: String| async {
             let (create_options, schema) = index_definition::<K>();
@@ -2896,7 +3023,8 @@ where
             let mut script_invocation = script
                 .arg(format!("{current_version}"))
                 .arg(expiry.unwrap_or(Duration::ZERO).as_secs())
-                .arg(data.to_vec());
+                .arg(data.to_vec())
+                .arg(self.pub_sub_channel.as_deref().unwrap_or_default());
             for (name, value) in maybe_index {
                 script_invocation = script_invocation.arg(name).arg(value.to_vec());
             }
@@ -2949,15 +3077,6 @@ where
                 %new_version,
                 "Updated redis key to new version"
             );
-            // If we have a publish channel configured, send a notice that the key has been set.
-            if let Some(pub_sub_channel) = &self.pub_sub_channel
-                && let Err(err) = client
-                    .connection_manager
-                    .publish::<_, _, ()>(pub_sub_channel, redis_key.as_ref())
-                    .await
-            {
-                warn_publish_failed(redis_key.as_ref(), &err);
-            }
             Ok(Some(new_version))
         } else {
             let data = data.try_into_bytes().err_tip(|| {
@@ -2973,44 +3092,18 @@ where
                 .hset_multiple::<_, _, _, ()>(redis_key.as_ref(), &fields)
                 .await
             {
-                Ok(_v) => {
-                    if let Some(expiry_v) = expiry {
-                        let seconds =
-                            TryInto::<i64>::try_into(expiry_v.as_secs()).err_tip(|| {
-                                format!("Expiry seconds doesn't map to i64: {expiry_v:#?}")
-                            })?;
-                        let expiry_result: u8 = client
-                            .connection_manager
-                            .expire(redis_key.as_ref(), seconds)
-                            .await
-                            .err_tip(|| {
-                                format!(
-                                    "In RedisStore::update_data::noversion (expiry) for {redis_key}"
-                                )
-                            })?;
-                        if expiry_result != 1 {
-                            warn!(%redis_key, seconds, "Wasn't able to set expiry for Redis key");
-                        }
-                    }
-                }
+                Ok(_v) => {}
                 Err(err) if is_retryable_redis_error(&err) => {
                     client.reconnect(&self.connection_manager).await?;
                     client
                         .connection_manager
                         .hset_multiple::<_, _, _, ()>(redis_key.as_ref(), &fields)
                         .await
-                        .err_tip(|| format!("(after reconnect) In RedisStore::update_data::noversion (hset) for {redis_key}"))?;
-                    if let Some(expiry_v) = expiry {
-                        let seconds =
-                            TryInto::<i64>::try_into(expiry_v.as_secs()).err_tip(|| {
-                                format!("Expiry seconds doesn't map to i64: {expiry_v:#?}")
-                            })?;
-                        let expiry_result: u8 = client.connection_manager.expire(redis_key.as_ref(), seconds).await
-                        .err_tip(|| format!("(after reconnect) In RedisStore::update_data::noversion (expiry) for {redis_key}"))?;
-                        if expiry_result != 1 {
-                            warn!(%redis_key, seconds, "Wasn't able to set expiry for Redis key");
-                        }
-                    }
+                        .err_tip(|| {
+                            format!(
+                                "(after reconnect) In RedisStore::update_data::noversion (hset) for {redis_key}"
+                            )
+                        })?;
                 }
                 Err(err) => {
                     let mut error: Error = err.into();
@@ -3018,6 +3111,42 @@ where
                         "In RedisStore::update_data::noversion for {redis_key}"
                     ));
                     return Err(error);
+                }
+            }
+            if let Some(expiry_v) = expiry {
+                let seconds = TryInto::<i64>::try_into(expiry_v.as_secs())
+                    .err_tip(|| format!("Expiry seconds doesn't map to i64: {expiry_v:#?}"))?;
+                // Reconnect and retry EXPIRE if the connection dropped right
+                // after HSET succeeded; otherwise a transient drop fails the
+                // write and leaves the key (e.g. `cid_*`) without a TTL.
+                let expiry_result: u8 = match client
+                    .connection_manager
+                    .expire(redis_key.as_ref(), seconds)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) if is_retryable_redis_error(&err) => {
+                        client.reconnect(&self.connection_manager).await?;
+                        client
+                            .connection_manager
+                            .expire(redis_key.as_ref(), seconds)
+                            .await
+                            .err_tip(|| {
+                                format!(
+                                    "(after reconnect) In RedisStore::update_data::noversion (expiry) for {redis_key}"
+                                )
+                            })?
+                    }
+                    Err(err) => {
+                        return Err(Error::from(err)).err_tip(|| {
+                            format!(
+                                "In RedisStore::update_data::noversion (expiry) for {redis_key}"
+                            )
+                        });
+                    }
+                };
+                if expiry_result != 1 {
+                    warn!(%redis_key, seconds, "Wasn't able to set expiry for Redis key");
                 }
             }
             // If we have a publish channel configured, send a notice that the key has been set.
@@ -3042,14 +3171,76 @@ where
     >
     where
         K: SchedulerIndexProvider + SchedulerStoreDecodeTo + Send,
+        <K as SchedulerStoreDecodeTo>::DecodeOutput: Send,
     {
+        self.search_by_index_prefix_tracked(index)
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    async fn search_by_index_prefix_tracked<K>(
+        &self,
+        index: K,
+    ) -> Result<
+        (
+            impl Stream<Item = Result<<K as SchedulerStoreDecodeTo>::DecodeOutput, Error>> + Send,
+            ListingCompleteness,
+        ),
+        Error,
+    >
+    where
+        K: SchedulerIndexProvider + SchedulerStoreDecodeTo + Send,
+        <K as SchedulerStoreDecodeTo>::DecodeOutput: Send,
+    {
+        type AggregateRowStream =
+            Pin<Box<dyn Stream<Item = Result<FtAggregateItem, RedisError>> + Send>>;
+
+        struct SearchState<'a, C, M>
+        where
+            C: ConnectionLike + Clone,
+            M: RedisManager<C>,
+        {
+            rows: Option<AggregateRowStream>,
+            index_value: String,
+            may_restart: bool,
+            store: &'a RedisStore<C, M>,
+            /// Row count of the first window when it stopped short of
+            /// `RediSearch`'s `total_results` (i.e. hit `MAXAGGREGATERESULTS`).
+            window_cap: Option<usize>,
+            /// Sort-key boundary passed to the current window's `FILTER`, plus
+            /// the raw `data` payloads already yielded at that exact sort key
+            /// so equal-key ties across a window boundary are neither skipped
+            /// nor duplicated.
+            prev_boundary: Option<String>,
+            prev_boundary_seen: HashSet<Bytes>,
+            /// Latest sort key and raw `data` payloads yielded in this window.
+            last_sort_key: Option<String>,
+            current_boundary_seen: HashSet<Bytes>,
+            /// Per-listing completeness flag for this stream alone.
+            completeness: ListingCompleteness,
+        }
+
         let index_value = index.index_value().into_owned();
         try_sanitize(index_value.as_str())
             .then_some(())
             .err_tip(|| {
                 format!("In RedisStore::search_by_index_prefix::try_sanitize - {index_value:?}")
             })?;
-        let rows = self.open_index_rows::<K>(&index_value).await?;
+        let rows = self.open_index_rows::<K>(&index_value, None).await?;
+        let completeness = ListingCompleteness::new();
+        let initial_state = SearchState {
+            rows: Some(rows),
+            index_value,
+            may_restart: true,
+            store: self,
+            window_cap: None,
+            prev_boundary: None,
+            prev_boundary_seen: HashSet::new(),
+            last_sort_key: None,
+            current_boundary_seen: HashSet::new(),
+            completeness: completeness.clone(),
+        };
+
         // Retiring a migrated index closes the cursors other processes still
         // hold on it, and that failure arrives on whatever page this reader
         // asks for next — past open_index_rows' initial-aggregate recovery.
@@ -3057,132 +3248,228 @@ where
         // once: rows already seen come again, which readers of the queue
         // tolerate (every row names an action whose state is checked on
         // use), where erroring out here fails the caller's whole pass.
-        let stream = futures::stream::unfold(
-            (Some(rows), index_value, true, self),
-            move |(mut rows, index_value, mut may_restart, store)| async move {
-                loop {
-                    match rows.as_mut()?.next().await {
-                        Some(Ok(row)) => {
-                            return Some((Ok(row), (rows, index_value, may_restart, store)));
+        //
+        // When a sorted aggregate hits `RediSearch`'s `MAXAGGREGATERESULTS`
+        // cap (commonly 10,000), continue with a follow-up `FILTER` window
+        // anchored at the last emitted sort key so deep queues past the cap
+        // are still scanned completely in sort order.
+        let stream = futures::stream::unfold(initial_state, move |mut state| async move {
+            loop {
+                match state.rows.as_mut()?.next().await {
+                    Some(Ok(FtAggregateItem::Row(raw_redis_map))) => {
+                        if matches!(raw_redis_map, Value::Int(_)) {
+                            continue;
                         }
-                        Some(Err(err))
-                            if may_restart
-                                && store.migrate_temporary_indexes
-                                && is_cursor_lost(&err) =>
-                        {
-                            may_restart = false;
-                            info!(
-                                %index_value,
-                                ?err,
-                                "A page read lost its index or cursor (an index another \
-                                 process retired loses both); starting the read over"
-                            );
-                            store.forget_index_name::<K>();
-                            match store.open_index_rows::<K>(&index_value).await {
-                                Ok(reopened) => rows = Some(reopened),
-                                Err(reopen_err) => {
-                                    return Some((
-                                        Err(reopen_err.merge(err)),
-                                        (None, index_value, may_restart, store),
-                                    ));
+                        let Some(redis_map) = raw_redis_map.as_sequence() else {
+                            return Some((
+                                Err(Error::new(
+                                    Code::Internal,
+                                    format!("Non-array from ft_aggregate: {raw_redis_map:?}"),
+                                )),
+                                state,
+                            ));
+                        };
+                        let mut redis_map_iter = redis_map.iter();
+                        let mut bytes_data: Option<Bytes> = None;
+                        let mut version: Option<i64> = None;
+                        let mut row_sort_key: Option<String> = None;
+                        let mut parse_err: Option<Error> = None;
+                        while let Some(key) = redis_map_iter.next() {
+                            let value = redis_map_iter.next().unwrap();
+                            let Value::BulkString(k) = key else {
+                                parse_err = Some(Error::new(
+                                    Code::Internal,
+                                    format!("Non-BulkString key from ft_aggregate: {key:?}"),
+                                ));
+                                break;
+                            };
+                            let Ok(str_key) = str::from_utf8(k) else {
+                                parse_err = Some(Error::new(
+                                    Code::Internal,
+                                    format!("Non-utf8 key from ft_aggregate: {key:?}"),
+                                ));
+                                break;
+                            };
+                            let Value::BulkString(v) = value else {
+                                parse_err = Some(Error::new(
+                                    Code::Internal,
+                                    format!("Non-BulkString value from ft_aggregate: {key:?}"),
+                                ));
+                                break;
+                            };
+                            match str_key {
+                                DATA_FIELD_NAME => {
+                                    bytes_data = Some(v.clone().into());
+                                }
+                                VERSION_FIELD_NAME => {
+                                    let Ok(str_v) = str::from_utf8(v) else {
+                                        parse_err = Some(Error::new(
+                                            Code::Internal,
+                                            format!(
+                                                "Non-utf8 version value from ft_aggregate: {v:?}"
+                                            ),
+                                        ));
+                                        break;
+                                    };
+                                    let Ok(raw_version) = str_v.parse::<i64>() else {
+                                        parse_err = Some(Error::new(
+                                            Code::Internal,
+                                            format!(
+                                                "Non-integer version value from ft_aggregate: {str_v:?}"
+                                            ),
+                                        ));
+                                        break;
+                                    };
+                                    version = Some(raw_version);
+                                }
+                                other => {
+                                    if K::MAYBE_SORT_KEY == Some(other) {
+                                        if let Ok(sk) = str::from_utf8(v) {
+                                            row_sort_key = Some(sk.to_string());
+                                        }
+                                    } else {
+                                        parse_err = Some(Error::new(
+                                            Code::Internal,
+                                            format!("Extra keys from ft_aggregate: {other}"),
+                                        ));
+                                        break;
+                                    }
                                 }
                             }
                         }
-                        Some(Err(err)) => {
+                        if let Some(err) = parse_err {
+                            return Some((Err(err), state));
+                        }
+                        let Some(found_bytes_data) = bytes_data else {
                             return Some((
-                                Err(Error::from(err)).err_tip(
-                                    || "Error in stream of in RedisStore::search_by_index_prefix",
-                                ),
-                                (None, index_value, may_restart, store),
+                                Err(Error::new(
+                                    Code::Internal,
+                                    format!(
+                                        "Missing '{DATA_FIELD_NAME}' in ft_aggregate, got: {raw_redis_map:?}"
+                                    ),
+                                )),
+                                state,
                             ));
-                        }
-                        None => return None,
-                    }
-                }
-            },
-        );
-
-        Ok(stream.filter_map(|result| async move {
-            let raw_redis_map = match result {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-
-            if matches!(raw_redis_map, Value::Int(_)) {
-                return None;
-            }
-
-            let Some(redis_map) = raw_redis_map.as_sequence() else {
-                return Some(Err(Error::new(
-                    Code::Internal,
-                    format!("Non-array from ft_aggregate: {raw_redis_map:?}"),
-                )));
-            };
-            let mut redis_map_iter = redis_map.iter();
-            let mut bytes_data: Option<Bytes> = None;
-            let mut version: Option<i64> = None;
-            while let Some(key) = redis_map_iter.next() {
-                let value = redis_map_iter.next().unwrap();
-                let Value::BulkString(k) = key else {
-                    return Some(Err(Error::new(
-                        Code::Internal,
-                        format!("Non-BulkString key from ft_aggregate: {key:?}"),
-                    )));
-                };
-                let Ok(str_key) = str::from_utf8(k) else {
-                    return Some(Err(Error::new(
-                        Code::Internal,
-                        format!("Non-utf8 key from ft_aggregate: {key:?}"),
-                    )));
-                };
-                let Value::BulkString(v) = value else {
-                    return Some(Err(Error::new(
-                        Code::Internal,
-                        format!("Non-BulkString value from ft_aggregate: {key:?}"),
-                    )));
-                };
-                match str_key {
-                    DATA_FIELD_NAME => {
-                        bytes_data = Some(v.clone().into());
-                    }
-                    VERSION_FIELD_NAME => {
-                        let Ok(str_v) = str::from_utf8(v) else {
-                            return Some(Err(Error::new(
-                                Code::Internal,
-                                format!("Non-utf8 version value from ft_aggregate: {v:?}"),
-                            )));
                         };
-                        let Ok(raw_version) = str_v.parse::<i64>() else {
-                            return Some(Err(Error::new(
-                                Code::Internal,
-                                format!("Non-integer version value from ft_aggregate: {str_v:?}"),
-                            )));
-                        };
-                        version = Some(raw_version);
+                        if let Some(sk) = row_sort_key {
+                            if state.prev_boundary.as_deref() == Some(sk.as_str())
+                                && state.prev_boundary_seen.contains(&found_bytes_data)
+                            {
+                                continue;
+                            }
+                            if state.last_sort_key.as_deref() != Some(sk.as_str()) {
+                                state.last_sort_key = Some(sk);
+                                state.current_boundary_seen.clear();
+                            }
+                            state.current_boundary_seen.insert(found_bytes_data.clone());
+                        }
+                        return Some((
+                            K::decode(version.unwrap_or(0), found_bytes_data)
+                                .err_tip(|| "In RedisStore::search_by_index_prefix::decode"),
+                            state,
+                        ));
                     }
-                    other => {
-                        if K::MAYBE_SORT_KEY == Some(other) {
-                            // ignore sort keys
-                        } else {
-                            return Some(Err(Error::new(
-                                Code::Internal,
-                                format!("Extra keys from ft_aggregate: {other}"),
-                            )));
+                    Some(Ok(FtAggregateItem::WindowEnd {
+                        total,
+                        raw_count,
+                        dropped_rows,
+                    })) => {
+                        if dropped_rows > 0 {
+                            state.completeness.mark_incomplete();
+                        }
+                        let capped = match state.window_cap {
+                            None => {
+                                let hit = raw_count > 0
+                                    && i64::try_from(raw_count).is_ok_and(|c| c < total);
+                                if hit {
+                                    state.window_cap = Some(raw_count);
+                                }
+                                hit
+                            }
+                            Some(cap) => raw_count >= cap,
+                        };
+                        if capped
+                            && let Some(sort_key_field) = K::MAYBE_SORT_KEY
+                            && let Some(next_boundary) = state.last_sort_key.take()
+                            && state.prev_boundary.as_deref() != Some(next_boundary.as_str())
+                            && !next_boundary.contains(['"', '\\'])
+                        {
+                            let op = if K::SORT_DESCENDING { "<=" } else { ">=" };
+                            let filter = format!("@{sort_key_field} {op} \"{next_boundary}\"");
+                            state.prev_boundary = Some(next_boundary);
+                            state.prev_boundary_seen =
+                                core::mem::take(&mut state.current_boundary_seen);
+                            match state
+                                .store
+                                .open_index_rows::<K>(&state.index_value, Some(filter))
+                                .await
+                            {
+                                Ok(next_rows) => {
+                                    state.rows = Some(next_rows);
+                                    continue;
+                                }
+                                Err(err) => {
+                                    state.completeness.mark_incomplete();
+                                    state.rows = None;
+                                    return Some((Err(err), state));
+                                }
+                            }
+                        }
+                        if capped {
+                            // Hit the aggregate cap without being able to advance a
+                            // keyset window (e.g. an unsorted index or identical sort
+                            // keys across the whole window), so the scan stopped short.
+                            state.completeness.mark_incomplete();
+                        }
+                        return None;
+                    }
+                    Some(Err(err))
+                        if state.may_restart
+                            && state.store.migrate_temporary_indexes
+                            && is_cursor_lost(&err) =>
+                    {
+                        state.may_restart = false;
+                        state.window_cap = None;
+                        state.prev_boundary = None;
+                        state.prev_boundary_seen.clear();
+                        state.last_sort_key = None;
+                        state.current_boundary_seen.clear();
+                        info!(
+                            index_value = %state.index_value,
+                            ?err,
+                            "A page read lost its index or cursor (an index another \
+                             process retired loses both); starting the read over"
+                        );
+                        state.store.forget_index_name::<K>();
+                        match state
+                            .store
+                            .open_index_rows::<K>(&state.index_value, None)
+                            .await
+                        {
+                            Ok(reopened) => state.rows = Some(reopened),
+                            Err(reopen_err) => {
+                                state.completeness.mark_incomplete();
+                                state.rows = None;
+                                return Some((Err(reopen_err.merge(err)), state));
+                            }
                         }
                     }
+                    Some(Err(err)) => {
+                        state.completeness.mark_incomplete();
+                        state.rows = None;
+                        return Some((
+                            Err(Error::from(err)).err_tip(
+                                || "Error in stream of in RedisStore::search_by_index_prefix",
+                            ),
+                            state,
+                        ));
+                    }
+                    None => return None,
                 }
             }
-            let Some(found_bytes_data) = bytes_data else {
-                return Some(Err(Error::new(
-                    Code::Internal,
-                    format!("Missing '{DATA_FIELD_NAME}' in ft_aggregate, got: {raw_redis_map:?}"),
-                )));
-            };
-            Some(
-                K::decode(version.unwrap_or(0), found_bytes_data)
-                    .err_tip(|| "In RedisStore::search_by_index_prefix::decode"),
-            )
-        }))
+        });
+
+        Ok((stream, completeness))
     }
 
     async fn count_by_index_prefix<K>(&self, index: K) -> Result<u64, Error>
@@ -3228,6 +3515,99 @@ where
         }
     }
 
+    async fn get_many_and_decode<K>(
+        &self,
+        keys: Vec<K>,
+    ) -> Vec<Result<Option<K::DecodeOutput>, Error>>
+    where
+        K: SchedulerStoreKeyProvider + SchedulerStoreDecodeTo + Send,
+        K::DecodeOutput: Send,
+    {
+        // One permit and one pipeline at a time, even if a caller supplies
+        // more than a page. Do not turn a queue burst into one independently
+        // pending request per action on the multiplexed connection.
+        const BATCH_SIZE: usize = 128;
+        let keys: Vec<_> = keys.into_iter().map(|key| key.get_key()).collect();
+        let mut results = Vec::with_capacity(keys.len());
+        for batch in keys.chunks(BATCH_SIZE) {
+            let mut pipeline = pipe();
+            for key in batch {
+                pipeline
+                    .cmd("HMGET")
+                    .arg(self.encode_key(key).as_ref())
+                    .arg(&[VERSION_FIELD_NAME, DATA_FIELD_NAME]);
+            }
+            let read = async {
+                let mut client = self.get_client().await?;
+                let mut separate_commands = false;
+                for attempt in 1..=MAX_REDIS_RETRY_ATTEMPTS {
+                    let response = async {
+                        if separate_commands {
+                            // Cluster connections can reject a pipeline
+                            // spanning hash slots. Preserve the existing
+                            // per-key routing without changing key names or
+                            // acquiring another permit while holding this one.
+                            let mut values = Vec::with_capacity(batch.len());
+                            for command in pipeline.cmd_iter() {
+                                values.push(
+                                    command
+                                        .query_async::<Vec<Value>>(&mut client.connection_manager)
+                                        .await?,
+                                );
+                            }
+                            Ok(values)
+                        } else {
+                            pipeline
+                                .query_async::<Vec<Vec<Value>>>(&mut client.connection_manager)
+                                .await
+                        }
+                    }
+                    .await;
+                    match response {
+                        Ok(values) => return Ok(values),
+                        Err(err)
+                            if !separate_commands
+                                && attempt < MAX_REDIS_RETRY_ATTEMPTS
+                                && err.kind()
+                                    == redis::ErrorKind::Server(
+                                        redis::ServerErrorKind::CrossSlot,
+                                    ) =>
+                        {
+                            separate_commands = true;
+                        }
+                        Err(err)
+                            if attempt < MAX_REDIS_RETRY_ATTEMPTS
+                                && is_retryable_redis_error(&err) =>
+                        {
+                            client.reconnect(&self.connection_manager).await?;
+                            sleep(Duration::from_secs_f32(DEFAULT_RETRY_DELAY)).await;
+                        }
+                        Err(err) => return Err(Error::from(err)),
+                    }
+                }
+                unreachable!("the last attempt returns its error")
+            }
+            .await;
+            match read {
+                Ok(values) if values.len() == batch.len() => {
+                    results.extend(
+                        values
+                            .iter()
+                            .map(|value| decode_scheduler_value::<K>(value)),
+                    );
+                }
+                Ok(_) => results.extend((0..batch.len()).map(|_| {
+                    Err(make_err!(
+                        Code::Internal,
+                        "Wrong number of batched Redis read replies"
+                    ))
+                })),
+                Err(err) => results.extend((0..batch.len()).map(|_| Err(err.clone()))),
+            }
+        }
+        results
+    }
+
     async fn get_and_decode<K>(
         &self,
         key: K,
@@ -3268,30 +3648,26 @@ where
                 }
             }
         };
-        let Some(Value::BulkString(data)) = results.get(1) else {
-            return Ok(None);
-        };
-        #[allow(clippy::get_first)]
-        let version = if let Some(raw_v) = results.get(0) {
-            match raw_v {
-                Value::Int(v) => *v,
-                Value::BulkString(v) => i64::from_str(str::from_utf8(v).expect("utf-8 bulkstring"))
-                    .expect("integer bulkstring"),
-                Value::Nil => 0,
-                _ => {
-                    warn!(?raw_v, "Non-integer version!");
-                    0
-                }
-            }
-        } else {
-            0
-        };
-        Ok(Some(
-            K::decode(version, Bytes::from(data.clone())).err_tip(|| {
-                format!("In RedisStore::get_with_version::notversioned::decode {key}")
-            })?,
-        ))
+        decode_scheduler_value::<K>(&results)
+            .err_tip(|| format!("In RedisStore::get_and_decode {key}"))
     }
+}
+
+fn decode_scheduler_value<K: SchedulerStoreDecodeTo>(
+    results: &[Value],
+) -> Result<Option<K::DecodeOutput>, Error> {
+    let Some(Value::BulkString(data)) = results.get(1) else {
+        return Ok(None);
+    };
+    let version = match results.first() {
+        Some(Value::Int(version)) => *version,
+        Some(Value::BulkString(version)) => str::from_utf8(version)
+            .err_tip(|| "Non-UTF8 scheduler version")?
+            .parse::<i64>()
+            .err_tip(|| "Non-integer scheduler version")?,
+        _ => 0,
+    };
+    K::decode(version, Bytes::from(data.clone())).map(Some)
 }
 
 #[cfg(test)]
@@ -3342,7 +3718,7 @@ mod psubscribe_reconnect_race_tests {
     }
 
     /// Parses one RESP command (array of bulk strings) from the client.
-    async fn parse_command(stream: &mut TcpStream) -> Option<Vec<String>> {
+    pub(super) async fn parse_command(stream: &mut TcpStream) -> Option<Vec<String>> {
         let header = read_line(stream).await?;
         if !header.starts_with('*') {
             return Some(vec![header]);
@@ -3469,7 +3845,7 @@ mod psubscribe_reconnect_race_tests {
             // Keep the push receiver alive for the whole test.
             let (push_tx, _push_rx) = tokio::sync::mpsc::unbounded_channel();
             let url = format!("redis://127.0.0.1:{port}/?protocol=resp3");
-            let connect_func = Box::new(move || {
+            let connect_func = Box::new(move |_lost| {
                 let url = url.clone();
                 let push_tx = push_tx.clone();
                 Box::pin(async move {
@@ -3533,6 +3909,225 @@ mod psubscribe_reconnect_race_tests {
                  subscribed to {conn1_patterns:?}; keyspace notifications for \
                  \"pat\" are silently lost until the next reconnect",
             );
+        });
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "deterministic in-test RESP servers need a hand-built runtime and raw spawns"
+)]
+mod sentinel_reresolve_tests {
+    use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+    use core::time::Duration;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use nativelink_config::stores::{RedisMode, RedisSpec};
+    use redis::AsyncCommands;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{Notify, watch};
+
+    use super::psubscribe_reconnect_race_tests::parse_command;
+    use super::{RERESOLVE_RETRY_AFTER, RedisManager, RedisStore};
+
+    /// A fake node: the sentinel names the node on `master_port`; a data node
+    /// answers GET with its own name.
+    struct Node {
+        name: &'static str,
+        master_port: Arc<AtomicU16>,
+        script_hash: String,
+        accepted: AtomicUsize,
+        accepted_notify: Notify,
+        drop_all: watch::Sender<u32>,
+        /// Reads commands but never answers, like a sentinel that is down.
+        silent: AtomicBool,
+    }
+
+    fn bulk(s: &str) -> String {
+        format!("${}\r\n{s}\r\n", s.len())
+    }
+
+    async fn serve(mut stream: TcpStream, node: Arc<Node>) {
+        let mut dropped = node.drop_all.subscribe();
+        loop {
+            let cmd = tokio::select! {
+                cmd = parse_command(&mut stream) => cmd,
+                _ = dropped.changed() => return,
+            };
+            let Some(cmd) = cmd else { return };
+            if node.silent.load(Ordering::Acquire) {
+                continue;
+            }
+            let reply = match cmd.first().map(|c| c.to_ascii_uppercase()).as_deref() {
+                Some("HELLO") => "%3\r\n$6\r\nserver\r\n$5\r\nredis\r\n$7\r\nversion\r\n$5\r\n7.4.0\r\n$5\r\nproto\r\n:3\r\n".to_string(),
+                Some("SENTINEL") => format!(
+                    "*1\r\n%4\r\n{}{}{}{}{}:{}\r\n{}{}",
+                    bulk("name"),
+                    bulk("master"),
+                    bulk("ip"),
+                    bulk("127.0.0.1"),
+                    bulk("port"),
+                    node.master_port.load(Ordering::Acquire),
+                    bulk("flags"),
+                    bulk("master"),
+                ),
+                Some("ROLE") => "*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n".to_string(),
+                Some("SCRIPT") => bulk(&node.script_hash),
+                Some("GET") => bulk(node.name),
+                _ => "+OK\r\n".to_string(),
+            };
+            if stream.write_all(reply.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn start(name: &'static str, master_port: Arc<AtomicU16>) -> (Arc<Node>, u16) {
+        let node = Arc::new(Node {
+            name,
+            master_port,
+            script_hash: redis::Script::new(super::LUA_VERSION_SET_SCRIPT)
+                .get_hash()
+                .to_string(),
+            accepted: AtomicUsize::new(0),
+            accepted_notify: Notify::new(),
+            drop_all: watch::channel(0).0,
+            silent: AtomicBool::new(false),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepting = node.clone();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                accepting.accepted.fetch_add(1, Ordering::AcqRel);
+                accepting.accepted_notify.notify_one();
+                tokio::spawn(serve(stream, accepting.clone()));
+            }
+        });
+        (node, port)
+    }
+
+    /// The master's connection drops, the sentinels now name another node,
+    /// and the old address answers again, as when the old master's pod is
+    /// replaced after a failover. redis-rs reopens its connection to the old
+    /// address on its own; the store must ask the sentinels instead of reading
+    /// from whatever answers there.
+    #[test]
+    fn reresolves_the_master_after_its_connection_drops() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let master_port = Arc::new(AtomicU16::new(0));
+            let (old, old_port) = start("old", master_port.clone()).await;
+            let (_new, new_port) = start("new", master_port.clone()).await;
+            let (_sentinel, sentinel_port) = start("sentinel", master_port.clone()).await;
+            master_port.store(old_port, Ordering::Release);
+
+            let store = RedisStore::new_standard(RedisSpec {
+                addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
+                mode: RedisMode::Sentinel,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let get = || async {
+                let (mut connection, _) = store.connection_manager.get_connection().await.unwrap();
+                connection.get::<_, String>("key").await.unwrap()
+            };
+            assert_eq!(get().await, "old");
+
+            master_port.store(new_port, Ordering::Release);
+            let before = old.accepted.load(Ordering::Acquire);
+            old.drop_all.send_modify(|generation| *generation += 1);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while old.accepted.load(Ordering::Acquire) <= before {
+                    old.accepted_notify.notified().await;
+                }
+            })
+            .await
+            .expect("redis-rs never reopened its connection to the old address");
+
+            assert_eq!(
+                get().await,
+                "new",
+                "the store read from the old master's address after its connection dropped, \
+                 instead of asking the sentinels for the master again"
+            );
+        });
+    }
+
+    /// While no sentinel answers, callers that need the master at the same
+    /// time share one failed attempt instead of each waiting for their own in
+    /// turn. Once a sentinel answers again, the first caller after the backoff
+    /// finds the new master.
+    #[test]
+    fn callers_share_a_failed_reresolve_and_recover_after_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let master_port = Arc::new(AtomicU16::new(0));
+            let (old, old_port) = start("old", master_port.clone()).await;
+            let (_new, new_port) = start("new", master_port.clone()).await;
+            let (sentinel, sentinel_port) = start("sentinel", master_port.clone()).await;
+            master_port.store(old_port, Ordering::Release);
+
+            let store = RedisStore::new_standard(RedisSpec {
+                addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
+                mode: RedisMode::Sentinel,
+                connection_timeout_ms: 300,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+            sentinel.silent.store(true, Ordering::Release);
+            master_port.store(new_port, Ordering::Release);
+            let before = old.accepted.load(Ordering::Acquire);
+            old.drop_all.send_modify(|generation| *generation += 1);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while old.accepted.load(Ordering::Acquire) <= before {
+                    old.accepted_notify.notified().await;
+                }
+            })
+            .await
+            .expect("redis-rs never reopened its connection to the old address");
+
+            let attempts = sentinel.accepted.load(Ordering::Acquire);
+            let started = Instant::now();
+            let waits = futures::future::join_all((0..10).map(|_| async {
+                let result = store.connection_manager.get_connection().await;
+                (result.is_err(), started.elapsed())
+            }))
+            .await;
+            for (failed, waited) in waits {
+                assert!(
+                    failed,
+                    "a caller got a connection with no sentinel answering"
+                );
+                assert!(
+                    waited < Duration::from_secs(1),
+                    "a caller waited {waited:?} behind other callers' attempts"
+                );
+            }
+            assert!(store.connection_manager.get_connection().await.is_err());
+            assert_eq!(
+                sentinel.accepted.load(Ordering::Acquire) - attempts,
+                1,
+                "callers made their own attempts instead of sharing one"
+            );
+
+            sentinel.silent.store(false, Ordering::Release);
+            tokio::time::sleep(RERESOLVE_RETRY_AFTER).await;
+            let (mut connection, _) = store.connection_manager.get_connection().await.unwrap();
+            assert_eq!(connection.get::<_, String>("key").await.unwrap(), "new");
         });
     }
 }

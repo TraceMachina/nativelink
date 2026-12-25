@@ -365,16 +365,25 @@ pub struct SimpleSpec {
     /// then fills the room that opens with newer, smaller actions, so no
     /// worker ever drains for it. With this set, once such an action has
     /// waited `hold_after_s` and fits no busy worker until more than one
-    /// of that worker's actions finish (one finishing would make room for
-    /// an action that is only waiting its turn), the scheduler picks a
-    /// worker that would fit it idle and offers it nothing else until a
-    /// worker takes the action, it leaves the queue, or `max_hold_s`
-    /// passes. An action no connected worker would fit even idle gets no
-    /// hold. Each scheduler replica holds only workers connected to it;
-    /// replicas sharing a queue take turns per action, by a hash of the
-    /// action over the replicas whose workers would fit it as the fleet
-    /// census last read them, so one worker is held for it fleet-wide.
-    /// While a replica cannot read the census it holds on its own.
+    /// of that worker's actions finish, the scheduler picks a worker that
+    /// would fit it idle and offers it nothing else until a worker takes
+    /// the action, it leaves the queue, or `max_hold_s` passes. An action
+    /// one completion would make room for is waiting its turn and gets no
+    /// hold while turns are given. It gets one once the turn is not
+    /// coming: some worker that could run it has, since the action had
+    /// waited `hold_after_s`, given actions that joined the queue later
+    /// and are no more urgent enough room to have held it, whether they
+    /// joined before that moment or after. That is the case for every
+    /// queued action of a size while one of that size still runs
+    /// somewhere. An action no connected worker would fit even idle gets
+    /// no hold. Each scheduler replica holds only workers connected to
+    /// it; replicas sharing a queue take turns per action, by a hash of
+    /// the action over the replicas whose workers would fit it as the
+    /// fleet census last read them, so one worker is held for it
+    /// fleet-wide. A replica whose own workers go on giving such room
+    /// away while the turn is another's holds for the action itself once
+    /// that replica has had `max_hold_s` to. While a replica cannot read
+    /// the census it holds on its own.
     /// Default: unset (off)
     #[serde(default)]
     pub reservation_hold: Option<ReservationHoldSpec>,
@@ -516,6 +525,16 @@ pub struct GrpcSpec {
     /// build metadata) are always forwarded.
     #[serde(default)]
     pub forward_headers: Vec<String>,
+
+    /// Seconds to wait for the upstream to answer a call, or to start the
+    /// stream of an Execute or `WaitExecution`, before giving it up. A
+    /// `WaitExecution` or capabilities call given up is tried again. An
+    /// Execute is not, since the upstream may have queued it already and
+    /// an action with `do_not_cache` set would run twice; the client gets
+    /// `DeadlineExceeded` instead.
+    /// Default: 30 seconds
+    #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
+    pub answer_timeout_s: u64,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -563,6 +582,9 @@ pub struct PlatformPropertyReplacement {
 pub enum PropertyModification {
     /// Add a property to the action properties.
     Add(PlatformPropertyAddition),
+    /// Add a property only when the action does not set it, keeping the
+    /// action's own value when it does.
+    Default(PlatformPropertyAddition),
     /// Remove a named property from the action.
     Remove(String),
     /// If a property is found, then replace it with another one.
@@ -590,6 +612,10 @@ const fn default_historical_resource_refresh_interval_s() -> u64 {
 
 const fn default_historical_resource_headroom_percent() -> u64 {
     20
+}
+
+const fn default_historical_resource_mnemonic_fallback() -> bool {
+    true
 }
 
 const fn default_historical_resource_window_days() -> u64 {
@@ -924,6 +950,20 @@ pub struct HistoricalResourceSpec {
     #[serde(default)]
     pub learn_from_workers: bool,
 
+    /// Whether an action that nothing more specific sizes takes the size of
+    /// its mnemonic alone, across every target. For a broad mnemonic such as
+    /// `TestRunner` that is the size of the heaviest targets, which a new
+    /// target reserves until it has been measured itself. False skips that
+    /// step, in the learned sizes and in `hints_file` alike: the action goes
+    /// to `class_by_mnemonic`, `class_by_timeout`, `default_class` or
+    /// `cold_start`. Set one of those with it, or the action reserves
+    /// nothing. An action whose client names a mnemonic and no target is
+    /// learned by its mnemonic only, so with false it always takes those
+    /// rules.
+    /// Default: true
+    #[serde(default = "default_historical_resource_mnemonic_fallback")]
+    pub mnemonic_fallback: bool,
+
     /// JSON hints file. With learning disabled, reload it at `refresh_interval_s`
     /// and preserve the last usable hints if a reload fails. In learning mode,
     /// seed the scheduler's sketch from it, read
@@ -1125,6 +1165,107 @@ pub struct HistoricalResourceSpec {
     #[serde(default)]
     pub cold_start: Option<ColdStartSpec>,
 
+    /// Places an action whose inputs are large on a worker that has run it
+    /// before, so the worker finds most of those inputs in its local store
+    /// instead of downloading them again. Requires `learn_from_workers`:
+    /// what each worker fetched is learned from the usage it reports.
+    ///
+    /// Worker affinity is licensed under the Business Source License 1.1
+    /// and requires an enterprise license agreement for shared, production
+    /// or commercial use; see `nativelink-scheduler/src/worker_affinity.rs`.
+    /// Unset turns it off.
+    #[serde(default)]
+    pub worker_affinity: Option<WorkerAffinitySpec>,
+
     /// The nested scheduler to use after applying resource hints.
     pub scheduler: Box<SchedulerSpec>,
+}
+
+const fn default_worker_affinity_candidates() -> usize {
+    3
+}
+
+const fn default_worker_affinity_min_input_bytes() -> u64 {
+    1 << 30
+}
+
+const fn default_worker_affinity_max_wait_s() -> u64 {
+    60
+}
+
+const fn default_worker_affinity_max_keys() -> usize {
+    100_000
+}
+
+/// Worker affinity for actions with large inputs, under
+/// `historical_resource`. Licensed under the Business Source License 1.1;
+/// see `worker_affinity`.
+///
+/// An action's key is its target and mnemonic, or its command when the
+/// client names no target; never a mnemonic alone, which would send a whole
+/// class of actions to the same few workers. A key whose runs on workers
+/// that had not run it fetched at least `min_input_bytes` from the CAS is
+/// offered first to at most `candidates` workers that could take it: the
+/// ones that ran it most recently, then, to fill the set, workers chosen by
+/// a stable hash of the key, so repeated runs converge on the same few.
+/// When none of them is free and another worker is, the action waits only
+/// if one of them holds its inputs, and never longer than `max_wait_s` nor
+/// longer than its inputs took to fetch on a cold worker, since waiting
+/// longer than the download it saves is a loss. After that any worker that
+/// can run it may take it.
+#[derive(Deserialize, Serialize, Debug, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct WorkerAffinitySpec {
+    /// The most workers an action is preferred on. 1 to 16.
+    /// Default: 3
+    #[serde(
+        default = "default_worker_affinity_candidates",
+        deserialize_with = "convert_numeric_with_shellexpand"
+    )]
+    pub candidates: usize,
+
+    /// The input bytes a key's runs on cold workers must fetch from the CAS
+    /// for the key to get affinity. Bytes already in the worker's local
+    /// store do not count, so a toolchain every worker holds does not turn
+    /// it on. Only runs on workers that had not run the key measure it, each
+    /// new one weighing half: a warm worker reporting few bytes is the
+    /// affinity working and must not switch it off.
+    /// Default: 1 GiB
+    #[serde(
+        default = "default_worker_affinity_min_input_bytes",
+        deserialize_with = "convert_data_size_with_shellexpand"
+    )]
+    pub min_input_bytes: u64,
+
+    /// The longest an action waits for a preferred worker while another
+    /// could run it, counted from when it was last queued. Also capped by
+    /// the key's input fetch time on cold workers. Zero never waits: a
+    /// preferred worker is chosen only when one is free.
+    /// Default: 60 seconds
+    #[serde(
+        default = "default_worker_affinity_max_wait_s",
+        deserialize_with = "convert_duration_with_shellexpand"
+    )]
+    pub max_wait_s: u64,
+
+    /// The most keys remembered; the least recently run is forgotten first.
+    /// A key not run within the resource window is forgotten as well.
+    /// Default: 100000
+    #[serde(
+        default = "default_worker_affinity_max_keys",
+        deserialize_with = "convert_numeric_with_shellexpand"
+    )]
+    pub max_keys: usize,
+}
+
+impl Default for WorkerAffinitySpec {
+    fn default() -> Self {
+        Self {
+            candidates: default_worker_affinity_candidates(),
+            min_input_bytes: default_worker_affinity_min_input_bytes(),
+            max_wait_s: default_worker_affinity_max_wait_s(),
+            max_keys: default_worker_affinity_max_keys(),
+        }
+    }
 }

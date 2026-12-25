@@ -28,7 +28,10 @@ writeShellScriptBin "local-image-test" ''
     # so we can run --debug on skopeo
     # nix run .#$1.copyTo docker-daemon:''${IMAGE_TARGET}
     nix build .#$1
-    ${skopeo}/bin/skopeo --debug --insecure-policy copy nix:''${IMAGE} docker-daemon:''${IMAGE_TARGET}
+    # skopeo ignores DOCKER_HOST, which dive, trivy and Buildkite's warm agents use.
+    ${skopeo}/bin/skopeo --debug --insecure-policy copy \
+      ''${DOCKER_HOST:+--dest-daemon-host=$DOCKER_HOST} \
+      nix:''${IMAGE} docker-daemon:''${IMAGE_TARGET}
   fi
 
   # Ensure that the image has minimal closure size.

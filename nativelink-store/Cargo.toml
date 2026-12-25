@@ -4,7 +4,7 @@ lints.workspace = true
 [package]
 edition = "2024"
 name = "nativelink-store"
-version = "1.9.0"
+version = "1.10.2"
 
 [dependencies]
 nativelink-config = { path = "../nativelink-config" }
@@ -111,7 +111,7 @@ reqwest-middleware = { version = "0.5", default-features = false }
 rustls = { version = "0.23.27", default-features = false, features = ["ring"] }
 rustls-pki-types = { version = "1.13.1", default-features = false }
 serde = { version = "1.0.219", default-features = false }
-serde_json = { version = "1.0.140", default-features = false }
+serde_json = { version = "1.0.157", default-features = false }
 sha2 = { version = "0.10.8", default-features = false }
 tokio = { version = "1.53.3", features = [
   "fs",
@@ -141,10 +141,6 @@ wincode = { version = "0.5.4", default-features = false, features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { version = "0.2.177", default-features = false }
-
-[build-dependencies]
-# Compiles aws_lc_musl_shims.c for musl targets; see that file.
-cc = { version = "1.2", default-features = false }
 
 [dev-dependencies]
 nativelink-macro = { path = "../nativelink-macro" }
@@ -178,7 +174,7 @@ rand = { version = "0.9.0", default-features = false, features = [
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
 redis-test = { version = "1.0.0", default-features = false, features = ["aio"] }
 rlimit = { version = "0.10.2", default-features = false }
-serde_json = { version = "1.0.140", default-features = false }
+serde_json = { version = "1.0.157", default-features = false }
 tar = { version = "0.4.44", default-features = false }
 tempfile = { version = "3.8.1", default-features = false }
 tokio = { version = "1.53.3", features = [
@@ -200,4 +196,4 @@ caps = { version = "0.5.6", default-features = false }
 
 [package.metadata.cargo-machete]
 # Used by nativelink_test macro
-ignored = ["cc", "tracing-test"]
+ignored = ["tracing-test"]

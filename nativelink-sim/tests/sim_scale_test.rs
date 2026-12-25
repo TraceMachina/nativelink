@@ -56,8 +56,9 @@ fn burst_600_then_80_workers() -> Result<(), Error> {
         .map(drop)
 }
 
-/// The Redis backend reads the queue every pass (I11, S3); every client is
-/// answered.
+/// The Redis backend stays within the I11 bound for a burst, and every
+/// client is answered. A deep queue behind a busy worker still breaks it
+/// (`queue_1k_behind_a_busy_worker`, S3).
 #[test]
 #[ignore = "nightly: full size"]
 fn burst_600_then_80_workers_on_redis() -> Result<(), Error> {
@@ -65,7 +66,7 @@ fn burst_600_then_80_workers_on_redis() -> Result<(), Error> {
         burst_then_fleet("burst-600-then-80", 600, 80, 4_400).run_on(Backend::FakeRedis)?;
     assert_eq!(
         verdict(&report.violations),
-        BTreeSet::from([I11]),
+        BTreeSet::new(),
         "{:?}",
         report.violations
     );

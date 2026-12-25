@@ -20,6 +20,7 @@ use core::hash::{Hash, Hasher};
 use core::ops::{Bound, RangeBounds};
 use core::pin::Pin;
 use core::ptr::addr_eq;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher as StdHasher;
@@ -125,25 +126,46 @@ pub async fn slow_update_store_with_file<S: StoreDriver + ?Sized>(
         .update(digest.into(), rx, upload_size)
         .map(|r| r.err_tip(|| "Could not upload data to store in upload_file_to_store"));
     let read_data_fut = async move {
-        loop {
-            let mut buf = BytesMut::with_capacity(fs::DEFAULT_READ_BUFF_SIZE);
-            let read = file
-                .read_buf(&mut buf)
-                .await
-                .err_tip(|| "Failed to read in upload_file_to_store")?;
-            if read == 0 {
-                break;
+        let result = async {
+            loop {
+                let mut buf = BytesMut::with_capacity(fs::DEFAULT_READ_BUFF_SIZE);
+                let read = file
+                    .read_buf(&mut buf)
+                    .await
+                    .err_tip(|| "Failed to read in upload_file_to_store")?;
+                if read == 0 {
+                    break;
+                }
+                tx.send(buf.freeze())
+                    .await
+                    .err_tip(|| "Failed to send in upload_file_to_store")?;
             }
-            tx.send(buf.freeze())
-                .await
-                .err_tip(|| "Failed to send in upload_file_to_store")?;
+            tx.send_eof()
+                .err_tip(|| "Could not send EOF to store in upload_file_to_store")
         }
-        tx.send_eof()
-            .err_tip(|| "Could not send EOF to store in upload_file_to_store")
+        .await;
+        (result, tx.is_pipe_broken())
     };
     tokio::pin!(read_data_fut);
-    let (update_res, read_res) = tokio::join!(update_fut, read_data_fut);
-    read_res.merge(update_res)
+    let (update_res, (read_res, forwarding_failed)) = tokio::join!(update_fut, read_data_fut);
+    match (update_res, read_res) {
+        // A failed send follows from the store giving up, so its code (one
+        // that may say to retry) is what the caller sees.
+        (Err(update_err), Err(read_err)) if forwarding_failed => Err(update_err.merge(read_err)),
+        (update_res, read_res) => read_res.merge(update_res),
+    }
+}
+
+/// What a `has` answer means for the blob `digest` names. A copy of any
+/// other length is not the blob and counts as missing, which is what makes
+/// a client upload the blob again over it. For callers that ask about
+/// blobs: an action cache's value is not its key's blob.
+#[must_use]
+pub const fn blob_presence(digest: &DigestInfo, size: Option<u64>) -> Option<u64> {
+    match size {
+        Some(size) if size == digest.size_bytes() => Some(size),
+        _ => None,
+    }
 }
 
 /// Optimizations that stores may want to expose to the callers.
@@ -168,6 +190,11 @@ pub enum StoreOptimizations {
     /// channel overhead for direct Bytes writes. Stores with this optimization can
     /// accept complete data directly without going through the MPSC channel.
     SubscribesToUpdateOneshot,
+
+    /// The store may lose any key at any time (it evicts, it fails over), so
+    /// it is never the only home of data: a store above treats its failures
+    /// as misses and keeps the data in a store of record.
+    CacheTier,
 }
 
 /// A wrapper struct for [`StoreKey`] to work around
@@ -953,6 +980,29 @@ pub trait SchedulerSubscriptionManager: Send + Sync {
     fn is_reliable() -> bool;
 }
 
+/// Per-listing completeness handle shared with one listing stream.
+///
+/// Starts complete and flips to incomplete if that specific listing drops a
+/// row (for example a `RediSearch` deferred-`LOAD` row rewritten mid-cursor),
+/// stops short of a capped window, encounters a cursor or stream error, or
+/// skips a row due to a transient keepalive or retirement error.
+#[derive(Clone, Debug, Default)]
+pub struct ListingCompleteness(Arc<AtomicBool>);
+
+impl ListingCompleteness {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn mark_incomplete(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_complete(&self) -> bool {
+        !self.0.load(Ordering::Acquire)
+    }
+}
+
 /// The API surface for a scheduler store.
 pub trait SchedulerStore: Send + Sync + 'static {
     type SubscriptionManager: SchedulerSubscriptionManager;
@@ -994,6 +1044,31 @@ pub trait SchedulerStore: Send + Sync + 'static {
         K: SchedulerIndexProvider + SchedulerStoreDecodeTo + Send,
         <K as SchedulerStoreDecodeTo>::DecodeOutput: Send;
 
+    /// Searches for all keys in the store that match the given index prefix,
+    /// returning a per-listing [`ListingCompleteness`] handle that flips to
+    /// incomplete if this listing drops rows or stops early.
+    fn search_by_index_prefix_tracked<K>(
+        &self,
+        index: K,
+    ) -> impl Future<
+        Output = Result<
+            (
+                impl Stream<Item = Result<<K as SchedulerStoreDecodeTo>::DecodeOutput, Error>> + Send,
+                ListingCompleteness,
+            ),
+            Error,
+        >,
+    > + Send
+    where
+        K: SchedulerIndexProvider + SchedulerStoreDecodeTo + Send,
+        <K as SchedulerStoreDecodeTo>::DecodeOutput: Send,
+    {
+        async move {
+            let stream = self.search_by_index_prefix(index).await?;
+            Ok((stream, ListingCompleteness::new()))
+        }
+    }
+
     /// Counts the keys in the store matching the given index prefix.
     ///
     /// Unlike `search_by_index_prefix` this never fetches the entries, so the
@@ -1011,6 +1086,26 @@ pub trait SchedulerStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<<K as SchedulerStoreDecodeTo>::DecodeOutput>, Error>> + Send
     where
         K: SchedulerStoreKeyProvider + SchedulerStoreDecodeTo + Send;
+
+    /// Reads a bounded batch in key order. Missing entries and decode errors
+    /// belong to their own key. Backends may pipeline the reads on one
+    /// connection; the default deliberately reads serially.
+    fn get_many_and_decode<K>(
+        &self,
+        keys: Vec<K>,
+    ) -> impl Future<Output = Vec<Result<Option<K::DecodeOutput>, Error>>> + Send
+    where
+        K: SchedulerStoreKeyProvider + SchedulerStoreDecodeTo + Send,
+        K::DecodeOutput: Send,
+    {
+        async move {
+            let mut results = Vec::with_capacity(keys.len());
+            for key in keys {
+                results.push(self.get_and_decode(key).await);
+            }
+            results
+        }
+    }
 }
 
 /// A type that is used to let the scheduler store know what

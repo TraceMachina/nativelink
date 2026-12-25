@@ -23,23 +23,27 @@ use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Weak;
 
 use async_lock::Mutex as AsyncMutex;
 use axum::Router;
 use axum::http::Uri;
 use futures::FutureExt;
-use futures::future::{BoxFuture, Either, OptionFuture, TryFutureExt};
+use futures::future::{BoxFuture, OptionFuture, TryFutureExt};
 use hyper::StatusCode;
 use hyper_util::rt::TokioTimer;
 use hyper_util::rt::tokio::TokioIo;
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use nativelink_config::cas_server::{
-    CasConfig, CasStoreConfig, HttpCompressionAlgorithm, ListenerConfig, SchedulerConfig,
-    ServerConfig, StoreConfig, WithInstanceName, WorkerConfig,
+    CasConfig, CasStoreConfig, ConfigProblem, HttpCompressionAlgorithm, ListenerConfig,
+    SchedulerConfig, ServerConfig, Severity, StoreConfig, WithInstanceName, WorkerConfig,
 };
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_scheduler::default_scheduler_factory::scheduler_factory;
+#[cfg(test)]
+use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
 use nativelink_service::ac_server::AcServer;
 use nativelink_service::bep_server::BepServer;
 use nativelink_service::bytestream_server::ByteStreamServer;
@@ -64,14 +68,15 @@ use rustls_pki_types::{CertificateRevocationListDer, PrivateKeyDer};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::select;
 use tokio::sync::oneshot::Sender;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{RootCertStore, ServerConfig as TlsServerConfig};
 use tonic::codec::CompressionEncoding;
 use tonic::service::Routes;
-use tracing::{error, error_span, info, trace_span, warn};
+use tracing::{debug, error, error_span, info, trace_span, warn};
 
 // Note: This must be kept in sync with the documentation in
 // `OriginEventsConfig::max_event_queue_size`.
@@ -82,6 +87,25 @@ const DEFAULT_MAX_DECODING_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 
 /// Note: This must be kept in sync with the documentation in `AdminConfig::path`.
 const DEFAULT_ADMIN_API_PATH: &str = "/admin";
+
+/// Serves one connection until it ends, or until `go_away` resolves: then
+/// the client is sent GOAWAY, so that it opens its next streams on another
+/// connection, and the streams already open are served to their end.
+/// Returns what serving it returned, and whether it was told to go away.
+async fn serve_until_told_to_go_away<C: Future>(
+    connection: C,
+    graceful_shutdown: impl FnOnce(Pin<&mut C>),
+    go_away: impl Future<Output = ()>,
+) -> (C::Output, bool) {
+    tokio::pin!(connection);
+    select! {
+        served = connection.as_mut() => (served, false),
+        () = go_away => {
+            graceful_shutdown(connection.as_mut());
+            (connection.await, true)
+        }
+    }
+}
 
 /// Bind a [`TcpListener`] with `IP_FREEBIND` set.
 fn bind_freebind(socket_addr: SocketAddr) -> Result<TcpListener, std::io::Error> {
@@ -193,6 +217,8 @@ pub struct Server {
     pub root_futures: Vec<Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>>,
     pub single_use_enabled: bool,
     pub single_use_complete_rx: oneshot::Receiver<()>,
+    #[cfg(test)]
+    action_schedulers: Vec<Weak<dyn KnownPlatformPropertyProvider>>,
 }
 
 impl std::fmt::Debug for Server {
@@ -205,6 +231,88 @@ impl std::fmt::Debug for Server {
 }
 
 pub async fn build_server(
+    cfg: CasConfig,
+    shutdown_tx: broadcast::Sender<ShutdownGuard>,
+    scheduler_shutdown_tx: Sender<()>,
+) -> Result<Server, Error> {
+    // Same check as `nativelink --check`, run before any store is constructed
+    // so a dangling reference is reported as one error listing every problem
+    // with its config path, instead of surfacing one at a time from whichever
+    // factory happens to resolve it first.
+    cfg.validate_references()?;
+    for problem in config_warnings(&cfg) {
+        warn!(%problem, "Configuration starts, but is probably wrong");
+    }
+    construct_server(cfg, shutdown_tx, scheduler_shutdown_tx).await
+}
+
+/// The warning-severity problems in `cfg`: things startup accepts but that
+/// are probably a mistake.
+fn config_warnings(cfg: &CasConfig) -> impl Iterator<Item = ConfigProblem> {
+    cfg.problems()
+        .into_iter()
+        .filter(|problem| problem.severity == Severity::Warning)
+}
+
+/// Formats `count` with `noun`, adding an `s` unless `count` is one.
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
+/// Runs `nativelink --check` on `config_file` and returns the process exit
+/// code: 0 when the config parses and every reference resolves, 1 otherwise.
+///
+/// A parse failure and a reference failure are reported the same way: a
+/// `FAIL:` line and one line per problem on `stderr`. A config that starts
+/// but is probably wrong gets `WARN:` lines on `stderr` and still exits 0.
+/// The success summary goes to `stdout`, so CI can keep it apart from the
+/// diagnostics.
+///
+/// The parser logs its own warnings through `tracing`, so the caller should
+/// install a subscriber first.
+///
+/// # Errors
+///
+/// Returns an error only if writing to `stdout` or `stderr` fails.
+pub fn check_config(
+    config_file: &str,
+    stdout: &mut impl std::io::Write,
+    stderr: &mut impl std::io::Write,
+) -> std::io::Result<i32> {
+    let result = CasConfig::try_from_json5_file(config_file)
+        .and_then(|cfg| cfg.validate_references().map(|()| cfg));
+    match result {
+        Ok(cfg) => {
+            for problem in config_warnings(&cfg) {
+                writeln!(stderr, "WARN: {problem}")?;
+            }
+            writeln!(
+                stdout,
+                "OK: {config_file} — {}, {}, {}, all references resolve",
+                plural(cfg.stores.len(), "store"),
+                plural(cfg.schedulers.as_ref().map_or(0, Vec::len), "scheduler"),
+                plural(cfg.servers.len(), "server"),
+            )?;
+            Ok(0)
+        }
+        Err(err) => {
+            writeln!(stderr, "FAIL: {config_file}")?;
+            for message in &err.messages {
+                writeln!(stderr, "{message}")?;
+            }
+            Ok(1)
+        }
+    }
+}
+
+/// Builds the server without [`CasConfig::validate_references`]. Kept
+/// separate so the tests can show that construction rejects every config
+/// `validate_references` rejects.
+async fn construct_server(
     cfg: CasConfig,
     shutdown_tx: broadcast::Sender<ShutdownGuard>,
     scheduler_shutdown_tx: Sender<()>,
@@ -334,6 +442,13 @@ pub async fn build_server(
 
         // Currently we only support http as our socket type.
         let ListenerConfig::Http(http_config) = server_cfg.listener;
+        // Closed and drained at shutdown, unless it serves workers: they report
+        // their last results here while they drain. Subscribed now so a
+        // shutdown before the first poll counts.
+        let shutdown_rx = services
+            .worker_api
+            .is_none()
+            .then(|| shutdown_tx.subscribe());
 
         let execution_server = services
             .execution
@@ -706,6 +821,7 @@ pub async fn build_server(
         http.http2().timer(TokioTimer::new());
 
         let tcp_nodelay = http_config.tcp_nodelay;
+        let drain_timeout = Duration::from_secs(http_config.shutdown_drain_timeout_s);
         let http_config = &http_config.advanced_http;
         if let Some(value) = http_config.http2_keep_alive_interval {
             http.http2()
@@ -749,9 +865,24 @@ pub async fn build_server(
             http.http2().max_header_list_size(value);
         }
         info!("Ready, listening on {socket_addr}",);
+        // Changed to tell every connection to go away; closed once all of
+        // them have ended.
+        let (go_away_tx, go_away_rx) = watch::channel(());
         root_futures.push(Box::pin(async move {
-            loop {
+            let shutdown = async move {
+                let Some(mut shutdown_rx) = shutdown_rx else {
+                    return core::future::pending().await;
+                };
+                match shutdown_rx.recv().await {
+                    Ok(shutdown_guard) => Some(shutdown_guard),
+                    Err(broadcast::error::RecvError::Lagged(_)) => None,
+                    Err(broadcast::error::RecvError::Closed) => core::future::pending().await,
+                }
+            };
+            tokio::pin!(shutdown);
+            let shutdown_guard = loop {
                 select! {
+                    shutdown_guard = &mut shutdown => break shutdown_guard,
                     accept_result = accept_tcp_connection(&tcp_listener, tcp_nodelay) => {
                         match accept_result {
                             Ok((tcp_stream, remote_addr)) => {
@@ -764,6 +895,8 @@ pub async fn build_server(
 
                                 let (http, svc, maybe_tls_acceptor) =
                                     (http.clone(), svc.clone(), maybe_tls_acceptor.clone());
+                                // Held until the connection ends: the listener's drain waits on it.
+                                let mut go_away_rx = go_away_rx.clone();
 
                                 background_spawn!(
                                     name: "http_connection",
@@ -773,25 +906,41 @@ pub async fn build_server(
                                         socket_addr = %socket_addr,
                                     ).in_scope(|| async move {
                                         let connected_at = std::time::Instant::now();
-                                        let serve_connection = if let Some(tls_acceptor) = maybe_tls_acceptor {
+                                        let go_away = async { drop(go_away_rx.changed().await) };
+                                        let (served, went_away) = if let Some(tls_acceptor) = maybe_tls_acceptor {
                                             match tls_acceptor.accept(tcp_stream).await {
-                                                Ok(tls_stream) => Either::Left(http.serve_connection(
-                                                    TokioIo::new(tls_stream),
-                                                    TowerToHyperService::new(svc),
-                                                )),
+                                                Ok(tls_stream) => serve_until_told_to_go_away(
+                                                    http.serve_connection(TokioIo::new(tls_stream), TowerToHyperService::new(svc)),
+                                                    auto::Connection::graceful_shutdown,
+                                                    go_away,
+                                                ).await,
                                                 Err(err) => {
                                                     error!(?err, "Failed to accept tls stream");
                                                     return;
                                                 }
                                             }
                                         } else {
-                                            Either::Right(http.serve_connection(
-                                                TokioIo::new(tcp_stream),
-                                                TowerToHyperService::new(svc),
-                                            ))
+                                            serve_until_told_to_go_away(
+                                                http.serve_connection(TokioIo::new(tcp_stream), TowerToHyperService::new(svc)),
+                                                auto::Connection::graceful_shutdown,
+                                                go_away,
+                                            ).await
                                         };
 
-                                        if let Err(err) = serve_connection.await {
+                                        if let Err(err) = served {
+                                            // Told to go away before its first bytes, a
+                                            // connection is cancelled; nothing was served on it.
+                                            let interrupted = err
+                                                .downcast_ref::<std::io::Error>()
+                                                .is_some_and(|err| err.kind() == ErrorKind::Interrupted);
+                                            if went_away && interrupted {
+                                                debug!(
+                                                    target: "nativelink::services",
+                                                    ?err,
+                                                    "Connection closed for shutdown before its first request"
+                                                );
+                                                return;
+                                            }
                                             // The HTTP/2 layer closes a connection with
                                             // ENHANCE_YOUR_CALM when one of its internal
                                             // limits trips, taking every multiplexed
@@ -836,8 +985,20 @@ pub async fn build_server(
                         }
                     },
                 }
+            };
+            // Closed before the connections are told, so a client told to go
+            // away cannot reconnect here.
+            drop(tcp_listener);
+            go_away_tx.send_replace(());
+            drop(go_away_rx);
+            info!(%socket_addr, "Stopped listening for shutdown, draining connections");
+            if timeout(drain_timeout, go_away_tx.closed()).await.is_err() {
+                warn!(%socket_addr, ?drain_timeout, "Connections still open at the shutdown drain deadline");
             }
-            // Unreachable
+            drop(shutdown_guard);
+            // The exit ends this, not a return: with every root future done,
+            // main returns and drops the runtime under the signal handler.
+            core::future::pending().await
         }));
     }
 
@@ -929,7 +1090,11 @@ pub async fn build_server(
         }
     }
 
-    // Set up a shutdown handler for the worker schedulers.
+    #[cfg(test)]
+    let action_scheduler_refs = action_schedulers.values().map(Arc::downgrade).collect();
+
+    // The action schedulers own the matching tasks. A Worker API-only listener
+    // holds only the worker scheduler, so keep the action schedulers alive here.
     let mut shutdown_rx = shutdown_tx.subscribe();
     root_futures.push(Box::pin(async move {
         if let Ok(shutdown_guard) = shutdown_rx.recv().await {
@@ -938,12 +1103,15 @@ pub async fn build_server(
                 scheduler.shutdown(shutdown_guard.clone()).await;
             }
         }
+        drop(action_schedulers);
         Ok(())
     }));
     Ok(Server {
         root_futures,
         single_use_enabled,
         single_use_complete_rx,
+        #[cfg(test)]
+        action_schedulers: action_scheduler_refs,
     })
 }
 
@@ -952,6 +1120,11 @@ mod tests {
     use futures::future::try_join_all;
     use nativelink_config::cas_server::HttpListener;
     use nativelink_macro::nativelink_test;
+    use nativelink_proto::google::bytestream::byte_stream_client::ByteStreamClient;
+    use nativelink_proto::google::bytestream::{
+        QueryWriteStatusRequest, ReadRequest, WriteRequest, WriteResponse,
+    };
+    use nativelink_util::shutdown_guard::Priority;
 
     use super::*;
 
@@ -998,6 +1171,32 @@ mod tests {
     }
 
     #[nativelink_test]
+    async fn worker_api_only_server_keeps_action_scheduler_alive() -> Result<(), Error> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let config = CasConfig::try_from_json5_str(
+            r#"{
+                stores: [],
+                schedulers: [{ name: "worker_scheduler", simple: {} }],
+                servers: [{
+                    name: "worker_api",
+                    listener: { http: { socket_address: "127.0.0.1:0" } },
+                    services: { worker_api: { scheduler: "worker_scheduler" } },
+                }],
+            }"#,
+        )?;
+        let server = build_server(config, shutdown_tx, scheduler_shutdown_tx).await?;
+        let [action_scheduler] = server.action_schedulers.as_slice() else {
+            panic!("expected exactly one action scheduler");
+        };
+        assert!(action_scheduler.upgrade().is_some());
+        let action_scheduler = action_scheduler.clone();
+        drop(server);
+        assert!(action_scheduler.upgrade().is_none());
+        Ok(())
+    }
+
+    #[nativelink_test]
     async fn build_server_boots() -> Result<(), Error> {
         let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
         let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
@@ -1034,5 +1233,1051 @@ mod tests {
         });
 
         Ok(())
+    }
+
+    /// A CAS serving `ByteStream` on `port` in the background, its connections
+    /// drained for at most `drain_s` seconds at shutdown.
+    async fn serve_bytestream(
+        port: u16,
+        drain_s: u64,
+        shutdown_tx: &broadcast::Sender<ShutdownGuard>,
+    ) -> Result<ByteStreamClient<tonic::transport::Channel>, Box<dyn core::error::Error>> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [ {{ name: "CAS", memory: {{}} }} ],
+                servers: [{{
+                    listener: {{ http: {{
+                        socket_address: "127.0.0.1:{port}",
+                        shutdown_drain_timeout_s: {drain_s},
+                    }} }},
+                    services: {{ bytestream: [ {{ instance_name: "", cas_store: "CAS" }} ] }},
+                }}],
+            }}"#
+        ))?;
+        let server = build_server(config, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
+        drop(background_spawn!(
+            "server",
+            try_join_all(server.root_futures)
+        ));
+        let channel = tonic::transport::Endpoint::try_from(format!("http://127.0.0.1:{port}"))?
+            .connect()
+            .await?;
+        Ok(ByteStreamClient::new(channel))
+    }
+
+    /// Waits until a connection to `port` is refused.
+    async fn refused(port: u16) -> Result<(), Box<dyn core::error::Error>> {
+        timeout(Duration::from_secs(10), async {
+            // A connect racing the close can be reset instead; only a refusal counts.
+            while !TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err_and(|err| err.kind() == ErrorKind::ConnectionRefused)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| "the listener still accepts after shutdown")?;
+        Ok(())
+    }
+
+    /// Starts a write of `size` bytes and returns once the server holds its
+    /// first half: the sender for the rest and the write's answer.
+    async fn half_written(
+        client: &ByteStreamClient<tonic::transport::Channel>,
+        resource_name: &str,
+        size: usize,
+    ) -> Result<
+        (
+            mpsc::UnboundedSender<WriteRequest>,
+            tokio::task::JoinHandle<Result<tonic::Response<WriteResponse>, tonic::Status>>,
+        ),
+        Box<dyn core::error::Error>,
+    > {
+        let (chunks_tx, mut chunks_rx) = mpsc::unbounded_channel();
+        let mut writer = client.clone();
+        let write = background_spawn!("write", async move {
+            writer
+                .write(futures::stream::poll_fn(move |cx| chunks_rx.poll_recv(cx)))
+                .await
+        });
+        chunks_tx.send(WriteRequest {
+            resource_name: resource_name.to_string(),
+            write_offset: 0,
+            finish_write: false,
+            data: vec![1u8; size / 2].into(),
+        })?;
+        let half = i64::try_from(size / 2)?;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let status = client
+                    .clone()
+                    .query_write_status(QueryWriteStatusRequest {
+                        resource_name: resource_name.to_string(),
+                    })
+                    .await;
+                if status.is_ok_and(|status| status.into_inner().committed_size == half) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| "the first half of the write never arrived")?;
+        Ok((chunks_tx, write))
+    }
+
+    // A connection open at shutdown has its streams served to their end and
+    // holds the process until then, while the listener takes no new one.
+    #[nativelink_test]
+    async fn shutdown_drains_open_streams_and_refuses_new_connections()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const SIZE: usize = 16 * 1024 * 1024;
+        const WRITE_SIZE: usize = 1024 * 1024;
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port()?;
+        let mut client = serve_bytestream(port, 60, &shutdown_tx).await?;
+
+        let stored = format!("blobs/{}/{SIZE}", "bb".repeat(32));
+        let upload_name = format!("uploads/5c3d4e6f-1389-4ab5-b188-4a59f22ceb4b/{stored}");
+        let chunks = (0..16).map(move |i| WriteRequest {
+            resource_name: upload_name.clone(),
+            write_offset: i * 1024 * 1024,
+            finish_write: i == 15,
+            data: vec![2u8; 1024 * 1024].into(),
+        });
+        client.write(futures::stream::iter(chunks)).await?;
+        // Far bigger than the flow-control windows, so the server is still
+        // sending it when the shutdown comes.
+        let mut read = client
+            .read(ReadRequest {
+                resource_name: stored,
+                read_offset: 0,
+                read_limit: 0,
+            })
+            .await?
+            .into_inner();
+        let mut read_bytes = read.message().await?.ok_or("empty read")?.data.len();
+        let upload = format!(
+            "uploads/4dcec57e-1389-4ab5-b188-4a59f22ceb4b/blobs/{}/{WRITE_SIZE}",
+            "aa".repeat(32)
+        );
+        let (chunks_tx, write) = half_written(&client, &upload, WRITE_SIZE).await?;
+
+        // As the binary does on SIGTERM, up to where it exits.
+        let mut binary_guard = ShutdownGuard::default();
+        shutdown_tx.send(binary_guard.clone())?;
+        let exit = background_spawn!(
+            "exit",
+            async move { binary_guard.wait_for(Priority::P0).await }
+        );
+        refused(port).await?;
+        assert!(
+            !exit.is_finished(),
+            "the process would exit with streams open"
+        );
+
+        while let Some(response) = read.message().await? {
+            read_bytes += response.data.len();
+        }
+        assert_eq!(read_bytes, SIZE);
+        chunks_tx.send(WriteRequest {
+            resource_name: upload,
+            write_offset: i64::try_from(WRITE_SIZE / 2)?,
+            finish_write: true,
+            data: vec![1u8; WRITE_SIZE / 2].into(),
+        })?;
+        assert_eq!(
+            write.await??.into_inner().committed_size,
+            i64::try_from(WRITE_SIZE)?
+        );
+        timeout(Duration::from_secs(10), exit)
+            .await
+            .map_err(|_| "the process still waits with every stream done")??;
+        Ok(())
+    }
+
+    // A stream that outlasts the drain deadline does not hold the process
+    // past it.
+    #[nativelink_test]
+    async fn shutdown_waits_no_longer_than_the_drain_deadline()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port()?;
+        let client = serve_bytestream(port, 1, &shutdown_tx).await?;
+        let upload = format!(
+            "uploads/4dcec57e-1389-4ab5-b188-4a59f22ceb4b/blobs/{}/1024",
+            "aa".repeat(32)
+        );
+        let (_never_finished, _write) = half_written(&client, &upload, 1024).await?;
+
+        let started = std::time::Instant::now();
+        let mut binary_guard = ShutdownGuard::default();
+        shutdown_tx.send(binary_guard.clone())?;
+        timeout(Duration::from_secs(5), binary_guard.wait_for(Priority::P0))
+            .await
+            .map_err(|_| "the process waited past the drain deadline")?;
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(900),
+            "the process did not wait for the open stream: {waited:?}"
+        );
+        Ok(())
+    }
+
+    // A drain timeout of 0 does not hold the process for an open stream.
+    #[nativelink_test]
+    async fn shutdown_does_not_wait_with_a_drain_timeout_of_0()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = get_ephemeral_port()?;
+        let client = serve_bytestream(port, 0, &shutdown_tx).await?;
+        let upload = format!(
+            "uploads/4dcec57e-1389-4ab5-b188-4a59f22ceb4b/blobs/{}/1024",
+            "aa".repeat(32)
+        );
+        let (_never_finished, _write) = half_written(&client, &upload, 1024).await?;
+
+        let mut binary_guard = ShutdownGuard::default();
+        shutdown_tx.send(binary_guard.clone())?;
+        timeout(Duration::from_secs(5), binary_guard.wait_for(Priority::P0))
+            .await
+            .map_err(|_| "the process waited for the open stream")?;
+        Ok(())
+    }
+
+    // A listener that serves workers stays open at shutdown: a draining
+    // worker reports its last results there.
+    #[nativelink_test]
+    async fn a_worker_api_listener_stays_open_at_shutdown()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let (workers, cas) = (get_ephemeral_port()?, get_ephemeral_port()?);
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [ {{ name: "CAS", memory: {{}} }} ],
+                schedulers: [ {{ name: "MAIN", simple: {{}} }} ],
+                servers: [
+                    {{
+                        listener: {{ http: {{ socket_address: "127.0.0.1:{workers}" }} }},
+                        services: {{ worker_api: {{ scheduler: "MAIN" }} }},
+                    }},
+                    {{
+                        listener: {{ http: {{ socket_address: "127.0.0.1:{cas}" }} }},
+                        services: {{ bytestream: [ {{ instance_name: "", cas_store: "CAS" }} ] }},
+                    }},
+                ],
+            }}"#
+        ))?;
+        let server = build_server(config, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
+        drop(background_spawn!(
+            "server",
+            try_join_all(server.root_futures)
+        ));
+
+        shutdown_tx.send(ShutdownGuard::default())?;
+        refused(cas).await?;
+        TcpStream::connect(("127.0.0.1", workers)).await?;
+        Ok(())
+    }
+
+    /// A one-server config listening on `port` with the given `services`.
+    fn server_config(port: u16, top_level: &str, services: &str) -> String {
+        format!(
+            r#"{{
+                {top_level}
+                servers: [{{
+                    listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                    services: {{ {services} }},
+                }}],
+            }}"#
+        )
+    }
+
+    /// Broken configs, each with the reason startup rejects it. Every store
+    /// is a memory store so construction needs no network or disk.
+    fn broken_configs(port: u16) -> Vec<(&'static str, String)> {
+        // One local worker whose CAS store is `store`, with extra fields.
+        let local_worker = |store: &str, extra: &str| {
+            format!(
+                r#"{{ local: {{
+                    worker_api_endpoint: {{ uri: "grpc://127.0.0.1:1" }},
+                    cas_fast_slow_store: "{store}",
+                    work_directory: "/tmp/nativelink-validate-test",
+                    platform_properties: {{}},
+                    {extra}
+                }} }}"#
+            )
+        };
+        // A `workers` list holding one such worker.
+        let worker =
+            |store: &str, extra: &str| format!("workers: [{}],", local_worker(store, extra));
+        vec![
+            (
+                "service store missing with an empty store list",
+                server_config(port, "stores: [],", r#"cas: [{ cas_store: "MISSING" }]"#),
+            ),
+            (
+                "two workers with the same name",
+                format!(
+                    r#"{{ stores: [{{ name: "CAS", memory: {{}} }}], workers: [{}, {}], servers: [] }}"#,
+                    local_worker("CAS", r#"name: "w","#),
+                    local_worker("CAS", r#"name: "w","#),
+                ),
+            ),
+            (
+                "two servers on the same address",
+                format!(
+                    r#"{{ stores: [], servers: [
+                        {{ listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }}, services: {{ health: {{}} }} }},
+                        {{ listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }}, services: {{ health: {{}} }} }},
+                    ] }}"#
+                ),
+            ),
+            (
+                "listener address that does not parse",
+                server_config(port, "stores: [],", "health: {}")
+                    .replace(&format!("127.0.0.1:{port}"), "not-an-address"),
+            ),
+            (
+                "worker_api served from a grpc scheduler",
+                server_config(
+                    port,
+                    r#"stores: [], schedulers: [{ name: "REMOTE", grpc: {
+                        endpoint: { address: "grpc://127.0.0.1:1" },
+                    } }],"#,
+                    r#"worker_api: { scheduler: "REMOTE" }"#,
+                ),
+            ),
+            (
+                "worker_api scheduler missing with no schedulers",
+                server_config(
+                    port,
+                    "stores: [],",
+                    r#"worker_api: { scheduler: "MISSING" }"#,
+                ),
+            ),
+            (
+                "unused store with a ref_store to a missing store",
+                r#"{ stores: [{ name: "UNUSED", ref_store: { name: "MISSING" } }], servers: [] }"#
+                    .to_string(),
+            ),
+            (
+                "nested ref_store typo in a store a service uses",
+                server_config(
+                    port,
+                    r#"stores: [
+                        { name: "CAS", memory: {} },
+                        { name: "WRAPPED", fast_slow: {
+                            fast: { ref_store: { name: "CAS_TYPO" } },
+                            slow: { noop: {} },
+                        } },
+                    ],"#,
+                    r#"cas: [{ cas_store: "WRAPPED" }]"#,
+                ),
+            ),
+            (
+                "duplicate store name",
+                r#"{ stores: [{ name: "CAS", memory: {} }, { name: "CAS", memory: {} }], servers: [] }"#
+                    .to_string(),
+            ),
+            (
+                "ac store missing",
+                server_config(
+                    port,
+                    r#"stores: [{ name: "CAS", memory: {} }],"#,
+                    r#"ac: [{ ac_store: "MISSING" }]"#,
+                ),
+            ),
+            (
+                "execution scheduler missing",
+                server_config(
+                    port,
+                    r#"stores: [{ name: "CAS", memory: {} }], schedulers: [{ name: "SCHED", simple: {} }],"#,
+                    r#"execution: [{ cas_store: "CAS", scheduler: "SCHED_TYPO" }]"#,
+                ),
+            ),
+            (
+                "capabilities scheduler missing",
+                server_config(
+                    port,
+                    "stores: [],",
+                    r#"capabilities: [{ remote_execution: { scheduler: "MISSING" } }]"#,
+                ),
+            ),
+            (
+                "bytestream store missing",
+                server_config(port, "stores: [],", r#"bytestream: [{ cas_store: "MISSING" }]"#),
+            ),
+            (
+                "fetch store missing",
+                server_config(port, "stores: [],", r#"fetch: [{ fetch_store: "MISSING" }]"#),
+            ),
+            (
+                "push store missing",
+                server_config(port, "stores: [],", r#"push: [{ push_store: "MISSING" }]"#),
+            ),
+            (
+                "bep store missing",
+                server_config(port, "stores: [],", r#"experimental_bep: { store: "MISSING" }"#),
+            ),
+            (
+                "chunking index store missing",
+                server_config(
+                    port,
+                    r#"stores: [{ name: "CAS", memory: {} }],"#,
+                    r#"cas: [{ cas_store: "CAS", experimental_chunking: { index_store: "MISSING" } }]"#,
+                ),
+            ),
+            (
+                "scheduler redis store missing",
+                r#"{
+                    stores: [],
+                    schedulers: [{ name: "SCHED", simple: {
+                        experimental_backend: { redis: { redis_store: "MISSING" } },
+                    } }],
+                    servers: [],
+                }"#
+                .to_string(),
+            ),
+            (
+                "cache_lookup ac store missing inside property_modifier",
+                r#"{
+                    stores: [],
+                    schedulers: [{ name: "SCHED", property_modifier: {
+                        modifications: [],
+                        scheduler: { cache_lookup: { ac_store: "MISSING", scheduler: { simple: {} } } },
+                    } }],
+                    servers: [],
+                }"#
+                .to_string(),
+            ),
+            (
+                "origin events store missing",
+                r#"{
+                    stores: [],
+                    experimental_origin_events: { publisher: { store: "MISSING" } },
+                    servers: [],
+                }"#
+                .to_string(),
+            ),
+            (
+                "worker store missing",
+                format!("{{ stores: [], {} servers: [] }}", worker("MISSING", "")),
+            ),
+            (
+                "worker action cache store missing",
+                format!(
+                    r#"{{ stores: [{{ name: "CAS", memory: {{}} }}], {} servers: [] }}"#,
+                    worker("CAS", r#"upload_action_result: { ac_store: "MISSING" },"#)
+                ),
+            ),
+            (
+                "worker historical results store missing",
+                format!(
+                    r#"{{ stores: [{{ name: "CAS", memory: {{}} }}], {} servers: [] }}"#,
+                    worker(
+                        "CAS",
+                        r#"upload_action_result: { historical_results_store: "MISSING" },"#
+                    )
+                ),
+            ),
+            (
+                "server without services",
+                format!(
+                    r#"{{ stores: [], servers: [{{
+                        listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                    }}] }}"#
+                ),
+            ),
+        ]
+    }
+
+    /// `validate_references` and construction must agree: every config
+    /// `validate_references` rejects, construction rejects on its own too,
+    /// for the same name, so `--check` never rejects a config that would
+    /// have started.
+    #[nativelink_test]
+    async fn validate_rejects_only_what_construction_rejects() -> Result<(), Error> {
+        for (reason, json) in broken_configs(get_ephemeral_port()?) {
+            let config = CasConfig::try_from_json5_str(&json)
+                .unwrap_or_else(|e| panic!("{reason}: fixture does not parse: {e:?}"));
+            let Err(err) = config.validate_references() else {
+                panic!("{reason}: validate_references accepted it:\n{json}");
+            };
+            // The first problem, and the name it complains about, such as
+            // 'MISSING'. The last quoted name is the one that does not
+            // resolve; an earlier one can be the store that holds it.
+            let problems = err.messages.join("\n");
+            let problem = problems
+                .split("\n  - ")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{reason}: no problem listed in {problems}"));
+            let quoted = problem
+                .rsplit('\'')
+                .nth(1)
+                .unwrap_or_else(|| panic!("{reason}: no quoted name in {problem}"));
+
+            let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+            let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+            let err = match construct_server(config, shutdown_tx, scheduler_shutdown_tx).await {
+                Err(err) => err,
+                Ok(server) => panic!(
+                    "{reason}: construction accepted it, so validate_references is stricter than startup: {server:?}\n{json}"
+                ),
+            };
+            let constructed = err.messages.join(": ");
+            assert!(
+                constructed.contains(quoted),
+                "{reason}: construction failed for another reason: {constructed}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Writes `json` to a temporary file named after `test`, runs
+    /// `check_config` on it and removes the file. Returns the exit code,
+    /// stdout and stderr, with the file's path replaced by `<config>`.
+    fn run_check(test: &str, json: &str) -> (i32, String, String) {
+        let path = std::env::temp_dir().join(format!(
+            "nativelink-check-{test}-{}.json5",
+            std::process::id()
+        ));
+        std::fs::write(&path, json).expect("write the config fixture");
+        let (code, stdout, stderr) = run_check_path(path.to_str().expect("temp path is UTF-8"));
+        drop(std::fs::remove_file(&path));
+        (code, stdout, stderr)
+    }
+
+    /// Runs `check_config` on `path`, returning the exit code, stdout and
+    /// stderr, with `path` replaced by `<config>`.
+    fn run_check_path(path: &str) -> (i32, String, String) {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let code = check_config(path, &mut stdout, &mut stderr).expect("write to a Vec");
+        let output = |bytes: Vec<u8>| {
+            String::from_utf8(bytes)
+                .expect("check_config writes UTF-8")
+                .replace(path, "<config>")
+        };
+        (code, output(stdout), output(stderr))
+    }
+
+    #[test]
+    fn plural_adds_s_unless_one() {
+        assert_eq!(plural(0, "store"), "0 stores");
+        assert_eq!(plural(1, "store"), "1 store");
+        assert_eq!(plural(2, "store"), "2 stores");
+    }
+
+    #[test]
+    fn check_config_reports_ok_on_stdout() {
+        let (code, stdout, stderr) = run_check(
+            "ok",
+            r#"{ stores: [{ name: "CAS", memory: {} }], servers: [] }"#,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(
+            stdout,
+            "OK: <config> — 1 store, 0 schedulers, 0 servers, all references resolve\n"
+        );
+        assert_eq!(stderr, "");
+    }
+
+    #[test]
+    fn check_config_reports_every_problem_on_stderr() {
+        let (code, stdout, stderr) = run_check(
+            "problems",
+            &server_config(
+                1,
+                "stores: [],",
+                r#"cas: [{ cas_store: "BAD_CAS" }], ac: [{ ac_store: "BAD_AC" }]"#,
+            ),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(stdout, "");
+        assert!(
+            stderr.starts_with("FAIL: <config>\n2 configuration problems:\n"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("'BAD_CAS'"), "{stderr}");
+        assert!(stderr.contains("'BAD_AC'"), "{stderr}");
+    }
+
+    #[test]
+    fn check_config_warns_on_duplicate_scheduler_and_passes() {
+        let (code, stdout, stderr) = run_check(
+            "duplicate-scheduler",
+            r#"{ stores: [], schedulers: [
+                { name: "MAIN", simple: {} },
+                { name: "MAIN", simple: {} },
+            ], servers: [] }"#,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert!(
+            stdout.starts_with("OK: <config> — 0 stores, 2 schedulers"),
+            "{stdout}"
+        );
+        assert_eq!(
+            stderr,
+            "WARN: scheduler name 'MAIN' is declared more than once; later definitions replace earlier ones\n"
+        );
+    }
+
+    #[test]
+    fn check_config_warns_on_unknown_service_field_and_passes() {
+        let (code, _stdout, stderr) = run_check(
+            "unknown-field",
+            r#"{ stores: [{ name: "CAS", memory: {} }], servers: [{
+                listener: { http: { socket_address: "127.0.0.1:0" } },
+                services: { cas: [{ instance_name: "main", cas_store: "CAS", typo: 1 }] },
+            }] }"#,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(
+            stderr,
+            "WARN: servers[0].services.cas[main] unknown field `typo`: ignored currently, will \
+             be an error in the future\n"
+        );
+    }
+
+    #[test]
+    fn check_config_reports_parse_failure_like_a_problem() {
+        let (code, stdout, stderr) = run_check("unparsable", "{ stores: [");
+        assert_eq!(code, 1);
+        assert_eq!(stdout, "");
+        let mut lines = stderr.lines();
+        assert_eq!(lines.next(), Some("FAIL: <config>"), "{stderr}");
+        assert!(
+            lines.next().is_some(),
+            "no parse error after FAIL: {stderr}"
+        );
+    }
+
+    #[test]
+    fn check_config_reports_missing_file_like_a_problem() {
+        let path = std::env::temp_dir().join("nativelink-check-does-not-exist.json5");
+        let (code, stdout, stderr) = run_check_path(path.to_str().expect("temp path is UTF-8"));
+        assert_eq!(code, 1);
+        assert_eq!(stdout, "");
+        let mut lines = stderr.lines();
+        assert_eq!(lines.next(), Some("FAIL: <config>"), "{stderr}");
+        assert!(lines.next().is_some(), "no error after FAIL: {stderr}");
+    }
+
+    #[nativelink_test]
+    async fn build_server_reports_every_config_problem() -> Result<(), Error> {
+        let json = server_config(
+            get_ephemeral_port()?,
+            "stores: [],",
+            r#"cas: [{ cas_store: "BAD_CAS" }], ac: [{ ac_store: "BAD_AC" }]"#,
+        );
+        let config = CasConfig::try_from_json5_str(&json)?;
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let err = match build_server(config, shutdown_tx, scheduler_shutdown_tx).await {
+            Err(err) => err,
+            Ok(server) => {
+                panic!("build_server accepted a config with two missing stores: {server:?}\n{json}")
+            }
+        };
+        assert_eq!(err.code, Code::InvalidArgument);
+        let message = err.messages.join("\n");
+        assert!(message.contains("BAD_CAS"), "{message}");
+        assert!(message.contains("BAD_AC"), "{message}");
+        Ok(())
+    }
+
+    /// A listener with a client CA serves a client only when it presents a
+    /// current certificate that CA issued and its CRL does not list.
+    mod mtls {
+        use std::path::PathBuf;
+
+        use nativelink_config::stores::ClientTlsConfig;
+        use nativelink_proto::build::bazel::remote::execution::v2::GetCapabilitiesRequest;
+        use nativelink_proto::build::bazel::remote::execution::v2::capabilities_client::CapabilitiesClient;
+        use nativelink_util::task::JoinHandleDropGuard;
+        use nativelink_util::tls_utils::{endpoint_from, load_client_config};
+        use rcgen::{
+            BasicConstraints, CertificateParams, CertificateRevocationListParams, CertifiedIssuer,
+            DnType, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair, RevokedCertParams,
+            SerialNumber, date_time_ymd,
+        };
+        use tokio::time::timeout;
+
+        use super::*;
+
+        type Ca = CertifiedIssuer<'static, KeyPair>;
+        type Running = JoinHandleDropGuard<Result<Vec<()>, Error>>;
+
+        /// `der` as PEM. rcgen writes PEM only with its `pem` feature, which
+        /// this workspace does not enable.
+        fn pem(label: &str, der: &[u8]) -> String {
+            const ALPHABET: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut body = String::new();
+            for (i, chunk) in der.chunks(3).enumerate() {
+                if i > 0 && i % 16 == 0 {
+                    body.push('\n');
+                }
+                let bits = chunk.iter().enumerate().fold(0usize, |bits, (j, byte)| {
+                    bits | (usize::from(*byte) << (16 - 8 * j))
+                });
+                for j in 0..4 {
+                    body.push(if j <= chunk.len() {
+                        char::from(ALPHABET[(bits >> (18 - 6 * j)) & 63])
+                    } else {
+                        '='
+                    });
+                }
+            }
+            format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+        }
+
+        fn ca(name: &str, parent: Option<&Ca>) -> Ca {
+            let mut params = CertificateParams::default();
+            params.distinguished_name.push(DnType::CommonName, name);
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let key = KeyPair::generate().unwrap();
+            match parent {
+                None => CertifiedIssuer::self_signed(params, key),
+                Some(parent) => CertifiedIssuer::signed_by(params, key, parent),
+            }
+            .unwrap()
+        }
+
+        fn client_params(serial: u64) -> CertificateParams {
+            let mut params = CertificateParams::default();
+            params.distinguished_name.push(DnType::CommonName, "client");
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+            params.serial_number = Some(SerialNumber::from(serial));
+            params
+        }
+
+        fn server_params() -> CertificateParams {
+            let mut params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            params
+        }
+
+        /// The CAs of one deployment and the files they are written to.
+        /// Clients trust `root`; the listener trusts `workers`, an issuing
+        /// CA under `root`, and nothing else.
+        struct Pki {
+            dir: PathBuf,
+            root: Ca,
+            workers: Ca,
+        }
+
+        impl Pki {
+            fn new(test: &str) -> Self {
+                // As the binary does at startup.
+                drop(tokio_rustls::rustls::crypto::ring::default_provider().install_default());
+                let dir = std::env::temp_dir()
+                    .join(format!("nativelink-mtls-{test}-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let root = ca("root", None);
+                let workers = ca("workers", Some(&root));
+                Self { dir, root, workers }
+            }
+
+            fn write(&self, name: &str, contents: &str) -> String {
+                let path = self.dir.join(name);
+                std::fs::write(&path, contents).unwrap();
+                path.to_str().unwrap().to_string()
+            }
+
+            /// A certificate and key from `issuer`, written as `name`. The
+            /// certificate file carries the issuer after the leaf.
+            fn issue(
+                &self,
+                name: &str,
+                issuer: &Ca,
+                params: &CertificateParams,
+            ) -> (String, String) {
+                let key = KeyPair::generate().unwrap();
+                let cert = params.signed_by(&key, issuer).unwrap();
+                (
+                    self.write(
+                        &format!("{name}.crt"),
+                        &(pem("CERTIFICATE", cert.der()) + &pem("CERTIFICATE", issuer.der())),
+                    ),
+                    self.write(
+                        &format!("{name}.key"),
+                        &pem("PRIVATE KEY", &key.serialize_der()),
+                    ),
+                )
+            }
+
+            fn root_file(&self) -> String {
+                self.write("root.crt", &pem("CERTIFICATE", self.root.der()))
+            }
+
+            /// Starts a listener serving capabilities over TLS with
+            /// `server`'s certificate, requiring a client certificate from
+            /// `workers`, checked against `crl` when given.
+            async fn serve(
+                &self,
+                server: &(String, String),
+                crl: Option<&[u8]>,
+            ) -> Result<(u16, Running), Error> {
+                let client_ca = self.write("workers.crt", &pem("CERTIFICATE", self.workers.der()));
+                let crl = crl.map_or_else(String::new, |crl| {
+                    format!(
+                        "client_crl_file: {:?},",
+                        self.write("workers.crl", &pem("X509 CRL", crl))
+                    )
+                });
+                let port = get_ephemeral_port()?;
+                let (cert, key) = server;
+                let config = CasConfig::try_from_json5_str(&format!(
+                    r#"{{
+                        stores: [],
+                        servers: [{{
+                            listener: {{ http: {{
+                                socket_address: "127.0.0.1:{port}",
+                                tls: {{
+                                    cert_file: {cert:?},
+                                    key_file: {key:?},
+                                    client_ca_file: {client_ca:?},
+                                    {crl}
+                                }},
+                            }} }},
+                            services: {{ capabilities: [{{ instance_name: "main" }}] }},
+                        }}],
+                    }}"#
+                ))?;
+                let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+                let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+                let server = build_server(config, shutdown_tx, scheduler_shutdown_tx).await?;
+                Ok((
+                    port,
+                    spawn!("mtls_test_server", try_join_all(server.root_futures)),
+                ))
+            }
+        }
+
+        impl Drop for Pki {
+            fn drop(&mut self) {
+                drop(std::fs::remove_dir_all(&self.dir));
+            }
+        }
+
+        /// One `GetCapabilities` call to `port` from a client that trusts
+        /// `ca_file` and presents `identity` when given.
+        async fn call(
+            port: u16,
+            ca_file: &str,
+            identity: Option<&(String, String)>,
+        ) -> Result<(), Error> {
+            call_with(
+                port,
+                ClientTlsConfig {
+                    ca_file: Some(ca_file.to_string()),
+                    cert_file: identity.map(|(cert, _)| cert.clone()),
+                    key_file: identity.map(|(_, key)| key.clone()),
+                    use_native_roots: None,
+                },
+            )
+            .await
+        }
+
+        async fn call_with(port: u16, config: ClientTlsConfig) -> Result<(), Error> {
+            let tls = load_client_config(&Some(config))?;
+            let endpoint = endpoint_from(&format!("grpcs://127.0.0.1:{port}"), tls)?;
+            let call = async {
+                let channel = endpoint
+                    .connect()
+                    .await
+                    .map_err(|e| make_err!(Code::Unavailable, "{e:?}"))?;
+                CapabilitiesClient::new(channel)
+                    .get_capabilities(GetCapabilitiesRequest {
+                        instance_name: "main".to_string(),
+                    })
+                    .await?;
+                Ok(())
+            };
+            timeout(Duration::from_secs(10), call)
+                .await
+                .map_err(|_| make_err!(Code::DeadlineExceeded, "call to port {port} hung"))?
+        }
+
+        #[nativelink_test]
+        async fn mtls_listener_refuses_a_client_without_a_certificate() -> Result<(), Error> {
+            let pki = Pki::new("no-cert");
+            let server = pki.issue("server", &pki.root, &server_params());
+            let worker = pki.issue("worker", &pki.workers, &client_params(1));
+            let (port, _running) = pki.serve(&server, None).await?;
+            let root = pki.root_file();
+            call(port, &root, Some(&worker)).await?;
+            assert!(call(port, &root, None).await.is_err());
+            Ok(())
+        }
+
+        /// A client that trusts native roots presents its certificate too.
+        /// Native roots come from `SSL_CERT_FILE`, which is read for the
+        /// whole process, so the calls run in a child copy of this test
+        /// binary with it set there; this process's environment is never
+        /// changed.
+        #[nativelink_test]
+        async fn mtls_listener_serves_a_client_that_trusts_native_roots() -> Result<(), Error> {
+            let pki = Pki::new("native-roots");
+            let server = pki.issue("server", &pki.root, &server_params());
+            let (cert, key) = pki.issue("worker", &pki.workers, &client_params(1));
+            let (port, _running) = pki.serve(&server, None).await?;
+            let root = pki.root_file();
+            // Test names are module paths without the crate name.
+            let test = format!(
+                "{}::native_roots_calls",
+                module_path!().split_once("::").map_or("", |(_, path)| path)
+            );
+            let output = nativelink_util::spawn_blocking!("native_roots_child", move || {
+                std::process::Command::new(std::env::current_exe()?)
+                    .args([test.as_str(), "--exact", "--ignored"])
+                    .env("SSL_CERT_FILE", root)
+                    .env_remove("SSL_CERT_DIR")
+                    .env("NL_MTLS_PORT", port.to_string())
+                    .env("NL_MTLS_CERT", cert)
+                    .env("NL_MTLS_KEY", key)
+                    .output()
+            })
+            .await
+            .map_err(|e| make_err!(Code::Internal, "{e:?}"))??;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        }
+
+        /// Run only by `mtls_listener_serves_a_client_that_trusts_native_roots`,
+        /// in a child process whose `SSL_CERT_FILE` names the test root.
+        #[nativelink_test]
+        #[ignore = "run in a child process by mtls_listener_serves_a_client_that_trusts_native_roots"]
+        async fn native_roots_calls() -> Result<(), Error> {
+            drop(tokio_rustls::rustls::crypto::ring::default_provider().install_default());
+            let var = |name: &str| {
+                std::env::var(name).map_err(|e| make_err!(Code::Internal, "{name}: {e}"))
+            };
+            let port = var("NL_MTLS_PORT")?
+                .parse()
+                .map_err(|e| make_err!(Code::Internal, "NL_MTLS_PORT: {e}"))?;
+            let native = |identity: Option<(String, String)>| ClientTlsConfig {
+                ca_file: None,
+                cert_file: identity.as_ref().map(|(cert, _)| cert.clone()),
+                key_file: identity.map(|(_, key)| key),
+                use_native_roots: Some(true),
+            };
+            call_with(
+                port,
+                native(Some((var("NL_MTLS_CERT")?, var("NL_MTLS_KEY")?))),
+            )
+            .await?;
+            assert!(call_with(port, native(None)).await.is_err());
+            Ok(())
+        }
+
+        #[nativelink_test]
+        async fn mtls_listener_refuses_a_certificate_from_another_ca() -> Result<(), Error> {
+            let pki = Pki::new("other-ca");
+            let server = pki.issue("server", &pki.root, &server_params());
+            let worker = pki.issue("worker", &pki.workers, &client_params(1));
+            let other = pki.issue("other", &ca("other", None), &client_params(1));
+            let (port, _running) = pki.serve(&server, None).await?;
+            let root = pki.root_file();
+            call(port, &root, Some(&worker)).await?;
+            assert!(call(port, &root, Some(&other)).await.is_err());
+            Ok(())
+        }
+
+        /// The listener trusts an issuing CA, not the root above it, so a
+        /// certificate from a sibling issuing CA under the same root is
+        /// refused.
+        #[nativelink_test]
+        async fn mtls_listener_refuses_a_certificate_from_a_sibling_issuing_ca() -> Result<(), Error>
+        {
+            let pki = Pki::new("sibling-ca");
+            let server = pki.issue("server", &pki.root, &server_params());
+            let worker = pki.issue("worker", &pki.workers, &client_params(1));
+            let sibling = ca("provisioners", Some(&pki.root));
+            let provisioner = pki.issue("provisioner", &sibling, &client_params(2));
+            let (port, _running) = pki.serve(&server, None).await?;
+            let root = pki.root_file();
+            call(port, &root, Some(&worker)).await?;
+            assert!(call(port, &root, Some(&provisioner)).await.is_err());
+            Ok(())
+        }
+
+        #[nativelink_test]
+        async fn mtls_listener_refuses_a_certificate_in_the_crl() -> Result<(), Error> {
+            let pki = Pki::new("crl");
+            let server = pki.issue("server", &pki.root, &server_params());
+            let worker = pki.issue("worker", &pki.workers, &client_params(1));
+            let revoked = pki.issue("revoked", &pki.workers, &client_params(2));
+            let crl = CertificateRevocationListParams {
+                this_update: date_time_ymd(2020, 1, 1),
+                next_update: date_time_ymd(2100, 1, 1),
+                crl_number: SerialNumber::from(1u64),
+                issuing_distribution_point: None,
+                revoked_certs: vec![RevokedCertParams {
+                    serial_number: SerialNumber::from(2u64),
+                    revocation_time: date_time_ymd(2020, 1, 1),
+                    reason_code: None,
+                    invalidity_date: None,
+                }],
+                key_identifier_method: KeyIdMethod::Sha256,
+            }
+            .signed_by(&pki.workers)
+            .unwrap();
+            let (port, _running) = pki.serve(&server, Some(crl.der())).await?;
+            let root = pki.root_file();
+            call(port, &root, Some(&worker)).await?;
+            assert!(call(port, &root, Some(&revoked)).await.is_err());
+            Ok(())
+        }
+
+        #[nativelink_test]
+        async fn mtls_listener_refuses_an_expired_certificate() -> Result<(), Error> {
+            let pki = Pki::new("expired");
+            let server = pki.issue("server", &pki.root, &server_params());
+            let worker = pki.issue("worker", &pki.workers, &client_params(1));
+            let mut params = client_params(2);
+            params.not_before = date_time_ymd(2000, 1, 1);
+            params.not_after = date_time_ymd(2001, 1, 1);
+            let expired = pki.issue("expired", &pki.workers, &params);
+            let (port, _running) = pki.serve(&server, None).await?;
+            let root = pki.root_file();
+            call(port, &root, Some(&worker)).await?;
+            assert!(call(port, &root, Some(&expired)).await.is_err());
+            Ok(())
+        }
+
+        /// A server certificate reissued under the same root, with a new
+        /// key, is accepted by an unchanged client; one from another root
+        /// is not.
+        #[nativelink_test]
+        async fn client_accepts_a_reissued_server_certificate_from_the_same_root()
+        -> Result<(), Error> {
+            let pki = Pki::new("reissued");
+            let worker = pki.issue("worker", &pki.workers, &client_params(1));
+            let root = pki.root_file();
+            for (name, issuer, accepted) in [
+                ("server", &pki.root, true),
+                ("reissued", &pki.root, true),
+                ("foreign", &ca("other", None), false),
+            ] {
+                let server = pki.issue(name, issuer, &server_params());
+                let (port, _running) = pki.serve(&server, None).await?;
+                assert_eq!(
+                    call(port, &root, Some(&worker)).await.is_ok(),
+                    accepted,
+                    "{name}"
+                );
+            }
+            Ok(())
+        }
     }
 }

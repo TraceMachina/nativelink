@@ -247,6 +247,27 @@ re-upload.
 
 <SourceLink file="nativelink-config/src/stores.rs" symbol="CommonObjectSpec" />
 
+## Limits on each request [#limits-on-each-request]
+
+Every request to the bucket has three fixed limits, for all four providers.
+None of them is a setting. A request that hits one fails, and is retried
+like any other failed request, under `retry`.
+
+| Waiting for | Limit | What it catches |
+| --- | --- | --- |
+| A connection | 15 seconds (30 for `ontap`), and 10 seconds for a single `PutObject` | An endpoint that accepts the connection and never finishes the TLS handshake |
+| The connection to take the request | 3 minutes | An HTTP/2 connection whose streams all stay busy |
+| The bucket, once the request is under way | 1 minute with nothing moving | A request the bucket never answers, or a download that stops part way |
+
+The one-minute clock only runs while NativeLink is waiting on the bucket.
+Time a download spends waiting on a slow client does not count, so a slow
+reader is never cut. On HTTP/1.1, which is what AWS speaks, the clock starts
+as soon as the request has a connection; on HTTP/2, once it has a stream.
+
+A single `PutObject` waits less for its answer: 10 seconds after its last
+byte, plus the body's time at 128 KiB/s, and never more than a minute. That
+is 14 seconds for 512 KiB and 42 seconds for 4 MiB.
+
 ## Steps [#steps]
 
 <Steps>
@@ -263,7 +284,12 @@ nothing else. The store never lists or deletes objects (only the
 <li>
 
 **Add a lifecycle rule** that aborts incomplete multipart uploads after a few
-days. A process killed mid-upload leaves orphaned parts you are billed for.
+days. NativeLink aborts a failed upload itself, but leaves its parts to this
+rule when it can't: when the process is killed or stops before the abort
+finishes, when the abort still fails after its retries, and, for `aws`, `r2`
+and `oss`, when 16 aborts are already under way, as in an outage that fails
+many uploads at once. You are billed for those parts until the rule removes
+them.
 
 </li>
 

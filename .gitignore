@@ -8,7 +8,8 @@ nativelink-test/fuzz/target/
 .zed
 .cache
 .terraform*
-.config
+.config/*
+!.config/nextest.toml
 terraform.tfstate*
 .update_scheduler_ips.zip
 __pycache__
@@ -18,7 +19,6 @@ __pycache__
 .pre-commit-config.yaml
 result
 trivy-results.sarif
-Pulumi.dev.yaml
 rust-project.json
 lre.bazelrc
 nixos.bazelrc
@@ -33,3 +33,4 @@ nativelink_config.schema.json
 node_modules/
 
 /ci-metadata.bazelrc
+/local-metadata.bazelrc

@@ -4,7 +4,7 @@ lints.workspace = true
 [package]
 edition = "2024"
 name = "nativelink-service"
-version = "1.9.0"
+version = "1.10.2"
 
 [dependencies]
 nativelink-config = { path = "../nativelink-config" }
@@ -41,6 +41,7 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 rustls = { version = "0.23.27", default-features = false, features = ["ring"] }
 serde_json5 = { version = "0.2.1", default-features = false }
+sha2 = { version = "0.10.8", default-features = false }
 tempfile = { version = "3.8.1", default-features = false }
 tokio = { version = "1.53.3", features = [
   "fs",
@@ -78,17 +79,23 @@ axum = { version = "0.8.3", default-features = false, features = [
 hex = { version = "0.4.3", default-features = false }
 hyper = { version = "1.12.0", default-features = false }
 hyper-util = { version = "0.1.11", default-features = false }
+opentelemetry_sdk = { version = "0.32.1", default-features = false, features = [
+  "trace",
+] }
 pretty_assertions = { version = "1.4.1", features = [
   "std",
 ], default-features = false }
-serde_json = { version = "1.0.140", default-features = false, features = [
+serde_json = { version = "1.0.157", default-features = false, features = [
   "std",
 ] }
-sha2 = { version = "0.10.8", default-features = false }
 tokio = { version = "1.53.3", features = [
   "test-util",
 ], default-features = false }
 tonic-prost = { version = "0.14.6", default-features = false }
+tracing-opentelemetry = { version = "0.33.0", default-features = false }
+tracing-subscriber = { version = "0.3.19", default-features = false, features = [
+  "registry",
+] }
 tracing-test = { version = "0.2.5", default-features = false, features = [
   "no-env-filter",
 ] }

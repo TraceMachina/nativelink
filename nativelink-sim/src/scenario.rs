@@ -583,7 +583,7 @@ impl Scenario {
         let clock = SimClock::start();
         // See `clock`: on the fake Redis the runtime must never idle, and
         // time steps by hand.
-        let _awake = (backend == Backend::FakeRedis).then(|| {
+        let awake = (backend == Backend::FakeRedis).then(|| {
             nativelink_util::spawn!("sim_keep_awake", async {
                 loop {
                     tokio::task::yield_now().await;
@@ -595,7 +595,7 @@ impl Scenario {
         let clock = match world.redis() {
             Some(redis) => {
                 let redis = redis.clone();
-                clock.stepped(Arc::new(move || redis.commands_total()))
+                clock.stepped(Arc::new(move || redis.activity_ticks()))
             }
             None => clock,
         };
@@ -662,8 +662,9 @@ impl Scenario {
             max_commands_per_pass: world.max_commands_per_pass(),
         };
         let passes = world.passes();
-        world.shutdown();
         let records = trace.records();
+        drop(awake);
+        world.shutdown().await;
         let violations = check(&records, &facts);
         Ok(Report {
             backend,

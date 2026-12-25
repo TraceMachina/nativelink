@@ -56,11 +56,14 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     ActionResourceUsage, HistoricalExecuteResponse, Reservation, ResourceOutcome, StartExecute,
 };
 use nativelink_store::ac_utils::{
-    ESTIMATED_DIGEST_SIZE, compute_buf_digest, get_and_decode_digest, serialize_and_upload_message,
+    ESTIMATED_DIGEST_SIZE, compute_buf_digest, get_and_decode_digest, message_to_digest,
+    serialize_and_upload_message,
 };
 use nativelink_store::cas_utils::is_zero_digest;
 use nativelink_store::fast_slow_store::FastSlowStore;
-use nativelink_store::filesystem_store::{FileEntry, FileEntryImpl, FilesystemStore};
+use nativelink_store::filesystem_store::{
+    ExecutableSource, FileEntry, FileEntryImpl, FilesystemStore,
+};
 use nativelink_store::grpc_store::GrpcStore;
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, DirectoryInfo, ExecutionMetadata, FileInfo, NameOrPath, OperationId,
@@ -70,7 +73,7 @@ use nativelink_util::common::{DigestInfo, fs};
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use nativelink_util::metrics::{INPUT_MOUNT_METRICS, record_input_relink, record_prepare_retry};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
-use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo};
+use nativelink_util::store_trait::{Store, StoreDriver, StoreLike, UploadSizeInfo, blob_presence};
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn, spawn_blocking};
 use parking_lot::Mutex;
@@ -223,7 +226,7 @@ async fn stop_action(
     why: &str,
 ) -> Fuse<BoxFuture<'static, ()>> {
     debug!(grace_ms = grace.as_millis(), why, "Stopping action");
-    #[cfg(target_os = "linux")]
+    #[cfg(target_family = "unix")]
     if !grace.is_zero()
         && let Some(pgid) = child.id()
     {
@@ -280,6 +283,9 @@ enum OverLimit {
     MemoryPressure {
         observed_kb: u64,
         full_avg10_percent: u64,
+        /// Chosen from `memory.events` on a kernel without PSI; the percent
+        /// is then the share of the limit the cgroup could not reclaim.
+        without_psi: bool,
     },
 }
 
@@ -299,6 +305,9 @@ pub struct ActionMemoryWatch {
     /// The memory reservation the action runs under, 0 when it has none.
     reserved_memory_kb: AtomicU64,
     kill_requested_percent: AtomicU64,
+    /// Set with `kill_requested_percent` when the monitor read
+    /// `memory.events` because the kernel has no PSI.
+    kill_without_psi: AtomicBool,
     /// Every process group the sampler last found holding the action's
     /// processes. A test that `set -m` put in a group of its own keeps
     /// nothing linking it to the action once its wrapper exits; this is
@@ -426,8 +435,8 @@ const fn whole_percent(value: f64) -> u64 {
     value.clamp(0.0, 100.0).round() as u64
 }
 
-/// The ceilings the sampler enforces. Memory: two consecutive samples over
-/// `memory_limit_kb`, or one at twice it. Disk: one sample of the action's
+/// The ceilings the sampler enforces. Memory: see
+/// [`memory_ceiling_breached`]. Disk: one sample of the action's
 /// own files over `disk_limit_kb`. The first breach is sent on
 /// `over_limit_tx` and the caller kills the action; nothing is sent when no
 /// ceiling is set, and the caller keeps the sender alive so the receiver
@@ -438,12 +447,50 @@ struct Ceilings {
     over_limit_tx: Option<oneshot::Sender<OverLimit>>,
     /// Where each sample is published and where a pressure kill arrives.
     watch: Arc<ActionMemoryWatch>,
+    /// Whether the worker's cgroup is near its memory limit, from
+    /// [`pod_memory_guard`]; it wakes the sampler at once while it is.
+    pod_near_limit: Option<watch::Receiver<bool>>,
 }
 
-/// One disk sample every this many memory samples: a walk of the action
-/// directory is a stat per file, so it runs every ten seconds, not four
-/// times a second.
-const DISK_SAMPLE_EVERY: u32 = 40;
+/// Whether a memory sample ends the action: two consecutive samples over
+/// the ceiling, so one spike between reads is not a kill; one at twice it,
+/// because an allocation that fast reaches the pod's limit before the next
+/// read (observed: twelve 20 GiB allocators filled a 52 GiB pod in under a
+/// second); or one over it while the worker's cgroup is near its limit,
+/// where the next allocation can get the whole worker OOM-killed.
+pub const fn memory_ceiling_breached(
+    observed_kb: u64,
+    limit_kb: u64,
+    samples_over_limit: u32,
+    pod_near_limit: bool,
+) -> bool {
+    samples_over_limit >= 2
+        || observed_kb >= limit_kb.saturating_mul(2)
+        || (pod_near_limit && observed_kb > limit_kb)
+}
+
+/// The share of its memory limit, in percent, past which the worker's
+/// cgroup is near it: an action then gets no second sample over its
+/// ceiling. A worker packed to its advertisement with the default 20%
+/// headroom holds reservations of 83% of its limit, so it sits below it.
+pub const POD_MEMORY_NEAR_LIMIT_PERCENT: u64 = 90;
+
+/// Whether a cgroup with `free_kb` of `limit_kb` left is near its limit.
+pub const fn pod_near_memory_limit(free_kb: u64, limit_kb: u64) -> bool {
+    free_kb.saturating_mul(100) < limit_kb.saturating_mul(100 - POD_MEMORY_NEAR_LIMIT_PERCENT)
+}
+
+/// How often the worker reads its cgroup's memory while an action with a
+/// memory ceiling runs: a few file reads, so it can run far more often than
+/// the per-action sampler and catch an allocation that fills the pod
+/// between two of its samples.
+#[cfg(target_os = "linux")]
+const POD_MEMORY_GUARD_INTERVAL: Duration = Duration::from_millis(10);
+
+/// How often the action directory is walked: a stat per file, so on its own
+/// clock rather than per memory sample, which runs every 10 ms near the
+/// pod's limit.
+const DISK_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// `oom_limit_kb` is what a SIGKILL nobody here sent is judged against (see
 /// [`classify_outcome`]): the enforced ceiling, or the pod's limit without
@@ -606,7 +653,7 @@ async fn sample_action_resource_usage(
     let mut last_memory_kb = 0;
     let mut peak_disk_kb = 0;
     let mut samples_over_limit = 0u32;
-    let mut samples_since_disk = DISK_SAMPLE_EVERY;
+    let mut last_disk_sample: Option<Instant> = None;
     // The walk in flight, if one is; polled, never awaited, from the loop.
     let mut disk_sample: Option<JoinHandleDropGuard<u64>> = None;
     // CPU time is cumulative per process and a process that exits stops
@@ -655,19 +702,17 @@ async fn sample_action_resource_usage(
             // so the action is finished.
             break;
         }
-        // Two consecutive samples over the ceiling, so one spike between
-        // reads is not a kill; one sample at twice the ceiling is, because
-        // an allocation that fast reaches the pod's limit before the next
-        // read (observed: twelve 20 GiB allocators filled a 52 GiB pod in
-        // under a second).
         if let (Some(observed_kb), Some(limit_kb)) = (observed, ceilings.memory_limit_kb) {
             if observed_kb > limit_kb {
                 samples_over_limit += 1;
             } else {
                 samples_over_limit = 0;
             }
-            let gross = observed_kb >= limit_kb.saturating_mul(2);
-            if (samples_over_limit >= 2 || gross)
+            let pod_near_limit = ceilings
+                .pod_near_limit
+                .as_ref()
+                .is_some_and(|near| *near.borrow());
+            if memory_ceiling_breached(observed_kb, limit_kb, samples_over_limit, pod_near_limit)
                 && let Some(over_limit_tx) = ceilings.over_limit_tx.take()
                 && over_limit_tx.send(OverLimit::Memory(observed_kb)).is_err()
             {
@@ -687,6 +732,7 @@ async fn sample_action_resource_usage(
                 .send(OverLimit::MemoryPressure {
                     observed_kb: last_memory_kb,
                     full_avg10_percent,
+                    without_psi: ceilings.watch.kill_without_psi.load(Ordering::Relaxed),
                 })
                 .is_err()
         {
@@ -715,12 +761,11 @@ async fn sample_action_resource_usage(
         }
         // The periodic walk belongs to the soft limit; the guard alone
         // measures once, at the end, and pays no walk while running.
-        samples_since_disk += 1;
         if ceilings.disk_limit_kb.is_some()
-            && samples_since_disk >= DISK_SAMPLE_EVERY
             && disk_sample.is_none()
+            && last_disk_sample.is_none_or(|at| at.elapsed() >= DISK_SAMPLE_INTERVAL)
         {
-            samples_since_disk = 0;
+            last_disk_sample = Some(Instant::now());
             disk_sample = start_disk_sample(disk_directory.as_ref());
         }
 
@@ -728,6 +773,15 @@ async fn sample_action_resource_usage(
             break;
         }
 
+        let pod_near_limit = async {
+            let woken = match ceilings.pod_near_limit.as_mut() {
+                Some(near) => near.changed().await.is_ok(),
+                None => false,
+            };
+            if !woken {
+                core::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
             changed = stop_rx.changed() => {
                 if changed.is_ok() && *stop_rx.borrow() {
@@ -735,6 +789,7 @@ async fn sample_action_resource_usage(
                 }
             }
             () = tokio::time::sleep(RESOURCE_USAGE_SAMPLE_INTERVAL) => {}
+            () = pod_near_limit => {}
         }
     }
     // The final figure settles the peak and how the action ended, so every
@@ -906,22 +961,26 @@ fn sample_process_group(
 /// [`ExactMemoryGate`].
 const EXACT_MEMORY_MAX_AGE: Duration = Duration::from_secs(2);
 
-/// How far, in percent, the members' RSS may move from where it was when
-/// the exact memory figure was read before the sampler reads it again; see
+/// How far, in percent, the members' RSS (their footprint on macOS) may
+/// move from where it was when the exact memory figure was read before the
+/// sampler reads it again; see
 /// [`ExactMemoryGate`].
 const EXACT_MEMORY_MAX_DRIFT_PERCENT: u64 = 10;
 
 /// Decides which samples read the exact memory figure. On Linux that is
 /// `Pss` from `smaps_rollup`, a walk of the page tables that costs several
 /// milliseconds per resident GiB, four times a second for every running
-/// action. The members' RSS is a counter read that `Pss` never exceeds, so
-/// a sample reuses the last exact figure, capped at the RSS, only while:
-/// - the RSS is under 90% of the limit a kill is judged against, so no
-///   ceiling kill and no near-limit OOM classification (see
-///   [`classify_outcome`]) can follow from the figure;
-/// - the RSS is within [`EXACT_MEMORY_MAX_DRIFT_PERCENT`] of where it was
-///   at the last exact read, so an action is read again as it grows, and
-///   one that ends before the next refresh still reports its peak;
+/// action; on macOS a walk of the memory regions. The members' RSS is a
+/// counter read that `Pss` never exceeds, and their footprint one the macOS
+/// figure never falls below, so a sample reuses the last exact figure, held
+/// on the side of the counter it was read on, only while:
+/// - the figure and the counter are under 90% of the limit a kill is
+///   judged against, so no ceiling kill and no near-limit OOM
+///   classification (see [`classify_outcome`]) can follow from the figure;
+/// - the counter is within [`EXACT_MEMORY_MAX_DRIFT_PERCENT`] of where it
+///   was at the last exact read, so an action is read again as it grows,
+///   one that ends before the next refresh still reports its peak, and a
+///   block that leaves the footprint as it moves is found at once;
 /// - that read is under [`EXACT_MEMORY_MAX_AGE`] old. `Pss` can rise while
 ///   the RSS stays flat, when another process sharing the pages exits, so
 ///   this age alone bounds how far the peak and the figure the pressure
@@ -952,13 +1011,20 @@ impl ExactMemoryGate {
     /// last exact one serves; `None` when the sample must read it.
     pub fn reuse(&self, bound_kb: u64, now: Instant) -> Option<u64> {
         let last = self.last?;
-        let under_ceiling = self
-            .oom_limit_kb
-            .is_none_or(|limit_kb| bound_kb.saturating_mul(10) < limit_kb.saturating_mul(9));
+        // Above the counter on macOS, under it on Linux unless the RSS
+        // lagged, which then only errs high.
+        let memory_kb = if last.exact_kb > last.bound_kb {
+            last.exact_kb.max(bound_kb)
+        } else {
+            last.exact_kb.min(bound_kb)
+        };
+        let under_ceiling = self.oom_limit_kb.is_none_or(|limit_kb| {
+            memory_kb.max(bound_kb).saturating_mul(10) < limit_kb.saturating_mul(9)
+        });
         let fresh = now.saturating_duration_since(last.read_at) < EXACT_MEMORY_MAX_AGE;
         let steady = bound_kb.abs_diff(last.bound_kb).saturating_mul(100)
             <= last.bound_kb.saturating_mul(EXACT_MEMORY_MAX_DRIFT_PERCENT);
-        (under_ceiling && fresh && steady).then(|| last.exact_kb.min(bound_kb))
+        (under_ceiling && fresh && steady).then_some(memory_kb)
     }
 
     pub const fn record(&mut self, bound_kb: u64, exact_kb: u64, now: Instant) {
@@ -1371,8 +1437,9 @@ pub fn download_to_directory<'a>(
 ) -> BoxFuture<'a, Result<(), Error>> {
     async move {
         // No shared pool, as for a worker without
-        // `max_concurrent_input_downloads`; the worker's own arrives through
-        // `prepare_action_inputs`.
+        // `max_concurrent_input_downloads`, and no library cloned, as for a
+        // worker with an empty `private_inode_libraries`; the worker's own
+        // arrive through `prepare_action_inputs`.
         let downloads = input_download_pool(0);
         download_to_directory_bounded(
             cas_store,
@@ -1380,6 +1447,7 @@ pub fn download_to_directory<'a>(
             digest,
             current_directory,
             &downloads,
+            &[],
         )
         .await
     }
@@ -1387,13 +1455,15 @@ pub fn download_to_directory<'a>(
 }
 
 /// `download_to_directory` drawing its fetches from `downloads`, the pool
-/// the worker shares across the actions it stages.
+/// the worker shares across the actions it stages, and giving the libraries
+/// named in `private_inode_libraries` an inode of their own.
 pub fn download_to_directory_bounded<'a>(
     cas_store: &'a FastSlowStore,
     filesystem_store: Pin<&'a FilesystemStore>,
     digest: &'a DigestInfo,
     current_directory: &'a str,
     downloads: &'a Semaphore,
+    private_inode_libraries: &'a [String],
 ) -> BoxFuture<'a, Result<(), Error>> {
     download_to_directory_with_mounts(
         cas_store,
@@ -1402,8 +1472,20 @@ pub fn download_to_directory_bounded<'a>(
         current_directory,
         None,
         None,
-        downloads,
+        Staging {
+            downloads,
+            private_inode_libraries,
+        },
     )
+}
+
+/// What the inputs of a staged tree are fetched and linked under, shared by
+/// the actions of a worker: the pool their fetches draw from, and the
+/// libraries that are cloned rather than hardlinked.
+#[derive(Clone, Copy)]
+struct Staging<'a> {
+    downloads: &'a Semaphore,
+    private_inode_libraries: &'a [String],
 }
 
 fn download_to_directory_with_mounts<'a>(
@@ -1413,9 +1495,13 @@ fn download_to_directory_with_mounts<'a>(
     current_directory: &'a str,
     input_lease: Option<Arc<ActionInputLease>>,
     input_mounts: Option<Arc<InputMounts>>,
-    downloads: &'a Semaphore,
+    staging: Staging<'a>,
 ) -> BoxFuture<'a, Result<(), Error>> {
     async move {
+        let Staging {
+            downloads,
+            private_inode_libraries,
+        } = staging;
         let (dirs, files, inline_nodes) = collect_download_links(
             cas_store,
             digest,
@@ -1428,9 +1514,24 @@ fn download_to_directory_with_mounts<'a>(
 
         let (exec_files, plain_files): (Vec<_>, Vec<_>) =
             files.into_iter().partition(|file| file.executable);
-        let mut links =
-            resolve_plain_files(cas_store, filesystem_store, plain_files, downloads).await?;
-        links.extend(resolve_exec_files(cas_store, filesystem_store, exec_files, downloads).await?);
+        let mut links = resolve_plain_files(
+            cas_store,
+            filesystem_store,
+            plain_files,
+            private_inode_libraries,
+            downloads,
+        )
+        .await?;
+        links.extend(
+            resolve_exec_files(
+                cas_store,
+                filesystem_store,
+                exec_files,
+                private_inode_libraries,
+                downloads,
+            )
+            .await?,
+        );
 
         // Every directory exists before anything is written into one, so no
         // later pass has to create a parent it happens to need.
@@ -1441,9 +1542,10 @@ fn download_to_directory_with_mounts<'a>(
     .boxed()
 }
 
-/// A hardlink deferred to the end of the input-tree walk, so the whole tree is
-/// materialized by one batched [`fs::hard_link_many`] pass instead of one
-/// `spawn_blocking` dispatch per file.
+/// A link deferred to the end of the input-tree walk, so the whole tree is
+/// materialized by one batched [`fs::hard_link_many`] pass, plus one
+/// [`fs::clone_file_many`] pass for the few files that need a private inode,
+/// instead of one `spawn_blocking` dispatch per file.
 struct PendingLink {
     src: PathBuf,
     dst: PathBuf,
@@ -1451,6 +1553,10 @@ struct PendingLink {
     /// time the batch runs can be resolved and made again.
     digest: DigestInfo,
     executable: bool,
+    /// `dst` is made a clone of `src` rather than a hardlink: `src` is an
+    /// [`ExecutableSource::Private`] variant, or the input is a library named in
+    /// `private_inode_libraries`.
+    private_inode: bool,
     /// Keeps the CAS blob's `FileEntry` alive until the link is made, so the
     /// inode cannot be dropped out from under the batch. `None` for an
     /// executable variant, which is a private file outside the entry map and so
@@ -1624,7 +1730,8 @@ where
     }
 }
 
-/// Executes every deferred hardlink of an input tree in one batched pass.
+/// Executes every deferred hardlink of an input tree in one batched pass, and
+/// every deferred clone in another.
 ///
 /// A link whose source has gone missing since it was resolved is made again
 /// from a fresh copy of the blob; any other failure fails the tree.
@@ -1634,12 +1741,27 @@ async fn materialize_links(
     links: Vec<PendingLink>,
     downloads: &Semaphore,
 ) -> Result<(), Error> {
-    let pairs = links
-        .iter()
-        .map(|link| (link.src.clone(), link.dst.clone()))
-        .collect();
+    fn paths(links: &[&PendingLink]) -> Vec<(PathBuf, PathBuf)> {
+        links
+            .iter()
+            .map(|link| (link.src.clone(), link.dst.clone()))
+            .collect()
+    }
+    let (clones, hardlinks): (Vec<_>, Vec<_>) = links.iter().partition(|link| link.private_inode);
+    let hardlink_results = fs::hard_link_many(paths(&hardlinks)).await?;
+    // Only main executables and the named libraries on macOS are cloned, so
+    // most trees have few.
+    let clone_results = if clones.is_empty() {
+        Vec::new()
+    } else {
+        fs::clone_file_many(paths(&clones)).await?
+    };
+    let made = hardlinks
+        .into_iter()
+        .zip(hardlink_results)
+        .chain(clones.into_iter().zip(clone_results));
     let mut evicted = Vec::new();
-    for (link, result) in links.iter().zip(fs::hard_link_many(pairs).await?) {
+    for (link, result) in made {
         let Err(err) = result else {
             continue;
         };
@@ -1693,11 +1815,16 @@ fn hardlink_error(filesystem_store: Pin<&FilesystemStore>, link: &PendingLink, e
     let dest_metadata = std::fs::metadata(dest);
     let dest_parent_metadata = dest.parent().map(Path::metadata);
     let snapshot = filesystem_store.get_eviction_snapshot();
-    warn!(?e, fs_eviction_snapshot = %snapshot, ?src_path, ?src_metadata, ?dest, ?dest_metadata, ?dest_parent_metadata, "Could not make hardlink");
+    let link_kind = if link.private_inode {
+        "clone"
+    } else {
+        "hardlink"
+    };
+    warn!(?e, fs_eviction_snapshot = %snapshot, ?src_path, ?src_metadata, ?dest, ?dest_metadata, ?dest_parent_metadata, "Could not make {link_kind}");
     if e.code == Code::NotFound {
         e.append(
             format!(
-            "Could not make hardlink from {} to {}, file was likely evicted from cache.\n\
+            "Could not make {link_kind} from {} to {}, file was likely evicted from cache.\n\
             This error often occurs when the filesystem store's max_bytes is too small for your workload.\n\
             To fix this issue:\n\
             1. Increase the 'max_bytes' value in your filesystem store configuration\n\
@@ -1712,7 +1839,7 @@ fn hardlink_error(filesystem_store: Pin<&FilesystemStore>, link: &PendingLink, e
         ))
     } else {
         e.append(format!(
-            "Could not make hardlink from {} to {}",
+            "Could not make {link_kind} from {} to {}",
             src_path.display(),
             dest.display()
         ))
@@ -1740,13 +1867,20 @@ async fn relink_evicted_input(
             link.digest,
             || cas_store.populate_fast_store(link.digest.into()),
             || async {
-                let src = filesystem_store
-                    .get_executable_hardlink_source(&link.digest)
+                let source = filesystem_store
+                    .get_executable_source(&link.digest)
                     .await
                     .err_tip(|| {
                         format!("Resolving the executable variant for {} again", link.digest)
                     })?;
-                fs::hard_link(src, &link.dst).await
+                match source {
+                    ExecutableSource::Shared(src) if !link.private_inode => {
+                        fs::hard_link(src, &link.dst).await
+                    }
+                    ExecutableSource::Shared(src) | ExecutableSource::Private(src) => {
+                        fs::clone_file(src, &link.dst).await
+                    }
+                }
             },
         )
         .await?;
@@ -1762,8 +1896,15 @@ async fn relink_evicted_input(
                 .await
                 .err_tip(|| "Resolving an evicted hardlink source again")?;
             let dst = link.dst.clone();
+            let private_inode = link.private_inode;
             file_entry
-                .get_file_path_locked(|src| async move { fs::hard_link(src, dst).await })
+                .get_file_path_locked(|src| async move {
+                    if private_inode {
+                        fs::clone_file(src, dst).await
+                    } else {
+                        fs::hard_link(src, dst).await
+                    }
+                })
                 .await
         },
     )
@@ -1782,6 +1923,7 @@ async fn resolve_plain_files(
     cas_store: &FastSlowStore,
     filesystem_store: Pin<&FilesystemStore>,
     files: Vec<PendingFile>,
+    private_inode_libraries: &[String],
     downloads: &Semaphore,
 ) -> Result<Vec<PendingLink>, Error> {
     let mut tasks = Vec::with_capacity(files.len());
@@ -1812,6 +1954,7 @@ async fn resolve_plain_files(
                 .err_tip(|| format!("for digest {}", file.digest))?;
             Ok::<_, Error>(PendingLink {
                 src: PathBuf::from(src_path),
+                private_inode: is_private_inode_library(&file.dst, private_inode_libraries),
                 dst: PathBuf::from(file.dst),
                 digest: file.digest,
                 executable: false,
@@ -1820,6 +1963,16 @@ async fn resolve_plain_files(
         });
     }
     collect_links(tasks).await
+}
+
+/// Whether the input at `dst` is a library that `names` gives an inode of its
+/// own. Only a macOS worker clones one, since only dyld reads an inode's names.
+fn is_private_inode_library(dst: &str, names: &[String]) -> bool {
+    cfg!(target_os = "macos")
+        && Path::new(dst)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| names.iter().any(|library| library == name))
 }
 
 /// Runs the resolution tasks of one input tree, bounded, into the link batch.
@@ -1835,8 +1988,10 @@ async fn collect_links(
 /// Resolves every executable file of an input tree to its 0o555 variant.
 ///
 /// The shared 0o444 CAS blob cannot carry the executable bit, so each of these
-/// digests hardlinks a private variant instead, and the batch checks the whole
-/// tree's variants for existence in one dispatch.
+/// digests hardlinks a private variant instead, or clones it when it is a
+/// main executable or a library named in `private_inode_libraries` on macOS,
+/// and the batch checks the whole tree's variants for existence in one
+/// dispatch.
 ///
 /// A variant cannot be built from a blob that is not resident, and only this
 /// caller can fetch one, so those digests are fetched and resolved here, again
@@ -1845,36 +2000,43 @@ async fn resolve_exec_files(
     cas_store: &FastSlowStore,
     filesystem_store: Pin<&FilesystemStore>,
     files: Vec<PendingFile>,
+    private_inode_libraries: &[String],
     downloads: &Semaphore,
 ) -> Result<Vec<PendingLink>, Error> {
     let digests: Vec<DigestInfo> = files.iter().map(|file| file.digest).collect();
-    let sources = filesystem_store
-        .get_executable_hardlink_sources(&digests)
-        .await;
+    let sources = filesystem_store.get_executable_sources(&digests).await;
 
     let mut tasks = Vec::with_capacity(files.len());
     for (file, source) in files.into_iter().zip(sources) {
         tasks.push(async move {
-            let src_path = if let Ok(src_path) = source {
+            let source = if let Ok(source) = source {
                 record_input_file(&file.digest, true);
-                src_path
+                source
             } else {
                 let _permit = acquire_download_permit(downloads).await?;
-                let src_path = fetch_and_resolve(
+                let source = fetch_and_resolve(
                     file.digest,
                     || cas_store.populate_fast_store(file.digest.into()),
-                    || filesystem_store.get_executable_hardlink_source(&file.digest),
+                    || filesystem_store.get_executable_source(&file.digest),
                 )
                 .await
                 .err_tip(|| format!("Resolving executable variant for {}", file.digest))?;
                 record_input_file(&file.digest, false);
-                src_path
+                source
+            };
+            let (src_path, private_inode) = match source {
+                ExecutableSource::Shared(path) => (
+                    path,
+                    is_private_inode_library(&file.dst, private_inode_libraries),
+                ),
+                ExecutableSource::Private(path) => (path, true),
             };
             Ok::<_, Error>(PendingLink {
                 src: PathBuf::from(src_path),
                 dst: PathBuf::from(file.dst),
                 digest: file.digest,
                 executable: true,
+                private_inode,
                 _keepalive: None,
             })
         });
@@ -2190,6 +2352,7 @@ pub async fn prepare_action_inputs(
     digest: &DigestInfo,
     work_directory: &str,
     downloads: &Semaphore,
+    private_inode_libraries: &[String],
 ) -> Result<(), Error> {
     prepare_action_inputs_with_lease(
         directory_cache,
@@ -2198,7 +2361,10 @@ pub async fn prepare_action_inputs(
         digest,
         work_directory,
         None,
-        downloads,
+        Staging {
+            downloads,
+            private_inode_libraries,
+        },
     )
     .await
 }
@@ -2210,7 +2376,7 @@ async fn prepare_action_inputs_with_lease(
     digest: &DigestInfo,
     work_directory: &str,
     input_lease: Option<Arc<ActionInputLease>>,
-    downloads: &Semaphore,
+    staging: Staging<'_>,
 ) -> Result<(), Error> {
     // Try cache first if available. Cache hits are safe while an action lease
     // is active because the directory cache pins its own materialized tree
@@ -2283,7 +2449,7 @@ async fn prepare_action_inputs_with_lease(
         work_directory,
         input_lease,
         None,
-        downloads,
+        staging,
     )
     .await
 }
@@ -2303,6 +2469,118 @@ fn is_executable(metadata: &std::fs::Metadata, _full_path: &impl AsRef<Path>) ->
 
 type DigestUploader = Arc<tokio::sync::OnceCell<()>>;
 
+/// Runs `upload` again while it fails with a transient store error and
+/// `deadline` leaves room for another attempt, pausing as an input fetch
+/// does. Each call starts from a fresh source: a store that streams the
+/// upload on cannot replay what it already read, so one it gave up on is
+/// only saved by starting over here; failing it would run the whole action
+/// again.
+async fn retry_upload<F, Fut>(
+    digest: &DigestInfo,
+    deadline: Option<Instant>,
+    mut upload: F,
+) -> Result<(), Error>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
+    let started = Instant::now();
+    let mut attempt: u32 = 1;
+    loop {
+        let err = match upload().await {
+            Err(err) if is_transient_fetch_error(&err) => err,
+            result => return result,
+        };
+        let pause = prepare_retry_pause(attempt, digest);
+        if deadline.is_some_and(|deadline| Instant::now() + pause >= deadline) {
+            return Err(err
+                .append(format!(
+                    "Upload of {digest} failed {attempt} time(s) over {}s; the next retry would start after max_upload_timeout",
+                    started.elapsed().as_secs()
+                ))
+                .append(STORE_UNREACHABLE_ERROR_TIP));
+        }
+        warn!(
+            ?digest,
+            attempt,
+            wait_ms = pause.as_millis(),
+            error = %err,
+            "upload_results: upload failed, retrying"
+        );
+        tokio::time::sleep(pause).await;
+        attempt += 1;
+    }
+}
+
+/// Uploads the file at `path`, whose digest is `digest`, starting from
+/// `file`. A failed attempt took the open file with it, so a retry opens
+/// the file again.
+async fn upload_whole_file(
+    store: Pin<&dyn StoreDriver>,
+    path: &Path,
+    file: fs::FileSlot,
+    digest: DigestInfo,
+    deadline: Option<Instant>,
+) -> Result<(), Error> {
+    let mut file = Some(file);
+    retry_upload(&digest, deadline, move || {
+        let file = file.take();
+        async move {
+            let file = match file {
+                Some(file) => file,
+                None => fs::open_file(path, 0, u64::MAX)
+                    .await
+                    .err_tip(|| format!("Could not open file {}", path.display()))?
+                    .into_inner(),
+            };
+            store
+                .update_with_whole_file(
+                    digest.into(),
+                    path.into(),
+                    file,
+                    UploadSizeInfo::ExactSize(digest.size_bytes()),
+                )
+                .await
+                .map(|_slot| ())
+        }
+    })
+    .await
+}
+
+/// Uploads `data`, whose digest is `digest`, retrying as `retry_upload` does.
+async fn upload_bytes(
+    store: Pin<&dyn StoreDriver>,
+    digest: DigestInfo,
+    data: Bytes,
+    deadline: Option<Instant>,
+) -> Result<(), Error> {
+    retry_upload(&digest, deadline, move || {
+        store.update_oneshot(digest.into(), data.clone())
+    })
+    .await
+}
+
+/// `serialize_and_upload_message`, retrying the upload.
+async fn upload_message(
+    message: &impl Message,
+    cas_store: Pin<&impl StoreLike>,
+    hasher: DigestHasherFunc,
+    deadline: Option<Instant>,
+) -> Result<DigestInfo, Error> {
+    let mut buffer = BytesMut::with_capacity(message.encoded_len());
+    let digest = message_to_digest(message, &mut buffer, &mut hasher.hasher())
+        .err_tip(|| "In upload_message")?;
+    upload_bytes(
+        cas_store.as_store_driver_pin(),
+        digest,
+        buffer.freeze(),
+        deadline,
+    )
+    .await
+    .err_tip(|| "In upload_message")?;
+    Ok(digest)
+}
+
 async fn upload_file(
     cas_store: Pin<&impl StoreLike>,
     full_path: impl AsRef<Path> + Debug + Send + Sync,
@@ -2310,6 +2588,7 @@ async fn upload_file(
     metadata: std::fs::Metadata,
     digest_uploaders: Arc<Mutex<HashMap<DigestInfo, DigestUploader>>>,
     uploads: Arc<Semaphore>,
+    deadline: Option<Instant>,
 ) -> Result<FileInfo, Error> {
     // Held from the open to the end of the upload: this is the bound on
     // files open at once for the whole output tree.
@@ -2345,10 +2624,12 @@ async fn upload_file(
             let cas_store = cas_store.as_store_driver_pin();
             let store_key: nativelink_util::store_trait::StoreKey<'_> = digest.into();
             let has_start = std::time::Instant::now();
+            // A copy of another length is missing too, so this upload
+            // replaces it.
             if cas_store
                 .has(store_key.borrow())
                 .await
-                .is_ok_and(|result| result.is_some())
+                .is_ok_and(|size| blob_presence(&digest, size).is_some())
             {
                 trace!(
                     ?digest,
@@ -2370,17 +2651,9 @@ async fn upload_file(
             // https://github.com/rust-lang/rust/issues/92096
             // or a similar issue if we try to use the non-store driver function, so we
             // are using the store driver function here.
-            let store_key_for_upload = store_key.clone();
             let file_upload_start = std::time::Instant::now();
-            let upload_result = cas_store
-                .update_with_whole_file(
-                    store_key_for_upload,
-                    full_path.as_ref().into(),
-                    file,
-                    UploadSizeInfo::ExactSize(digest.size_bytes()),
-                )
-                .await
-                .map(|_slot| ());
+            let upload_result =
+                upload_whole_file(cas_store, full_path.as_ref(), file, digest, deadline).await;
             trace!(
                 ?digest,
                 upload_elapsed_ms = file_upload_start.elapsed().as_millis(),
@@ -2400,7 +2673,7 @@ async fn upload_file(
                         && cas_store
                             .has(store_key.borrow())
                             .await
-                            .is_ok_and(|result| result.is_some())
+                            .is_ok_and(|size| blob_presence(&digest, size).is_some())
                     {
                         Ok(())
                     } else {
@@ -2434,12 +2707,16 @@ async fn upload_file(
 }
 
 async fn upload_symlink(
-    full_path: impl AsRef<Path> + Debug,
-    full_work_directory_path: impl AsRef<Path>,
+    full_path: impl AsRef<Path> + Debug + Send + Sync,
+    full_work_directory_path: impl AsRef<Path> + Send + Sync,
 ) -> Result<SymlinkInfo, Error> {
-    let full_target_path = fs::read_link(full_path.as_ref())
-        .await
-        .err_tip(|| format!("Could not get read_link path of {full_path:?}"))?;
+    let full_target_path = with_open_directories(
+        full_path.as_ref(),
+        full_work_directory_path.as_ref(),
+        || fs::read_link(full_path.as_ref()),
+    )
+    .await
+    .err_tip(|| format!("Could not get read_link path of {full_path:?}"))?;
 
     // Detect if our symlink is inside our work directory, if it is find the
     // relative path otherwise use the absolute path.
@@ -2484,6 +2761,163 @@ async fn upload_symlink(
     })
 }
 
+#[cfg(target_family = "unix")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirOpenOutcome {
+    /// Path is a real directory and now has owner read/search (`u+rx`).
+    Ready,
+    /// Path is missing or not a real directory (file or symlink).
+    NotDirectory,
+    /// Path is a real directory lacking `u+rx`, and `chmod` failed.
+    Failed,
+}
+
+/// Grants the owner `rwx` on `dir_path` if it is a real directory lacking
+/// owner read or search (`u+rx`).
+#[cfg(target_family = "unix")]
+fn open_directory(dir_path: &Path) -> DirOpenOutcome {
+    let Ok(metadata) = std::fs::symlink_metadata(dir_path) else {
+        return DirOpenOutcome::NotDirectory;
+    };
+    if !metadata.is_dir() {
+        return DirOpenOutcome::NotDirectory;
+    }
+    let mode = metadata.permissions().mode();
+    if mode & 0o500 != 0o500 {
+        let new_mode = mode | 0o700;
+        if let Err(err) = std::fs::set_permissions(dir_path, Permissions::from_mode(new_mode)) {
+            debug!(
+                path = %dir_path.display(),
+                ?err,
+                "Failed to grant owner rwx on non-searchable output directory"
+            );
+            return DirOpenOutcome::Failed;
+        }
+        debug!(
+            path = %dir_path.display(),
+            old_mode = format_args!("{:o}", mode & 0o7777),
+            new_mode = format_args!("{:o}", new_mode & 0o7777),
+            "Granted owner rwx on non-searchable output directory before upload"
+        );
+    }
+    DirOpenOutcome::Ready
+}
+
+/// Grants the owner `rwx` on `work_directory` and every directory from
+/// `work_directory` down to `path` that the owner cannot both list and search.
+///
+/// Each component is checked with `symlink_metadata` before descending: the
+/// walk ends at the first component that is missing or is not a real
+/// directory, avoiding symlinks and files (which may be hardlinks shared with
+/// the CAS). Returns whether every directory above `path` was reached, which
+/// is when repeating a denied access to `path` can succeed.
+#[cfg(target_family = "unix")]
+fn open_directories(path: &Path, work_directory: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(work_directory) else {
+        return false;
+    };
+    if open_directory(work_directory) != DirOpenOutcome::Ready {
+        return false;
+    }
+    let mut current = work_directory.to_path_buf();
+    let mut components = relative
+        .components()
+        .filter(|component| *component != std::path::Component::CurDir)
+        .peekable();
+    while let Some(component) = components.next() {
+        let std::path::Component::Normal(name) = component else {
+            return false;
+        };
+        current.push(name);
+        match open_directory(&current) {
+            DirOpenOutcome::Ready => {}
+            DirOpenOutcome::Failed => return false,
+            DirOpenOutcome::NotDirectory => return components.peek().is_none(),
+        }
+    }
+    true
+}
+
+/// Resolves a relative symlink `target` from `link_path` lexically inside
+/// `work_directory`, returning `None` if it escapes `work_directory`.
+#[cfg(target_family = "unix")]
+fn resolve_relative_within_work_directory(
+    link_path: &Path,
+    target: &Path,
+    work_directory: &Path,
+) -> Option<PathBuf> {
+    let parent = link_path.parent()?;
+    let relative_parent = parent.strip_prefix(work_directory).ok()?;
+    let mut parts = Vec::new();
+    for component in relative_parent.components().chain(target.components()) {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => parts.push(name),
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    let mut resolved = work_directory.to_path_buf();
+    for part in parts {
+        resolved.push(part);
+    }
+    Some(resolved)
+}
+
+/// Runs [`open_directories`] on the blocking pool without acquiring an
+/// `OPEN_FILE_SEMAPHORE` permit. `open_directories` only calls `lstat` and
+/// `chmod` (never opening an FD), and callers such as `upload_directory`
+/// may already hold a semaphore permit for an open `ReadDir`.
+#[cfg(target_family = "unix")]
+async fn try_open_directories(path: &Path, work_directory: &Path) -> bool {
+    let (path, work_directory) = (path.to_path_buf(), work_directory.to_path_buf());
+    spawn_blocking!("open_directories", move || {
+        open_directories(&path, &work_directory)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Runs `access` on `path`, and once more when it was denied and the
+/// directories leading to `path` could be opened.
+///
+/// An archive may record a directory without its search bit, and an action
+/// that extracts it leaves a tree its own user cannot traverse. Only the
+/// denied access is repeated, never the walk above it, so a file an earlier
+/// access already moved into the CAS is not listed a second time.
+#[cfg(target_family = "unix")]
+async fn with_open_directories<T, Fut>(
+    path: &Path,
+    work_directory: &Path,
+    access: impl Fn() -> Fut,
+) -> Result<T, Error>
+where
+    Fut: Future<Output = Result<T, Error>>,
+{
+    let result = access().await;
+    if !matches!(&result, Err(err) if err.code == Code::PermissionDenied) {
+        return result;
+    }
+    if try_open_directories(path, work_directory).await {
+        return access().await;
+    }
+    result
+}
+
+#[cfg(not(target_family = "unix"))]
+async fn with_open_directories<T, Fut>(
+    _path: &Path,
+    _work_directory: &Path,
+    access: impl Fn() -> Fut,
+) -> Result<T, Error>
+where
+    Fut: Future<Output = Result<T, Error>>,
+{
+    access().await
+}
+
 fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
     cas_store: Pin<&'a impl StoreLike>,
     full_dir_path: P,
@@ -2491,16 +2925,21 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
     hasher: DigestHasherFunc,
     digest_uploaders: Arc<Mutex<HashMap<DigestInfo, DigestUploader>>>,
     uploads: Arc<Semaphore>,
+    deadline: Option<Instant>,
 ) -> BoxFuture<'a, Result<(Directory, VecDeque<ProtoDirectory>), Error>> {
     Box::pin(async move {
         let mut file_futures = Vec::new();
         let mut dir_futures = Vec::new();
         let mut symlink_futures = Vec::new();
         {
-            let (_permit, dir_handle) = fs::read_dir(&full_dir_path)
-                .await
-                .err_tip(|| format!("Error reading dir for reading {full_dir_path:?}"))?
-                .into_inner();
+            let (_permit, dir_handle) = with_open_directories(
+                full_dir_path.as_ref(),
+                Path::new(full_work_directory),
+                || fs::read_dir(&full_dir_path),
+            )
+            .await
+            .err_tip(|| format!("Error reading dir for reading {full_dir_path:?}"))?
+            .into_inner();
             let mut dir_stream = ReadDirStream::new(dir_handle);
             // Note: Try very hard to not leave file descriptors open. Try to keep them as short
             // lived as possible. This is why we iterate the directory and then build a bunch of
@@ -2508,11 +2947,13 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
             // close the directory iterator file descriptor, then open the child files/folders.
             while let Some(entry_result) = dir_stream.next().await {
                 let entry = entry_result.err_tip(|| "Error while iterating directory")?;
-                let file_type = entry
-                    .file_type()
+                let full_path = full_dir_path.as_ref().join(entry.path());
+                let file_type =
+                    with_open_directories(&full_path, Path::new(full_work_directory), || {
+                        entry.file_type().map_err(Error::from)
+                    })
                     .await
                     .err_tip(|| format!("Error running file_type() on {entry:?}"))?;
-                let full_path = full_dir_path.as_ref().join(entry.path());
                 if file_type.is_dir() {
                     let full_dir_path = full_dir_path.clone();
                     dir_futures.push(
@@ -2523,8 +2964,9 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                             hasher,
                             digest_uploaders.clone(),
                             uploads.clone(),
+                            deadline,
                         )
-                        .and_then(|(dir, all_dirs)| async move {
+                        .and_then(move |(dir, all_dirs)| async move {
                             let directory_name = full_path
                                 .file_name()
                                 .err_tip(|| {
@@ -2540,10 +2982,9 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                                 })?
                                 .to_string();
 
-                            let digest =
-                                serialize_and_upload_message(&dir, cas_store, &mut hasher.hasher())
-                                    .await
-                                    .err_tip(|| format!("for {}", full_path.display()))?;
+                            let digest = upload_message(&dir, cas_store, hasher, deadline)
+                                .await
+                                .err_tip(|| format!("for {}", full_path.display()))?;
 
                             Result::<(DirectoryNode, VecDeque<Directory>), Error>::Ok((
                                 DirectoryNode {
@@ -2559,9 +3000,13 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                     let digest_uploaders = digest_uploaders.clone();
                     let uploads = uploads.clone();
                     file_futures.push(async move {
-                        let metadata = fs::metadata(&full_path)
-                            .await
-                            .err_tip(|| format!("Could not open file {}", full_path.display()))?;
+                        let metadata = with_open_directories(
+                            &full_path,
+                            Path::new(full_work_directory),
+                            || fs::metadata(&full_path),
+                        )
+                        .await
+                        .err_tip(|| format!("Could not open file {}", full_path.display()))?;
                         upload_file(
                             cas_store,
                             &full_path,
@@ -2569,6 +3014,7 @@ fn upload_directory<'a, P: AsRef<Path> + Debug + Send + Sync + Clone + 'a>(
                             metadata,
                             digest_uploaders,
                             uploads,
+                            deadline,
                         )
                         .map_ok(TryInto::try_into)
                         .await?
@@ -2909,12 +3355,12 @@ async fn upload_captured_output(
     output: CapturedOutput,
     hasher: DigestHasherFunc,
     what: &str,
+    deadline: Option<Instant>,
 ) -> Result<DigestInfo, Error> {
     match output {
         CapturedOutput::Memory(data) => {
             let digest = compute_buf_digest(&data, &mut hasher.hasher());
-            cas_store
-                .update_oneshot(digest, data)
+            upload_bytes(cas_store.as_store_driver_pin(), digest, data, deadline)
                 .await
                 .err_tip(|| format!("Uploading {what}"))?;
             Ok(digest)
@@ -2928,15 +3374,15 @@ async fn upload_captured_output(
                 .digest_for_file(&path, file.into_inner(), Some(len))
                 .await
                 .err_tip(|| format!("Failed to hash {what} spill file {}", path.display()))?;
-            cas_store
-                .update_with_whole_file(
-                    digest,
-                    path.clone().into_os_string(),
-                    file,
-                    UploadSizeInfo::ExactSize(len),
-                )
-                .await
-                .err_tip(|| format!("Uploading {what} from {}", path.display()))?;
+            upload_whole_file(
+                cas_store.as_store_driver_pin(),
+                &path,
+                file,
+                digest,
+                deadline,
+            )
+            .await
+            .err_tip(|| format!("Uploading {what} from {}", path.display()))?;
             Ok(digest)
         }
     }
@@ -3010,6 +3456,16 @@ impl RunningActionImpl {
         self.memory_watch
             .kill_requested_percent
             .store(full_avg10_percent.max(1), Ordering::Relaxed);
+    }
+
+    /// [`Self::request_memory_pressure_kill`] on a kernel without PSI,
+    /// naming the share of the worker's memory limit (0 to 100) its cgroup
+    /// could not reclaim.
+    pub fn request_memory_limit_kill(&self, pinned_percent: u64) {
+        self.memory_watch
+            .kill_without_psi
+            .store(true, Ordering::Relaxed);
+        self.request_memory_pressure_kill(pinned_percent);
     }
 
     pub fn new(
@@ -3276,7 +3732,10 @@ impl RunningActionImpl {
     /// the fetch then take the ordinary path.
     async fn download_inputs(&self, filesystem_store: Pin<&FilesystemStore>) -> Result<(), Error> {
         let manager = &self.running_actions_manager;
-        let downloads = &manager.input_downloads;
+        let staging = Staging {
+            downloads: &manager.input_downloads,
+            private_inode_libraries: &manager.execution_configuration.private_inode_libraries,
+        };
         let input_mounts = self.state.lock().input_mounts.clone();
         if input_mounts.is_none() {
             return prepare_action_inputs_with_lease(
@@ -3286,7 +3745,7 @@ impl RunningActionImpl {
                 &self.action_info.input_root_digest,
                 &self.work_directory,
                 self.input_lease.clone(),
-                downloads,
+                staging,
             )
             .await;
         }
@@ -3297,7 +3756,7 @@ impl RunningActionImpl {
             &self.work_directory,
             self.input_lease.clone(),
             input_mounts,
-            downloads,
+            staging,
         )
         .await;
         if let Err(error) = result {
@@ -3319,7 +3778,7 @@ impl RunningActionImpl {
                 &self.work_directory,
                 self.input_lease.clone(),
                 None,
-                downloads,
+                staging,
             )
             .await?;
         }
@@ -3336,6 +3795,19 @@ impl RunningActionImpl {
         // already admitted reserved: four 4 GiB actions dispatched in one
         // second all see the same 10 GiB, so the disk alone would admit
         // them all. The reservation is held until the action's cleanup.
+        //
+        // An action that runs alone and reserved more than this disk holds
+        // even when empty is admitted: no worker like this one could ever
+        // admit it, and the scheduler does not count a refusal, so it would
+        // be offered and refused for ever. Its own disk kill or the store's
+        // limit decides instead. A disk that is only full still refuses, so
+        // a worker with room takes the action.
+        let alone = {
+            let running = self.running_actions_manager.running_actions.lock();
+            running.iter().all(|(operation_id, action)| {
+                *operation_id == self.operation_id || action.strong_count() == 0
+            })
+        };
         if let Some(property) = self
             .running_actions_manager
             .execution_configuration
@@ -3350,6 +3822,9 @@ impl RunningActionImpl {
             && reserved_kb > 0
             && let Some(free_kb) = free_disk_kb(&self.running_actions_manager.root_action_directory)
         {
+            let never_fits = alone
+                && disk_capacity_kb(&self.running_actions_manager.root_action_directory)
+                    .is_some_and(|capacity_kb| reserved_kb > capacity_kb);
             // Held across the check and the insert, so two actions
             // preparing at once cannot both pass on the same free space.
             let mut reservations = self.running_actions_manager.disk_reservations_kb.lock();
@@ -3358,7 +3833,7 @@ impl RunningActionImpl {
                 .filter(|(operation_id, _)| **operation_id != self.operation_id)
                 .map(|(_, kb)| *kb)
                 .sum();
-            if free_kb.saturating_sub(reserved_by_others_kb) < reserved_kb {
+            if !never_fits && free_kb.saturating_sub(reserved_by_others_kb) < reserved_kb {
                 self.metrics().disk_guard_refusals.inc();
                 return Err(make_err!(
                     Code::ResourceExhausted,
@@ -3699,6 +4174,7 @@ impl RunningActionImpl {
                                         // others, so it is never a pressure
                                         // kill's victim.
                                         watch: Arc::new(ActionMemoryWatch::default()),
+                                        pod_near_limit: None,
                                     },
                                     // Its outcome is classified against no limit.
                                     None,
@@ -4026,6 +4502,11 @@ impl RunningActionImpl {
                     disk_limit_kb,
                     over_limit_tx,
                     watch: self.memory_watch.clone(),
+                    pod_near_limit: memory_limit_kb.map(|_| {
+                        self.running_actions_manager
+                            .pod_memory_near_limit
+                            .subscribe()
+                    }),
                 },
                 oom_limit_kb,
                 disk_directory,
@@ -4052,6 +4533,12 @@ impl RunningActionImpl {
                     );
                     background_spawn!("running_actions_manager_kill_child_process", async move {
                         drop(child_process.kill().await);
+                        // The leader is gone; take its group with it so
+                        // helpers it forked do not outlive the action.
+                        #[cfg(target_family = "unix")]
+                        if let Some(pgid) = action_pgid {
+                            signal_process_group(pgid, libc::SIGKILL);
+                        }
                     });
                 }
             }
@@ -4198,7 +4685,7 @@ impl RunningActionImpl {
                         )));
 
                     }
-                    OverLimit::MemoryPressure { observed_kb, full_avg10_percent } => {
+                    OverLimit::MemoryPressure { observed_kb, full_avg10_percent, without_psi } => {
                         self.running_actions_manager.metrics.memory_pressure_kills.inc();
                         kill_reason = Some(KillReason::Memory);
                         // The worker is thrashing; no grace here either.
@@ -4216,6 +4703,7 @@ impl RunningActionImpl {
                             reserved_kb,
                             observed_kb,
                             full_avg10_percent,
+                            without_psi,
                             "Action killed under sustained worker memory pressure"
                         );
                         let why = if observed_kb > reserved_kb {
@@ -4229,14 +4717,22 @@ impl RunningActionImpl {
                                  {observed_kb} KiB, within its reservation of {reserved_kb} KiB."
                             )
                         };
+                        let seen = if without_psi {
+                            format!(
+                                "the worker's cgroup kept reaching its memory limit for {after_s} s with \
+                                 {full_avg10_percent}% of that limit in memory it could not reclaim \
+                                 (this kernel has no memory.pressure)"
+                            )
+                        } else {
+                            format!(
+                                "the worker's cgroup spent {full_avg10_percent}% of the last 10 s with every task \
+                                 stalled on memory for {after_s} s"
+                            )
+                        };
                         let mut state = self.state.lock();
                         state.error = Error::merge_option(state.error.take(), Some(Error::new(
                             Code::FailedPrecondition,
-                            format!(
-                                "Action was killed under worker memory pressure: the worker's cgroup spent \
-                                 {full_avg10_percent}% of the last 10 s with every task stalled on memory for {after_s} s, \
-                                 and {why}"
-                            ),
+                            format!("Action was killed under worker memory pressure: {seen}, and {why}"),
                         )));
                     }
                 },
@@ -4479,6 +4975,8 @@ impl RunningActionImpl {
         }
         let digest_uploaders = Arc::new(Mutex::new(HashMap::new()));
         let uploads = Arc::new(Semaphore::new(UPLOAD_CONCURRENCY));
+        // When `max_upload_timeout` ends the upload; retries stop short of it.
+        let deadline = Instant::now().checked_add(self.running_actions_manager.max_upload_timeout);
         for entry in output_paths {
             let full_path = OsString::from(if command_proto.working_directory.is_empty() {
                 format!("{}/{}", self.work_directory, entry)
@@ -4494,7 +4992,13 @@ impl RunningActionImpl {
             output_path_futures.push(
                 async move {
                     let metadata = {
-                        let metadata = match fs::symlink_metadata(&full_path).await {
+                        let metadata = match with_open_directories(
+                            Path::new(&full_path),
+                            Path::new(work_directory),
+                            || fs::symlink_metadata(&full_path),
+                        )
+                        .await
+                        {
                             Ok(file) => file,
                             Err(e) => {
                                 if e.code == Code::NotFound {
@@ -4517,6 +5021,7 @@ impl RunningActionImpl {
                                     metadata,
                                     digest_uploaders,
                                     uploads,
+                                    deadline,
                                 )
                                 .await
                                 .map(|mut file_info| {
@@ -4537,19 +5042,17 @@ impl RunningActionImpl {
                                 hasher,
                                 digest_uploaders,
                                 uploads,
+                                deadline,
                             )
                             .and_then(|(root_dir, children)| async move {
                                 let tree = ProtoTree {
                                     root: Some(root_dir),
                                     children: children.into(),
                                 };
-                                let tree_digest = serialize_and_upload_message(
-                                    &tree,
-                                    cas_store.as_pin(),
-                                    &mut hasher.hasher(),
-                                )
-                                .await
-                                .err_tip(|| format!("While processing {entry}"))?;
+                                let tree_digest =
+                                    upload_message(&tree, cas_store.as_pin(), hasher, deadline)
+                                        .await
+                                        .err_tip(|| format!("While processing {entry}"))?;
                                 Ok(DirectoryInfo {
                                     path: entry,
                                     tree_digest,
@@ -4584,16 +5087,18 @@ impl RunningActionImpl {
                                                 hasher,
                                                 digest_uploaders,
                                                 uploads,
+                                                deadline,
                                             )
                                             .and_then(|(root_dir, children)| async move {
                                                 let tree = ProtoTree {
                                                     root: Some(root_dir),
                                                     children: children.into(),
                                                 };
-                                                let tree_digest = serialize_and_upload_message(
+                                                let tree_digest = upload_message(
                                                     &tree,
                                                     cas_store.as_pin(),
-                                                    &mut hasher.hasher(),
+                                                    hasher,
+                                                    deadline,
                                                 )
                                                 .await
                                                 .err_tip(|| format!("While processing {entry}"))?;
@@ -4622,6 +5127,7 @@ impl RunningActionImpl {
                                                 resolved_meta,
                                                 digest_uploaders,
                                                 uploads,
+                                                deadline,
                                             )
                                             .await
                                             .map(|mut file_info| {
@@ -4661,7 +5167,29 @@ impl RunningActionImpl {
                                     symlink_info
                                 })
                                 .err_tip(|| format!("Uploading symlink {}", full_path.display()))?;
-                            match fs::metadata(&full_path).await {
+                            let target_metadata = match fs::metadata(&full_path).await {
+                                #[cfg(target_family = "unix")]
+                                Err(e) if e.code == Code::PermissionDenied => {
+                                    if let Some(target_path) =
+                                        resolve_relative_within_work_directory(
+                                            Path::new(&full_path),
+                                            &target,
+                                            Path::new(work_directory),
+                                        )
+                                        && try_open_directories(
+                                            &target_path,
+                                            Path::new(work_directory),
+                                        )
+                                        .await
+                                    {
+                                        fs::metadata(&full_path).await
+                                    } else {
+                                        Err(e)
+                                    }
+                                }
+                                other => other,
+                            };
+                            match target_metadata {
                                 Ok(metadata) => {
                                     if metadata.is_dir() {
                                         Ok(OutputType::DirectorySymlink(output_symlink))
@@ -4721,6 +5249,7 @@ impl RunningActionImpl {
                 data,
                 hasher,
                 "stdout",
+                deadline,
             ))
             .await?;
             debug!(
@@ -4742,6 +5271,7 @@ impl RunningActionImpl {
                 data,
                 hasher,
                 "stderr",
+                deadline,
             ))
             .await?;
             debug!(
@@ -5249,15 +5779,29 @@ impl ResourceEnforcement {
 /// process may use it.
 #[cfg(target_family = "unix")]
 pub fn free_disk_kb(path: &str) -> Option<u64> {
+    let stat = statvfs(path)?;
+    Some(widen(stat.f_bavail).saturating_mul(widen(stat.f_frsize)) / 1024)
+}
+
+/// What `free_disk_kb` would show with nothing on the filesystem: its size
+/// less the blocks kept for root.
+#[cfg(target_family = "unix")]
+pub fn disk_capacity_kb(path: &str) -> Option<u64> {
+    let stat = statvfs(path)?;
+    let blocks = widen(stat.f_blocks)
+        .saturating_sub(widen(stat.f_bfree))
+        .saturating_add(widen(stat.f_bavail));
+    Some(blocks.saturating_mul(widen(stat.f_frsize)) / 1024)
+}
+
+#[cfg(target_family = "unix")]
+fn statvfs(path: &str) -> Option<libc::statvfs> {
     let c_path = std::ffi::CString::new(path).ok()?;
     let mut stat: libc::statvfs = unsafe { core::mem::zeroed() };
     // SAFETY: `c_path` is a valid C string and `stat` is a zeroed out
     // parameter the call fills in.
     let rc = unsafe { libc::statvfs(c_path.as_ptr(), &raw mut stat) };
-    if rc != 0 {
-        return None;
-    }
-    Some(widen(stat.f_bavail).saturating_mul(widen(stat.f_frsize)) / 1024)
+    (rc == 0).then_some(stat)
 }
 
 /// `statvfs` fields are u32 or u64 depending on the platform.
@@ -5268,6 +5812,11 @@ fn widen(value: impl Into<u64>) -> u64 {
 
 #[cfg(not(target_family = "unix"))]
 pub fn free_disk_kb(_path: &str) -> Option<u64> {
+    None
+}
+
+#[cfg(not(target_family = "unix"))]
+pub fn disk_capacity_kb(_path: &str) -> Option<u64> {
     None
 }
 
@@ -5288,6 +5837,10 @@ pub struct ExecutionConfiguration {
     /// across every action it is staging; 0 shares no pool, and each action
     /// fetches on its own.
     pub max_concurrent_input_downloads: usize,
+    /// File names of the dynamic libraries a macOS worker clones into each
+    /// action's input tree, as it does main executables, instead of
+    /// hardlinking them; see `LocalWorkerConfig::private_inode_libraries`.
+    pub private_inode_libraries: Vec<String>,
     /// Buck2-only helper, configured for a dedicated execution container.
     pub buck2_file_capture: Option<Buck2FileCaptureConfig>,
     /// If set, will be executed instead of the first argument passed in the
@@ -5650,6 +6203,10 @@ pub struct RunningActionsManagerImpl {
     /// with the first action, so a manager that never runs one never
     /// reads the cgroup.
     pressure_monitor_started: AtomicBool,
+    /// Whether the worker's cgroup is near its memory limit, kept by
+    /// [`pod_memory_guard`], which starts with the first action.
+    pod_memory_near_limit: watch::Sender<bool>,
+    pod_memory_guard_started: AtomicBool,
     // Note: We don't use Notify because we need to support a .wait_for()-like function, which
     // Notify does not support.
     action_done_tx: watch::Sender<()>,
@@ -5733,6 +6290,17 @@ impl RunningActionsManagerImpl {
                 ));
             }
         }
+        if let Some(name) = args
+            .execution_configuration
+            .private_inode_libraries
+            .iter()
+            .find(|name| name.is_empty() || name.contains('/'))
+        {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "private_inode_libraries takes file names, not paths: {name:?}"
+            ));
+        }
         // Sadly because of some limitations of how Any works we need to clone more times than optimal.
         let filesystem_store = args
             .cas_store
@@ -5770,6 +6338,8 @@ impl RunningActionsManagerImpl {
             timeout_handled_externally: args.timeout_handled_externally,
             running_actions: Mutex::new(HashMap::new()),
             pressure_monitor_started: AtomicBool::new(false),
+            pod_memory_near_limit: watch::Sender::new(false),
+            pod_memory_guard_started: AtomicBool::new(false),
             action_done_tx,
             callbacks,
             metrics: Arc::new(Metrics {
@@ -6209,7 +6779,7 @@ impl RunningActionsManagerImpl {
 impl RunningActionsManagerImpl {
     /// Starts the memory pressure monitor once, when a pressure kill is
     /// configured. It holds a weak reference, so it ends with the manager.
-    fn ensure_memory_pressure_monitor(self: &Arc<Self>) {
+    pub(crate) fn ensure_memory_pressure_monitor(self: &Arc<Self>) {
         let Some(policy) = self
             .execution_configuration
             .resource_enforcement
@@ -6249,35 +6819,75 @@ impl RunningActionsManagerImpl {
 /// to end (see [`PressureWindow`] and [`pick_pressure_victim`]). The kill
 /// reaches the scheduler as a memory kill, so the action comes back with a
 /// larger reservation instead of thrashing this worker until it is evicted.
-/// Ends when the manager is dropped, or at once when no `memory.pressure`
-/// is readable.
+/// On a kernel without PSI it reads `memory.events` instead, and a sample
+/// counts when [`crate::capacity::at_memory_limit`] says so. Ends when the
+/// manager is dropped, or at once when neither can be read.
 #[cfg(target_os = "linux")]
 async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, policy: PressureKill) {
-    let Some(path) = crate::capacity::memory_pressure_file() else {
-        warn!(
-            "no readable memory.pressure for this worker's cgroup (cgroup v2 only); the memory pressure kill stays off"
-        );
-        return;
+    use crate::capacity::{PressureSource, at_memory_limit, read_file, read_memory_limit_sample};
+    let source = match crate::capacity::memory_pressure_source() {
+        Ok(source) => source,
+        Err(why) => {
+            warn!(
+                %why,
+                "no readable memory.pressure or memory.events for this worker's cgroup (cgroup v2 only); the memory pressure kill stays off"
+            );
+            return;
+        }
     };
-    info!(
-        path = %path.display(),
-        full_avg10_percent = policy.full_avg10_percent,
-        after_s = policy.after.as_secs(),
-        "Memory pressure kill armed"
-    );
+    let mut last_max = 0;
+    match &source {
+        PressureSource::Psi(path) => info!(
+            mode = "psi",
+            path = %path.display(),
+            full_avg10_percent = policy.full_avg10_percent,
+            after_s = policy.after.as_secs(),
+            "Memory pressure kill armed"
+        ),
+        PressureSource::Events {
+            dir,
+            limit_kb,
+            no_psi,
+        } => {
+            last_max = read_memory_limit_sample(dir, read_file).map_or(0, |(max, _)| max);
+            warn!(
+                mode = "memory.events",
+                cgroup = %dir.display(),
+                limit_kb,
+                %no_psi,
+                after_s = policy.after.as_secs(),
+                "Memory pressure kill armed without PSI: it counts the cgroup reaching memory.max with 90% or more of it unreclaimable, and memory_pressure_kill_percent does not apply"
+            );
+        }
+    }
     let mut window = PressureWindow::new(policy.full_avg10_percent, policy.after);
     loop {
         tokio::time::sleep(MEMORY_PRESSURE_SAMPLE_INTERVAL).await;
         let Some(manager) = manager.upgrade() else {
             return;
         };
-        let Some(full_avg10) = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| crate::capacity::parse_pressure_full_avg10(&text))
-        else {
-            continue;
+        // What the window judges, and the percent the kill names.
+        let (reading, percent) = match &source {
+            PressureSource::Psi(path) => {
+                let Some(full_avg10) = std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| crate::capacity::parse_pressure_full_avg10(&text))
+                else {
+                    continue;
+                };
+                (full_avg10, whole_percent(full_avg10))
+            }
+            PressureSource::Events { dir, limit_kb, .. } => {
+                let Some((max, pinned_kb)) = read_memory_limit_sample(dir, read_file) else {
+                    continue;
+                };
+                let at_limit = at_memory_limit(last_max, max, pinned_kb, *limit_kb);
+                last_max = max;
+                let pinned_percent = (pinned_kb.saturating_mul(100) / (*limit_kb).max(1)).min(100);
+                (if at_limit { 100.0 } else { 0.0 }, pinned_percent)
+            }
         };
-        if !window.observe(full_avg10, Instant::now()) {
+        if !window.observe(reading, Instant::now()) {
             continue;
         }
         let running: Vec<Arc<RunningActionImpl>> = manager
@@ -6286,6 +6896,7 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
             .values()
             .filter_map(Weak::upgrade)
             .collect();
+        let without_psi = matches!(source, PressureSource::Events { .. });
         let Some(victim) = pick_pressure_victim(
             running.iter().map(|action| PressureCandidate {
                 item: action,
@@ -6298,7 +6909,8 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
                 .or(manager.pod_memory_limit_kb),
         ) else {
             warn!(
-                full_avg10,
+                percent,
+                without_psi,
                 running = running.len(),
                 "Worker under sustained memory pressure with no sampled action to kill"
             );
@@ -6306,13 +6918,66 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
         };
         warn!(
             operation_id = ?victim.operation_id,
-            full_avg10,
+            percent,
+            without_psi,
             observed_kb = victim.memory_watch.last_memory_kb(),
             reserved_kb = victim.memory_watch.reserved_memory_kb(),
             running = running.len(),
             "Worker under sustained memory pressure; killing the action furthest over its reservation, or holding the most memory"
         );
-        victim.request_memory_pressure_kill(whole_percent(full_avg10));
+        if without_psi {
+            victim.request_memory_limit_kill(percent);
+        } else {
+            victim.request_memory_pressure_kill(percent);
+        }
+    }
+}
+
+impl RunningActionsManagerImpl {
+    /// Starts the pod memory guard once, when a memory ceiling is enforced
+    /// and the worker's memory limit is known.
+    fn ensure_pod_memory_guard(self: &Arc<Self>) {
+        let enforced = self
+            .execution_configuration
+            .resource_enforcement
+            .as_ref()
+            .is_some_and(|enforcement| enforcement.memory.is_some());
+        let start = enforced
+            && self.pod_memory_limit_kb.is_some()
+            && !self.pod_memory_guard_started.swap(true, Ordering::AcqRel);
+        #[cfg(target_os = "linux")]
+        if start {
+            background_spawn!("pod_memory_guard", pod_memory_guard(Arc::downgrade(self)));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = start;
+    }
+}
+
+/// Keeps `pod_memory_near_limit` while an action with a memory ceiling
+/// runs, waking its sampler on every read that finds the worker's cgroup
+/// near its limit. The per-action sampler alone reads every 250 ms and
+/// needs two samples over a ceiling; two actions allocating at full speed
+/// filled an 8 GiB pod in about a second, faster than that, and the kernel
+/// then killed the worker with every action on it. Ends with the manager.
+#[cfg(target_os = "linux")]
+async fn pod_memory_guard(manager: Weak<RunningActionsManagerImpl>) {
+    loop {
+        tokio::time::sleep(POD_MEMORY_GUARD_INTERVAL).await;
+        let Some(manager) = manager.upgrade() else {
+            return;
+        };
+        let near_limit = &manager.pod_memory_near_limit;
+        if near_limit.receiver_count() == 0 {
+            continue;
+        }
+        let near = manager.pod_memory_limit_kb.is_some_and(|limit_kb| {
+            crate::capacity::free_memory_kb()
+                .is_some_and(|free_kb| pod_near_memory_limit(free_kb, limit_kb))
+        });
+        if near || *near_limit.borrow() {
+            near_limit.send_replace(near);
+        }
     }
 }
 
@@ -6325,6 +6990,7 @@ impl RunningActionsManager for RunningActionsManagerImpl {
         start_execute: StartExecute,
     ) -> Result<Arc<RunningActionImpl>, Error> {
         self.ensure_memory_pressure_monitor();
+        self.ensure_pod_memory_guard();
         self.metrics
             .create_and_add_action
             .wrap(async move {
@@ -6858,5 +7524,66 @@ mod tests {
             retries.retried();
         }
         assert_eq!(*recorded.borrow(), vec!["retried", "abandoned"]);
+    }
+
+    /// Near the pod's limit the guard wakes the sampler every 10 ms; memory
+    /// is read that often, but the directory walk stays on its own clock.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn near_limit_wakes_sample_memory_fast_but_not_the_disk()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir()?;
+        let since = directory_stamp(dir.path())?;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()?;
+        let (over_limit_tx, mut over_limit_rx) = oneshot::channel();
+        let (near_tx, near_rx) = watch::channel(false);
+        let memory = Arc::new(ActionMemoryWatch::default());
+        let sampler = start_action_resource_usage_sampler(
+            child.id(),
+            Ceilings {
+                memory_limit_kb: None,
+                disk_limit_kb: Some(1),
+                over_limit_tx: Some(over_limit_tx),
+                watch: memory.clone(),
+                pod_near_limit: Some(near_rx),
+            },
+            None,
+            Some((dir.path().to_path_buf(), since)),
+            Arc::new(ProcessTableCache::new(RESOURCE_USAGE_SAMPLE_INTERVAL)),
+        );
+        // The first pass walks the empty directory; the file comes after it.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while memory.last_memory_kb() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::write(dir.path().join("out"), vec![1u8; 64 * 1024])?;
+
+        let mut samples = 0;
+        for _ in 0..150 {
+            if memory.last_memory_kb.swap(0, Ordering::Relaxed) != 0 {
+                samples += 1;
+            }
+            near_tx.send_replace(true);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let breach = over_limit_rx.try_recv().ok();
+        let usage = finish_action_resource_usage_sampler(sampler).await;
+        drop(child.kill());
+        drop(child.wait());
+
+        // 1.5 s at the sampler's own 250 ms is six samples.
+        assert!(samples > 20, "{samples} memory samples in 1.5 s");
+        assert!(breach.is_none(), "walked again within 1.5 s: {breach:?}");
+        // The final walk sees the file, so only the cadence kept it unseen.
+        assert!(usage.is_some_and(|usage| usage.peak_disk_kb >= 64));
+        Ok(())
     }
 }

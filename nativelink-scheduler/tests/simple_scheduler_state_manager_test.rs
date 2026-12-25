@@ -1505,7 +1505,7 @@ async fn executing_sweep_requeues_an_action_its_worker_no_longer_runs() -> Resul
             .collect::<Vec<_>>(),
         [(&worker_id, AttemptEndReason::LostResult)]
     );
-    assert!(lost_since.is_empty());
+    assert_eq!(lost_since, HashMap::new());
     assert_eq!(
         count_in_stage(&state_mgr, OperationStageFlags::Queued).await?,
         1
@@ -1607,7 +1607,7 @@ async fn executing_sweep_writes_a_held_result() -> Result<(), Error> {
     assert_eq!(report.results_written, [(worker_id.clone(), operation_id)]);
     assert_eq!(report.requeued, 0);
     assert_eq!(report.ended, Vec::<SweptAttempt>::new());
-    assert!(lost_since.is_empty());
+    assert_eq!(lost_since, HashMap::new());
     assert_eq!(
         count_in_stage(&state_mgr, OperationStageFlags::Queued).await?,
         0

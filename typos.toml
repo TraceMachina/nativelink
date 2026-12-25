@@ -3,6 +3,8 @@
 conly = "conly"
 # in-toto attestation format used by SLSA provenance (`*.intoto.jsonl`)
 intoto = "intoto"
+# macOS spells it so: `vm_purgable_control`, `VM_PURGABLE_*`
+purgable = "purgable"
 
 [default]
 # Old wrong spelling support
@@ -17,7 +19,6 @@ extend-exclude = [
   "*.md",
   ".git/*",
   ".github/styles/*",
-  "kubernetes/vendor/olm/*",
   "nativelink-proto/*",
   "web/*",
   # Contains old wrongly spelt data

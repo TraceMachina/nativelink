@@ -28,9 +28,7 @@ use nativelink_util::action_messages::{
 };
 use nativelink_util::evicting_map::{EvictingMap, LenEntry};
 use nativelink_util::instant_wrapper::InstantWrapper;
-use nativelink_util::metrics::{
-    EXECUTION_METRICS, ExecutionResult, ExecutionStage, make_execution_attributes,
-};
+use nativelink_util::metrics::{EXECUTION_METRICS, ExecutionStage, make_execution_attributes};
 use nativelink_util::spawn;
 use nativelink_util::task::JoinHandleDropGuard;
 use tokio::sync::{Notify, mpsc, watch};
@@ -644,12 +642,23 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         &mut self,
         mut new_awaited_action: AwaitedAction,
     ) -> Result<(), Error> {
+        // A client's subscriber hands the action out under that client's
+        // operation id (`borrow`, `changed`), so an update built from one
+        // carries it. The stored record keeps the operation's own id, as the
+        // store-backed database's write does too: matching reads it to
+        // assign the operation, and assigning under a client's id finds
+        // nothing, so the worker's result is dropped and the action is
+        // dispatched again.
+        let operation_id = new_awaited_action.operation_id().clone();
+        if new_awaited_action.state().client_operation_id != operation_id {
+            new_awaited_action.set_client_operation_id(operation_id);
+        }
         let tx = self
             .operation_id_to_awaited_action
             .get(new_awaited_action.operation_id())
             .ok_or_else(|| {
                 make_err!(
-                    Code::Internal,
+                    Code::Aborted,
                     "OperationId does not exist in map in AwaitedActionDb::update_awaited_action"
                 )
             })?;
@@ -719,37 +728,9 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
                 )];
                 metrics.execution_active_count.add(1, &new_stage_attrs);
 
-                // Record completion metrics with action digest for failure tracking
-                let action_digest = old_awaited_action.action_info().digest().to_string();
-                if let ActionStage::Completed(action_result) = new_stage {
-                    let result_attrs = vec![
-                        opentelemetry::KeyValue::new(
-                            nativelink_util::metrics::EXECUTION_RESULT,
-                            if action_result.exit_code == 0 {
-                                ExecutionResult::Success
-                            } else {
-                                ExecutionResult::Failure
-                            },
-                        ),
-                        opentelemetry::KeyValue::new(
-                            nativelink_util::metrics::EXECUTION_ACTION_DIGEST,
-                            action_digest,
-                        ),
-                    ];
-                    metrics.execution_completed_count.add(1, &result_attrs);
-                } else if let ActionStage::CompletedFromCache(_) = new_stage {
-                    let result_attrs = vec![
-                        opentelemetry::KeyValue::new(
-                            nativelink_util::metrics::EXECUTION_RESULT,
-                            ExecutionResult::CacheHit,
-                        ),
-                        opentelemetry::KeyValue::new(
-                            nativelink_util::metrics::EXECUTION_ACTION_DIGEST,
-                            action_digest,
-                        ),
-                    ];
-                    metrics.execution_completed_count.add(1, &result_attrs);
-                }
+                // Completions are counted once, by the state manager, which
+                // stores every completion on either awaited action db and
+                // counts it with the worker that ran it.
 
                 self.sorted_action_info_hash_keys
                     .process_state_changes(&old_awaited_action, &new_awaited_action)?;
