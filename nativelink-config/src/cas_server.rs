@@ -1756,6 +1756,12 @@ pub struct PersistentWorkersConfig {
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub acquire_timeout_s: u64,
 
+    /// Isolate workers by the bazel Action instance group name which is
+    /// extracted from the `ActionUniqueKey` used to distinguish Actions.
+    /// Default: false
+    #[serde(default)]
+    pub isolate_by_instance_name: bool,
+
     /// Most worker processes kept across every key, idle and busy, counting
     /// one being shut down until it has exited. An action that needs a new
     /// process when the pool is full first ends the least recently used idle
@@ -1788,6 +1794,7 @@ impl Default for PersistentWorkersConfig {
             max_requests_per_worker: 0,
             shutdown_grace_ms: 0,
             acquire_timeout_s: 0,
+            isolate_by_instance_name: false,
             max_processes: 0,
             max_idle_memory: 0,
         }
