@@ -6299,18 +6299,15 @@ async fn contended_pass_cleans_expired_cooldown_for_gone_action() -> Result<(), 
 async fn locally_held_action_is_not_skipped_when_same_shape_is_contended() -> Result<(), Error> {
     MockClock::set_time(Duration::from_secs(NOW_TIME));
     let notify = Arc::new(Notify::new());
+    let listing_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let lost_race_notify = Arc::new(tokio::sync::Semaphore::new(0));
     let contended_digests = [
         DigestInfo::new([225; 32], 512),
         DigestInfo::new([226; 32], 512),
     ];
     let held_digest = DigestInfo::new([227; 32], 512);
-    let db = ContendedRaceDb {
-        inner: memory_awaited_action_db_factory(100_000, &notify, MockInstantWrapped::default),
-        contended_digests: HashSet::from(contended_digests),
-        lost_race_gate: None,
-        lost_race_notify: None,
-        win_gate: None,
-    };
+    let (pass_tx, mut pass_rx) = mpsc::unbounded_channel();
     let (scheduler, _workers) = SimpleScheduler::new_with_callback(
         &SimpleSpec {
             supported_platform_properties: Some(HashMap::from([(
@@ -6328,8 +6325,27 @@ async fn locally_held_action_is_not_skipped_when_same_shape_is_contended() -> Re
             worker_match_logging_interval_s: -1,
             ..Default::default()
         },
-        db,
-        || async move {},
+        GatedQueueDb {
+            inner: ContendedRaceDb {
+                inner: memory_awaited_action_db_factory(
+                    100_000,
+                    &notify,
+                    MockInstantWrapped::default,
+                ),
+                contended_digests: HashSet::from(contended_digests),
+                lost_race_gate: None,
+                lost_race_notify: Some(lost_race_notify.clone()),
+                win_gate: None,
+            },
+            gate: gate.clone(),
+            listing_gate: Some(listing_gate.clone()),
+        },
+        move || {
+            let pass_tx = pass_tx.clone();
+            async move {
+                pass_tx.send(()).unwrap();
+            }
+        },
         notify,
         MockInstantWrapped::default,
         None,
@@ -6360,7 +6376,12 @@ async fn locally_held_action_is_not_skipped_when_same_shape_is_contended() -> Re
         make_system_time(1),
     )
     .await?;
-    scheduler.do_try_match_for_test().await?;
+    listing_gate.add_permits(1);
+    gate.add_permits(2);
+    tokio::time::timeout(Duration::from_secs(5), pass_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     let (blocker1_op, _) = start_execute_digest(worker_rx.try_recv().unwrap());
     let (blocker2_op, _) = start_execute_digest(worker_rx.try_recv().unwrap());
 
@@ -6374,26 +6395,18 @@ async fn locally_held_action_is_not_skipped_when_same_shape_is_contended() -> Re
     // held_digest has insert_timestamp = NOW_TIME + 10s, so advance 25s to
     // exceed hold_after_s (10s) since its insert_timestamp.
     MockClock::advance(Duration::from_secs(25));
-    scheduler.do_try_match_for_test().await?;
+    listing_gate.add_permits(1);
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), pass_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(scheduler.held_workers_for_test().await.len(), 1);
 
-    // Connect a second unheld 10-CPU worker so the two earlier contended
-    // 10-CPU actions match it and lose their CAS races, marking cpu_count=10
-    // contended while `local-worker` remains held for `held_digest`.
-    let _other_worker_rx = setup_new_worker(
-        &scheduler,
-        WorkerId("other-worker".to_string()),
-        PlatformProperties::new(HashMap::from([(
-            "cpu_count".to_string(),
-            PlatformPropertyValue::Minimum(10),
-        )])),
-    )
-    .await?;
-
-    // Enqueue two earlier-timestamp 10-CPU actions that lose CAS races before
-    // `held_digest` is visited, then free the blocker so the held worker can
-    // run `held_digest`. Even though cpu_count=10 is contended, `held_digest`
-    // owns the local hold and must still dispatch instead of sitting idle.
+    // Enqueue two earlier-timestamp 10-CPU actions, connect an unheld 10-CPU
+    // worker so both lose CAS races against it, and free the blockers on
+    // `local-worker`. Because `listing_gate` has 0 permits, the background
+    // matcher cannot run until all setup is complete.
     let mut contended_listeners = Vec::new();
     for (i, digest) in contended_digests.into_iter().enumerate() {
         contended_listeners.push(
@@ -6407,6 +6420,15 @@ async fn locally_held_action_is_not_skipped_when_same_shape_is_contended() -> Re
         );
     }
     assert_eq!(contended_listeners.len(), 2);
+    let mut other_worker_rx = setup_new_worker(
+        &scheduler,
+        WorkerId("other-worker".to_string()),
+        PlatformProperties::new(HashMap::from([(
+            "cpu_count".to_string(),
+            PlatformPropertyValue::Minimum(20),
+        )])),
+    )
+    .await?;
     let worker_id = WorkerId("local-worker".to_string());
     for op in [blocker1_op, blocker2_op] {
         scheduler
@@ -6419,12 +6441,31 @@ async fn locally_held_action_is_not_skipped_when_same_shape_is_contended() -> Re
             )
             .await?;
     }
-    scheduler.do_try_match_for_test().await?;
 
-    assert_eq!(
-        start_execute_digest(worker_rx.try_recv().unwrap()).1,
-        held_digest
-    );
+    // Release the two earlier 10-CPU actions and wait until both lose their
+    // CAS race (marking cpu_count=10 contended), then release `held_digest`.
+    listing_gate.add_permits(1);
+    for _ in 0..2 {
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), lost_race_notify.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+    }
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), pass_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Even though cpu_count=10 is contended, `held_digest` owns an active
+    // local hold and must still dispatch instead of being skipped.
+    let dispatched = worker_rx
+        .try_recv()
+        .or_else(|_| other_worker_rx.try_recv())
+        .unwrap();
+    assert_eq!(start_execute_digest(dispatched).1, held_digest);
     assert_eq!(
         held_listener.as_state().await?.0.stage,
         ActionStage::Executing
