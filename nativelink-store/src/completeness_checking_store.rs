@@ -355,6 +355,14 @@ impl StoreDriver for CompletenessCheckingStore {
         Ok(())
     }
 
+    async fn shutdown(self: Pin<&Self>) -> Result<(), Error> {
+        try_join!(
+            self.cas_store.as_store_driver_pin().shutdown(),
+            self.ac_store.as_store_driver_pin().shutdown(),
+        )?;
+        Ok(())
+    }
+
     async fn has_with_results(
         self: Pin<&Self>,
         keys: &[StoreKey<'_>],
