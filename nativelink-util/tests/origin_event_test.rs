@@ -432,3 +432,65 @@ fn origin_event_kinds_are_the_three_the_scheduler_emits_and_other() {
     assert_eq!(origin_event_kind(Some(&Event { event: None })), "other");
     assert_eq!(origin_event_kind(None), "other");
 }
+
+// Regression test for shutdown tier ordering: `OriginEventPublisher` must hold
+// a `Priority::P2` guard while flushing its final batch so both `Priority::P1`
+// store shutdown (`StoreManager::shutdown`) and `Priority::P0` process exit
+// strictly wait until the final store upload completes.
+#[nativelink_test]
+async fn origin_event_publisher_holds_p2_until_final_batch_flushes() {
+    use nativelink_util::shutdown_guard::{Priority, ShutdownGuard};
+
+    let store = Arc::new(FlakyStore {
+        fail_until: 1, // Forces a retry sleep so flush takes noticeable time.
+        attempts: AtomicUsize::new(0),
+    });
+    let (tx, rx) = mpsc::channel(16);
+    let (shutdown_tx, unused_rx) = broadcast::channel(4);
+
+    let publisher = OriginEventPublisher::new(Store::new(store.clone()), rx, shutdown_tx.clone());
+    let pub_handle = tokio::spawn(publisher.run());
+    // Drop the unused initial receiver so the broadcast slot releases its
+    // `ShutdownGuard` as soon as the publisher receives it.
+    drop(unused_rx);
+    // Yield once so the publisher task subscribes to `shutdown_tx` before we send.
+    tokio::task::yield_now().await;
+
+    // Trigger shutdown while a `LeastImportant` scheduler guard is still held
+    // so both the publisher (P2) and store drain (P1) receive and promote their
+    // guards before the final event arrives. Otherwise the unread guard in the
+    // broadcast channel would still count as `LeastImportant` and mask a P1
+    // regression.
+    let mut main_guard = ShutdownGuard::default();
+    let mut store_drain_guard = main_guard.clone();
+    let scheduler_guard = main_guard.clone();
+    shutdown_tx.send(main_guard.clone()).unwrap();
+
+    // `StoreManager::shutdown` waits at Priority::P1; it must not begin
+    // draining until `OriginEventPublisher` (at Priority::P2) finishes
+    // retrying and uploading its final batch.
+    let store_drain_task = tokio::spawn(async move {
+        store_drain_guard.wait_for(Priority::P1).await;
+        let attempts_when_store_drain_started = store.attempts.load(Ordering::SeqCst);
+        drop(store_drain_guard);
+        attempts_when_store_drain_started
+    });
+
+    // Let both tasks promote their guards, then emit the final event and stop
+    // the "scheduler" (keeping `tx` alive until shutdown finishes).
+    sleep(Duration::from_millis(20)).await;
+    tx.send(test_event_with_id("flush-before-exit"))
+        .await
+        .unwrap();
+    drop(scheduler_guard);
+
+    // `main` waits at Priority::P0; it must wait for both P2 and P1.
+    main_guard.wait_for(Priority::P0).await;
+    let attempts_at_store_drain = store_drain_task.await.unwrap();
+    assert!(
+        attempts_at_store_drain >= 2,
+        "P1 store drain started before OriginEventPublisher flushed its final batch (attempts={attempts_at_store_drain})"
+    );
+    drop(tx);
+    pub_handle.await.unwrap();
+}

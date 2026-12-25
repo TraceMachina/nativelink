@@ -1800,23 +1800,19 @@ reusing a warm process, and a clear-eyed view of the isolation you trade for it.
 
 ## Two things to know before you start
 
-**Little needs configuring in NativeLink.** The pool is on by default and
-the protocol is chosen by two platform properties on each action. The
-worker's `persistent_workers` block (v1.7.3 and later) sizes it: how many
-processes per key, how long an idle one lives, how many requests one serves,
-how long an action at the cap waits for a process to come back, and
-`enabled: false` to run every such action one-shot.
+**Little needs configuring in NativeLink, and one flag in Bazel.** The pool is
+on by default. An action uses it when it carries `persistentWorkerKey`, which
+Bazel adds with `--experimental_remote_mark_tool_inputs` to exactly the actions
+whose rules declare worker support (`Javac`, `Turbine`, `KotlinCompile` and
+the like).
 
 ## Opt an action in
 
-The worker looks at two of the action's platform properties (the REAPI
-`Platform` on the `Action`): `supports-workers` must be exactly `1`, and
-`requires-worker-protocol` picks the wire format. Nothing on the worker's own
-`platform_properties` is involved.
+Build with Bazel's `--experimental_remote_mark_tool_inputs`:
 
 ## What makes two actions share a process
 
-Actions are pooled by a key derived from the command line:
+Actions are pooled by a key with five parts:
 
 ## The isolation you give up
 
@@ -1835,10 +1831,12 @@ below is its default.
 
 ## When it doesn't work
 
-Either the properties are not reaching the action's `Platform`, or every action
-is getting its own key. Check `supports-workers` is exactly `"1"` and is sent as
-a platform property (see the callout above), and that the scheduler declares
-both keys; an undeclared key leaves the action queued forever.
+The action has no `persistentWorkerKey`. Check that the build passes
+`--experimental_remote_mark_tool_inputs` and that the action's own execution
+requirements say `supports-workers=1` (`bazel aquery` shows them as
+`ExecutionInfo`). `supports-workers` set as an `exec_property` is not enough.
+Then check the command line has a flagfile: without one, the action runs
+one-shot.
 
 # https://docs.nativelink.com/remote-execution/local-testing
 
@@ -2871,6 +2869,22 @@ Add an `experimental_chunking` block to the CAS service and give it a small
 store for chunk layouts. The index store must not verify content digests and
 must not be the CAS store itself (naming the same store for both is rejected
 at startup):
+
+### Choosing a chunking function
+
+Each instance advertises one chunking function, FastCDC 2020 by default.
+RepMaxCDC, the REAPI's other standard chunking function, is the alternative:
+its chunks always fall in `[min, 2 * min)`, so chunk sizes are much more
+uniform than FastCDC's. Clients need Bazel 9.3.0+ or 8.9.0+ to use it.
+
+### Comparing on your own data
+
+Because a switch invalidates existing chunks, measure on your own artifacts
+first. `cdc-bench`, in the NativeLink repository, runs both functions over the
+same files and reports chunk sizes, the share of the bytes the CAS keeps after
+deduplication, and in-memory chunking throughput. Use `--baseline` to see
+how many bytes an incremental build adds to a cache that already has the
+previous build's outputs:
 
 ## When it helps, and when it doesn't
 

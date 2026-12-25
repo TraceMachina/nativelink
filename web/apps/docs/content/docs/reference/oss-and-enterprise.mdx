@@ -76,7 +76,7 @@ the repository licence. They form three modules:
 | Module | Files | What it is |
 | --- | --- | --- |
 | Metrics | `nativelink-util/src/metrics.rs` | Every OpenTelemetry instrument NativeLink declares: the cache counters and histograms, the execution stage and result metrics, and the attribute sets attached to them |
-| Persistent workers | `nativelink-worker/src/persistent_worker/{mod,pool,live_worker,protocol}.rs` | Bazel's persistent-worker protocol: keeping a compiler process warm across actions instead of starting one per action |
+| Persistent workers | `nativelink-worker/src/persistent_worker/{mod,pool,live_worker,exec_root,protocol}.rs` | Bazel's persistent-worker protocol: keeping a compiler process warm across actions instead of starting one per action |
 | Worker affinity | `nativelink-scheduler/src/worker_affinity.rs`, `nativelink-scheduler/tests/worker_affinity_test.rs` | Scheduling an action with large inputs back onto the few workers that already hold them, instead of downloading the inputs again elsewhere |
 
 Their headers say the same thing, verbatim:
@@ -144,15 +144,17 @@ reached entirely from the action's own platform properties:
 
 | Property | Values | Effect |
 | --- | --- | --- |
-| `supports-workers` | `1` activates; anything else, or absent, does not | The only trigger. The worker checks this before every action |
-| `requires-worker-protocol` | `proto` (default) or `json` | Wire format. Any other value (or a persistent worker that cannot be started) makes the worker log and fall back to ordinary one-shot execution of the action |
+| `persistentWorkerKey` | Bazel's hash of the tool's files, startup arguments and environment | The trigger. An action carrying it runs on a pooled process; the value is part of the pool's key, so a changed tool gets a new process |
+| `supports-workers` | anything but `1` opts out | Not a trigger on its own: set on a whole execution platform it reaches genrule actions and tests too |
+| `requires-worker-protocol` | `proto` (default) or `json` | Wire format. Any other value, or a tool that fails before its first response, makes the worker log and fall back to ordinary one-shot execution of the action |
 
-Those properties come from your build tool. Bazel sets them on rules that
-declare worker support: Java and Scala compilation, TypeScript, and anything
-using `ctx.actions.run` with `execution_requirements` asking for workers.
-A Bazel build that already uses persistent workers locally will exercise
-the licensed module remotely the first time it runs an affected action, with
-no NativeLink-side opt-in and nothing in your configuration mentioning it.
+Bazel adds `persistentWorkerKey` with `--experimental_remote_mark_tool_inputs`,
+and only to actions whose rules declare worker support in their execution
+requirements: Java and Kotlin compilation, TypeScript, and anything using
+`ctx.actions.run` with `execution_requirements` asking for workers. A Bazel
+build with that flag will exercise the licensed module remotely the first time
+it runs an affected action, with no NativeLink-side opt-in and nothing in your
+configuration mentioning it.
 
 Because there is no config surface, the pool's behaviour is fixed at
 compile-time defaults:

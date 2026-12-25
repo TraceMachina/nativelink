@@ -792,10 +792,10 @@ mod persistent_worker_tests {
     #[test]
     fn isolate_by_instance_name_deserializes_correctly_when_set() {
         let on_config: PersistentWorkersConfig =
-            serde_json5::from_str(r#"{isolate_by_instance_name: true}"#).unwrap();
+            serde_json5::from_str(r"{isolate_by_instance_name: true}").unwrap();
         assert!(on_config.isolate_by_instance_name); // true when set true
         let off_config: PersistentWorkersConfig =
-            serde_json5::from_str(r#"{isolate_by_instance_name: false}"#).unwrap();
+            serde_json5::from_str(r"{isolate_by_instance_name: false}").unwrap();
         assert!(!off_config.isolate_by_instance_name); // false when set false
     }
 }
@@ -821,6 +821,24 @@ fn http_listener_tcp_nodelay_defaults_and_overrides() {
         let input = format!("{{socket_address: '127.0.0.1:0', tcp_nodelay: {invalid}}}");
         assert!(serde_json5::from_str::<HttpListener>(&input).is_err());
     }
+}
+
+#[test]
+fn persistent_workers_pool_bounds_default_and_parse() {
+    use nativelink_config::cas_server::PersistentWorkersConfig;
+
+    let config: PersistentWorkersConfig = serde_json5::from_str("{}").unwrap();
+    assert_eq!(config.max_processes, 0);
+    assert_eq!(config.max_idle_memory, 0);
+    for (input, max_processes, max_idle_memory) in [
+        ("{max_processes: 28, max_idle_memory: '8GiB'}", 28, 8 << 30),
+        ("{max_processes: '4', max_idle_memory: 1048576}", 4, 1 << 20),
+    ] {
+        let config: PersistentWorkersConfig = serde_json5::from_str(input).unwrap();
+        assert_eq!(config.max_processes, max_processes);
+        assert_eq!(config.max_idle_memory, max_idle_memory);
+    }
+    assert!(serde_json5::from_str::<PersistentWorkersConfig>("{max_idle_memory: 'lots'}").is_err());
 }
 
 #[test]
@@ -948,4 +966,120 @@ fn property_modifier_default_refuses_unknown_fields() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn property_modifier_add_when_present_parses() {
+    use nativelink_config::schedulers::{PropertyModification, PropertyModifierSpec};
+
+    let spec: PropertyModifierSpec = serde_json5::from_str(
+        r#"{
+            modifications: [
+                { add_when_present: { when_present: "persistentWorkerKey", name: "pool-role", value: "persistent-workers" } },
+                { default: { name: "pool-role", value: "general" } },
+            ],
+            scheduler: { simple: {} },
+        }"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            spec.modifications.as_slice(),
+            [PropertyModification::AddWhenPresent(addition), PropertyModification::Default(_)]
+                if addition.when_present == "persistentWorkerKey"
+                    && addition.name == "pool-role"
+                    && addition.value == "persistent-workers"
+        ),
+        "{spec:?}"
+    );
+    assert!(
+        serde_json5::from_str::<PropertyModification>(
+            r#"{ add_when_present: { name: "pool-role", value: "persistent-workers" } }"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn chunking_function_names_and_defaults() {
+    use nativelink_config::cas_server::{CasChunkingConfig, CasChunkingParams};
+
+    for (input, expected) in [
+        (
+            "{index_store: 'index'}",
+            CasChunkingParams::FastCdc2020 {
+                avg_chunk_size_bytes: 512 * 1024,
+            },
+        ),
+        (
+            "{index_store: 'index', chunking_function: 'fast_cdc_2020', avg_chunk_size_bytes: 65536}",
+            CasChunkingParams::FastCdc2020 {
+                avg_chunk_size_bytes: 65536,
+            },
+        ),
+        (
+            "{index_store: 'index', chunking_function: 'rep_max_cdc'}",
+            CasChunkingParams::RepMaxCdc {
+                min_chunk_size_bytes: 256 * 1024,
+                horizon_size_bytes: 2 * 1024 * 1024,
+            },
+        ),
+        (
+            "{index_store: 'index', chunking_function: 'rep_max_cdc', min_chunk_size_bytes: 4096, horizon_size_bytes: 0}",
+            CasChunkingParams::RepMaxCdc {
+                min_chunk_size_bytes: 4096,
+                horizon_size_bytes: 0,
+            },
+        ),
+    ] {
+        let config: CasChunkingConfig = serde_json5::from_str(input).unwrap();
+        assert_eq!(
+            config.validated_chunking_params().unwrap(),
+            expected,
+            "{input}"
+        );
+    }
+    assert!(
+        serde_json5::from_str::<CasChunkingConfig>(
+            "{index_store: 'index', chunking_function: 'fast_cdc2020'}"
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn simple_spec_expiring_requirements() {
+    use nativelink_config::schedulers::SimpleSpec;
+
+    let empty: SimpleSpec = serde_json5::from_str("{}").unwrap();
+    assert!(empty.expiring_requirements.is_empty());
+
+    let spec: SimpleSpec = serde_json5::from_str(
+        r#"{
+            expiring_requirements: [
+                { name: "pool-role", value: "persistent-workers", after_s: 180 },
+                { name: "zone", after_s: "2m" },
+            ],
+        }"#,
+    )
+    .unwrap();
+    let [stamped, any_value] = spec.expiring_requirements.as_slice() else {
+        panic!("{spec:?}");
+    };
+    assert_eq!(stamped.name, "pool-role");
+    assert_eq!(stamped.value.as_deref(), Some("persistent-workers"));
+    assert_eq!(stamped.after_s, 180);
+    assert_eq!(any_value.value, None);
+    assert_eq!(any_value.after_s, 120);
+
+    assert!(
+        serde_json5::from_str::<SimpleSpec>(
+            r#"{ expiring_requirements: [{ name: "pool-role", value: "persistent-workers" }] }"#
+        )
+        .is_err()
+    );
+    let ten_years = r#"{ expiring_requirements: [{ name: "pool-role", after_s: 315360000 }] }"#;
+    assert!(serde_json5::from_str::<SimpleSpec>(ten_years).is_ok());
+    let longer = r#"{ expiring_requirements: [{ name: "pool-role", after_s: 315360001 }] }"#;
+    assert!(serde_json5::from_str::<SimpleSpec>(longer).is_err());
 }

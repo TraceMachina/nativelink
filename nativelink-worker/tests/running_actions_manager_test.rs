@@ -47,6 +47,7 @@ mod tests {
     };
     use nativelink_config::stores::{
         EvictionPolicy, FastSlowSpec, FilesystemSpec, MemorySpec, StoreDirection, StoreSpec,
+        VerifySpec,
     };
     #[cfg(any(target_family = "unix", target_os = "windows"))]
     use nativelink_error::make_err;
@@ -73,6 +74,7 @@ mod tests {
     use nativelink_store::fast_slow_store::FastSlowStore;
     use nativelink_store::filesystem_store::FilesystemStore;
     use nativelink_store::memory_store::MemoryStore;
+    use nativelink_store::verify_store::VerifyStore;
     #[cfg(target_family = "unix")]
     use nativelink_util::action_messages::DirectoryInfo;
     #[cfg(target_family = "unix")]
@@ -94,6 +96,7 @@ mod tests {
     use nativelink_worker::directory_cache::{DirectoryCache, DirectoryCacheConfig};
     #[cfg(target_os = "linux")]
     use nativelink_worker::namespace_utils;
+    #[cfg(target_family = "unix")]
     use nativelink_worker::persistent_worker::PoolConfig;
     #[cfg(target_family = "unix")]
     use nativelink_worker::running_actions_manager::MemoryLimit;
@@ -218,6 +221,38 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[nativelink_test]
     async fn readonly_inputs_reuse_subtrees_and_fall_back_for_outputs() -> Result<(), Error> {
+        readonly_inputs(&[], true).await
+    }
+
+    /// A persistent worker tool's action keeps its input mounts when the
+    /// worker does not pool processes; only a pooled run goes without them.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn readonly_inputs_for_a_worker_tool_with_the_pool_off() -> Result<(), Error> {
+        readonly_inputs(&[("persistentWorkerKey", "tool-v1")], false).await
+    }
+
+    /// With the pool on, a worker tool's action that will run one-shot
+    /// anyway (its command names no flagfile) keeps its input mounts.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn readonly_inputs_for_a_worker_tool_that_runs_one_shot() -> Result<(), Error> {
+        readonly_inputs(&[("persistentWorkerKey", "tool-v1")], true).await
+    }
+
+    /// Runs the read-only input mount cases with `properties` on each
+    /// action's platform and the pool on or off.
+    #[cfg(target_os = "linux")]
+    async fn readonly_inputs(properties: &[(&str, &str)], pool: bool) -> Result<(), Error> {
+        let platform = Platform {
+            properties: properties
+                .iter()
+                .map(|(name, value)| Property {
+                    name: (*name).to_string(),
+                    value: (*value).to_string(),
+                })
+                .collect(),
+        };
         if !namespace_utils::namespaces_supported(true, true) {
             assert!(
                 env::var_os("NATIVELINK_REQUIRE_MOUNT_TESTS").is_none(),
@@ -241,7 +276,13 @@ mod tests {
         );
         let manager = Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
             root_action_directory: root.clone(),
-            execution_configuration: ExecutionConfiguration::default(),
+            execution_configuration: ExecutionConfiguration {
+                persistent_workers: PersistentWorkersSettings {
+                    enabled: pool,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
             cas_store: cas.clone(),
             ac_store: None,
             historical_store: Store::new(cas.clone()),
@@ -388,6 +429,7 @@ mod tests {
                 &Action {
                     command_digest: Some(command_digest.into()),
                     input_root_digest: Some(input_digest.into()),
+                    platform: Some(platform.clone()),
                     ..Default::default()
                 },
                 cas.as_pin(),
@@ -404,6 +446,7 @@ mod tests {
                             ..Default::default()
                         }),
                         operation_id: OperationId::default().to_string(),
+                        platform: Some(platform.clone()),
                         ..Default::default()
                     },
                 )
@@ -7831,6 +7874,31 @@ exit 0
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[nativelink_test]
+    async fn a_fault_of_the_actions_own_is_its_exit_not_a_kill()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use nativelink_worker::running_actions_manager::signal_exit_code;
+
+        const SIGKILL: i32 = 9;
+        const SIGSEGV: i32 = 11;
+        assert_eq!(
+            classify_outcome(None, Some(SIGSEGV), 1000, Some(1000)),
+            (ResourceOutcome::Completed, false)
+        );
+        assert_eq!(signal_exit_code(None, Some(SIGSEGV)), 139);
+        assert_eq!(
+            classify_outcome(Some(KillReason::Timeout), Some(SIGSEGV), 0, None),
+            (ResourceOutcome::KilledTimeout, false)
+        );
+        assert_eq!(
+            signal_exit_code(Some(KillReason::Timeout), Some(SIGSEGV)),
+            9
+        );
+        assert_eq!(signal_exit_code(None, Some(SIGKILL)), 9);
+        Ok(())
+    }
+
     /// Output past the cap spills to disk and is uploaded whole; the worker
     /// keeps only the cap in memory.
     #[cfg(target_family = "unix")]
@@ -9374,6 +9442,85 @@ exec \"$@\"
         };
         let retrieved_result = get_and_decode_digest::<HistoricalExecuteResponse>(
             cas_store.as_ref(),
+            historical_digest.into(),
+        )
+        .await?;
+        assert_eq!(retrieved_result.action_digest, Some(action_digest.into()));
+
+        Ok(())
+    }
+
+    // The caller's context does not name the action's digest function, as on
+    // the worker's save task, so the store must still hash with the one given.
+    #[nativelink_test]
+    async fn blake3_failure_uploads_historical_results_to_a_verifying_cas()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (_, _, cas_store, _) = setup_stores().await?;
+        let historical = MemoryStore::new(&MemorySpec::default());
+        let verifying = VerifyStore::new(
+            &VerifySpec {
+                backend: StoreSpec::Memory(MemorySpec::default()),
+                verify_size: true,
+                verify_hash: true,
+            },
+            Store::new(historical.clone()),
+        );
+
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory: String::new(),
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store,
+                ac_store: None,
+                historical_store: Store::new(verifying),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    #[expect(
+                        clippy::literal_string_with_formatting_args,
+                        reason = "passed to `formatx` crate for runtime interpretation"
+                    )]
+                    failure_message_template: "{historical_results_hash}-{historical_results_size}"
+                        .to_string(),
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            })?);
+
+        let action_digest = DigestInfo::new([2u8; 32], 32);
+        let mut action_result = ActionResult {
+            exit_code: 1,
+            ..ActionResult::default()
+        };
+        running_actions_manager
+            .cache_action_result(
+                action_digest,
+                &mut action_result,
+                DigestHasherFunc::Blake3,
+                false,
+            )
+            .await?;
+
+        let (historical_results_hash, historical_results_size) = action_result
+            .message
+            .split_once('-')
+            .expect("Message should be in format {hash}-{size}");
+        let historical_digest = DigestInfo::try_new(
+            historical_results_hash,
+            historical_results_size.parse::<i64>()?,
+        )?;
+        let retrieved_result = get_and_decode_digest::<HistoricalExecuteResponse>(
+            historical.as_ref(),
             historical_digest.into(),
         )
         .await?;
@@ -11192,100 +11339,219 @@ while [ ! -f "$0.d/release" ]; do "{sleep}" 0.01; done
         Ok(())
     }
 
-    #[nativelink_test]
+    /// A JSON persistent worker in sh. Started with `--persistent_worker`
+    /// it counts the requests it serves; run once (one-shot) it writes
+    /// `oneshot`. Either way into `count.txt` relative to its working
+    /// directory, as a Bazel worker writes its outputs. `PERSISTENT_EXIT`
+    /// replaced by `exit 3` makes a tool that is not a worker at all.
     #[cfg(target_family = "unix")]
-    async fn persistent_worker_reuses_json_worker_between_actions()
-    -> Result<(), Box<dyn core::error::Error>> {
-        const WORKER_ID: &str = "foo_worker_id";
-        const WORKER_SCRIPT_NAME: &str = "worker.sh";
+    const COUNTING_WORKER: &str = r#"#!/bin/sh
+case " $* " in
+  *" --persistent_worker "*) ;;
+  *) printf oneshot > count.txt; exit 0 ;;
+esac
+PERSISTENT_EXIT
+count=0
+while IFS= read -r request; do
+  count=$((count + 1))
+  i=0
+  while [ "$i" -lt 100000 ]; do i=$((i + 1)); done
+  case "$request" in
+    *'"arguments":["count.txt"]'*) ;;
+    *) printf '{"exitCode":9,"output":"flagfile not expanded: %s"}\n' "$request"; continue ;;
+  esac
+  printf '%s' "$count" > count.txt
+  printf '{"exitCode":0,"output":"count=%s"}\n' "$count"
+done
+"#;
 
-        fn test_monotonic_clock() -> SystemTime {
-            static CLOCK: AtomicU64 = AtomicU64::new(0);
-            monotonic_clock(&CLOCK)
+    #[cfg(target_family = "unix")]
+    struct PersistentWorkerHarness {
+        manager: Arc<RunningActionsManagerImpl>,
+        slow_store: Arc<MemoryStore>,
+        cas_store: Arc<FastSlowStore>,
+        operations: AtomicU64,
+    }
+
+    #[cfg(target_family = "unix")]
+    impl PersistentWorkerHarness {
+        async fn new() -> Result<Self, Error> {
+            Self::with_pool(PoolConfig::default()).await
         }
 
-        async fn create_action(
-            cas_store: &Arc<FastSlowStore>,
-            worker_script_digest: DigestInfo,
-        ) -> Result<(Action, DigestInfo), Error> {
+        async fn with_pool(pool: PoolConfig) -> Result<Self, Error> {
+            fn test_monotonic_clock() -> SystemTime {
+                static CLOCK: AtomicU64 = AtomicU64::new(0);
+                monotonic_clock(&CLOCK)
+            }
+            let (_, slow_store, cas_store, ac_store) = setup_stores().await?;
+            let root_action_directory = make_temp_path("root_action_directory");
+            fs::create_dir_all(&root_action_directory).await?;
+            let manager = Arc::new(RunningActionsManagerImpl::new_with_callbacks(
+                RunningActionsManagerArgs {
+                    root_action_directory,
+                    execution_configuration: ExecutionConfiguration {
+                        persistent_workers: PersistentWorkersSettings {
+                            enabled: true,
+                            pool,
+                        },
+                        ..Default::default()
+                    },
+                    cas_store: cas_store.clone(),
+                    ac_store: Some(Store::new(ac_store.clone())),
+                    historical_store: Store::new(cas_store.clone()),
+                    upload_action_result_config: &UploadActionResultConfig {
+                        upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                        ..Default::default()
+                    },
+                    max_action_timeout: Duration::from_secs(30),
+                    max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                    max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                    max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                    max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                    timeout_handled_externally: false,
+                    active_input_leases: false,
+                    #[cfg(target_os = "linux")]
+                    readonly_input_mounts: Vec::new(),
+                    directory_cache: None,
+                    #[cfg(target_os = "linux")]
+                    use_namespaces: use_namespaces(),
+                },
+                Callbacks {
+                    now_fn: test_monotonic_clock,
+                    sleep_fn: |_duration| Box::pin(future::pending()),
+                },
+            )?);
+            Ok(Self {
+                manager,
+                slow_store,
+                cas_store,
+                operations: AtomicU64::new(0),
+            })
+        }
+
+        async fn upload(&self, bytes: &str) -> Result<DigestInfo, Error> {
+            let bytes = Bytes::copy_from_slice(bytes.as_bytes());
+            let digest = compute_buf_digest(&bytes, &mut DigestHasherFunc::Sha256.hasher());
+            self.cas_store.update_oneshot(digest, bytes).await?;
+            Ok(digest)
+        }
+
+        /// Run `./worker.sh @args.txt` (args.txt naming `count.txt`) with
+        /// `worker` as the tool and `properties` on its platform; returns
+        /// what it wrote to count.txt and its exit code.
+        async fn run(
+            &self,
+            worker: &str,
+            properties: &[(&str, &str)],
+        ) -> Result<(String, i32), Error> {
+            self.run_with_timeout(worker, properties, None).await
+        }
+
+        async fn run_with_timeout(
+            &self,
+            worker: &str,
+            properties: &[(&str, &str)],
+            timeout: Option<Duration>,
+        ) -> Result<(String, i32), Error> {
+            // Boxed: an action's future is large, and a test that awaits
+            // several inline holds them on the test thread's stack.
+            Box::pin(self.run_boxed(worker, properties, timeout)).await
+        }
+
+        async fn run_boxed(
+            &self,
+            worker: &str,
+            properties: &[(&str, &str)],
+            timeout: Option<Duration>,
+        ) -> Result<(String, i32), Error> {
+            let (result, _) = self.run_full(worker, properties, timeout).await?;
+            let Some(output) = result.output_files.first() else {
+                return Ok((String::new(), result.exit_code));
+            };
+            let content = self
+                .slow_store
+                .as_ref()
+                .get_part_unchunked(output.digest, 0, None)
+                .await?;
+            Ok((
+                String::from_utf8_lossy(&content).into_owned(),
+                result.exit_code,
+            ))
+        }
+
+        /// The whole result, and the usage the action reported.
+        async fn run_full(
+            &self,
+            worker: &str,
+            properties: &[(&str, &str)],
+            timeout: Option<Duration>,
+        ) -> Result<(ActionResult, Option<ActionResourceUsage>), Error> {
+            let platform = Platform {
+                properties: properties
+                    .iter()
+                    .map(|(name, value)| Property {
+                        name: (*name).to_string(),
+                        value: (*value).to_string(),
+                    })
+                    .collect(),
+            };
             let command = Command {
-                arguments: vec![format!("./{WORKER_SCRIPT_NAME}"), "@args.txt".to_string()],
+                arguments: vec!["./worker.sh".to_string(), "@args.txt".to_string()],
                 // The worker process gets the action's environment and no
-                // more, as Bazel sends it; the script needs PATH for sed.
+                // more, as Bazel sends it; the script needs PATH.
                 environment_variables: vec![EnvironmentVariable {
                     name: "PATH".to_string(),
                     value: env::var("PATH").unwrap_or_default(),
                 }],
                 output_paths: vec!["count.txt".to_string()],
-                platform: Some(Platform {
-                    properties: vec![
-                        Property {
-                            name: "supports-workers".to_string(),
-                            value: "1".to_string(),
-                        },
-                        Property {
-                            name: "requires-worker-protocol".to_string(),
-                            value: "json".to_string(),
-                        },
-                    ],
-                }),
+                platform: Some(platform.clone()),
                 ..Default::default()
             };
-            let command_digest = serialize_and_upload_message(
-                &command,
-                cas_store.as_pin(),
-                &mut DigestHasherFunc::Sha256.hasher(),
-            )
-            .await?;
-            let args_digest = DigestInfo::new([9u8; 32], 0);
-            cas_store.update_oneshot(args_digest, Bytes::new()).await?;
+            let hasher = || DigestHasherFunc::Sha256.hasher();
+            let command_digest =
+                serialize_and_upload_message(&command, self.cas_store.as_pin(), &mut hasher())
+                    .await?;
             let input_root_digest = serialize_and_upload_message(
                 &Directory {
                     files: vec![
                         FileNode {
-                            name: WORKER_SCRIPT_NAME.to_string(),
-                            digest: Some(worker_script_digest.into()),
-                            is_executable: true,
+                            name: "args.txt".to_string(),
+                            digest: Some(self.upload("count.txt\n").await?.into()),
+                            is_executable: false,
                             node_properties: None,
                         },
                         FileNode {
-                            name: "args.txt".to_string(),
-                            digest: Some(args_digest.into()),
-                            is_executable: false,
+                            name: "worker.sh".to_string(),
+                            digest: Some(self.upload(worker).await?.into()),
+                            is_executable: true,
                             node_properties: None,
                         },
                     ],
                     ..Default::default()
                 },
-                cas_store.as_pin(),
-                &mut DigestHasherFunc::Sha256.hasher(),
+                self.cas_store.as_pin(),
+                &mut hasher(),
             )
             .await?;
             let action = Action {
                 command_digest: Some(command_digest.into()),
                 input_root_digest: Some(input_root_digest.into()),
-                platform: command.platform.clone(),
+                platform: Some(platform),
+                timeout: timeout.map(|timeout| prost_types::Duration {
+                    seconds: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+                    nanos: 0,
+                }),
                 ..Default::default()
             };
-            let action_digest = serialize_and_upload_message(
-                &action,
-                cas_store.as_pin(),
-                &mut DigestHasherFunc::Sha256.hasher(),
-            )
-            .await?;
-            Ok((action, action_digest))
-        }
-
-        async fn run_persistent_action(
-            running_actions_manager: &Arc<RunningActionsManagerImpl>,
-            slow_store: &Arc<MemoryStore>,
-            action: &Action,
-            action_digest: DigestInfo,
-            operation_id: &str,
-        ) -> Result<(String, ActionResourceUsage), Error> {
-            let running_action_impl = running_actions_manager
+            let action_digest =
+                serialize_and_upload_message(&action, self.cas_store.as_pin(), &mut hasher())
+                    .await?;
+            let operation = self.operations.fetch_add(1, Ordering::Relaxed);
+            let running_action = self
+                .manager
                 .create_and_add_action(
-                    WORKER_ID.to_string(),
+                    "foo_worker_id".to_string(),
                     StartExecute {
                         request_metadata: None,
                         execute_request: Some(ExecuteRequest {
@@ -11293,120 +11559,340 @@ while [ ! -f "$0.d/release" ]; do "{sleep}" 0.01; done
                             digest_function: ProtoDigestFunction::Sha256.into(),
                             ..Default::default()
                         }),
-                        operation_id: operation_id.to_string(),
+                        operation_id: format!("persistent_worker_{operation}"),
                         queued_timestamp: None,
                         platform: action.platform.clone(),
-                        worker_id: WORKER_ID.to_string(),
+                        worker_id: "foo_worker_id".to_string(),
                     },
                 )
                 .await?;
-            let action_result = run_action(running_action_impl.clone()).await?;
-            let count = slow_store
-                .as_ref()
-                .get_part_unchunked(action_result.output_files[0].digest, 0, None)
-                .await
-                .and_then(|content| {
-                    String::from_utf8(content.to_vec()).map_err(|err| {
-                        Error::from_std_err(Code::Internal, &err)
-                            .append("Decoding persistent worker count.txt")
-                    })
-                })?;
-            let usage = running_action_impl
-                .resource_usage()
-                .expect("usage is reported for every executed action");
-            Ok((count, usage))
+            let result = run_action(running_action.clone()).await?;
+            Ok((result, running_action.resource_usage()))
         }
+    }
 
-        let (_, slow_store, cas_store, ac_store) = setup_stores().await?;
-        let root_action_directory = make_temp_path("root_action_directory");
-        fs::create_dir_all(&root_action_directory).await?;
+    #[cfg(target_family = "unix")]
+    const WORKER_PROPERTIES: [(&str, &str); 3] = [
+        ("supports-workers", "1"),
+        ("requires-worker-protocol", "json"),
+        ("persistentWorkerKey", "tool-v1"),
+    ];
 
-        let running_actions_manager = Arc::new(RunningActionsManagerImpl::new_with_callbacks(
-            RunningActionsManagerArgs {
-                root_action_directory,
-                execution_configuration: ExecutionConfiguration::default(),
-                cas_store: cas_store.clone(),
-                ac_store: Some(Store::new(ac_store.clone())),
-                historical_store: Store::new(cas_store.clone()),
-                upload_action_result_config: &UploadActionResultConfig {
-                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
-                    ..Default::default()
-                },
-                max_action_timeout: Duration::from_secs(30),
-                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
-                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
-                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
-                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
-                timeout_handled_externally: false,
-                active_input_leases: false,
-                #[cfg(target_os = "linux")]
-                readonly_input_mounts: Vec::new(),
-                directory_cache: None,
-                #[cfg(target_os = "linux")]
-                use_namespaces: use_namespaces(),
-            },
-            Callbacks {
-                now_fn: test_monotonic_clock,
-                sleep_fn: |_duration| Box::pin(future::pending()),
-            },
-        )?);
-
-        let worker_script = r#"#!/bin/sh
-count=0
-while IFS= read -r request; do
-  if ! pwd -P >/dev/null 2>&1; then
-    printf '{"exitCode":1,"output":"worker cwd was removed"}\n'
-    continue
-  fi
-  count=$((count + 1))
-  i=0
-  while [ "$i" -lt 100000 ]; do i=$((i + 1)); done
-  sandbox_dir=$(printf '%s' "$request" | sed -n 's/.*"sandboxDir":"\([^"]*\)".*/\1/p')
-  printf '%s' "$count" > "$sandbox_dir/count.txt"
-  printf '{"exitCode":0,"output":"count=%s"}\n' "$count"
-done
-"#;
-        let worker_script_bytes = Bytes::from(worker_script);
-        let worker_script_digest =
-            compute_buf_digest(&worker_script_bytes, &mut DigestHasherFunc::Sha256.hasher());
-        cas_store
-            .update_oneshot(worker_script_digest, worker_script_bytes)
-            .await?;
-        let (action, action_digest) = create_action(&cas_store, worker_script_digest).await?;
-
-        let (first, first_usage) = run_persistent_action(
-            &running_actions_manager,
-            &slow_store,
-            &action,
-            action_digest,
-            "persistent_worker_first",
-        )
-        .await?;
-        let (second, second_usage) = run_persistent_action(
-            &running_actions_manager,
-            &slow_store,
-            &action,
-            action_digest,
-            "persistent_worker_second",
-        )
-        .await?;
-
-        assert_eq!(first, "1");
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_reuses_json_worker_between_actions()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        // The output is written relative to the process's working
+        // directory, which is its exec root, and still reaches the action's
+        // results; the request carries args.txt's lines, not `@args.txt`.
         assert_eq!(
-            second, "2",
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        assert_eq!(
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
+            ("2".into(), 0),
             "second action must reuse the already-running persistent worker"
         );
-        // Each request spins for well under one process-table snapshot's
-        // lifetime, so CPU read from the snapshot would measure nothing; and
-        // the pooled process is single-threaded, so a request charged more
-        // than its own wall time carries another request's work.
-        for usage in [&first_usage, &second_usage] {
-            assert!(usage.cpu_time_ms > 0, "{usage:?}");
-            assert!(usage.cpu_time_ms <= usage.wall_time_ms + 20, "{usage:?}");
+        Ok(())
+    }
+
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_changed_tool_gets_a_new_process()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        assert_eq!(
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        // Same path, same arguments: only Bazel's persistentWorkerKey says
+        // the tool behind them changed. The warm process must not serve it.
+        let changed = [
+            ("supports-workers", "1"),
+            ("requires-worker-protocol", "json"),
+            ("persistentWorkerKey", "tool-v2"),
+        ];
+        assert_eq!(harness.run(&worker, &changed).await?, ("1".into(), 0));
+        assert_eq!(harness.run(&worker, &changed).await?, ("2".into(), 0));
+        Ok(())
+    }
+
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_needs_persistent_worker_key()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        // supports-workers=1 set on a whole execution platform reaches
+        // genrules and tests too. Without the key Bazel adds only to worker
+        // spawns, the action runs once, the ordinary way.
+        let platform_wide = [
+            ("supports-workers", "1"),
+            ("requires-worker-protocol", "proto"),
+        ];
+        assert_eq!(
+            harness.run(&worker, &platform_wide).await?,
+            ("oneshot".into(), 0)
+        );
+        // An explicit opt-out wins over the key.
+        let opted_out = [
+            ("supports-workers", "0"),
+            ("persistentWorkerKey", "tool-v1"),
+        ];
+        assert_eq!(
+            harness.run(&worker, &opted_out).await?,
+            ("oneshot".into(), 0)
+        );
+        Ok(())
+    }
+
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_tool_that_is_not_a_worker_runs_one_shot()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let not_a_worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "exit 3");
+        // Marked worker-capable (Bazel copies a platform's supports-workers
+        // into every action's execution info), but the tool exits when
+        // started as a worker. The action still succeeds, one-shot, and so
+        // does the next one for the same tool without another try.
+        for _ in 0..2 {
+            assert_eq!(
+                harness.run(&not_a_worker, &WORKER_PROPERTIES).await?,
+                ("oneshot".into(), 0)
+            );
         }
         Ok(())
     }
 
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_killed_on_its_first_request_is_not_judged()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        // The first process is SIGKILLed (as the OOM killer would) while it
+        // serves its first request. That action runs one-shot; the tool is
+        // still a worker, so the next action gets a new process.
+        let marker = make_temp_path("killed_once");
+        fs::create_dir_all(Path::new(&marker).parent().expect("temp path has a parent")).await?;
+        let crashes_once = COUNTING_WORKER.replace(
+            "PERSISTENT_EXIT",
+            &format!(
+                "if [ ! -e '{marker}' ]; then : > '{marker}'; IFS= read -r request; kill -9 $$; fi"
+            ),
+        );
+        assert_eq!(
+            harness.run(&crashes_once, &WORKER_PROPERTIES).await?,
+            ("oneshot".into(), 0)
+        );
+        assert_eq!(
+            harness.run(&crashes_once, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        Ok(())
+    }
+
+    /// The pool's acquire timeout bounds only a wait at a key's cap: a
+    /// process that takes longer than it to start and stage still serves
+    /// the action, which the action's own timeout bounds.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn spawn_not_bounded_by_acquire_timeout() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::with_pool(PoolConfig {
+            acquire_timeout: Duration::ZERO,
+            ..PoolConfig::default()
+        })
+        .await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        assert_eq!(
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        Ok(())
+    }
+
+    /// An action's timeout measures its own request to the worker process:
+    /// waiting for the process another action holds is the worker's time.
+    /// Each request takes 2 s of a 3 s timeout; the second action first
+    /// waits about 2 s for the one process.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn worker_side_wait_is_not_the_actions_time() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::with_pool(PoolConfig {
+            max_workers_per_key: 1,
+            ..PoolConfig::default()
+        })
+        .await?;
+        let worker = COUNTING_WORKER
+            .replace("PERSISTENT_EXIT", "")
+            .replace("count=$((count + 1))", "count=$((count + 1)); sleep 2");
+        let timeout = Some(Duration::from_secs(3));
+        let (first, second) = tokio::join!(
+            harness.run_with_timeout(&worker, &WORKER_PROPERTIES, timeout),
+            harness.run_with_timeout(&worker, &WORKER_PROPERTIES, timeout),
+        );
+        let mut results = vec![first?, second?];
+        results.sort();
+        assert_eq!(results, vec![("1".into(), 0), ("2".into(), 0)]);
+        Ok(())
+    }
+
+    /// The scheduler ends an action that outlives its own timeout by the
+    /// grace, counted from the assignment, and runs it again. An action with
+    /// a timeout therefore waits only briefly for a process, then runs
+    /// one-shot; one without waits for the process.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn action_with_a_timeout_waits_only_briefly_for_a_process()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "").replace(
+            "count=$((count + 1))",
+            "count=$((count + 1)); [ $count -gt 1 ] || sleep 7",
+        );
+        let pair = async |timeout| {
+            let harness = PersistentWorkerHarness::with_pool(PoolConfig {
+                max_workers_per_key: 1,
+                ..PoolConfig::default()
+            })
+            .await?;
+            let (a, b) = tokio::join!(
+                harness.run_with_timeout(&worker, &WORKER_PROPERTIES, timeout),
+                harness.run_with_timeout(&worker, &WORKER_PROPERTIES, timeout),
+            );
+            let mut results = vec![a?, b?];
+            results.sort();
+            Ok::<_, Error>(results)
+        };
+        let (with_timeout, without) = tokio::join!(pair(Some(Duration::from_secs(20))), pair(None));
+        assert_eq!(with_timeout?, vec![("1".into(), 0), ("oneshot".into(), 0)]);
+        assert_eq!(without?, vec![("1".into(), 0), ("2".into(), 0)]);
+        Ok(())
+    }
+
+    /// Bazel 10 names the wire format `persistentWorkerProtocol`, Bazel 9
+    /// `requires-worker-protocol`; the newer key wins when both are sent.
+    /// The worker speaks JSON only, and every action below is pooled on it.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn protocol_key_precedence() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        let timeout = Some(Duration::from_secs(5));
+        let runs: [&[(&str, &str)]; 3] = [
+            &[
+                ("persistentWorkerProtocol", "json"),
+                ("persistentWorkerKey", "tool-v1"),
+            ],
+            &[
+                ("persistentWorkerProtocol", "json"),
+                ("requires-worker-protocol", "proto"),
+                ("persistentWorkerKey", "tool-v1"),
+            ],
+            &[
+                ("requires-worker-protocol", "json"),
+                ("persistentWorkerKey", "tool-v1"),
+            ],
+        ];
+        for (count, properties) in (1..).zip(runs) {
+            assert_eq!(
+                harness
+                    .run_with_timeout(&worker, properties, timeout)
+                    .await?,
+                (count.to_string(), 0),
+                "{properties:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// What the keepalive reports free counts an idle persistent worker's
+    /// memory, by its last sample, on top of the worker's reading, and
+    /// stops counting it once the process is ended. The reading is fixed
+    /// here, so nothing else on the host moves the figures.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn idle_memory_reads_as_free() -> Result<(), Box<dyn core::error::Error>> {
+        use nativelink_worker::capacity::free_memory_with_idle_kb;
+        const HELD_KB: u64 = 128 * 1024;
+        const READ_KB: u64 = 4 * 1024 * 1024;
+        let harness = PersistentWorkerHarness::new().await?;
+        // Holds 128 MiB for as long as it lives.
+        let worker = COUNTING_WORKER.replace(
+            "PERSISTENT_EXIT",
+            &format!("held=$(head -c {} /dev/zero | tr '\\0' x)", HELD_KB * 1024),
+        );
+        assert_eq!(
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        let idle_kb = harness.manager.idle_memory_kb();
+        assert!(idle_kb >= HELD_KB, "idle process sampled at {idle_kb} KiB");
+        assert_eq!(
+            free_memory_with_idle_kb(Some(READ_KB), harness.manager.idle_memory_kb()),
+            Some(READ_KB + idle_kb)
+        );
+        harness.manager.shutdown_persistent_workers(false).await;
+        assert_eq!(
+            free_memory_with_idle_kb(Some(READ_KB), harness.manager.idle_memory_kb()),
+            Some(READ_KB)
+        );
+        assert_eq!(free_memory_with_idle_kb(None, idle_kb), None);
+        Ok(())
+    }
+
+    /// A pooled action's usage says so: its peak is the whole warm
+    /// process. A one-shot run of the same tool's is not marked.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn pooled_usage_is_marked() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        let (_, usage) = Box::pin(harness.run_full(&worker, &WORKER_PROPERTIES, None)).await?;
+        assert!(usage.is_some_and(|usage| usage.pooled));
+        let one_shot = [("supports-workers", "1")];
+        let (_, usage) = Box::pin(harness.run_full(&worker, &one_shot, None)).await?;
+        assert!(usage.is_some_and(|usage| !usage.pooled));
+        Ok(())
+    }
+
+    /// A pooled action that runs out of time ends the way a one-shot one
+    /// does: a completed attempt that carries `DeadlineExceeded`, which the
+    /// scheduler reports instead of retrying. A hang is no proof the tool is
+    /// not a worker, so the next action is pooled again.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn pooled_timeout_is_a_result() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let hangs = COUNTING_WORKER.replace("PERSISTENT_EXIT", "exec sleep 600");
+        let timeout = Some(Duration::from_secs(1));
+        for _ in 0..2 {
+            let (result, usage) = Box::pin(harness.run_full(&hangs, &WORKER_PROPERTIES, timeout))
+                .await
+                .expect("a timeout is a result, not a failed attempt");
+            let err = result
+                .error
+                .as_ref()
+                .expect("the result carries the timeout");
+            assert_eq!(err.code, Code::DeadlineExceeded, "{err}");
+            assert!(err.to_string().contains("timed out"), "{err}");
+            // Not run one-shot, which would have exited 0.
+            assert_eq!(result.exit_code, 9, "{result:?}");
+            let usage = usage.expect("a timed-out pooled action reports its usage");
+            assert_eq!(
+                usage.outcome,
+                ResourceOutcome::KilledTimeout as i32,
+                "{usage:?}"
+            );
+            assert!(usage.pooled, "{usage:?}");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_family = "unix")]
     async fn create_action_and_running_actions_manager(
         isolate_by_instance_name_during_test: bool,
     ) -> Result<
@@ -11447,6 +11933,10 @@ done
                         Property {
                             name: "requires-worker-protocol".to_string(),
                             value: "json".to_string(),
+                        },
+                        Property {
+                            name: "persistentWorkerKey".to_string(),
+                            value: "tool-v1".to_string(),
                         },
                     ],
                 }),
@@ -11521,7 +12011,7 @@ done
             Arc::new(RunningActionsManagerImpl::new_with_callbacks(
                 RunningActionsManagerArgs {
                     root_action_directory,
-                    execution_configuration: execution_configuration,
+                    execution_configuration,
                     cas_store: cas_store.clone(),
                     ac_store: Some(Store::new(ac_store.clone())),
                     historical_store: Store::new(cas_store.clone()),
@@ -11573,6 +12063,7 @@ done
         Ok((action, action_digest, running_actions_manager, slow_store))
     }
 
+    #[cfg(target_family = "unix")]
     async fn run_persistent_action_with_instance_name_defined(
         running_actions_manager: &Arc<RunningActionsManagerImpl>,
         slow_store: &Arc<MemoryStore>,

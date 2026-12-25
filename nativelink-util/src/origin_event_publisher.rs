@@ -87,13 +87,20 @@ impl OriginEventPublisher {
                         return;
                     };
                     shutdown_guard.set(async move {
-                        local_shutdown_guard.wait_for(Priority::P0).await;
+                        // Promote to P2 so this publisher flushes its final batch
+                        // after all LeastImportant listeners, schedulers, and
+                        // workers drain, while strictly preceding P1 store
+                        // shutdown (`StoreManager::shutdown`) and P0 process exit.
+                        local_shutdown_guard.wait_for(Priority::P2).await;
+                        local_shutdown_guard
                     }
                     .right_future());
                 }
-                () = &mut shutdown_guard => {
-                    // All other services with less priority have completed.
-                    // We may still need to process any remaining events.
+                _guard = &mut shutdown_guard => {
+                    // All LeastImportant services have completed.
+                    // Hold `_guard` (at Priority::P2) until remaining events flush
+                    // so stores do not begin draining at Priority::P1 until this
+                    // final write completes.
                     while !self.rx.is_empty() {
                         self.rx.recv_many(&mut batch, MAX_EVENTS_PER_BATCH).await;
                         self.handle_batch(&mut batch).await;
