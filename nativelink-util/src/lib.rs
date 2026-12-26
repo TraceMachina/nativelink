@@ -42,6 +42,7 @@ pub mod store_trait;
 pub mod task;
 pub mod telemetry;
 pub mod tls_utils;
+pub mod version;
 pub mod wire_compression;
 
 // Re-export tracing mostly for use in macros.

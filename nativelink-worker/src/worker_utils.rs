@@ -22,6 +22,7 @@ use nativelink_config::cas_server::WorkerProperty;
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_proto::build::bazel::remote::execution::v2::platform::Property;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::ConnectWorkerRequest;
+use nativelink_util::version::NATIVELINK_VERSION;
 use tokio::process;
 use tracing::{info, warn};
 
@@ -113,5 +114,6 @@ pub async fn make_connect_worker_request<S: BuildHasher>(
         admits_when_idle,
         // The scheduler names the worker on each connection.
         worker_id: String::new(),
+        nativelink_version: NATIVELINK_VERSION.to_string(),
     })
 }

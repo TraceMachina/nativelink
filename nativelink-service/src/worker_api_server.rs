@@ -37,6 +37,7 @@ use nativelink_util::background_spawn;
 use nativelink_util::action_messages::{OperationId, WorkerId};
 use nativelink_util::operation_state_manager::UpdateOperationType;
 use nativelink_util::platform_properties::PlatformProperties;
+use nativelink_util::version::warn_on_version_mismatch;
 use rand::RngCore;
 use tokio::sync::mpsc;
 use tokio::time::interval;
@@ -246,6 +247,7 @@ impl WorkerApiServer {
         // Now register the worker with the scheduler, under the id it chose
         // when it chose one.
         let connection = self.next_connection.fetch_add(1, Ordering::Relaxed);
+        let worker_version = connect_worker_request.nativelink_version;
         let named = !connect_worker_request.worker_id.is_empty();
         let worker_id = {
             let worker_id = if named {
@@ -281,6 +283,7 @@ impl WorkerApiServer {
                 .err_tip(|| "Failed to add worker in inner_connect_worker()")?;
             worker_id
         };
+        warn_on_version_mismatch(&worker_id, &worker_version);
 
         WorkerConnection::start(
             self.scheduler.clone(),

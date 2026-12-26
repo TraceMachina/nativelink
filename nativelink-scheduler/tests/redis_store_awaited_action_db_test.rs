@@ -52,6 +52,7 @@ use nativelink_util::operation_state_manager::{
 };
 use nativelink_util::platform_properties::PlatformProperties;
 use nativelink_util::store_trait::SchedulerStore;
+use nativelink_util::version::NATIVELINK_VERSION;
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
 use redis::Value;
@@ -152,6 +153,7 @@ async fn verify_initial_connection_message(
                 worker_id: worker_id.into(),
                 dispatch_ack: true,
                 memory_property: String::new(),
+                nativelink_version: NATIVELINK_VERSION.to_string(),
             },
         )),
     };

@@ -46,6 +46,7 @@ use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::store_trait::Store;
 use nativelink_util::task::JoinHandleDropGuard;
+use nativelink_util::version::warn_on_version_mismatch;
 use nativelink_util::{background_spawn, spawn, spawn_blocking, tls_utils};
 use opentelemetry::context::Context;
 use parking_lot::Mutex;
@@ -1768,11 +1769,14 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             .update;
 
         let (worker_id, dispatch_ack, memory_property) = match first_msg_update {
-            Some(Update::ConnectionResult(connection_result)) => (
-                connection_result.worker_id,
-                connection_result.dispatch_ack,
-                connection_result.memory_property,
-            ),
+            Some(Update::ConnectionResult(connection_result)) => {
+                warn_on_version_mismatch("scheduler", &connection_result.nativelink_version);
+                (
+                    connection_result.worker_id,
+                    connection_result.dispatch_ack,
+                    connection_result.memory_property,
+                )
+            }
             other => {
                 return Err(make_input_err!(
                     "Expected first response from scheduler to be a ConnectionResult got : {:?}",
