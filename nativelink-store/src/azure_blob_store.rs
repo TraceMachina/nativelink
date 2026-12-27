@@ -277,6 +277,18 @@ async fn request_permit(requests: Option<&Arc<Semaphore>>) -> Option<OwnedSemaph
     )
 }
 
+/// Whether Azure refused a block list because it names a block that is not
+/// staged or committed under the blob.
+fn is_invalid_block_list(err: &azure_core::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::HttpResponse {
+            error_code: Some(code),
+            ..
+        } if code == StorageErrorCode::InvalidBlockList.as_ref()
+    )
+}
+
 /// Whether `err` failed because this host had no local port left to
 /// connect from: `connect()` answers `EADDRNOTAVAIL` when every source port
 /// toward the destination is held, by a request in flight, an idle
@@ -896,12 +908,16 @@ where
                         .await
                         .map_or_else(
                             |e| {
-                                self.retry_later(
-                                    &e,
-                                    "put",
-                                    Error::from_std_err(Code::Aborted, &e)
-                                        .append("Failed to commit block list in Azure store:"),
-                                )
+                                let err = Error::from_std_err(Code::Aborted, &e)
+                                    .append("Failed to commit block list in Azure store:");
+                                // Azure no longer has a block this list names, and
+                                // sending the list again does not bring it back.
+                                // The code stays `Aborted`, since uploading the
+                                // content again can succeed.
+                                if is_invalid_block_list(&e) {
+                                    return RetryResult::Err(err);
+                                }
+                                self.retry_later(&e, "put", err)
                             },
                             |_| RetryResult::Ok(total_uploaded),
                         );
