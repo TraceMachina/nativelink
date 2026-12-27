@@ -53,6 +53,18 @@ steps:
     timeout_in_minutes: 180
     retry: *retry
 
+  # The Linux Cargo job above, run natively on the Graviton agents
+  # (queue linux-arm64). Scheduled only: a broken aarch64 build shows up
+  # here and does not gate pull requests. Not in the nightly concurrency
+  # group; that limit is for the amd64 agents.
+  - label: ":rust: Cargo on arm64"
+    key: cargo-arm64
+    agents:
+      queue: linux-arm64
+    command: .buildkite/cargo.sh
+    timeout_in_minutes: 180
+    retry: *retry
+
   # CI / Cargo's Windows job runs on nativelink-deploy: deploy/cargo-windows.yml.
 
   - label: ":nix: Cargo in the dev shell"
