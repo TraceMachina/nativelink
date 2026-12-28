@@ -406,7 +406,7 @@ async fn repair_truncated_sharded_fast_tier_refills_from_durable_copy() -> Resul
     let (shard, _) = make_stores(&[1, 1]);
     let durable = MemoryStore::new(&MemorySpec::default());
     let key = DigestInfo::try_new(STORE0_HASH, 4)?;
-    shard.update_oneshot(key, "ba".into()).await?;
+    shard.update_oneshot(key, "bad".into()).await?;
     durable.update_oneshot(key, "good".into()).await?;
     let checked = verify(Store::new(fast_slow(
         Store::new(shard.clone()),
@@ -432,7 +432,7 @@ async fn repair_cached_reaches_fast_slow_inside_a_shard_and_keeps_durable_copy()
     let fast = MemoryStore::new(&MemorySpec::default());
     let durable = MemoryStore::new(&MemorySpec::default());
     let key = DigestInfo::try_new(STORE0_HASH, 4)?;
-    fast.update_oneshot(key, "ba".into()).await?;
+    fast.update_oneshot(key, "bad".into()).await?;
     durable.update_oneshot(key, "good".into()).await?;
     let shard = ShardStore::new(
         &ShardSpec {
@@ -451,7 +451,7 @@ async fn repair_cached_reaches_fast_slow_inside_a_shard_and_keeps_durable_copy()
     assert_eq!(durable.get_part_unchunked(key, 0, None).await?, "good");
     assert!(!Pin::new(shard.as_ref()).remove_cached(key.into()).await?);
     // Re-seed the corrupt cache and exercise the verification caller as well.
-    fast.update_oneshot(key, "ba".into()).await?;
+    fast.update_oneshot(key, "bad".into()).await?;
     let checked = verify(Store::new(shard));
     assert_eq!(
         checked
