@@ -61,12 +61,6 @@ pub use windows::{
 /// of scattering `#[cfg(target_os = "macos")]`.
 pub const SUPPORTS_CLONEFILE: bool = cfg!(target_os = "macos");
 
-/// Whether newly materialized zero-byte input files should be explicitly
-/// `chmod`'d to read-only (`0o444`/`0o555`). Currently enabled on macOS only.
-/// Other Unix hosts leave non-executable empty files at the mode from
-/// `fs::write` and only chmod an executable one to `0o755`.
-pub const LOCK_EMPTY_INPUT_FILES: bool = cfg!(target_os = "macos");
-
 /// Whether a Mach-O main executable is stored apart from the shared
 /// executable variant, because callers clone it per action instead of
 /// hardlinking one inode. Enabled on macOS only.

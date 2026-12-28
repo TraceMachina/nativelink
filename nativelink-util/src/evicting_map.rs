@@ -30,18 +30,11 @@ use nativelink_config::stores::EvictionPolicy;
 use nativelink_metric::MetricsComponent;
 use opentelemetry::KeyValue;
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
 use crate::instant_wrapper::InstantWrapper;
 use crate::metrics::{record_cache_entries_delta, saturating_i64};
 use crate::metrics_utils::{Counter, CounterWithTime};
-
-#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone)]
-pub struct SerializedLRU<K> {
-    pub data: Vec<(K, i32)>,
-    pub anchor_time: u64,
-}
 
 #[derive(Debug)]
 struct EvictionItem<T: LenEntry + Debug> {

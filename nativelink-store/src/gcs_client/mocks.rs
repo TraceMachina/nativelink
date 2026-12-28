@@ -168,12 +168,6 @@ impl MockGcsOperations {
         self.objects.write().await.insert(object_key, mock_object);
     }
 
-    /// Remove a mock object from the store
-    pub async fn remove_object(&self, path: &ObjectPath) -> bool {
-        let object_key = self.get_object_key(path);
-        self.objects.write().await.remove(&object_key).is_some()
-    }
-
     /// Get the count of all operation calls
     pub fn get_call_counts(&self) -> CallCounts {
         self.call_counts.clone()

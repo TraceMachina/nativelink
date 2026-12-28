@@ -90,23 +90,6 @@ pub fn resolve_wire_compressor(
     }
 }
 
-#[must_use]
-pub fn compress_for_batch_read(data: Bytes) -> (Bytes, compressor::Value) {
-    match compress(data.clone(), compressor::Value::Zstd) {
-        Ok(compressed) => {
-            if compressed.len() < data.len() {
-                (compressed, compressor::Value::Zstd)
-            } else {
-                (data, compressor::Value::Identity)
-            }
-        }
-        Err(err) => {
-            warn!("Wire compression failed, falling back to identity: {}", err);
-            (data, compressor::Value::Identity)
-        }
-    }
-}
-
 /// Compresses a `BatchReadBlobs` entry on the blocking pool when an encoder
 /// slot is immediately available. If all encoders are currently held (for
 /// example by slow streaming downloads), falls back immediately to identity

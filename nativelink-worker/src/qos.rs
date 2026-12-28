@@ -158,9 +158,3 @@ mod non_macos_tests {
         assert!(set_user_initiated());
     }
 }
-
-/// Compile-time assertion: when `target_os` is not `macos`, this module
-/// must not reference any libc symbol. Reviewers can `grep "extern crate
-/// libc"` or inspect this constant to verify the no-op story.
-#[cfg(not(target_os = "macos"))]
-pub const NON_MACOS_IS_NOOP: () = ();

@@ -69,8 +69,4 @@ impl ObjectPath {
             path: normalized_path,
         }
     }
-
-    pub fn get_formatted_bucket(&self) -> String {
-        format!("projects/_/buckets/{}", self.bucket)
-    }
 }

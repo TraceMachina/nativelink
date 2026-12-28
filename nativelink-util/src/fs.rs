@@ -24,8 +24,8 @@ pub(crate) mod sys;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use rlimit::increase_nofile_limit;
 pub use sys::{
-    CodeDigestCache, CodeFileCollector, CodeFileList, LOCK_EMPTY_INPUT_FILES,
-    SEPARATES_MAIN_EXECUTABLES, SUPPORTS_CLONEFILE, relink_cloned_code_files, set_freebind,
+    CodeDigestCache, CodeFileCollector, CodeFileList, SEPARATES_MAIN_EXECUTABLES,
+    SUPPORTS_CLONEFILE, relink_cloned_code_files, set_freebind,
 };
 /// We wrap all `tokio::fs` items in our own wrapper so we can limit the number of outstanding
 /// open files at any given time. This will greatly reduce the chance we'll hit open file limit
