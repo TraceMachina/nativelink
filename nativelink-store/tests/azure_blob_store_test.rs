@@ -1157,7 +1157,7 @@ async fn an_explicit_length_bounds_an_over_long_body() -> Result<(), Error> {
 }
 
 /// The range a read asks for is built from the offset plus whatever the
-/// writer has already taken, so a retry continues the read instead of
+/// read has already sent, so a retry continues the read instead of
 /// starting it again and appending a second copy of what the consumer
 /// already holds. The mock cannot fail a response part way through, so this
 /// pins the arithmetic on the first attempt, where the written count is
@@ -1194,6 +1194,90 @@ async fn the_requested_range_starts_at_the_offset_plus_what_was_sent() -> Result
             "attempt {n} asked for {range:?}, expected it to start at {OFFSET}"
         );
     }
+    Ok(())
+}
+
+/// A store above that already sent the first bytes (a cache tier that ended
+/// short) resumes at `offset` for the rest: the range starts there and runs
+/// for the length asked, whatever the writer already holds.
+#[nativelink_test]
+async fn a_resumed_read_asks_from_its_offset_for_its_length() -> Result<(), Error> {
+    const SENT: usize = 40;
+    let body: Vec<u8> = (0..100u8).collect();
+    let mock = MockTransport::new();
+    mock.push_download(download_ok(
+        StatusCode::PartialContent,
+        body[SENT..].to_vec(),
+    ));
+    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let (mut writer, mut reader) = make_buf_channel_pair();
+    writer.send(Bytes::copy_from_slice(&body[..SENT])).await?;
+    let (read, data) = futures::join!(
+        store.get_part(
+            create_test_digest()?,
+            &mut writer,
+            SENT as u64,
+            Some((body.len() - SENT) as u64)
+        ),
+        reader.consume(None)
+    );
+    read?;
+    assert_eq!(data?, body);
+    assert_eq!(
+        mock.download_ranges(),
+        vec![Some("bytes=40-99".to_string())]
+    );
+    Ok(())
+}
+
+/// Azure refusing the range means its copy is shorter than the read: a
+/// missing copy, answered once and not retried.
+#[nativelink_test]
+async fn a_range_azure_cannot_satisfy_is_not_found_and_not_retried() -> Result<(), Error> {
+    let mock = MockTransport::new();
+    for _ in 0..3 {
+        mock.push_download(error_response(StatusCode::RequestedRangeNotSatisfiable));
+    }
+    let retry = Retry {
+        max_retries: 2,
+        delay: 0.0,
+        jitter: 0.0,
+        ..Default::default()
+    };
+    let store = create_test_store(Arc::clone(&mock), Some(retry), None)?;
+    let err = store
+        .get_part_unchunked(create_test_digest()?, 60, None)
+        .await
+        .expect_err("Azure refused the range");
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
+    assert_eq!(mock.request_count(), 1);
+    Ok(())
+}
+
+/// A read that starts where the blob ends is empty, as in the memory and
+/// filesystem stores. The digest names the size, so Azure is asked once; a
+/// key that does not costs a `HEAD`. A read past the end is still missing.
+#[nativelink_test]
+async fn a_read_at_the_end_is_empty_and_past_it_is_not_found() -> Result<(), Error> {
+    let mock = MockTransport::new();
+    for _ in 0..3 {
+        mock.push_download(error_response(StatusCode::RequestedRangeNotSatisfiable));
+    }
+    mock.push_properties(properties_ok(TEST_SIZE));
+    let store = create_test_store(Arc::clone(&mock), None, None)?;
+    let digest = create_test_digest()?;
+    assert_eq!(store.get_part_unchunked(digest, TEST_SIZE, None).await?, "");
+    assert_eq!(mock.request_count(), 1);
+    assert_eq!(
+        store.get_part_unchunked("named", TEST_SIZE, None).await?,
+        ""
+    );
+    assert_eq!(mock.request_count(), 3);
+    let err = store
+        .get_part_unchunked(digest, TEST_SIZE + 1, None)
+        .await
+        .expect_err("read past the end");
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
     Ok(())
 }
 

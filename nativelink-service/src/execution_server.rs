@@ -24,7 +24,7 @@ use bytes::Bytes;
 use futures::stream::unfold;
 use futures::{Stream, StreamExt};
 use nativelink_config::cas_server::{ExecutionConfig, InstanceName, WithInstanceName};
-use nativelink_error::{Error, ErrorContext, ResultExt, make_input_err};
+use nativelink_error::{Error, ErrorContext, ResultExt, make_input_err, missing_blob_subject};
 use nativelink_proto::build::bazel::remote::execution::v2::execution_server::{
     Execution, ExecutionServer as Server,
 };
@@ -53,7 +53,7 @@ use nativelink_util::metrics::{record_execute_stream_drop, record_execute_stream
 use nativelink_util::operation_state_manager::{ActionStateResult, OperationFilter};
 use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_from_baggage};
 use nativelink_util::spawn;
-use nativelink_util::store_trait::{Store, StoreLike};
+use nativelink_util::store_trait::{Store, StoreLike, blob_presence};
 use nativelink_util::task::JoinHandleDropGuard;
 use opentelemetry::Context;
 use opentelemetry::baggage::BaggageExt;
@@ -78,7 +78,7 @@ async fn forget_missing_input(cas_store: &Store, stage: &ActionStage) {
     let ActionStage::Completed(result) = stage else {
         return;
     };
-    let Some(ErrorContext::MissingDigest { hash, size }) =
+    let Some(ErrorContext::MissingDigest { hash, size, .. }) =
         result.error.as_ref().map(|err| &err.context)
     else {
         return;
@@ -144,6 +144,7 @@ fn action_timeout(timeout: Option<prost_types::Duration>) -> Result<Duration, Er
 /// surfacing, so Bazel retries either way.
 fn missing_blobs_failed_precondition(
     missing: &[(DigestInfo, &'static str)],
+    digest_function: DigestHasherFunc,
     summary: &str,
 ) -> Status {
     let pf = PreconditionFailure {
@@ -151,10 +152,13 @@ fn missing_blobs_failed_precondition(
             .iter()
             .map(|(d, ctx)| precondition_failure::Violation {
                 r#type: common::VIOLATION_TYPE_MISSING.to_string(),
-                // Per REv2, the subject for a missing-blob violation is
-                // `blobs/<hash>/<size>` so the client knows exactly
-                // which digest to re-upload.
-                subject: format!("blobs/{}/{}", d.packed_hash(), d.size_bytes()),
+                // Per REv2, the subject is `blobs/{digest_function/}{hash}/{size}`
+                // so the client knows exactly which digest to re-upload.
+                subject: missing_blob_subject(
+                    digest_function.resource_name_segment(),
+                    &d.packed_hash().to_string(),
+                    i64::try_from(d.size_bytes()).unwrap_or(i64::MAX),
+                ),
                 description: (*ctx).to_string(),
             })
             .collect(),
@@ -651,6 +655,11 @@ impl ExecutionServer {
         )
         .err_tip(|| "Failed to unwrap action cache")?;
 
+        let digest_function: DigestHasherFunc = request
+            .digest_function
+            .try_into()
+            .err_tip(|| "Could not convert digest function in inner_execute()")?;
+
         let priority = request
             .execution_policy
             .map_or(DEFAULT_EXECUTION_PRIORITY, |p| p.priority);
@@ -670,6 +679,7 @@ impl ExecutionServer {
                 );
                 return Ok(ExecuteOutcome::Reject(missing_blobs_failed_precondition(
                     &[(digest, "Action")],
+                    digest_function,
                     &summary,
                 )));
             }
@@ -708,7 +718,7 @@ impl ExecutionServer {
                 .zip(sizes.iter())
                 .zip(["Action.command_digest", "Action.input_root_digest"].iter())
             {
-                if present.is_none() {
+                if blob_presence(digest, *present).is_none() {
                     missing.push((*digest, label));
                 }
             }
@@ -724,7 +734,9 @@ impl ExecutionServer {
                     digest,
                 );
                 return Ok(ExecuteOutcome::Reject(missing_blobs_failed_precondition(
-                    &missing, &summary,
+                    &missing,
+                    digest_function,
+                    &summary,
                 )));
             }
         }
@@ -736,10 +748,7 @@ impl ExecutionServer {
                 action,
                 priority,
                 request.skip_cache_lookup,
-                request
-                    .digest_function
-                    .try_into()
-                    .err_tip(|| "Could not convert digest function in inner_execute()")?,
+                digest_function,
             )
             .await?;
 
@@ -825,13 +834,14 @@ impl Execution for ExecutionServer {
         let request = grpc_request.into_inner();
 
         let digest_function = request.digest_function;
+        let span = error_span!("execution_server_execute");
         let result = self
             .inner_execute(request)
-            .instrument(error_span!("execution_server_execute"))
             .with_context(
-                make_ctx_for_hash_func(digest_function)
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
                     .err_tip(|| "In ExecutionServer::execute")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on execute() command")?;
 

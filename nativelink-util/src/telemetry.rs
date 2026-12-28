@@ -15,10 +15,11 @@
 use core::default::Default;
 use std::collections::HashMap;
 use std::env;
+use std::io::IsTerminal;
 use std::sync::{Arc, OnceLock};
 
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD_NO_PAD;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use base64::{Engine, alphabet};
 use ginepro::LoadBalancedChannel;
 use hyper::http::Response;
 use nativelink_error::{Code, Error, ResultExt, make_err};
@@ -103,6 +104,27 @@ fn tracing_stdout_layer() -> impl Layer<Registry> {
             .with_filter(stdout_filter)
             .boxed(),
     }
+}
+
+/// Initialize plain logging to stderr for a one-shot command, such as
+/// `nativelink --check`, that runs without a Tokio runtime and must not reach
+/// an OTLP collector.
+///
+/// Only `WARN` and above are printed unless `RUST_LOG` says otherwise, so the
+/// warnings the config parser logs (deprecated syntax, ignored fields) reach
+/// the user. Does nothing if a global subscriber is already set.
+pub fn init_stderr_tracing() {
+    let filter = EnvFilter::builder()
+        .with_default_directive(LevelFilter::WARN.into())
+        .from_env_lossy();
+    let layer = fmt::layer()
+        .compact()
+        .without_time()
+        .with_target(false)
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_writer(std::io::stderr)
+        .with_filter(filter);
+    drop(registry().with(layer).try_init());
 }
 
 /// Initialize tracing with OpenTelemetry support.
@@ -472,6 +494,20 @@ fn with_transport<B: WithTonicConfig>(
 /// TODO(palfrey): Bazel supports other headers, and we should optimize their usage.
 const BAZEL_REQUESTMETADATA_HEADER: &str = "build.bazel.remote.execution.v2.requestmetadata-bin";
 
+/// Standard base64 that decodes with or without `=` padding. The gRPC wire
+/// spec (PROTOCOL-HTTP2.md) says implementations "MUST accept padded and
+/// un-padded values" for binary (`-bin`) headers, while `BASE64_STANDARD`
+/// requires padding and `BASE64_STANDARD_NO_PAD` rejects it.
+const BINARY_HEADER_ENGINE: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
+/// Decodes a gRPC binary (`-bin`) header value, padded or not.
+fn decode_binary_header(value: &[u8]) -> Result<Vec<u8>, base64::DecodeError> {
+    BINARY_HEADER_ENGINE.decode(value)
+}
+
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::FutureExt;
 use url::Url;
@@ -496,6 +532,93 @@ impl<S> OtlpMiddleware<S> {
     }
 }
 
+/// Wraps a response body so `rpc.server.duration` records the true `grpc-status`
+/// from HTTP/2 trailers (when present) and full streaming duration.
+#[derive(Debug)]
+pub struct RpcMetricsBody<B> {
+    inner: B,
+    route: String,
+    started: std::time::Instant,
+    status: i32,
+    recorded: bool,
+}
+
+impl<B> RpcMetricsBody<B> {
+    const fn new(
+        inner: B,
+        route: String,
+        started: std::time::Instant,
+        initial_status: i32,
+    ) -> Self {
+        Self {
+            inner,
+            route,
+            started,
+            status: initial_status,
+            recorded: false,
+        }
+    }
+
+    fn record_once(&mut self) {
+        if !self.recorded {
+            self.recorded = true;
+            record_rpc_served(
+                &self.route,
+                self.status,
+                self.started.elapsed().as_secs_f64(),
+            );
+        }
+    }
+}
+
+impl<B> Drop for RpcMetricsBody<B> {
+    fn drop(&mut self) {
+        self.record_once();
+    }
+}
+
+impl<B> hyper::body::Body for RpcMetricsBody<B>
+where
+    B: hyper::body::Body + Unpin,
+{
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match core::pin::Pin::new(&mut this.inner).poll_frame(cx) {
+            core::task::Poll::Pending => core::task::Poll::Pending,
+            core::task::Poll::Ready(Some(Ok(frame))) => {
+                if let Some(trailers) = frame.trailers_ref()
+                    && let Some(trailer_status) = parse_grpc_status(trailers)
+                {
+                    this.status = trailer_status;
+                }
+                core::task::Poll::Ready(Some(Ok(frame)))
+            }
+            core::task::Poll::Ready(Some(Err(err))) => {
+                this.record_once();
+                core::task::Poll::Ready(Some(Err(err)))
+            }
+            core::task::Poll::Ready(None) => {
+                this.record_once();
+                core::task::Poll::Ready(None)
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 impl<S, ReqBody, ResBody> tower::Service<hyper::http::Request<ReqBody>> for OtlpMiddleware<S>
 where
     S: tower::Service<hyper::http::Request<ReqBody>, Response = Response<ResBody>>
@@ -504,9 +627,9 @@ where
         + 'static,
     S::Future: Send + 'static,
     ReqBody: core::fmt::Debug + Send + 'static,
-    ResBody: From<String> + Send + 'static + Default,
+    ResBody: hyper::body::Body + From<String> + Send + Unpin + 'static + Default,
 {
-    type Response = S::Response;
+    type Response = Response<RpcMetricsBody<ResBody>>;
     type Error = S::Error;
     type Future = futures::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
@@ -547,10 +670,13 @@ where
             .map(|value| value.as_str().to_string())
             .unwrap_or_default();
 
+        let route = req.uri().path().to_string();
+        let started = std::time::Instant::now();
+
         if identity.is_empty() {
             if self.identity_required {
                 return Box::pin(async move {
-                    Ok(tonic::Status::failed_precondition(
+                    let resp = tonic::Status::failed_precondition(
                         r"
 
 NativeLink instance configured to require this OpenTelemetry Baggage header:
@@ -559,7 +685,9 @@ NativeLink instance configured to require this OpenTelemetry Baggage header:
 
 ",
                     )
-                    .into_http())
+                    .into_http();
+                    let initial_status = grpc_status_of(resp.headers());
+                    Ok(resp.map(|body| RpcMetricsBody::new(body, route, started, initial_status)))
                 });
             }
         } else {
@@ -575,7 +703,7 @@ NativeLink instance configured to require this OpenTelemetry Baggage header:
         let mut cx = parent_cx.with_span(span);
 
         if let Some(bazel_header) = req.headers().get(BAZEL_REQUESTMETADATA_HEADER)
-            && let Ok(decoded) = BASE64_STANDARD_NO_PAD.decode(bazel_header.as_bytes())
+            && let Ok(decoded) = decode_binary_header(bazel_header.as_bytes())
             && let Ok(metadata) = RequestMetadata::decode(decoded.as_slice())
         {
             let metadata_str = format!("{metadata:?}");
@@ -588,35 +716,27 @@ NativeLink instance configured to require this OpenTelemetry Baggage header:
 
         let cx = cx.with_value(client_headers);
         // Rate, errors and latency for every gRPC service, taken here because
-        // this layer already wraps all of them.
-        let route = req.uri().path().to_string();
-        let started = std::time::Instant::now();
+        // this layer already wraps all of them. Wrapping the response body lets
+        // us capture `grpc-status` from HTTP/2 trailers on streaming RPCs too.
         Box::pin(async move {
-            let result = inner.call(req).with_context(cx).await;
-            if let Ok(response) = &result {
-                record_rpc_served(
-                    &route,
-                    grpc_status_of(response.headers()),
-                    started.elapsed().as_secs_f64(),
-                );
-            }
-            result
+            let response = inner.call(req).with_context(cx).await?;
+            let initial_status = grpc_status_of(response.headers());
+            Ok(response.map(|body| RpcMetricsBody::new(body, route, started, initial_status)))
         })
     }
 }
 
-/// Reads the gRPC status from a response.
-///
-/// Tonic puts `grpc-status` in the headers when it fails before streaming and
-/// in the trailers otherwise. Trailers are not available here without
-/// consuming the body, so a call that got far enough to stream is reported as
-/// OK. Transport-level failures never reach this point at all.
-fn grpc_status_of(headers: &hyper::http::HeaderMap) -> i32 {
+/// Extracts `grpc-status` from a header or trailer map if present and valid.
+fn parse_grpc_status(headers: &hyper::http::HeaderMap) -> Option<i32> {
     headers
         .get("grpc-status")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<i32>().ok())
-        .unwrap_or(0)
+}
+
+/// Reads the gRPC status from response headers, defaulting to `0` (`OK`).
+fn grpc_status_of(headers: &hyper::http::HeaderMap) -> i32 {
+    parse_grpc_status(headers).unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -672,7 +792,7 @@ pub fn forward_client_headers<T>(request: &mut tonic::Request<T>, names: &[Strin
                 tonic::metadata::MetadataKey::<tonic::metadata::Binary>::from_bytes(
                     name.as_bytes(),
                 ),
-                BASE64_STANDARD_NO_PAD.decode(value.trim_end_matches('=')),
+                decode_binary_header(value.as_bytes()),
             ) {
                 request
                     .metadata_mut()
@@ -721,6 +841,7 @@ pub fn inject_context<T>(request: &mut tonic::Request<T>) {
 
 #[cfg(test)]
 mod tests {
+    use base64::prelude::BASE64_STANDARD_NO_PAD;
     use nativelink_macro::nativelink_test;
     use serial_test::serial;
 
@@ -1181,6 +1302,29 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(baggage.contains("enduser.id=alice"), "{baggage}");
+    }
+
+    // gRPC PROTOCOL-HTTP2.md: for `-bin` headers, "Implementations MUST
+    // accept padded and un-padded values". A padded request-metadata header
+    // used to fail the inbound decode and be silently dropped.
+    #[test]
+    fn binary_header_decodes_padded_and_unpadded() {
+        for (encoded, expected) in [
+            ("aGk", "hi"),
+            ("aGk=", "hi"),
+            ("aGVsbG8", "hello"),
+            ("aGVsbG8=", "hello"),
+            ("aA", "h"),
+            ("aA==", "h"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                decode_binary_header(encoded.as_bytes()).as_deref(),
+                Ok(expected.as_bytes()),
+                "{encoded:?}"
+            );
+        }
+        assert!(decode_binary_header(b"not base64!").is_err());
     }
 
     #[test]

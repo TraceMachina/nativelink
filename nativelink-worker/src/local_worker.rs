@@ -28,7 +28,7 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{Future, FutureExt, StreamExt, TryFutureExt, select};
 use nativelink_config::cas_server::{EnvironmentSource, LocalWorkerConfig};
-use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
+use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err, make_input_err};
 use nativelink_metric::{MetricsComponent, RootMetricsComponent};
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_worker::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::worker_api_client::WorkerApiClient;
@@ -39,20 +39,21 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 };
 use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId};
-use nativelink_util::common::fs;
+use nativelink_util::common::{DigestInfo, fs};
 use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::store_trait::Store;
+use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn, spawn_blocking, tls_utils};
 use opentelemetry::context::Context;
 use parking_lot::Mutex;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::{process, time};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Streaming, async_trait};
-use tracing::{Level, debug, error, event, info, info_span, instrument, trace, warn};
+use tracing::{Instrument, Level, debug, error, event, info, info_span, instrument, trace, warn};
 
 use crate::running_actions_manager::{
     ExecutionConfiguration, MISSING_INPUT_ERROR_TIP, Metrics as RunningActionManagerMetrics,
@@ -177,6 +178,7 @@ const DEFAULT_KILL_GRACE: Duration = Duration::from_secs(5);
 struct FinishedActionResult {
     action_result: ActionResult,
     resource_usage: Option<ActionResourceUsage>,
+    do_not_cache: bool,
 }
 
 struct LocalWorkerImpl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> {
@@ -197,6 +199,8 @@ struct LocalWorkerImpl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsM
     dispatch_ack: bool,
     memory: MemoryAdmission,
     metrics: Arc<Metrics>,
+    /// Action Cache saves still going; a completion waits for a slot.
+    ac_saves: Arc<Semaphore>,
 }
 
 /// What local admission needs to refuse an action for load.
@@ -249,6 +253,29 @@ impl Refusal {
             free_kb,
         }
     }
+}
+
+/// The memory side of admission for an action reserving `needed_kb`, with
+/// `free_kb` what the worker reads free. Idle persistent workers hold
+/// memory no action is using: when the action does not fit, `reclaim` finds
+/// the difference there, if they can cover it: in the process the action
+/// will run in, and by ending others. One admitted unread gets what there
+/// is, even short of the difference. Their exits are not awaited, so the
+/// run loop goes on reading the scheduler's stream.
+fn admit_memory(
+    needed_kb: u64,
+    admits_unread: bool,
+    free_kb: Option<u64>,
+    reclaim: impl FnOnce(u64, bool) -> u64,
+) -> Option<Refusal> {
+    let reclaimed_kb = free_kb
+        .filter(|free_kb| *free_kb < needed_kb)
+        .map_or(0, |free_kb| reclaim(needed_kb - free_kb, admits_unread));
+    if admits_unread {
+        return None;
+    }
+    let free_kb = free_kb?.saturating_add(reclaimed_kb);
+    (free_kb < needed_kb).then_some(Refusal::Load { needed_kb, free_kb })
 }
 
 /// The memory reservation an action carries under `property`, in KiB, if
@@ -333,6 +360,7 @@ pub async fn preconditions_met<H: BuildHasher + Sync>(
 }
 
 impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorkerImpl<'a, T, U> {
+    #[expect(clippy::too_many_arguments)]
     fn new(
         config: &'a LocalWorkerConfig,
         grpc_client: T,
@@ -341,6 +369,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         memory: MemoryAdmission,
         running_actions_manager: Arc<U>,
         metrics: Arc<Metrics>,
+        ac_saves: Arc<Semaphore>,
     ) -> Self {
         Self {
             config,
@@ -356,6 +385,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
             actions_in_transit: Arc::new(AtomicU64::new(0)),
             accepted_action: Arc::new(AtomicBool::new(false)),
             metrics,
+            ac_saves,
         }
     }
 
@@ -369,6 +399,14 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         }
         // The cgroup is read only for an action that reserves memory.
         let needed_kb = memory_reservation_kb(start_execute, &self.memory.property)?;
+        // An idle process of the action's own tool is what it will run in.
+        let tool_key = start_execute.platform.as_ref().and_then(|platform| {
+            platform
+                .properties
+                .iter()
+                .find(|p| p.name == crate::running_actions_manager::PERSISTENT_WORKER_KEY_PROPERTY)
+                .map(|p| p.value.as_str())
+        });
         // With nothing else in flight under a cgroup limit, waiting frees
         // nothing: what the worker reads free now is the most it will ever
         // read, since its own process, its hot page cache and the kernel
@@ -378,15 +416,16 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         // runs, and if it truly does not fit, the memory kill escalates or
         // fails it. Without a limit, free memory is the host's, which other
         // processes can give back, so waiting can help and the check stands.
-        if in_flight == 0 && self.memory.admits_when_idle {
-            return None;
-        }
-        if let Some(free_kb) = crate::capacity::free_memory_kb()
-            && free_kb < needed_kb
-        {
-            return Some(Refusal::Load { needed_kb, free_kb });
-        }
-        None
+        let admits_unread = in_flight == 0 && self.memory.admits_when_idle;
+        admit_memory(
+            needed_kb,
+            admits_unread,
+            crate::capacity::free_memory_kb(),
+            |want_kb, admitted| {
+                self.running_actions_manager
+                    .reclaim_idle_memory(want_kb, tool_key, admitted)
+            },
+        )
     }
 
     /// Tells the scheduler the action is refused; only meaningful when it
@@ -473,8 +512,13 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                 // What the worker has to spare rides on the keepalive, so a
                 // scheduler with `live_memory_veto` can skip a worker whose
                 // actions declared less than they use.
-                let load = crate::capacity::free_memory_kb()
-                    .map(|free_memory_kb| WorkerLoad { free_memory_kb });
+                // Idle persistent workers count as free: ending them gives
+                // their memory to whatever action needs it.
+                let load = crate::capacity::free_memory_with_idle_kb(
+                    crate::capacity::free_memory_kb(),
+                    running_actions_manager.idle_memory_kb(),
+                )
+                .map(|free_memory_kb| WorkerLoad { free_memory_kb });
                 let operation_ids = running_operations.lock().iter().cloned().collect();
                 // Each running action's sampled peak, so a scheduler that
                 // loses this worker can tell which action outgrew its
@@ -577,6 +621,9 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                         Update::KeepAlive(()) => {
                             self.metrics.keep_alives_received.inc();
                         }
+                        // This worker does not name itself, so the scheduler
+                        // does not send this; it has nothing to forget.
+                        Update::ExecuteResultAccepted(_) => {}
                         Update::KillOperationRequest(kill_operation_request) => {
                             let operation_id = OperationId::from(kill_operation_request.operation_id);
                             if let Err(err) = self.running_actions_manager.kill_operation(&operation_id).await {
@@ -653,7 +700,6 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
 
                             let execute_request = start_execute.execute_request.as_ref();
                             let operation_id = start_execute.operation_id.clone();
-                            let operation_id_to_log = operation_id.clone();
                             let tracked_operation_id = operation_id.clone();
                             let maybe_instance_name = execute_request.map(|v| v.instance_name.clone());
                             let action_digest = execute_request.and_then(|v| v.action_digest.clone());
@@ -661,6 +707,49 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 .ok_or_else(|| make_input_err!("Expected execute_request to be set"))
                                 .and_then(|v| DigestHasherFunc::try_from(v.digest_function))
                                 .err_tip(|| "In LocalWorkerImpl::new()")?;
+
+                            let action_digest_str = action_digest
+                                .as_ref()
+                                .map(|digest| format!("{}/{}", digest.hash, digest.size_bytes));
+                            let action_span = info_span!(
+                                "worker.run_action",
+                                operation_id = operation_id.as_str(),
+                                worker_id = self.worker_id.as_str(),
+                                digest_function = digest_hasher.to_string(),
+                                action_digest = action_digest_str.as_deref().unwrap_or_default(),
+                                bazel.tool_invocation_id = tracing::field::Empty,
+                                bazel.correlated_invocations_id = tracing::field::Empty,
+                                bazel.action_id = tracing::field::Empty,
+                                bazel.action_mnemonic = tracing::field::Empty,
+                                bazel.target_id = tracing::field::Empty,
+                                exit_code = tracing::field::Empty,
+                            );
+                            if let Some(metadata) = start_execute.request_metadata.as_ref() {
+                                if !metadata.tool_invocation_id.is_empty() {
+                                    action_span.record(
+                                        "bazel.tool_invocation_id",
+                                        metadata.tool_invocation_id.as_str(),
+                                    );
+                                }
+                                if !metadata.correlated_invocations_id.is_empty() {
+                                    action_span.record(
+                                        "bazel.correlated_invocations_id",
+                                        metadata.correlated_invocations_id.as_str(),
+                                    );
+                                }
+                                if !metadata.action_id.is_empty() {
+                                    action_span.record("bazel.action_id", metadata.action_id.as_str());
+                                }
+                                if !metadata.action_mnemonic.is_empty() {
+                                    action_span.record(
+                                        "bazel.action_mnemonic",
+                                        metadata.action_mnemonic.as_str(),
+                                    );
+                                }
+                                if !metadata.target_id.is_empty() {
+                                    action_span.record("bazel.target_id", metadata.target_id.as_str());
+                                }
+                            }
 
                             let start_action_fut = {
                                 let precondition_script_cfg = self.config.experimental_precondition_script.clone();
@@ -697,7 +786,12 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 let single_use = self.config.single_use;
                                 self.metrics.clone().wrap(move |metrics| async move {
                                     metrics.preconditions.wrap(preconditions_met(precondition_script_cfg, &extra_envs, precondition_timeout))
-                                    .and_then(|()| running_actions_manager.create_and_add_action(worker_id, start_execute))
+                                    .instrument(info_span!("worker.preconditions"))
+                                    .and_then(|()| {
+                                        running_actions_manager
+                                            .create_and_add_action(worker_id, start_execute)
+                                            .instrument(info_span!("worker.create_and_add_action"))
+                                    })
                                     .map(move |r| {
                                         // Now that we either failed or registered our action, we can
                                         // consider the action to no longer be in transit.
@@ -712,7 +806,12 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                         action
                                             .clone()
                                             .prepare_action()
-                                            .and_then(RunningAction::execute)
+                                            .instrument(info_span!("worker.prepare_action"))
+                                            .and_then(|action| {
+                                                action
+                                                    .execute()
+                                                    .instrument(info_span!("worker.execute"))
+                                            })
                                             .and_then(|result| async move {
                                                 // Reusable workers release their slot during upload.
                                                 // A single-use worker must never advertise another slot.
@@ -721,18 +820,31 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                 }
                                                 Ok(result)
                                             })
-                                            .and_then(RunningAction::upload_results)
+                                            .and_then(|action| {
+                                                action
+                                                    .upload_results()
+                                                    .instrument(info_span!("worker.upload_results"))
+                                            })
                                             .and_then(|action| async move {
                                                 let resource_usage = action.resource_usage();
-                                                let action_result = action.get_finished_result().await?;
+                                                let do_not_cache = action.do_not_cache();
+                                                let action_result = action
+                                                    .get_finished_result()
+                                                    .instrument(info_span!("worker.get_finished_result"))
+                                                    .await?;
                                                 Ok(FinishedActionResult {
                                                     action_result,
                                                     resource_usage,
+                                                    do_not_cache,
                                                 })
                                             })
                                             // Note: We need ensure we run cleanup even if one of the other steps fail.
                                             .then(|result| async move {
-                                                if let Err(e) = action.cleanup().await {
+                                                if let Err(e) = action
+                                                    .cleanup()
+                                                    .instrument(info_span!("worker.cleanup"))
+                                                    .await
+                                                {
                                                     return Result::<FinishedActionResult, Error>::Err(e).merge(result);
                                                 }
                                                 result
@@ -743,23 +855,24 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
 
                             let make_publish_future = {
                                 let mut grpc_client = self.grpc_client.clone();
+                                let publish_span = action_span.clone();
+                                let record_span = action_span.clone();
 
                                 let running_actions_manager = self.running_actions_manager.clone();
+                                let ac_saves = Arc::clone(&self.ac_saves);
                                 let worker_id = self.worker_id.clone();
                                 move |res: Result<FinishedActionResult, Error>| async move {
                                     let instance_name = maybe_instance_name
                                         .err_tip(|| "`instance_name` could not be resolved; this is likely an internal error in local_worker.")?;
                                     match res {
-                                        Ok(FinishedActionResult { mut action_result, resource_usage }) => {
+                                        Ok(FinishedActionResult { mut action_result, resource_usage, do_not_cache }) => {
+                                            record_span.record("exit_code", action_result.exit_code);
                                             // Save in the action cache before notifying the scheduler that we've completed.
-                                            if let Some(digest_info) = action_digest.clone().and_then(|action_digest| action_digest.try_into().ok()) &&
-                                                let Err(err) = running_actions_manager.cache_action_result(digest_info, &mut action_result, digest_hasher).await {
-                                                    error!(
-                                                        ?err,
-                                                        ?action_digest,
-                                                        "Error saving action in store",
-                                                    );
-                                                }
+                                            if let Some(digest_info) = action_digest.clone().and_then(|action_digest| action_digest.try_into().ok()) {
+                                                action_result = save_action_result(Arc::clone(&ac_saves), Arc::clone(&running_actions_manager), digest_info, action_result, digest_hasher, do_not_cache)
+                                                    .instrument(info_span!("worker.cache_action_result"))
+                                                    .await;
+                                            }
                                             let resource_usage = resource_usage.map(|mut resource_usage| {
                                                 resource_usage.operation_id.clone_from(&operation_id);
                                                 resource_usage.worker_id.clone_from(&worker_id);
@@ -775,6 +888,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                     resource_usage,
                                                 }
                                             )
+                                            .instrument(info_span!("worker.report_result"))
                                             .await
                                             .err_tip(|| "Error while calling execution_response")?;
                                         },
@@ -782,6 +896,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                             // The manager tags a NotFound on anything the client
                                             // referenced by digest; no store's wording involved.
                                             let is_cas_blob_missing = e.code == Code::NotFound
+                                                && matches!(e.context, ErrorContext::MissingDigest { .. })
                                                 && e.messages.iter().any(|m| m == MISSING_INPUT_ERROR_TIP);
                                             if is_cas_blob_missing {
                                                 warn!(
@@ -792,6 +907,22 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                 // execute response turns it into the
                                                 // PreconditionFailure detail Bazel
                                                 // re-uploads and retries on.
+                                                // Name the action's own digest function
+                                                // in the context: the store only saw the
+                                                // task context, which a spawned fetch can
+                                                // lose.
+                                                let context = match e.context.clone() {
+                                                    ErrorContext::MissingDigest { hash, size, .. } => {
+                                                        ErrorContext::MissingDigest {
+                                                            hash,
+                                                            size,
+                                                            digest_function: digest_hasher
+                                                                .resource_name_segment()
+                                                                .map(str::to_string),
+                                                        }
+                                                    }
+                                                    other @ ErrorContext::None => other,
+                                                };
                                                 let action_result = ActionResult {
                                                     error: Some(
                                                         make_err!(
@@ -799,7 +930,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                             "{}",
                                                             e.message_string()
                                                         )
-                                                        .with_context(e.context.clone()),
+                                                        .with_context(context),
                                                     ),
                                                     ..ActionResult::default()
                                                 };
@@ -809,19 +940,26 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                     operation_id,
                                                     result: Some(execute_result::Result::ExecuteResponse(action_stage.into())),
                                                     resource_usage: None,
-                                                }).await.err_tip(|| "Error calling execution_response with missing inputs")?;
+                                                })
+                                                .instrument(info_span!("worker.report_result"))
+                                                .await
+                                                .err_tip(|| "Error calling execution_response with missing inputs")?;
                                             } else {
                                                 grpc_client.execution_response(ExecuteResult{
                                                     instance_name,
                                                     operation_id,
                                                     result: Some(execute_result::Result::InternalError(e.into())),
                                                     resource_usage: None,
-                                                }).await.err_tip(|| "Error calling execution_response with error")?;
+                                                })
+                                                .instrument(info_span!("worker.report_result"))
+                                                .await
+                                                .err_tip(|| "Error calling execution_response with error")?;
                                             }
                                         },
                                     }
                                     Ok(())
                                 }
+                                .instrument(publish_span)
                             };
 
                             let add_future_channel = add_future_channel.clone();
@@ -832,17 +970,17 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             let start_action_fut: BoxFuture<'static, Result<FinishedActionResult, Error>> =
                                 start_action_fut.boxed();
                             let launch = {
-                                let span = info_span!(
-                                    "worker_start_action_ctx",
-                                    operation_id = operation_id_to_log,
-                                    digest_function = %digest_hasher.to_string(),
-                                );
+                                let launch_span = action_span.clone();
+                                // Made inside the span, so the action's own
+                                // spans stay its children.
+                                let launch_ctx = launch_span
+                                    .in_scope(|| Context::current_with_value(digest_hasher));
                                 move || {
-                                    span.in_scope(|| {
-                                        let _guard = Context::current_with_value(digest_hasher)
-                                            .attach();
-                                        spawn!("worker_start_action", start_action_fut)
-                                    })
+                                    JoinHandleDropGuard::new(background_spawn!(
+                                        span: launch_span,
+                                        ctx: Some(launch_ctx),
+                                        fut: start_action_fut
+                                    ))
                                 }
                             };
 
@@ -854,6 +992,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             let running_operations_fail = running_operations.clone();
                             let tracked_done = tracked_operation_id.clone();
                             let tracked_fail = tracked_operation_id.clone();
+                            let log_span = action_span.clone();
                             // Counted from the dispatch, so the next one is
                             // admitted against this slot while the
                             // acknowledgement is still on its way.
@@ -863,7 +1002,12 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             futures.push(
                                 async move {
                                     if let Some(acknowledgement) = acknowledgement {
-                                        acknowledgement.await?;
+                                        acknowledgement
+                                            .instrument(info_span!(
+                                                parent: &action_span,
+                                                "worker.execute_accepted"
+                                            ))
+                                            .await?;
                                     }
                                     if let Some(accepted_action) = spent_mark {
                                         accepted_action.store(true, Ordering::Release);
@@ -873,7 +1017,9 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 .map(move |res| {
                                     let res = res?;
                                     if let Err(err) = &res {
-                                        error!(?err, "Error executing action");
+                                        log_span.in_scope(|| {
+                                            error!(?err, "Error executing action");
+                                        });
                                     }
                                     add_future_channel
                                         .send(make_publish_future(res).then(move |res| {
@@ -912,6 +1058,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                     let actions_in_flight = actions_in_flight.clone();
                     let actions_notify = actions_notify.clone();
                     let drain_on_shutdown = self.config.drain_on_shutdown;
+                    let running_actions_manager = self.running_actions_manager.clone();
                     // The GoingAway messages below are bounded: a stalled
                     // connection must not hold the pod past its grace
                     // period. One that fails or misses is logged and the
@@ -934,6 +1081,9 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                         } else {
                             Ok(())
                         };
+                        // A draining worker gets no new work, so its idle
+                        // persistent workers only hold memory.
+                        running_actions_manager.shutdown_persistent_workers(false).await;
                         // Wait for in-flight operations to be fully completed,
                         // for as long as one action is allowed to run.
                         let wait = async {
@@ -952,6 +1102,8 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             // this worker, of which there should be none.
                             going_away_result = send_going_away(&mut grpc_client, false, going_away_deadline).await;
                         }
+                        // The process exits without running destructors.
+                        running_actions_manager.shutdown_persistent_workers(true).await;
                         // Allow shutdown to occur now.
                         drop(shutdown_guard);
                         going_away_result
@@ -967,6 +1119,74 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
 
 type ConnectionFactory<T> = Box<dyn Fn() -> BoxFuture<'static, Result<T, Error>> + Send + Sync>;
 
+/// How many Action Cache saves a worker keeps going at once.
+const AC_SAVES_IN_FLIGHT: usize = 64;
+
+/// How long a worker waits for its Action Cache save before it reports the
+/// action complete: above a healthy save's few hundred milliseconds, below
+/// an object store's retries through an outage.
+const AC_SAVE_WAIT: Duration = Duration::from_secs(15);
+
+/// Saves `action_result` to the Action Cache on a task of its own, holding
+/// one of `slots` (waiting at most [`AC_SAVE_WAIT`] for one, and not saving
+/// when none frees), and waits for it at most [`AC_SAVE_WAIT`]: an object
+/// store retrying through an outage must not hold up every completion, and
+/// the save carries on past it. The task logs a failure, since it can
+/// outlive the wait. Returns the result as the save left it, its message set
+/// even when the write failed, or as given while the save is still going.
+pub async fn save_action_result<U: RunningActionsManager>(
+    slots: Arc<Semaphore>,
+    manager: Arc<U>,
+    digest: DigestInfo,
+    action_result: ActionResult,
+    hasher: DigestHasherFunc,
+    do_not_cache: bool,
+) -> ActionResult {
+    let Ok(slot) = time::timeout(AC_SAVE_WAIT, slots.acquire_owned()).await else {
+        warn!(
+            ?digest,
+            wait_s = AC_SAVE_WAIT.as_secs(),
+            "Every Action Cache save slot is taken; reporting completion without saving the result",
+        );
+        return action_result;
+    };
+    let mut to_save = action_result.clone();
+    let save = background_spawn!("worker_cache_action_result", async move {
+        let _slot = slot;
+        if let Err(err) = manager
+            .cache_action_result(digest, &mut to_save, hasher, do_not_cache)
+            .await
+        {
+            error!(?err, ?digest, "Error saving action in store");
+        }
+        to_save
+    });
+    match wait_at_most(AC_SAVE_WAIT, save).await {
+        Some(Ok(saved)) => saved,
+        Some(Err(err)) => {
+            error!(?err, ?digest, "The task saving the action result failed");
+            action_result
+        }
+        None => {
+            warn!(
+                ?digest,
+                wait_s = AC_SAVE_WAIT.as_secs(),
+                "Saving the action result is slow; reporting completion while the save carries on",
+            );
+            action_result
+        }
+    }
+}
+
+/// The task's output if it finishes within `wait`; otherwise `None`, and the
+/// task carries on in the background.
+pub async fn wait_at_most<T>(
+    wait: Duration,
+    task: tokio::task::JoinHandle<T>,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    time::timeout(wait, task).await.ok()
+}
+
 pub struct LocalWorker<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> {
     config: Arc<LocalWorkerConfig>,
     running_actions_manager: Arc<U>,
@@ -975,6 +1195,7 @@ pub struct LocalWorker<T: WorkerApiClientTrait + 'static, U: RunningActionsManag
     jitter_fn: JitterFn,
     metrics: Arc<Metrics>,
     registration: Arc<WorkerRegistration>,
+    ac_saves: Arc<Semaphore>,
 }
 
 /// Whether the worker currently holds a registration with its scheduler.
@@ -1160,6 +1381,9 @@ pub async fn new_local_worker(
             experimental_subtree_caching: cache_config.experimental_subtree_caching,
             max_concurrent_fetches: cache_config.max_concurrent_fetches,
             experimental_get_tree_prefetch: cache_config.experimental_get_tree_prefetch,
+            experimental_clone_executables: cache_config.experimental_clone_executables,
+            experimental_hardlink_code_files: cache_config.experimental_hardlink_code_files,
+            private_inode_libraries: config.private_inode_libraries.clone(),
         };
 
         match DirectoryCache::new(worker_cache_config, fast_slow_store.clone()).await {
@@ -1253,7 +1477,8 @@ pub async fn new_local_worker(
     }
 
     // A pooled worker process gets the same PID, user, UTS and IPC
-    // namespaces a one-shot action gets, never the mount namespace.
+    // namespaces a one-shot action gets, and a mount namespace only for a
+    // fresh /proc: never a masked root or a private /tmp.
     #[cfg(target_os = "linux")]
     let persistent_workers_namespaced = !matches!(
         use_namespaces,
@@ -1282,9 +1507,11 @@ pub async fn new_local_worker(
                 },
                 set_tmpdir: config.set_tmpdir,
                 max_concurrent_input_downloads: config.max_concurrent_input_downloads,
+                private_inode_libraries: config.private_inode_libraries.clone(),
                 persistent_workers: persistent_worker_settings(
                     config.persistent_workers.as_ref(),
                     persistent_workers_namespaced,
+                    config.max_inflight_tasks,
                 ),
                 buck2_file_capture: config.experimental_buck2_file_capture.clone(),
                 entrypoint,
@@ -1329,6 +1556,8 @@ pub async fn new_local_worker(
             #[cfg(target_os = "linux")]
             use_namespaces,
         })?);
+    // Started now, not at the first action, so its mode is logged at startup.
+    running_actions_manager.ensure_memory_pressure_monitor();
     // What actions leave behind is reaped here; see `crate::reaper`.
     if let Err(err) = crate::reaper::become_subreaper() {
         warn!(
@@ -1444,6 +1673,7 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             jitter_fn: Box::new(wall_clock_jitter),
             metrics,
             registration,
+            ac_saves: Arc::new(Semaphore::new(AC_SAVES_IN_FLIGHT)),
         }
     }
 
@@ -1637,6 +1867,7 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
                         memory,
                         self.running_actions_manager.clone(),
                         self.metrics.clone(),
+                        self.ac_saves.clone(),
                     ),
                     update_for_worker_stream,
                 ),
@@ -1755,6 +1986,7 @@ impl Metrics {
 fn persistent_worker_settings(
     config: Option<&nativelink_config::cas_server::PersistentWorkersConfig>,
     namespaced: bool,
+    max_inflight_tasks: u64,
 ) -> crate::running_actions_manager::PersistentWorkersSettings {
     use crate::persistent_worker::PoolConfig;
     let defaults = PoolConfig::default();
@@ -1783,10 +2015,104 @@ fn persistent_worker_settings(
                 defaults.acquire_timeout.as_secs(),
             )),
             namespaced,
+            ..defaults
         }
     });
+    // Room for one busy process per slot, so an action never waits on
+    // another key's, and one key's worth of idle ones. With no slot limit
+    // there is nothing to derive it from, and no bound.
+    let max_processes = match config.map_or(0, |c| c.max_processes) {
+        0 if max_inflight_tasks == 0 => usize::MAX,
+        0 => usize::try_from(max_inflight_tasks)
+            .unwrap_or(usize::MAX)
+            .saturating_add(pool.max_workers_per_key),
+        configured => configured,
+    };
     crate::running_actions_manager::PersistentWorkersSettings {
         enabled: config.is_none_or(|c| c.enabled),
-        pool: PoolConfig { namespaced, ..pool },
+        pool: PoolConfig {
+            max_processes,
+            max_idle_memory_kb: config.map_or(0, |c| c.max_idle_memory.div_ceil(1024)),
+            namespaced,
+            ..pool
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nativelink_config::cas_server::PersistentWorkersConfig;
+
+    use super::*;
+
+    #[test]
+    fn admission_reclaims_before_veto() {
+        // Does not fit in what is free: idle persistent workers are ended
+        // for the difference, and the action is admitted.
+        let mut asked = None;
+        let refusal = admit_memory(1000, false, Some(400), |want_kb, admitted| {
+            asked = Some((want_kb, admitted));
+            700
+        });
+        assert!(refusal.is_none());
+        assert_eq!(asked, Some((600, false)));
+        // Every idle one is not enough: refused, counting what they gave.
+        assert!(matches!(
+            admit_memory(1000, false, Some(400), |_, _| 100),
+            Some(Refusal::Load {
+                needed_kb: 1000,
+                free_kb: 500
+            })
+        ));
+        // Fits already: nothing is ended.
+        assert!(admit_memory(300, false, Some(400), |_, _| unreachable!()).is_none());
+        // Admitted whatever it reads, and still given the room.
+        let mut asked = None;
+        let refusal = admit_memory(1000, true, Some(400), |want_kb, admitted| {
+            asked = Some((want_kb, admitted));
+            0
+        });
+        assert!(refusal.is_none());
+        assert_eq!(asked, Some((600, true)));
+    }
+
+    /// 0 is no limit, so a limit under a KiB must not round down to it.
+    #[test]
+    fn max_idle_memory_rounds_up_to_a_kib() {
+        for (max_idle_memory, max_idle_memory_kb) in [(0, 0), (1, 1), (1024, 1), (8 << 30, 8 << 20)]
+        {
+            let config = PersistentWorkersConfig {
+                max_idle_memory,
+                ..Default::default()
+            };
+            let settings = persistent_worker_settings(Some(&config), false, 0);
+            assert_eq!(settings.pool.max_idle_memory_kb, max_idle_memory_kb);
+        }
+    }
+
+    #[test]
+    fn max_processes_default_leaves_room_for_every_slot() {
+        let max_processes = |config: Option<&PersistentWorkersConfig>, slots| {
+            persistent_worker_settings(config, false, slots)
+                .pool
+                .max_processes
+        };
+        assert_eq!(max_processes(None, 24), 28);
+        assert_eq!(
+            max_processes(None, 0),
+            usize::MAX,
+            "no slot limit, no bound"
+        );
+        let wide = PersistentWorkersConfig {
+            max_workers_per_key: 24,
+            ..Default::default()
+        };
+        assert_eq!(max_processes(Some(&wide), 0), usize::MAX);
+        assert_eq!(max_processes(Some(&wide), 24), 48);
+        let set = PersistentWorkersConfig {
+            max_processes: 5,
+            ..Default::default()
+        };
+        assert_eq!(max_processes(Some(&set), 24), 5);
     }
 }

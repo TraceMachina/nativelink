@@ -1,0 +1,8 @@
+# Example configs live in this package so the root package can load without
+# them. The publish image dockerignores this tree, and a glob in the root
+# BUILD file is evaluated for every target there, including nativelink.
+filegroup(
+    name = "json5_configs",
+    srcs = glob(["**/*.json5"]),
+    visibility = ["//nativelink-config:__pkg__"],
+)

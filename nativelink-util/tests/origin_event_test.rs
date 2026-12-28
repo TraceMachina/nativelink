@@ -20,14 +20,20 @@ use std::sync::Arc;
 use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
+use nativelink_proto::build::bazel::remote::execution::v2::GetCapabilitiesRequest;
 use nativelink_proto::com::github::trace_machina::nativelink::events::{
     Event, OriginEvent, RequestEvent, ResponseEvent, StreamEvent, event, request_event,
     response_event, stream_event,
 };
+use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
+    ActionAttemptEnded, ActionResourceUsage, StartExecute,
+};
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::default_health_status_indicator;
 use nativelink_util::health_utils::HealthStatusIndicator;
-use nativelink_util::origin_event::get_id_for_event;
+use nativelink_util::origin_event::{
+    get_id_for_event, origin_event_kind, publish_origin_event, reserve_origin_event,
+};
 use nativelink_util::origin_event_publisher::OriginEventPublisher;
 use nativelink_util::store_trait::{RemoveCallback, Store, StoreDriver, StoreKey, UploadSizeInfo};
 use tokio::sync::{broadcast, mpsc};
@@ -143,6 +149,62 @@ async fn origin_event_publisher_retries_store_upload() {
         "publisher must retry the upload past transient failures instead of dropping events",
     );
     task.abort();
+}
+
+fn test_event_with_id(event_id: &str) -> OriginEvent {
+    OriginEvent {
+        version: 0,
+        event_id: event_id.to_string(),
+        parent_event_id: String::new(),
+        bazel_request_metadata: None,
+        identity: String::new(),
+        event: None,
+    }
+}
+
+// A publisher whose senders are all gone, as on a CAS that forwards to a
+// separate scheduler, must stop and write nothing, not loop writing empty
+// batches.
+#[nativelink_test]
+async fn origin_event_publisher_stops_when_its_senders_are_gone() {
+    let store = Arc::new(FlakyStore {
+        fail_until: 0,
+        attempts: AtomicUsize::new(0),
+    });
+    let (tx, rx) = mpsc::channel::<OriginEvent>(16);
+    let (shutdown_tx, _shutdown_rx) = broadcast::channel(1);
+    let publisher = OriginEventPublisher::new(Store::new(store.clone()), rx, shutdown_tx);
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), publisher.run())
+        .await
+        .expect("the publisher stops once no sender is left");
+    assert_eq!(
+        store.attempts.load(Ordering::SeqCst),
+        0,
+        "no batch, empty or not, is written"
+    );
+}
+
+// Events sent before the last sender goes are still written.
+#[nativelink_test]
+async fn origin_event_publisher_writes_what_was_sent_before_stopping() {
+    let store = Arc::new(FlakyStore {
+        fail_until: 0,
+        attempts: AtomicUsize::new(0),
+    });
+    let (tx, rx) = mpsc::channel::<OriginEvent>(16);
+    let (shutdown_tx, _shutdown_rx) = broadcast::channel(1);
+    let publisher = OriginEventPublisher::new(Store::new(store.clone()), rx, shutdown_tx);
+    tx.send(test_event_with_id("e1")).await.unwrap();
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), publisher.run())
+        .await
+        .expect("the publisher stops once it has written what it was sent");
+    assert_eq!(
+        store.attempts.load(Ordering::SeqCst),
+        1,
+        "one batch, written once"
+    );
 }
 
 macro_rules! event_assert {
@@ -299,4 +361,136 @@ fn get_id_for_event_test() {
     test_event!(Stream, WriteRequest);
     test_event!(Stream, Operation);
     test_event!(Stream, Closed);
+}
+
+#[nativelink_test]
+async fn publish_origin_event_drops_instead_of_waiting() {
+    let (tx, mut rx) = mpsc::channel::<OriginEvent>(1);
+    assert!(publish_origin_event(&tx, test_event_with_id("queued")));
+    // Full: returns at once and the event is gone.
+    assert!(!publish_origin_event(&tx, test_event_with_id("dropped")));
+    assert_eq!(rx.recv().await.unwrap().event_id, "queued");
+    // Room again.
+    assert!(publish_origin_event(&tx, test_event_with_id("next")));
+    assert_eq!(rx.recv().await.unwrap().event_id, "next");
+    // The publisher is gone.
+    drop(rx);
+    assert!(!publish_origin_event(&tx, test_event_with_id("closed")));
+}
+
+// A place taken in the queue cannot be lost afterwards, and one that cannot
+// be taken is known before the event's id is handed to anyone.
+#[nativelink_test]
+async fn a_reserved_place_in_the_queue_is_kept() {
+    let (tx, mut rx) = mpsc::channel::<OriginEvent>(1);
+    let place = reserve_origin_event(&tx, "scheduler_start_execute").unwrap();
+    // The one place is taken: nothing else fits, by either way in.
+    assert!(reserve_origin_event(&tx, "scheduler_start_execute").is_none());
+    assert!(!publish_origin_event(&tx, test_event_with_id("dropped")));
+    place.send(test_event_with_id("reserved"));
+    assert_eq!(rx.recv().await.unwrap().event_id, "reserved");
+
+    // A place given back is free again.
+    drop(reserve_origin_event(&tx, "scheduler_start_execute").unwrap());
+    assert!(publish_origin_event(&tx, test_event_with_id("next")));
+    drop(rx);
+    assert!(reserve_origin_event(&tx, "scheduler_start_execute").is_none());
+}
+
+#[test]
+fn origin_event_kinds_are_the_three_the_scheduler_emits_and_other() {
+    let request = |event| Event {
+        event: Some(event::Event::Request(RequestEvent { event: Some(event) })),
+    };
+    let response = |event| Event {
+        event: Some(event::Event::Response(ResponseEvent { event: Some(event) })),
+    };
+    assert_eq!(
+        origin_event_kind(Some(&request(request_event::Event::SchedulerStartExecute(
+            StartExecute::default()
+        )))),
+        "scheduler_start_execute"
+    );
+    assert_eq!(
+        origin_event_kind(Some(&response(response_event::Event::ActionResourceUsage(
+            ActionResourceUsage::default()
+        )))),
+        "action_resource_usage"
+    );
+    assert_eq!(
+        origin_event_kind(Some(&response(response_event::Event::ActionAttemptEnded(
+            ActionAttemptEnded::default()
+        )))),
+        "action_attempt_ended"
+    );
+    assert_eq!(
+        origin_event_kind(Some(&request(
+            request_event::Event::GetCapabilitiesRequest(GetCapabilitiesRequest::default())
+        ))),
+        "other"
+    );
+    assert_eq!(origin_event_kind(Some(&Event { event: None })), "other");
+    assert_eq!(origin_event_kind(None), "other");
+}
+
+// Regression test for shutdown tier ordering: `OriginEventPublisher` must hold
+// a `Priority::P2` guard while flushing its final batch so both `Priority::P1`
+// store shutdown (`StoreManager::shutdown`) and `Priority::P0` process exit
+// strictly wait until the final store upload completes.
+#[nativelink_test]
+async fn origin_event_publisher_holds_p2_until_final_batch_flushes() {
+    use nativelink_util::shutdown_guard::{Priority, ShutdownGuard};
+
+    let store = Arc::new(FlakyStore {
+        fail_until: 1, // Forces a retry sleep so flush takes noticeable time.
+        attempts: AtomicUsize::new(0),
+    });
+    let (tx, rx) = mpsc::channel(16);
+    let (shutdown_tx, unused_rx) = broadcast::channel(4);
+
+    let publisher = OriginEventPublisher::new(Store::new(store.clone()), rx, shutdown_tx.clone());
+    let pub_handle = tokio::spawn(publisher.run());
+    // Drop the unused initial receiver so the broadcast slot releases its
+    // `ShutdownGuard` as soon as the publisher receives it.
+    drop(unused_rx);
+    // Yield once so the publisher task subscribes to `shutdown_tx` before we send.
+    tokio::task::yield_now().await;
+
+    // Trigger shutdown while a `LeastImportant` scheduler guard is still held
+    // so both the publisher (P2) and store drain (P1) receive and promote their
+    // guards before the final event arrives. Otherwise the unread guard in the
+    // broadcast channel would still count as `LeastImportant` and mask a P1
+    // regression.
+    let mut main_guard = ShutdownGuard::default();
+    let mut store_drain_guard = main_guard.clone();
+    let scheduler_guard = main_guard.clone();
+    shutdown_tx.send(main_guard.clone()).unwrap();
+
+    // `StoreManager::shutdown` waits at Priority::P1; it must not begin
+    // draining until `OriginEventPublisher` (at Priority::P2) finishes
+    // retrying and uploading its final batch.
+    let store_drain_task = tokio::spawn(async move {
+        store_drain_guard.wait_for(Priority::P1).await;
+        let attempts_when_store_drain_started = store.attempts.load(Ordering::SeqCst);
+        drop(store_drain_guard);
+        attempts_when_store_drain_started
+    });
+
+    // Let both tasks promote their guards, then emit the final event and stop
+    // the "scheduler" (keeping `tx` alive until shutdown finishes).
+    sleep(Duration::from_millis(20)).await;
+    tx.send(test_event_with_id("flush-before-exit"))
+        .await
+        .unwrap();
+    drop(scheduler_guard);
+
+    // `main` waits at Priority::P0; it must wait for both P2 and P1.
+    main_guard.wait_for(Priority::P0).await;
+    let attempts_at_store_drain = store_drain_task.await.unwrap();
+    assert!(
+        attempts_at_store_drain >= 2,
+        "P1 store drain started before OriginEventPublisher flushed its final batch (attempts={attempts_at_store_drain})"
+    );
+    drop(tx);
+    pub_handle.await.unwrap();
 }

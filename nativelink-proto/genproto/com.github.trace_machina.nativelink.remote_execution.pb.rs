@@ -93,8 +93,8 @@ pub struct ConnectWorkerRequest {
         super::super::super::super::super::build::bazel::remote::execution::v2::platform::Property,
     >,
     /// / Prefix to use for worker IDs. This is primarily used for debugging
-    /// / or for other systems to identify workers. The scheduler will always
-    /// / append this prefix to the assigned worker_id followed by a UUIDv6.
+    /// / or for other systems to identify workers. When `worker_id` is empty,
+    /// / the scheduler names the worker this prefix followed by a UUIDv6.
     #[prost(string, tag = "2")]
     pub worker_id_prefix: ::prost::alloc::string::String,
     /// / Maximum number of inflight tasks this worker can cope with at one time
@@ -107,6 +107,11 @@ pub struct ConnectWorkerRequest {
     /// / (false) from older workers.
     #[prost(bool, tag = "4")]
     pub admits_when_idle: bool,
+    /// / The id the worker chose for itself, kept across reconnects for the
+    /// / life of the process. The scheduler uses it as given; empty (an older
+    /// / worker) and the scheduler names the worker from `worker_id_prefix`.
+    #[prost(string, tag = "5")]
+    pub worker_id: ::prost::alloc::string::String,
 }
 /// / The result of an ExecutionRequest.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -222,6 +227,18 @@ pub struct ActionResourceUsage {
     /// / An output directory counts its tree digest, not its contents.
     #[prost(uint64, tag = "15")]
     pub output_bytes: u64,
+    /// / Peak device memory the action held on its GPU, in KiB, as measured
+    /// / by whatever wraps the action and reported through the side channel
+    /// / file. The worker does not read a device itself. Zero when nothing
+    /// / measured it, which is every action on a worker without a wrapper
+    /// / that does.
+    #[prost(uint64, tag = "16")]
+    pub peak_gpu_memory_kb: u64,
+    /// / The action ran in a persistent worker process that served others
+    /// / before it: `peak_memory_kb` is that whole process, not what this
+    /// / action added to it.
+    #[prost(bool, tag = "17")]
+    pub pooled: bool,
 }
 /// / One attempt at an action ended without the result it was run for.
 /// / Published as an origin event whose parent is the attempt's
@@ -339,6 +356,15 @@ pub mod execute_declined {
         }
     }
 }
+/// / The scheduler has the result the worker sent for this operation: it
+/// / applied it, or the operation is no longer the worker's. The worker need
+/// / not send it again. Sent only to a worker that named itself
+/// / (`ConnectWorkerRequest.worker_id`); an older worker does not know it.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExecuteResultAccepted {
+    #[prost(string, tag = "1")]
+    pub operation_id: ::prost::alloc::string::String,
+}
 /// / Request to kill a running operation sent from the scheduler to a worker.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct KillOperationRequest {
@@ -349,7 +375,7 @@ pub struct KillOperationRequest {
 /// / Communication from the scheduler to the worker.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UpdateForWorker {
-    #[prost(oneof = "update_for_worker::Update", tags = "1, 2, 3, 4, 5")]
+    #[prost(oneof = "update_for_worker::Update", tags = "1, 2, 3, 4, 5, 6")]
     pub update: ::core::option::Option<update_for_worker::Update>,
 }
 /// Nested message and enum types in `UpdateForWorker`.
@@ -378,6 +404,9 @@ pub mod update_for_worker {
         /// / Instructs the worker to kill a specific running operation.
         #[prost(message, tag = "5")]
         KillOperationRequest(super::KillOperationRequest),
+        /// / The scheduler has the result of an operation.
+        #[prost(message, tag = "6")]
+        ExecuteResultAccepted(super::ExecuteResultAccepted),
     }
 }
 /// / Communication from the worker to the scheduler.
@@ -532,8 +561,8 @@ pub enum AttemptEndReason {
     WorkerLost = 1,
     /// / The scheduler's executing sweep timed it out: past `Action.timeout`
     /// / plus the grace a live worker has to report, or no update from the
-    /// / worker for too long. A command past its timeout on a live worker
-    /// / comes back as a result and is not an ended attempt.
+    /// / worker for too long. A command past its timeout on a live worker is
+    /// / `COMMAND_TIMEOUT`.
     Timeout = 2,
     /// / Killed for memory and requeued with a larger reservation.
     OutOfMemory = 3,
@@ -552,6 +581,9 @@ pub enum AttemptEndReason {
     /// / The worker finished it but the scheduler could not store the result,
     /// / so the executing sweep requeued it.
     LostResult = 9,
+    /// / The command ran past its own timeout on a live worker, which killed
+    /// / it and returned the result: the command's doing, not the platform's.
+    CommandTimeout = 10,
 }
 impl AttemptEndReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -570,6 +602,7 @@ impl AttemptEndReason {
             Self::WorkerError => "WORKER_ERROR",
             Self::InputFetchTimeout => "INPUT_FETCH_TIMEOUT",
             Self::LostResult => "LOST_RESULT",
+            Self::CommandTimeout => "COMMAND_TIMEOUT",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -585,6 +618,7 @@ impl AttemptEndReason {
             "WORKER_ERROR" => Some(Self::WorkerError),
             "INPUT_FETCH_TIMEOUT" => Some(Self::InputFetchTimeout),
             "LOST_RESULT" => Some(Self::LostResult),
+            "COMMAND_TIMEOUT" => Some(Self::CommandTimeout),
             _ => None,
         }
     }

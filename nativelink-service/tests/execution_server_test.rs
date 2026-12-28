@@ -104,15 +104,15 @@ fn make_execution_server_inner(
         HashMap::new();
     action_schedulers.insert("main_scheduler".to_string(), mock_scheduler.clone());
     let server = ExecutionServer::new(
-        &[WithInstanceName {
-            instance_name: INSTANCE_NAME.to_string(),
-            config: ExecutionConfig {
+        &[WithInstanceName::new(
+            INSTANCE_NAME.to_string(),
+            ExecutionConfig {
                 experimental_buck2_invocation_isolation: isolation,
                 execute_stream_heartbeat_s: heartbeat_s,
                 cas_store: "main_cas".to_string(),
                 scheduler: "main_scheduler".to_string(),
             },
-        }],
+        )],
         &action_schedulers,
         store_manager,
     )?;
@@ -707,6 +707,93 @@ async fn execute_missing_command_returns_precondition_failure()
     Ok(())
 }
 
+/// A command the CAS holds at another length than its digest names (empty,
+/// as a failed upload leaves it) is reported missing like an absent one, so
+/// the client uploads it again instead of a worker failing to read it.
+#[nativelink_test]
+async fn execute_reports_a_short_command_missing() -> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = make_store_manager().await?;
+    let (execution_server, _) = make_execution_server(&store_manager)?;
+    let cas_store = store_manager.get_store("main_cas").unwrap();
+    let command_digest = make_fake_digest(0xc1, 8);
+    cas_store
+        .update_oneshot(command_digest, bytes::Bytes::new())
+        .await?;
+    let input_root_digest = upload_action(&cas_store, &Action::default()).await?;
+    let action_digest = upload_action(
+        &cas_store,
+        &Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(input_root_digest.into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let Err(status) = execution_server
+        .execute(Request::new(make_execute_request(action_digest)))
+        .await
+    else {
+        panic!("execute should fail while the command is short");
+    };
+    assert_eq!(status.code(), TonicCode::FailedPrecondition);
+    let pf = decode_precondition_failure(&status)?;
+    assert_eq!(pf.violations.len(), 1);
+    assert_eq!(pf.violations[0].subject, blob_subject(&command_digest));
+    Ok(())
+}
+
+// REv2 (remote_execution.proto, Execution.Execute): the MISSING subject is
+// `blobs/{digest_function/}{hash}/{size}`, and the digest function may only
+// be omitted for MD5, MURMUR3, SHA1, SHA256, SHA384, SHA512 or VSO. A BLAKE3
+// hash has the same length as a SHA256 one, so leaving it out would tell
+// the client to upload a SHA256 blob.
+#[nativelink_test]
+async fn execute_missing_blake3_command_names_the_digest_function()
+-> Result<(), Box<dyn core::error::Error>> {
+    let store_manager = make_store_manager().await?;
+    let (execution_server, _) = make_execution_server(&store_manager)?;
+    let cas_store = store_manager.get_store("main_cas").unwrap();
+
+    let command_digest = make_fake_digest(0xc2, 8);
+    let input_root_digest = serialize_and_upload_message(
+        &Action::default(),
+        cas_store.as_pin(),
+        &mut DigestHasherFunc::Blake3.hasher(),
+    )
+    .await?;
+    let action = Action {
+        command_digest: Some(command_digest.into()),
+        input_root_digest: Some(input_root_digest.into()),
+        ..Default::default()
+    };
+    let action_digest = serialize_and_upload_message(
+        &action,
+        cas_store.as_pin(),
+        &mut DigestHasherFunc::Blake3.hasher(),
+    )
+    .await?;
+
+    let mut request = make_execute_request(action_digest);
+    request.digest_function = digest_function::Value::Blake3.into();
+    let Err(status) = execution_server.execute(Request::new(request)).await else {
+        panic!("execute should fail when command_digest is missing");
+    };
+
+    assert_eq!(status.code(), TonicCode::FailedPrecondition);
+    let pf = decode_precondition_failure(&status)?;
+    assert_eq!(pf.violations.len(), 1);
+    assert_eq!(
+        pf.violations[0].subject,
+        format!(
+            "blobs/blake3/{}/{}",
+            command_digest.packed_hash(),
+            command_digest.size_bytes()
+        ),
+    );
+    Ok(())
+}
+
 // REAPI `Action.timeout` is a `google.protobuf.Duration`. A negative field, or
 // `nanos` outside 0..1e9, is malformed: the server must reject it rather than
 // read it as a huge timeout. `seconds: -1, nanos: -1` used to panic.
@@ -954,6 +1041,7 @@ async fn missing_input_drops_the_blob_from_the_existence_cache()
     });
     let cache = ExistenceCacheStore::new(
         &ExistenceCacheSpec {
+            lookup_timeout_seconds: 0,
             backend: StoreSpec::Noop(NoopSpec::default()),
             eviction_policy: None,
         },
@@ -979,6 +1067,7 @@ async fn missing_input_drops_the_blob_from_the_existence_cache()
     error.context = ErrorContext::MissingDigest {
         hash: digest.packed_hash().to_string(),
         size: 3,
+        digest_function: None,
     };
     let failed = Arc::new(ActionState {
         client_operation_id: OperationId::from("some_operation_id"),

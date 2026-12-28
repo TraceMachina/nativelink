@@ -92,28 +92,35 @@ pub fn live_process_table() -> Vec<(ProcEntry, Option<u64>)> {
 
 /// The memory `pid` holds, in KiB, as close as the platform gets to the
 /// process's share of its resident pages: `Pss` on Linux, the physical
-/// footprint on macOS, the private commit charge on Windows. `None` when
-/// the process cannot be read.
+/// footprint on macOS raised by the pages it misses, the private commit
+/// charge on Windows. `None` when the process cannot be read.
 pub fn read_process_memory_kb(pid: u32) -> Option<u64> {
     platform::read_process_memory_kb(pid)
 }
 
 /// Whether [`read_process_memory_kb`] costs more than reading a counter.
-/// Only on Linux: `smaps_rollup` walks the page tables of every mapping,
-/// about 3 ms per resident GiB, where macOS and Windows read figures the
-/// kernel keeps. Only there does the sampler read
-/// [`read_process_memory_bound_kb`] first to skip the exact figure.
-pub const EXACT_MEMORY_READ_WALKS_PAGES: bool = cfg!(target_os = "linux");
+/// On Linux `smaps_rollup` walks the page tables of every mapping, about
+/// 3 ms per resident GiB. On macOS the region walk visits every page of each
+/// region that holds any, so it grows with their virtual size, about 0.4 ms
+/// per GiB when sparse, plus about half a microsecond per region: 7 to 25 ms
+/// for a Chromium or Electron renderer, 70 ms for a process built with the
+/// address sanitizer. Regions with nothing in them cost almost nothing.
+/// Windows reads a figure the kernel keeps. Where it walks, the sampler
+/// reads [`read_process_memory_bound_kb`] first to skip the exact figure.
+pub const EXACT_MEMORY_READ_WALKS_PAGES: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
-/// A figure for `pid`, in KiB, that [`read_process_memory_kb`] never
-/// exceeds, read from a counter. On Linux `RSS` from `statm`, which counts
-/// every resident page in full where `Pss` counts a shared one in part;
-/// elsewhere the exact figure, itself a counter read. `None` when the
-/// process cannot be read.
+/// A figure for `pid`, in KiB, read from a counter, that bounds
+/// [`read_process_memory_kb`]. On Linux `RSS` from `statm`, which counts
+/// every resident page in full where `Pss` counts a shared one in part, so
+/// the exact figure never exceeds it; on macOS the physical footprint, which
+/// the exact figure never falls below; elsewhere the exact figure, itself a
+/// counter read. `None` when the process cannot be read.
 pub fn read_process_memory_bound_kb(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     return platform::read_process_resident_kb(pid);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    return platform::read_process_footprint_kb(pid);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     return platform::read_process_memory_kb(pid);
 }
 
@@ -247,6 +254,16 @@ mod platform {
 
     unsafe extern "C" {
         fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
+        static mach_task_self_: libc::mach_port_t;
+        fn task_name_for_pid(
+            task: libc::mach_port_t,
+            pid: c_int,
+            name: *mut libc::mach_port_t,
+        ) -> libc::kern_return_t;
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
     }
 
     pub(super) fn live_process_table() -> Vec<(ProcEntry, Option<u64>)> {
@@ -282,11 +299,179 @@ mod platform {
             .collect()
     }
 
+    /// `struct proc_regioninfo`, which libc does not bind, with only the
+    /// fields read here named.
+    #[repr(C)]
+    #[derive(Default)]
+    struct RegionInfo {
+        protection: u32,
+        _max_protection_to_flags: [u32; 3],
+        _offset: u64,
+        _behavior_to_shared_now_private: [u32; 5],
+        pages_swapped_out: u32,
+        pages_dirtied: u32,
+        ref_count: u32,
+        _shadow_depth: u32,
+        share_mode: u32,
+        _private_resident_to_depth: [u32; 4],
+        address: u64,
+        size: u64,
+    }
+    const _: () = assert!(size_of::<RegionInfo>() == 96);
+
+    /// `struct task_vm_info` up to its third revision, with only the
+    /// fields read here named.
+    #[repr(C)]
+    struct TaskVmInfo {
+        _virtual_size_to_purgeable_nonvolatile: [u64; 24],
+        ledger_purgeable_volatile: u64,
+        ledger_purgeable_volatile_compressed: u64,
+        _rest_of_rev3: [u32; 32],
+    }
+    const TASK_VM_INFO_REV3_COUNT: u32 = 84;
+    const _: () = assert!(size_of::<TaskVmInfo>() == 336);
+
+    const PROC_PIDREGIONINFO: c_int = 7;
+    const TASK_VM_INFO: u32 = 22;
+    const VM_PROT_NONE: u32 = 0;
+    const SM_COW: u32 = 1;
+    const SM_PRIVATE: u32 = 2;
+    const P_TRANSLATED: i32 = 0x0002_0000;
+
+    /// The footprint, or more when [`held_pages_kb`] finds pages it does
+    /// not charge.
+    pub(super) fn read_process_memory_kb(pid: u32) -> Option<u64> {
+        let footprint_kb = read_process_footprint_kb(pid)?;
+        Some(footprint_kb.max(held_pages_kb(pid).unwrap_or(0)))
+    }
+
     /// `ri_phys_footprint` is what macOS charges the process: its private
     /// resident and compressed pages, not the shared pages `RSS` counts once
     /// per process.
-    pub(super) fn read_process_memory_kb(pid: u32) -> Option<u64> {
+    pub(super) fn read_process_footprint_kb(pid: u32) -> Option<u64> {
         rusage(pid).map(|usage| usage.ri_phys_footprint / 1024)
+    }
+
+    /// The dirty and compressed pages of every region whose memory no other
+    /// mapping shares, less volatile purgeable memory, in KiB. The footprint
+    /// charges a page only while the page tables map it, so a block
+    /// `realloc` moved (its copy is mapped on first touch) drops out of it
+    /// though the process still holds the memory. Left out:
+    /// - a region shared with a forked parent or child, which the footprint
+    ///   charges once;
+    /// - a `PROT_NONE` region. Allocators such as Chromium's hand pages back
+    ///   by protecting them and then `MADV_FREE_REUSABLE`, which leaves them
+    ///   dirty to this walk, and nothing short of the task's control port
+    ///   tells those from pages still held;
+    /// - purgeable memory made volatile, which the kernel may empty at any
+    ///   time; the walk counts its pages, so its ledger is taken off.
+    ///
+    /// `None` for a process under Rosetta, whose 4 KiB pages the kernel
+    /// would count in units this process cannot tell from its own, or one
+    /// whose task cannot be read.
+    fn held_pages_kb(pid: u32) -> Option<u64> {
+        let pid = c_int::try_from(pid).ok()?;
+        if translated(pid)? {
+            return None;
+        }
+        let volatile_kb = volatile_purgeable_kb(pid)?;
+        let size = c_int::try_from(size_of::<RegionInfo>()).ok()?;
+        // SAFETY: `sysconf` takes an int and returns a long, with no memory
+        // safety considerations.
+        let page_kb = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()? / 1024;
+        let mut pages = 0u64;
+        let mut address = 0u64;
+        loop {
+            let mut region = RegionInfo::default();
+            // SAFETY: the buffer is a RegionInfo of `size` bytes that
+            // outlives the call; the kernel returns the region at or after
+            // `address`.
+            let read = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    PROC_PIDREGIONINFO,
+                    address,
+                    (&raw mut region).cast(),
+                    size,
+                )
+            };
+            if read != size {
+                break;
+            }
+            if region.ref_count == 1
+                && matches!(region.share_mode, SM_PRIVATE | SM_COW)
+                && region.protection != VM_PROT_NONE
+            {
+                pages += u64::from(region.pages_dirtied) + u64::from(region.pages_swapped_out);
+            }
+            let next = region.address.saturating_add(region.size);
+            if next <= address {
+                break;
+            }
+            address = next;
+        }
+        Some((pages * page_kb).saturating_sub(volatile_kb))
+    }
+
+    /// Resident and compressed purgeable memory `pid` has made volatile, in
+    /// KiB, from `TASK_VM_INFO`, which the task's name port is enough for.
+    fn volatile_purgeable_kb(pid: c_int) -> Option<u64> {
+        let mut task: libc::mach_port_t = 0;
+        // SAFETY: `task` outlives the call, which writes a port name to it.
+        if unsafe { task_name_for_pid(mach_task_self_, pid, &raw mut task) } != libc::KERN_SUCCESS {
+            return None;
+        }
+        let mut info = TaskVmInfo {
+            _virtual_size_to_purgeable_nonvolatile: [0; 24],
+            ledger_purgeable_volatile: 0,
+            ledger_purgeable_volatile_compressed: 0,
+            _rest_of_rev3: [0; 32],
+        };
+        let mut count = TASK_VM_INFO_REV3_COUNT;
+        // SAFETY: `info` holds `count` 32-bit words and outlives the call;
+        // the port is released once, after its last use.
+        let status = unsafe {
+            let status =
+                libc::task_info(task, TASK_VM_INFO, (&raw mut info).cast(), &raw mut count);
+            mach_port_deallocate(mach_task_self_, task);
+            status
+        };
+        // An older kernel fills fewer words and leaves the ledger out.
+        if status != libc::KERN_SUCCESS || count < TASK_VM_INFO_REV3_COUNT {
+            return None;
+        }
+        Some(
+            info.ledger_purgeable_volatile
+                .saturating_add(info.ledger_purgeable_volatile_compressed)
+                / 1024,
+        )
+    }
+
+    /// Whether `pid` runs under Rosetta, from `kinfo_proc`'s `p_flag`;
+    /// libc binds neither the struct nor the flag.
+    fn translated(pid: c_int) -> Option<bool> {
+        // `struct kinfo_proc` is 648 bytes and `kp_proc.p_flag` an int at
+        // byte 32.
+        let mut info = [0u8; 648];
+        let mut size = info.len();
+        let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        // SAFETY: the name and the buffer outlive the call, and `size` is
+        // the buffer's length in bytes.
+        let status = unsafe {
+            libc::sysctl(
+                name.as_mut_ptr(),
+                4,
+                info.as_mut_ptr().cast(),
+                &raw mut size,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 || size != info.len() {
+            return None;
+        }
+        let flag = i32::from_ne_bytes(info[32..36].try_into().ok()?);
+        Some(flag & P_TRANSLATED != 0)
     }
 
     pub(super) fn read_process_cpu_ticks(pid: u32) -> Option<u64> {

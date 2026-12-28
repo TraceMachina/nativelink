@@ -1,6 +1,6 @@
 import { TrialRequestForm } from "@/components/trial-request-form";
 import { BUILD_SYSTEMS_SENTENCE } from "@/lib/copy";
-import { type Cta, GET_STARTED, TALK_TO_US } from "@/lib/cta";
+import { type Cta, GET_STARTED } from "@/lib/cta";
 import {
   type ComparisonValue,
   ENTERPRISE_URL,
@@ -15,18 +15,24 @@ import { Fragment } from "react";
 export const metadata = {
   title: "Pricing",
   description:
-    "Self-host NativeLink for free with no limits, or license the full platform for your whole company: unlimited engineers and builds, no per-seat or usage fees, running entirely in your infrastructure. Pricing is quoted by email: contact@tracemachina.com.",
+    "Self-host NativeLink for free with no limits, or license the full platform starting at $149 per engineer per month. For volume discounts, forward deployment, or advanced support options, contact us at contact@tracemachina.com.",
 };
 
 const PRICING_EMAIL = "contact@tracemachina.com";
-const PRICING_MAILTO = `mailto:${PRICING_EMAIL}?subject=${encodeURIComponent("NativeLink pricing")}`;
+const ENTERPRISE_MAILTO = `mailto:${PRICING_EMAIL}?subject=${encodeURIComponent("Enterprise NativeLink")}`;
+const CONTACT_ENTERPRISE: Cta = {
+  label: "Contact us",
+  href: ENTERPRISE_MAILTO,
+};
 
 interface Tier {
   /** Which comparison column this tier owns. */
   key: TierKey;
   name: string;
+  pricePrefix?: string;
   price: string;
   cadence: string;
+  priceNote?: string;
   /** Who the tier is for, in one line. */
   audience: string;
   features: string[];
@@ -43,7 +49,7 @@ const tiers: Tier[] = [
     cadence: "forever",
     audience: "Everything needed to run NativeLink yourself, with no limits.",
     features: [
-      "Unlimited cores, machines and users",
+      "Unlimited cores and machines",
       "Distributed scheduler, remote cache and remote execution",
       `Every supported build system: ${BUILD_SYSTEMS_SENTENCE}`,
       "AWS, GCP, Azure or your own hardware",
@@ -54,12 +60,14 @@ const tiers: Tier[] = [
   {
     key: "t1",
     name: "Enterprise · Tier 1",
-    price: "Custom",
-    cadence: "annual licence",
-    audience: "For private companies under $100M valuation.",
+    pricePrefix: "Starting at",
+    price: "$149",
+    cadence: "",
+    priceNote: "per engineer per month",
+    audience: "The complete platform, running entirely in your infrastructure.",
     features: [
       "Runs entirely in your infrastructure",
-      "One licence, your whole company",
+      "Unlimited cores and machines",
       "Admin UI and build dashboards",
       "MCP server for Claude Code, Cursor and Codex",
       "Autoscaling: reactive, scale from zero",
@@ -67,15 +75,18 @@ const tiers: Tier[] = [
       "Compliance-grade audit logs",
       "Live engineer support: 6 hours a month, 24-hour response",
     ],
-    cta: TALK_TO_US,
+    cta: CONTACT_ENTERPRISE,
     enterprise: { portalLabel: "Tier 1 on the Enterprise portal" },
   },
   {
     key: "t2",
     name: "Enterprise · Tier 2",
-    price: "Custom",
-    cadence: "annual licence",
-    audience: "For public companies, or private companies at $100M+ valuation.",
+    pricePrefix: "Enterprise",
+    price: "Contact us",
+    cadence: "",
+    priceNote: "Volume & advanced support",
+    audience:
+      "For volume discounts, forward deployment, or advanced support options.",
     features: [
       "Everything in Tier 1",
       "Adaptive, predictive and cost-aware autoscaling",
@@ -84,7 +95,7 @@ const tiers: Tier[] = [
       "Subsidiaries and entities covered",
       "Live engineer support: 12 hours a month, 4-hour response",
     ],
-    cta: TALK_TO_US,
+    cta: CONTACT_ENTERPRISE,
     enterprise: { portalLabel: "Tier 2 on the Enterprise portal" },
   },
 ];
@@ -145,21 +156,20 @@ export default function PricingPage() {
               </h1>
               <p className="mx-auto mt-6 max-w-[700px] text-[17px] leading-relaxed text-muted-foreground md:text-lg">
                 The source-available release runs anywhere, with no limit on
-                cores, machines or users. Enterprise adds the full platform
-                under one licence: unlimited engineers and builds, no per-seat
-                or usage fees, running entirely in your infrastructure. Your
-                code and data stay with you.
+                cores or machines. NativeLink Enterprise adds the full platform
+                with unlimited cores and machines, running entirely in your
+                infrastructure. Your code and data stay with you.
               </p>
-              <p className="mx-auto mt-4 max-w-[640px] text-[15px] leading-relaxed text-muted-foreground">
-                Enterprise is priced by company size and quoted by the engineers
-                who build NativeLink. Email{" "}
+              <p className="mx-auto mt-4 max-w-[660px] text-[15px] leading-relaxed text-muted-foreground">
+                Starting at $149 per engineer per month. For volume discounts,
+                forward deployment, or advanced support options, please{" "}
                 <a
-                  href={PRICING_MAILTO}
-                  className="font-mono text-brand underline-offset-4 hover:underline"
+                  href={ENTERPRISE_MAILTO}
+                  className="text-brand underline-offset-4 hover:underline"
                 >
-                  {PRICING_EMAIL}
-                </a>
-                , or{" "}
+                  contact us
+                </a>{" "}
+                or{" "}
                 <a
                   href="#trial"
                   className="text-brand underline-offset-4 hover:underline"
@@ -189,13 +199,29 @@ export default function PricingPage() {
                 <h2 className="font-mono text-xs uppercase tracking-[0.18em] text-muted">
                   {tier.name}
                 </h2>
-                <div className="mt-5 flex items-baseline gap-2">
-                  <span className="text-[40px] font-semibold leading-none tracking-tight text-foreground">
-                    {tier.price}
+                <div className="mt-5">
+                  <span
+                    aria-hidden={!tier.pricePrefix}
+                    className="mb-1.5 block min-h-4 font-mono text-xs uppercase tracking-[0.14em] text-muted"
+                  >
+                    {tier.pricePrefix ?? ""}
                   </span>
-                  <span className="font-mono text-sm text-muted">
-                    {tier.cadence}
-                  </span>
+                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                    <span className="text-[40px] font-semibold leading-none tracking-tight text-foreground">
+                      {tier.price}
+                    </span>
+                    {tier.cadence ? (
+                      <span className="font-mono text-sm text-muted">
+                        {tier.cadence}
+                      </span>
+                    ) : null}
+                  </div>
+                  <p
+                    aria-hidden={!tier.priceNote}
+                    className="mt-2 min-h-4 font-mono text-xs text-muted-foreground"
+                  >
+                    {tier.priceNote ?? ""}
+                  </p>
                 </div>
                 <p className="mt-3 text-[15px] leading-relaxed text-foreground">
                   {tier.audience}
@@ -251,11 +277,23 @@ export default function PricingPage() {
             </Reveal>
           ))}
         </div>
+        <Reveal delay={0.08}>
+          <div className="mx-auto mt-6 flex max-w-[1100px] flex-wrap items-center justify-between gap-4 rounded-2xl border border-brand/30 bg-surface p-6 md:px-8">
+            <p className="max-w-[680px] text-[15px] leading-relaxed text-muted-foreground">
+              For volume discounts, forward deployment, or advanced support
+              options, please contact us.
+            </p>
+            <Button asChild size="lg">
+              <a href={ENTERPRISE_MAILTO}>Contact us</a>
+            </Button>
+          </div>
+        </Reveal>
         <Reveal delay={0.1}>
           <p className="mx-auto mt-8 max-w-[760px] text-center text-sm leading-relaxed text-muted-foreground">
-            Most of the repository is FSL-1.1-Apache-2.0. Metrics and remote
-            persistent workers are Business Source Licensed, so sharing one
-            deployment across a team in production needs an Enterprise licence.{" "}
+            Most of the repository is FSL-1.1-Apache-2.0. Metrics, remote
+            persistent workers and worker affinity are Business Source Licensed,
+            so sharing one deployment across a team in production needs an
+            Enterprise licence.{" "}
             <a
               href="/license"
               className="text-brand underline-offset-4 hover:underline"
@@ -311,13 +349,25 @@ export default function PricingPage() {
                         {tier.name}
                       </span>
                       <span className="mt-1.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                        {tier.pricePrefix ? (
+                          <span className="font-mono text-xs text-muted">
+                            {tier.pricePrefix}
+                          </span>
+                        ) : null}
                         <span className="text-lg font-semibold leading-none tracking-tight text-foreground">
                           {tier.price}
                         </span>
-                        <span className="font-mono text-xs text-muted">
-                          {tier.cadence}
-                        </span>
+                        {tier.cadence ? (
+                          <span className="font-mono text-xs text-muted">
+                            {tier.cadence}
+                          </span>
+                        ) : null}
                       </span>
+                      {tier.priceNote ? (
+                        <span className="mt-1 block font-mono text-[11px] text-muted">
+                          {tier.priceNote}
+                        </span>
+                      ) : null}
                     </th>
                   ))}
                 </tr>

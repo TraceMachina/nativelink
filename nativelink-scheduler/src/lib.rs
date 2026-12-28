@@ -31,6 +31,7 @@ pub mod simple_scheduler_state_manager;
 pub mod store_awaited_action_db;
 pub mod unsatisfiable_tracker;
 pub mod worker;
+pub mod worker_affinity;
 pub mod worker_capability_index;
 pub mod worker_registry;
 pub mod worker_scheduler;

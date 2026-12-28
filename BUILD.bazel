@@ -65,6 +65,8 @@ rust_test(
     crate = ":nativelink_lib",
     proc_macro_deps = ["//nativelink-macro"],
     deps = [
+        "//nativelink-proto",
+        "@crates//:rcgen",
         "@crates//:reqwest",
         "@crates//:tracing-test",
     ],
@@ -107,6 +109,17 @@ rust_binary(
         "@crates//:tonic",
         "@crates//:tracing",
     ],
+)
+
+# Configs outside nativelink-config, so its tests can check them too.
+# deployment-examples is its own package. The image build dockerignores that
+# tree, and a glob in this file is evaluated while loading the nativelink binary.
+filegroup(
+    name = "checked_configs",
+    srcs = glob([
+        "integration_tests/**/*.json5",
+    ]),
+    visibility = ["//nativelink-config:__pkg__"],
 )
 
 filegroup(
@@ -173,4 +186,10 @@ genrule(
     name = "chunking_test_artifact",
     outs = ["chunking_test_artifact.txt"],
     cmd = "seq 1 1000000 > \"$@\"",
+)
+
+platform(
+    name = "windows_msvc",
+    constraint_values = ["@llvm//constraints/windows/abi:msvc"],
+    parents = ["@platforms//host"],
 )

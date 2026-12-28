@@ -15,7 +15,8 @@
 
 set -euo pipefail
 
-if [[ $EUID -eq 0 ]]; then
+# Buildkite's agents run jobs as root.
+if [[ $EUID -eq 0 ]] && [[ -z ${BUILDKITE:-} ]]; then
     echo "This script should not be run as root."
     exit 1
 fi

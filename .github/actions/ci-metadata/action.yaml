@@ -7,4 +7,4 @@ runs:
       env:
         GITHUB_TOKEN: ${{ github.token }}
         RUNNER_ENVIRONMENT: ${{ runner.environment }}
-      run: python3 "$GITHUB_ACTION_PATH/../../scripts/ci_metadata.py"
+      run: python3 "$GITHUB_ACTION_PATH/../../../tools/ci/ci_metadata.py"

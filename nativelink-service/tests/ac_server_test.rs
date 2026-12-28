@@ -76,13 +76,13 @@ async fn make_store_manager() -> Result<Arc<StoreManager>, Error> {
 
 fn make_ac_server(store_manager: &StoreManager) -> Result<AcServer, Error> {
     AcServer::new(
-        &[WithInstanceName {
-            instance_name: "foo_instance_name".to_string(),
-            config: nativelink_config::cas_server::AcStoreConfig {
+        &[WithInstanceName::new(
+            "foo_instance_name".to_string(),
+            nativelink_config::cas_server::AcStoreConfig {
                 ac_store: "main_ac".to_string(),
                 read_only: false,
             },
-        }],
+        )],
         store_manager,
     )
 }

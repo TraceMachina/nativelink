@@ -10,7 +10,7 @@ import {
 test("features every tier includes leave the comparison rows", () => {
   const { universal, differentiators } = collapseUniversalRows(comparison);
   expect(universal).toEqual([
-    "Unlimited cores, machines and users",
+    "Unlimited cores and machines",
     "Distributed scheduler",
     "Remote caching",
     "Remote execution",

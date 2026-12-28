@@ -19,21 +19,25 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
-use futures::TryStreamExt;
-use nativelink_config::stores::{ExistenceCacheSpec, RedisMode, RedisSpec, StoreSpec};
+use futures::{StreamExt, TryStreamExt};
+use nativelink_config::stores::{
+    ExistenceCacheSpec, MemorySpec, RedisMode, RedisSpec, StoreSpec, VerifySpec,
+};
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_redis_tester::{
-    ReadOnlyRedis, SubscriptionManagerNotify, add_lua_script, add_to_response, add_to_response_raw,
-    fake_redis_sentinel_master_stream, fake_redis_sentinel_stream, fake_redis_stream,
-    make_fake_redis_with_responses,
+    FakeRedisBackend, ReadOnlyRedis, SubscriptionManagerNotify, add_lua_script, add_to_response,
+    add_to_response_raw, fake_redis_sentinel_master_stream, fake_redis_sentinel_stream,
+    fake_redis_stream, make_fake_redis_with_responses,
 };
 use nativelink_store::cas_utils::ZERO_BYTE_DIGESTS;
 use nativelink_store::existence_cache_store::ExistenceCacheStore;
 use nativelink_store::redis_store::{
     ClusterRedisManager, DEFAULT_MAX_CHUNK_UPLOADS_PER_UPDATE, DEFAULT_MAX_COUNT_PER_CURSOR,
-    LUA_VERSION_SET_SCRIPT, RedisStore, RedisSubscriptionManager, decode_key,
+    LUA_DELETE_IF_NOT_LENGTH_SCRIPT, LUA_VERSION_SET_SCRIPT, RedisManager, RedisStore,
+    RedisSubscriptionManager, decode_key,
 };
+use nativelink_store::verify_store::VerifyStore;
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::DigestInfo;
 use nativelink_util::health_utils::HealthStatus;
@@ -85,7 +89,7 @@ async fn make_mock_store(
     make_mock_store_with_prefix(commands, String::new()).await
 }
 
-const FAKE_SCRIPT_SHA: &str = "d89e3573a1f9689c22115e8a41bd332d0c7c2643";
+const FAKE_SCRIPT_SHA: &str = "065838e2b5a021af46720d30fa4c51ec05070fe8";
 
 fn add_lua_version_script(mut responses: HashMap<String, String>) -> HashMap<String, String> {
     add_lua_script(&mut responses, LUA_VERSION_SET_SCRIPT, FAKE_SCRIPT_SHA);
@@ -154,6 +158,26 @@ async fn make_mock_store_with_prefix(
 /// Lifetime `RedisStore` gives an upload's temp key when `key_ttl_s` is not
 /// set: `TEMP_KEY_TTL` in the store, one hour.
 const TEMP_TTL: i64 = 60 * 60;
+
+/// The streamed write (temp key, chunks, length check, publish) that
+/// `update_oneshot` used before it became one `SET`. The tests of that path
+/// drive it here.
+async fn update_streamed<'a>(
+    store: &'a impl StoreLike,
+    key: impl Into<StoreKey<'a>>,
+    data: Bytes,
+) -> Result<(), Error> {
+    let (mut tx, rx) = make_buf_channel_pair();
+    let len = u64::try_from(data.len()).unwrap();
+    let send = async move {
+        if !data.is_empty() {
+            tx.send(data).await?;
+        }
+        tx.send_eof()
+    };
+    futures::try_join!(send, store.update(key, rx, UploadSizeInfo::ExactSize(len)))?;
+    Ok(())
+}
 
 /// The first command of every upload: the temp key created with its
 /// lifetime, before any chunk lands.
@@ -295,7 +319,7 @@ async fn upload_and_get_data() -> Result<(), Error> {
 
     let store = make_mock_store(commands).await;
 
-    store.update_oneshot(digest, data.clone()).await.unwrap();
+    update_streamed(&store, digest, data.clone()).await.unwrap();
 
     let result = store.has(digest).await.unwrap();
     assert!(
@@ -338,7 +362,7 @@ async fn update_retries_after_transient_zero_length() -> Result<(), Error> {
 
     let store = make_mock_store(commands).await;
     // Must succeed despite the transient zero-length read.
-    store.update_oneshot(digest, data).await?;
+    update_streamed(&store, digest, data).await?;
     Ok(())
 }
 
@@ -377,7 +401,7 @@ async fn update_errors_when_length_never_matches() -> Result<(), Error> {
     ));
 
     let store = make_mock_store(commands).await;
-    let result = store.update_oneshot(digest, data).await;
+    let result = update_streamed(&store, digest, data).await;
     assert!(
         result.is_err(),
         "expected a Data length mismatch error after exhausting retries",
@@ -459,7 +483,7 @@ async fn update_retries_after_transient_write_error() -> Result<(), Error> {
 
     let store = make_mock_store(commands).await;
     // Must succeed despite the transient write error.
-    store.update_oneshot(digest, data).await?;
+    update_streamed(&store, digest, data).await?;
     Ok(())
 }
 
@@ -496,7 +520,7 @@ async fn upload_and_get_data_with_prefix() -> Result<(), Error> {
 
     let store = make_mock_store_with_prefix(commands, prefix.to_string()).await;
 
-    store.update_oneshot(digest, data.clone()).await.unwrap();
+    update_streamed(&store, digest, data.clone()).await.unwrap();
 
     let result = store.has(digest).await.unwrap();
     assert!(
@@ -599,7 +623,7 @@ async fn test_large_downloads_are_chunked() -> Result<(), Error> {
 
     let store = make_mock_store(commands).await;
 
-    store.update_oneshot(digest, data.clone()).await.unwrap();
+    update_streamed(&store, digest, data.clone()).await.unwrap();
 
     let result = store.has(digest).await.unwrap();
     assert!(
@@ -785,6 +809,84 @@ async fn an_empty_value_under_a_digest_is_missing() -> Result<(), Error> {
         Code::NotFound,
         "{result:?}"
     );
+    Ok(())
+}
+
+// A copy shorter than its digest fails the read, and so does the read again,
+// so the verify store's repair drops it, as the copy's length is not the
+// digest's: it is then missing and gets uploaded again, rather than failing
+// every read until it is evicted.
+#[nativelink_test]
+async fn a_short_copy_that_fails_its_read_is_dropped() -> Result<(), Error> {
+    let digest = DigestInfo::try_new(VALID_HASH1, 100)?;
+    let real_key = format!("{digest}");
+    let short_read = || {
+        MockCmd::new(
+            redis::cmd("GETRANGE")
+                .arg(real_key.clone())
+                .arg(0)
+                .arg(DEFAULT_READ_CHUNK_SIZE.try_into().unwrap_or(i64::MAX) - 1),
+            Ok(Value::BulkString(vec![b'a'; 50])),
+        )
+    };
+
+    let commands = vec![
+        short_read(),
+        short_read(),
+        MockCmd::new(
+            redis::cmd("EVAL")
+                .arg(LUA_DELETE_IF_NOT_LENGTH_SCRIPT)
+                .arg(1)
+                .arg(real_key.clone())
+                .arg(100),
+            Ok(Value::Int(1)),
+        ),
+        MockCmd::with_values(
+            redis::pipe()
+                .cmd("STRLEN")
+                .arg(real_key.clone())
+                .cmd("EXISTS")
+                .arg(real_key),
+            Ok(vec![Value::Int(0), Value::Boolean(false)]),
+        ),
+    ];
+    let store = Store::new(VerifyStore::new(
+        &VerifySpec {
+            backend: StoreSpec::Memory(MemorySpec::default()),
+            verify_size: true,
+            verify_hash: false,
+        },
+        Store::new(Arc::new(make_mock_store(commands).await)),
+    ));
+
+    let result = store.get_part_unchunked(digest, 0, None).await;
+    assert_eq!(
+        result.as_ref().unwrap_err().code,
+        Code::DataLoss,
+        "{result:?}"
+    );
+    assert_eq!(store.has(digest).await?, None);
+    Ok(())
+}
+
+// `remove` on a string key, or on a digest whose copy has its length, sends
+// the guarded delete only for the digest, and reports nothing dropped when
+// the script keeps the value.
+#[nativelink_test]
+async fn remove_keeps_a_whole_copy_and_ignores_string_keys() -> Result<(), Error> {
+    let digest = DigestInfo::try_new(VALID_HASH1, 100)?;
+    let commands = vec![MockCmd::new(
+        redis::cmd("EVAL")
+            .arg(LUA_DELETE_IF_NOT_LENGTH_SCRIPT)
+            .arg(1)
+            .arg(format!("{digest}"))
+            .arg(100),
+        Ok(Value::Int(0)),
+    )];
+    let store = make_mock_store(commands).await;
+    let store = Pin::new(&store);
+    assert!(!store.remove(StoreKey::new_str("action-result")).await?);
+    assert!(!store.remove(digest.into()).await?);
     Ok(())
 }
 
@@ -1034,16 +1136,15 @@ async fn test_health() {
                 "nativelink_store::redis_store::RedisStore<redis::aio::connection_manager::ConnectionManager, nativelink_store::redis_store::StandardRedisManager<redis::aio::connection_manager::ConnectionManager>>"
             );
             // The write path treats a timeout as retryable (a failover symptom),
-            // so it re-resolves the master and retries the first write, the
-            // temp key's creation, once before surfacing the error, hence
-            // the "(after reconnect)" prefix.
+            // so it re-resolves the master and sends the SET again before
+            // surfacing the error.
             assert!(
-                message.starts_with("Store.update_oneshot() failed: Error { code: DeadlineExceeded, messages: [\"Io: timed out\", \"(after reconnect) while creating temp key ("),
+                message.starts_with("Store.update_oneshot() failed: Error { code: DeadlineExceeded, messages: [\"Io: timed out\", \"While writing "),
                 "message: '{message}'"
             );
             logs_assert(|logs| {
                 for log in logs {
-                    if log.contains("check_health Store.update_oneshot() failed e=Error { code: DeadlineExceeded, messages: [\"Io: timed out\", \"(after reconnect) while creating temp key (") {
+                    if log.contains("check_health Store.update_oneshot() failed e=Error { code: DeadlineExceeded, messages: [\"Io: timed out\", \"While writing ") {
                         return Ok(())
                     }
                 }
@@ -1314,6 +1415,126 @@ struct SearchByContentPrefix {
     prefix: String,
 }
 
+/// A burst larger than the internal pipeline limit still uses one client
+/// permit at a time and leaves the connection usable afterwards. Missing
+/// and malformed records retain their positions in the result.
+#[nativelink_test]
+async fn scheduler_batch_reads_survive_a_deep_queue_with_one_client_permit() -> Result<(), Error> {
+    let backend: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
+    let port = backend.clone().run().await;
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{port}")],
+        max_client_permits: 1,
+        key_prefix: "batch:".to_string(),
+        ..Default::default()
+    })
+    .await?;
+    let key = |i: usize| TestSchedulerDataUnversioned {
+        key: format!("item-{i}"),
+        content: String::new(),
+        version: 0,
+    };
+    {
+        let mut table = backend.table.lock().unwrap();
+        for i in 0..5_000 {
+            if i == 1 {
+                continue;
+            }
+            table.insert(
+                format!("batch:item-{i}"),
+                HashMap::from([
+                    (
+                        "version".to_string(),
+                        Value::BulkString(if i == 2 {
+                            b"invalid".to_vec()
+                        } else {
+                            b"1".to_vec()
+                        }),
+                    ),
+                    (
+                        "data".to_string(),
+                        Value::BulkString(i.to_string().into_bytes()),
+                    ),
+                ]),
+            );
+        }
+    }
+    for _ in 0..3 {
+        let results = timeout(
+            Duration::from_secs(5),
+            store.get_many_and_decode((0..5_000).map(&key).collect()),
+        )
+        .await?;
+        assert_eq!(results.len(), 5_000);
+        for (i, result) in results.into_iter().enumerate() {
+            if i == 1 {
+                assert!(result?.is_none());
+            } else if i == 2 {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result?.unwrap().content, i.to_string());
+            }
+        }
+        assert_eq!(store.get_and_decode(key(0)).await?.unwrap().content, "0");
+    }
+    assert_eq!(
+        store
+            .get_many_and_decode(Vec::<TestSchedulerDataUnversioned>::new())
+            .await,
+        Vec::new(),
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn scheduler_batch_reads_fall_back_when_cluster_slots_differ() -> Result<(), Error> {
+    let mut pipeline = redis::pipe();
+    for key in ["first", "second"] {
+        pipeline.cmd("HMGET").arg(key).arg(&["version", "data"]);
+    }
+    let store = make_mock_store(vec![
+        MockCmd::with_values(
+            pipeline,
+            Err::<Vec<Value>, _>(RedisError::from((
+                redis::ErrorKind::Server(redis::ServerErrorKind::CrossSlot),
+                "cross-slot pipeline",
+            ))),
+        ),
+        MockCmd::new(
+            redis::cmd("HMGET").arg("first").arg(&["version", "data"]),
+            Ok(Value::Array(vec![
+                Value::Int(1),
+                Value::BulkString(b"one".to_vec()),
+            ])),
+        ),
+        MockCmd::new(
+            redis::cmd("HMGET").arg("second").arg(&["version", "data"]),
+            Ok(Value::Array(vec![
+                Value::Int(2),
+                Value::BulkString(b"two".to_vec()),
+            ])),
+        ),
+    ])
+    .await;
+    let results = store
+        .get_many_and_decode(
+            ["first", "second"]
+                .map(|key| TestSchedulerDataUnversioned {
+                    key: key.to_string(),
+                    content: String::new(),
+                    version: 0,
+                })
+                .into(),
+        )
+        .await;
+    let values = results
+        .into_iter()
+        .map(|result| result.unwrap().unwrap().content)
+        .collect::<Vec<_>>();
+    assert_eq!(values, ["one", "two"]);
+    Ok(())
+}
+
 // Define test structures that implement the scheduler traits
 #[derive(Debug, Clone, PartialEq)]
 struct TestSchedulerDataUnversioned {
@@ -1449,8 +1670,7 @@ fn test_search_by_index() -> Result<(), Error> {
                 .arg("TIMEOUT")
                 .arg(10000_u64)
                 .arg("LOAD")
-                .arg(2)
-                .arg("data")
+                .arg(1)
                 .arg("version")
                 .arg("WITHCURSOR")
                 .arg("COUNT")
@@ -1462,7 +1682,10 @@ fn test_search_by_index() -> Result<(), Error> {
                 .arg("@sort_key")
                 .arg("ASC")
                 .arg("MAX")
-                .arg(1_000_000_u64),
+                .arg(1_000_000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("data"),
             Ok(Value::Array(vec![
                 Value::Array(vec![
                     Value::Int(1),
@@ -1562,8 +1785,7 @@ fn test_search_by_index_descending() -> Result<(), Error> {
             .arg("TIMEOUT")
             .arg(10000_u64)
             .arg("LOAD")
-            .arg(2)
-            .arg("data")
+            .arg(1)
             .arg("version")
             .arg("WITHCURSOR")
             .arg("COUNT")
@@ -1575,7 +1797,10 @@ fn test_search_by_index_descending() -> Result<(), Error> {
             .arg("@sort_key")
             .arg("DESC")
             .arg("MAX")
-            .arg(1_000_000_u64),
+            .arg(1_000_000_u64)
+            .arg("LOAD")
+            .arg(1)
+            .arg("data"),
         Ok(Value::Array(vec![
             Value::Array(vec![
                 Value::Int(1),
@@ -1619,8 +1844,7 @@ fn test_search_by_index_retries_on_failover() -> Result<(), Error> {
                 .arg("TIMEOUT")
                 .arg(10000_u64)
                 .arg("LOAD")
-                .arg(2)
-                .arg("data")
+                .arg(1)
                 .arg("version")
                 .arg("WITHCURSOR")
                 .arg("COUNT")
@@ -1632,7 +1856,10 @@ fn test_search_by_index_retries_on_failover() -> Result<(), Error> {
                 .arg("@sort_key")
                 .arg("ASC")
                 .arg("MAX")
-                .arg(1_000_000_u64),
+                .arg(1_000_000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("data"),
             result,
         )
     }
@@ -1722,8 +1949,7 @@ fn test_search_by_index_skips_docs_that_expired_mid_query() -> Result<(), Error>
                 .arg("TIMEOUT")
                 .arg(10000_u64)
                 .arg("LOAD")
-                .arg(2)
-                .arg("data")
+                .arg(1)
                 .arg("version")
                 .arg("WITHCURSOR")
                 .arg("COUNT")
@@ -1735,7 +1961,10 @@ fn test_search_by_index_skips_docs_that_expired_mid_query() -> Result<(), Error>
                 .arg("@sort_key")
                 .arg("ASC")
                 .arg("MAX")
-                .arg(1_000_000_u64),
+                .arg(1_000_000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("data"),
             // A page whose middle document expired between match and load.
             Ok(Value::Array(vec![
                 Value::Map(vec![
@@ -1819,7 +2048,7 @@ fn test_search_by_index_failure() -> Result<(), Error> {
         "Client: TEST - Client: unexpected command", "Error with ft_create in RedisStore::search_by_index_prefix(test:_content_prefix_sort_key_3e762c15)", "---", "Client: TEST - Client: unexpected command", "Error with second ft_aggregate in RedisStore::search_by_index_prefix(test:_content_prefix_sort_key_3e762c15)"].iter().map(ToString::to_string).collect()));
 
     assert!(logs_contain(
-        "Error calling ft.aggregate e=TEST - Client: unexpected command index=\"test:_content_prefix_sort_key_3e762c15\" query=\"*\" options=FtAggregateOptions { load: [\"data\", \"version\"], cursor: FtAggregateCursor { count: 1500, max_idle: 30000 }, sort_by: [\"@sort_key\"], sort_desc: false } all_args=[\"FT.AGGREGATE\", \"test:_content_prefix_sort_key_3e762c15\", \"*\", \"TIMEOUT\", \"10000\", \"LOAD\", \"2\", \"data\", \"version\", \"WITHCURSOR\", \"COUNT\", \"1500\", \"MAXIDLE\", \"30000\", \"SORTBY\", \"2\", \"@sort_key\", \"ASC\", \"MAX\", \"1000000\"]"
+        "Error calling ft.aggregate e=TEST - Client: unexpected command index=\"test:_content_prefix_sort_key_3e762c15\" query=\"*\" options=FtAggregateOptions { load: [\"version\"], load_after_sort: [\"data\"], filter: None, cursor: FtAggregateCursor { count: 1500, max_idle: 30000 }, sort_by: [\"@sort_key\"], sort_desc: false } all_args=[\"FT.AGGREGATE\", \"test:_content_prefix_sort_key_3e762c15\", \"*\", \"TIMEOUT\", \"10000\", \"LOAD\", \"1\", \"version\", \"WITHCURSOR\", \"COUNT\", \"1500\", \"MAXIDLE\", \"30000\", \"SORTBY\", \"2\", \"@sort_key\", \"ASC\", \"MAX\", \"1000000\", \"LOAD\", \"1\", \"data\"]"
     ));
 
     Ok(())
@@ -1840,8 +2069,7 @@ fn test_search_by_index_swallows_already_exists_from_ft_create() -> Result<(), E
                 .arg("TIMEOUT")
                 .arg(10000_u64)
                 .arg("LOAD")
-                .arg(2)
-                .arg("data")
+                .arg(1)
                 .arg("version")
                 .arg("WITHCURSOR")
                 .arg("COUNT")
@@ -1853,7 +2081,10 @@ fn test_search_by_index_swallows_already_exists_from_ft_create() -> Result<(), E
                 .arg("@sort_key")
                 .arg("ASC")
                 .arg("MAX")
-                .arg(1_000_000_u64),
+                .arg(1_000_000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("data"),
             Err::<Value, _>(make_extension_error(
                 "BUSY".to_string(),
                 Some("Redis is busy running a script".to_string()),
@@ -1924,8 +2155,7 @@ fn test_search_by_index_preserves_other_ft_create_errors() -> Result<(), Error> 
                 .arg("TIMEOUT")
                 .arg(10000_u64)
                 .arg("LOAD")
-                .arg(2)
-                .arg("data")
+                .arg(1)
                 .arg("version")
                 .arg("WITHCURSOR")
                 .arg("COUNT")
@@ -1937,7 +2167,10 @@ fn test_search_by_index_preserves_other_ft_create_errors() -> Result<(), Error> 
                 .arg("@sort_key")
                 .arg("ASC")
                 .arg("MAX")
-                .arg(1_000_000_u64),
+                .arg(1_000_000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("data"),
             Err::<Value, _>(make_extension_error(
                 "BUSY".to_string(),
                 Some("Redis is busy running a script".to_string()),
@@ -2004,8 +2237,7 @@ fn test_search_by_index_with_sort_key() -> Result<(), Error> {
                 .arg("TIMEOUT")
                 .arg(10000_u64)
                 .arg("LOAD")
-                .arg(2)
-                .arg("data")
+                .arg(1)
                 .arg("version")
                 .arg("WITHCURSOR")
                 .arg("COUNT")
@@ -2017,7 +2249,10 @@ fn test_search_by_index_with_sort_key() -> Result<(), Error> {
                 .arg("@sort_key")
                 .arg("ASC")
                 .arg("MAX")
-                .arg(1_000_000_u64),
+                .arg(1_000_000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("data"),
             Ok(Value::Array(vec![
                 Value::Array(vec![
                     Value::Int(1),
@@ -2090,8 +2325,7 @@ fn test_search_by_index_resp3() -> Result<(), Error> {
                 .arg("TIMEOUT")
                 .arg(10000_u64)
                 .arg("LOAD")
-                .arg(2)
-                .arg("data")
+                .arg(1)
                 .arg("version")
                 .arg("WITHCURSOR")
                 .arg("COUNT")
@@ -2103,7 +2337,10 @@ fn test_search_by_index_resp3() -> Result<(), Error> {
                 .arg("@sort_key")
                 .arg("ASC")
                 .arg("MAX")
-                .arg(1_000_000_u64),
+                .arg(1_000_000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("data"),
             Ok(Value::Array(vec![
                 Value::Map(vec![
                     (
@@ -2199,8 +2436,7 @@ fn test_search_by_index_skips_int_from_cursor_read() -> Result<(), Error> {
                 .arg("TIMEOUT")
                 .arg(10000_u64)
                 .arg("LOAD")
-                .arg(2)
-                .arg("data")
+                .arg(1)
                 .arg("version")
                 .arg("WITHCURSOR")
                 .arg("COUNT")
@@ -2212,7 +2448,10 @@ fn test_search_by_index_skips_int_from_cursor_read() -> Result<(), Error> {
                 .arg("@sort_key")
                 .arg("ASC")
                 .arg("MAX")
-                .arg(1_000_000_u64),
+                .arg(1_000_000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("data"),
             // First page: one entry, cursor=42 so the stream issues
             // FT.CURSOR READ for a second page.
             Ok(Value::Array(vec![
@@ -2290,8 +2529,7 @@ async fn search_by_index_prefix_reads_a_resp3_cursor_page() -> Result<(), Error>
                 .arg("TIMEOUT")
                 .arg(10000_u64)
                 .arg("LOAD")
-                .arg(2)
-                .arg("data")
+                .arg(1)
                 .arg("version")
                 .arg("WITHCURSOR")
                 .arg("COUNT")
@@ -2303,7 +2541,10 @@ async fn search_by_index_prefix_reads_a_resp3_cursor_page() -> Result<(), Error>
                 .arg("@sort_key")
                 .arg("ASC")
                 .arg("MAX")
-                .arg(1_000_000_u64),
+                .arg(1_000_000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("data"),
             Ok(Value::Array(vec![
                 Value::Array(vec![
                     Value::Int(2),
@@ -2511,6 +2752,49 @@ async fn test_update_data_unversioned_with_expiry_failure() {
         "Wasn't able to set expiry for Redis key redis_key=test:scheduler_key_1 seconds=60"
     ));
 }
+
+/// If the connection drops right after `HMSET` succeeds, `update_data` must
+/// reconnect and retry `EXPIRE` instead of failing the call and leaving the
+/// key (such as a `cid_*` mapping) in Redis without a TTL.
+#[nativelink_test]
+async fn test_update_data_unversioned_retries_expiry_after_connection_drop() -> Result<(), Error> {
+    let commands = vec![
+        MockCmd::new(
+            redis::cmd("HMSET")
+                .arg("test:scheduler_key_1")
+                .arg("data")
+                .arg("Test scheduler data #1")
+                .arg("test_index")
+                .arg("test_value")
+                .arg("content_prefix")
+                .arg("Test sched"),
+            Ok(Value::Okay),
+        ),
+        MockCmd::new(
+            redis::cmd("EXPIRE").arg("test:scheduler_key_1").arg(60),
+            Err::<Value, _>(RedisError::from(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            ))),
+        ),
+        MockCmd::new(
+            redis::cmd("EXPIRE").arg("test:scheduler_key_1").arg(60),
+            Ok(Value::Int(1)),
+        ),
+    ];
+    let store = make_mock_store(commands).await;
+    let data = TestSchedulerDataUnversioned {
+        key: "test:scheduler_key_1".to_string(),
+        content: "Test scheduler data #1".to_string(),
+        version: 0,
+    };
+    let version = store
+        .update_data(data, Some(Duration::from_mins(1)))
+        .await?;
+    assert_eq!(version, Some(0));
+    assert!(!logs_contain("Wasn't able to set expiry for Redis key"));
+    Ok(())
+}
 #[nativelink_test]
 async fn test_update_data_versioned_with_expiry() {
     let redis_span = info_span!("redis");
@@ -2524,6 +2808,7 @@ async fn test_update_data_versioned_with_expiry() {
             .arg("0")
             .arg("60")
             .arg("Test scheduler data #1")
+            .arg("")
             .arg("test_index")
             .arg("test_value")
             .arg("content_prefix")
@@ -2936,6 +3221,7 @@ where
     F: Fn(&str) -> bool + Send + Sync,
 {
     let spec = ExistenceCacheSpec {
+        lookup_timeout_seconds: 0,
         backend: StoreSpec::RedisStore(RedisSpec::default()), // Note: Not used.
         eviction_policy: Option::default(), // Not evicting here, we'll evict from Redis
     };
@@ -3084,7 +3370,7 @@ async fn update_sets_a_ttl_when_configured() -> Result<(), Error> {
         Duration::from_secs(TTL_SECONDS),
     )
     .await;
-    store.update_oneshot(digest, data).await?;
+    update_streamed(&store, digest, data).await?;
     let size = store.has(digest).await?;
     assert_eq!(size, Some(2), "the value must survive the expiry being set");
     Ok(())
@@ -3121,7 +3407,7 @@ async fn update_retries_the_publish_after_a_failover() -> Result<(), Error> {
         Duration::from_secs(TTL_SECONDS),
     )
     .await;
-    store.update_oneshot(digest, data).await?;
+    update_streamed(&store, digest, data).await?;
     Ok(())
 }
 
@@ -3155,7 +3441,7 @@ async fn update_retries_the_length_check_after_a_failover() -> Result<(), Error>
         publish(&temp_key, &real_key),
     ])
     .await;
-    store.update_oneshot(digest, data).await?;
+    update_streamed(&store, digest, data).await?;
     Ok(())
 }
 
@@ -3180,7 +3466,7 @@ async fn update_leaves_the_real_key_without_a_ttl_by_default() -> Result<(), Err
         publish(&temp_key, &real_key),
     ])
     .await;
-    store.update_oneshot(digest, data).await?;
+    update_streamed(&store, digest, data).await?;
     Ok(())
 }
 
@@ -3216,7 +3502,7 @@ async fn update_deletes_the_temp_key_when_the_upload_fails() -> Result<(), Error
         ),
     ])
     .await;
-    let result = store.update_oneshot(digest, data).await;
+    let result = update_streamed(&store, digest, data).await;
     assert!(result.is_err(), "the write error must fail the upload");
     assert_eq!(store.has(digest).await?, None);
     Ok(())
@@ -3299,7 +3585,7 @@ async fn update_refuses_a_temp_key_that_lost_its_ttl() -> Result<(), Error> {
         ),
     ])
     .await;
-    let err = store.update_oneshot(digest, data).await.unwrap_err();
+    let err = update_streamed(&store, digest, data).await.unwrap_err();
     assert_eq!(err.code, Code::Aborted, "{err:?}");
     assert!(err.to_string().contains("lost its temp key"), "{err:?}");
     assert_eq!(store.has(digest).await?, None);
@@ -3338,7 +3624,7 @@ async fn a_chunk_that_finds_its_temp_key_gone_deletes_it_and_fails() -> Result<(
         ),
     ])
     .await;
-    let err = store.update_oneshot(digest, data).await.unwrap_err();
+    let err = update_streamed(&store, digest, data).await.unwrap_err();
     assert_eq!(err.code, Code::Aborted, "{err:?}");
     assert!(
         err.to_string().contains("found the temp key gone"),
@@ -3382,7 +3668,7 @@ async fn a_publish_whose_reply_was_lost_is_accepted_on_retry() -> Result<(), Err
         MockCmd::new(redis::cmd("STRLEN").arg(&real_key), Ok(Value::Int(2))),
     ])
     .await;
-    store.update_oneshot(digest, data).await?;
+    update_streamed(&store, digest, data).await?;
     Ok(())
 }
 
@@ -3418,7 +3704,7 @@ async fn a_lost_publish_whose_final_key_is_not_the_upload_fails() -> Result<(), 
         MockCmd::new(redis::cmd("DEL").arg(&temp_key), Ok(Value::Int(0))),
     ])
     .await;
-    let err = store.update_oneshot(digest, data).await.unwrap_err();
+    let err = update_streamed(&store, digest, data).await.unwrap_err();
     assert_eq!(err.code, Code::Aborted, "{err:?}");
     assert!(err.to_string().contains("is not it"), "{err:?}");
     Ok(())
@@ -3453,7 +3739,7 @@ async fn update_refuses_a_key_that_expired_as_it_was_published() -> Result<(), E
         ),
     ])
     .await;
-    let err = store.update_oneshot(digest, data).await.unwrap_err();
+    let err = update_streamed(&store, digest, data).await.unwrap_err();
     assert_eq!(err.code, Code::Aborted, "{err:?}");
     assert!(err.to_string().contains("expired"), "{err:?}");
     assert_eq!(store.has(digest).await?, None);
@@ -3571,5 +3857,1258 @@ async fn incomplete_upload_never_renames_redis_temp_key() -> Result<(), Error> {
         );
         assert_eq!(result.unwrap_err().code, Code::InvalidArgument);
     }
+    Ok(())
+}
+
+/// Loading bodies after sorting must retain the earlier version, even when
+/// another writer changes a record before its cursor page is consumed.
+#[nativelink_test]
+async fn real_redis_cursor_retains_versions_before_loading_later_bodies() -> Result<(), Error> {
+    let Ok(url) = std::env::var("NATIVELINK_REDIS_TEST_URL") else {
+        return Ok(());
+    };
+    let mut raw = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![url],
+        max_count_per_cursor: 1,
+        ..RedisSpec::default()
+    })
+    .await?;
+    let prefix = format!("cursor{}", uuid::Uuid::new_v4().simple());
+    let initial: Vec<_> = store
+        .search_by_index_prefix(SearchByContentPrefix {
+            prefix: prefix.clone(),
+        })
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(initial, Vec::new());
+    let keys: Vec<_> = (0..32).map(|i| format!("test:{prefix}-{i:02}")).collect();
+    for (i, key) in keys.iter().enumerate() {
+        let _: () = redis::cmd("HSET")
+            .arg(key)
+            .arg("data")
+            .arg(format!("body-{i:02}"))
+            .arg("version")
+            .arg(1)
+            .arg("content_prefix")
+            .arg(&prefix)
+            .arg("sort_key")
+            .arg(format!("{i:02}"))
+            .query_async(&mut raw)
+            .await
+            .unwrap();
+    }
+    let mut listing = store
+        .search_by_index_prefix(SearchByContentPrefix {
+            prefix: prefix.clone(),
+        })
+        .await?
+        .boxed();
+    assert_eq!(listing.next().await.unwrap()?.content, "body-00");
+    let _: () = redis::cmd("HSET")
+        .arg(&keys[31])
+        .arg("data")
+        .arg("changed-after-sort")
+        .arg("version")
+        .arg(2)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    let rest: Vec<_> = listing.try_collect().await?;
+    // RediSearch may omit an invalidated document from an existing cursor.
+    // If it still returns its body, the version must remain the earlier one.
+    assert!((30..=31).contains(&rest.len()));
+    assert!(rest.iter().all(|row| row.version == 1));
+    if rest.len() == 31 {
+        assert_eq!(rest.last().unwrap().content, "changed-after-sort");
+    }
+    let result: (i64, i64) = redis::Script::new(LUA_VERSION_SET_SCRIPT)
+        .key(&keys[31])
+        .arg(1)
+        .arg(0)
+        .arg("must-not-assign")
+        .arg("")
+        .invoke_async(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(result, (0, 2), "a changed body cannot bypass the CAS check");
+    let fresh: Vec<_> = store
+        .search_by_index_prefix(SearchByContentPrefix { prefix })
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(
+        fresh.len(),
+        32,
+        "the updated row remains visible to the next pass"
+    );
+    assert_eq!(fresh.last().unwrap().version, 2);
+    assert_eq!(fresh.last().unwrap().content, "changed-after-sort");
+    let _: () = redis::cmd("DEL")
+        .arg(keys)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    Ok(())
+}
+
+/// Old and new schedulers share identical hashes and CAS versions. Exercise
+/// upgrade, rollback, a lost race and notifications on a real Redis server.
+#[nativelink_test]
+async fn real_redis_versioned_updates_support_upgrade_and_rollback() -> Result<(), Error> {
+    // Frozen before the dispatch optimization; do not derive this from the
+    // current script or the test would stop checking compatibility.
+    const PREVIOUS_SCRIPT: &str = r"
+local key = KEYS[1]
+local expected_version = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+local new_data = ARGV[3]
+local new_version = redis.call('HINCRBY', key, 'version', 1)
+local i
+local indexes = {}
+
+if new_version-1 ~= expected_version then
+    local reverted = redis.call('HINCRBY', key, 'version', -1)
+    -- HINCRBY creates the key before the version can be checked, so a
+    -- caller holding a stale version for a key that has since gone leaves
+    -- behind a hash with nothing in it but a zeroed version. It has no
+    -- data, no expiry and never gains either, yet it still matches the
+    -- index prefix, so it sits in the index as an empty document and
+    -- crowds every search that reads it. Only ever removes a key this
+    -- call brought into existence: a real record always carries data.
+    if reverted == 0 and redis.call('HEXISTS', key, 'data') == 0 then
+        redis.call('DEL', key)
+    end
+    return { 0, new_version-1 }
+end
+-- Skip first 3 argvs, as they are known inputs.
+-- Remember: Lua is 1-indexed.
+for i=4, #ARGV do
+    indexes[i-3] = ARGV[i]
+end
+
+-- In testing we witnessed redis sometimes not update our FT indexes
+-- resulting in stale data. It appears if we delete our keys then insert
+-- them again it works and reduces risk significantly.
+redis.call('DEL', key)
+redis.call('HSET', key, 'data', new_data, 'version', new_version, unpack(indexes))
+
+if ttl ~= 0 then
+    redis.call('EXPIRE', key, ttl)
+end
+return { 1, new_version }
+";
+    let Ok(url) = std::env::var("NATIVELINK_REDIS_TEST_URL") else {
+        return Ok(());
+    };
+    let client = redis::Client::open(url).unwrap();
+    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let key = "compat:versioned-scheduler-record";
+    let channel = "compat:scheduler-notifications";
+    let _: () = redis::cmd("DEL")
+        .arg(key)
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    let mut subscriber = client.get_async_pubsub().await.unwrap();
+    subscriber.subscribe(channel).await.unwrap();
+    let old = redis::Script::new(PREVIOUS_SCRIPT);
+    let new = redis::Script::new(LUA_VERSION_SET_SCRIPT);
+    let created: (i64, i64) = old
+        .key(key)
+        .arg(0)
+        .arg(0)
+        .arg("old")
+        .arg("state")
+        .arg("queued")
+        .invoke_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(created, (1, 1));
+    let upgraded: (i64, i64) = new
+        .key(key)
+        .arg(1)
+        .arg(60)
+        .arg("new")
+        .arg(channel)
+        .arg("state")
+        .arg("executing")
+        .invoke_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(upgraded, (1, 2));
+    let mut messages = subscriber.on_message();
+    let message = timeout(Duration::from_secs(5), messages.next())
+        .await?
+        .unwrap();
+    assert_eq!(message.get_payload::<String>().unwrap(), key);
+    let fields: Vec<String> = redis::cmd("HMGET")
+        .arg(key)
+        .arg(&["version", "data", "state"])
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(fields, ["2", "new", "executing"]);
+    let ttl: i64 = redis::cmd("TTL")
+        .arg(key)
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert!((1..=60).contains(&ttl));
+    let rollback: (i64, i64) = old
+        .key(key)
+        .arg(2)
+        .arg(0)
+        .arg("rollback")
+        .arg("state")
+        .arg("completed")
+        .invoke_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(rollback, (1, 3));
+    let stale_new: (i64, i64) = new
+        .key(key)
+        .arg(1)
+        .arg(0)
+        .arg("stale")
+        .arg(channel)
+        .arg("state")
+        .arg("queued")
+        .invoke_async(&mut connection)
+        .await
+        .unwrap();
+    let stale_old: (i64, i64) = old
+        .key(key)
+        .arg(2)
+        .arg(0)
+        .arg("stale")
+        .arg("state")
+        .arg("queued")
+        .invoke_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(stale_new, (0, 3));
+    assert_eq!(stale_old, (0, 3));
+    // A barrier message proves the stale update published nothing, without
+    // relying on a timeout to assert the absence of a notification.
+    let _: i64 = redis::cmd("PUBLISH")
+        .arg(channel)
+        .arg("barrier")
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    let message = timeout(Duration::from_secs(5), messages.next())
+        .await?
+        .unwrap();
+    assert_eq!(message.get_payload::<String>().unwrap(), "barrier");
+    let fields: Vec<String> = redis::cmd("HMGET")
+        .arg(key)
+        .arg(&["version", "data", "state"])
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(fields, ["3", "rollback", "completed"]);
+    let _: () = redis::cmd("DEL")
+        .arg(key)
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    Ok(())
+}
+
+/// RESP2 reports a document deleted or rewritten between the sort phase and
+/// deferred LOAD as an empty array; it must be skipped just like RESP3 Nil.
+#[nativelink_test]
+async fn test_search_by_index_skips_empty_resp2_rows() -> Result<(), Error> {
+    let commands = vec![MockCmd::new(
+        redis::cmd("FT.AGGREGATE")
+            .arg("test:_content_prefix_sort_key_3e762c15")
+            .arg("@content_prefix:{ Searchable }")
+            .arg("TIMEOUT")
+            .arg(10000_u64)
+            .arg("LOAD")
+            .arg(1)
+            .arg("version")
+            .arg("WITHCURSOR")
+            .arg("COUNT")
+            .arg(1500)
+            .arg("MAXIDLE")
+            .arg(30000)
+            .arg("SORTBY")
+            .arg(2usize)
+            .arg("@sort_key")
+            .arg("ASC")
+            .arg("MAX")
+            .arg(1_000_000_u64)
+            .arg("LOAD")
+            .arg(1)
+            .arg("data"),
+        Ok(Value::Array(vec![
+            Value::Array(vec![
+                Value::Int(3),
+                Value::Array(vec![
+                    Value::BulkString(b"data".to_vec()),
+                    Value::BulkString(b"first".to_vec()),
+                    Value::BulkString(b"version".to_vec()),
+                    Value::BulkString(b"1".to_vec()),
+                ]),
+                Value::Array(vec![]),
+                Value::Array(vec![
+                    Value::BulkString(b"data".to_vec()),
+                    Value::BulkString(b"third".to_vec()),
+                    Value::BulkString(b"version".to_vec()),
+                    Value::BulkString(b"1".to_vec()),
+                ]),
+            ]),
+            Value::Int(0),
+        ])),
+    )];
+    let store = make_mock_store(commands).await;
+    let results: Vec<TestSchedulerDataUnversioned> = store
+        .search_by_index_prefix(SearchByContentPrefix {
+            prefix: "Searchable".to_string(),
+        })
+        .await?
+        .try_collect()
+        .await?;
+    let contents: Vec<_> = results.into_iter().map(|r| r.content).collect();
+    assert_eq!(contents, vec!["first", "third"]);
+    Ok(())
+}
+
+/// When `RediSearch`'s `MAXAGGREGATERESULTS` cap stops a sorted cursor before
+/// `total_results`, `search_by_index_prefix` continues with a `FILTER` window
+/// anchored at the last sort key and deduplicates equal-key ties at the seam.
+#[nativelink_test]
+async fn test_search_by_index_pages_past_max_aggregate_results() -> Result<(), Error> {
+    fn row(sort_key: &str, data: &str) -> Value {
+        Value::Array(vec![
+            Value::BulkString(b"sort_key".to_vec()),
+            Value::BulkString(sort_key.as_bytes().to_vec()),
+            Value::BulkString(b"data".to_vec()),
+            Value::BulkString(data.as_bytes().to_vec()),
+            Value::BulkString(b"version".to_vec()),
+            Value::BulkString(b"1".to_vec()),
+        ])
+    }
+
+    let commands = vec![
+        // Window 1: total=5, capped at 3 rows; last sort_key is "0003" (tied).
+        MockCmd::new(
+            redis::cmd("FT.AGGREGATE")
+                .arg("test:_content_prefix_desc_sort_key_3e762c15")
+                .arg("@content_prefix_desc:{ Searchable }")
+                .arg("TIMEOUT")
+                .arg(10000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("version")
+                .arg("WITHCURSOR")
+                .arg("COUNT")
+                .arg(1500)
+                .arg("MAXIDLE")
+                .arg(30000)
+                .arg("SORTBY")
+                .arg(2usize)
+                .arg("@sort_key")
+                .arg("DESC")
+                .arg("MAX")
+                .arg(1_000_000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("data"),
+            Ok(Value::Array(vec![
+                Value::Array(vec![
+                    Value::Int(5),
+                    row("0005", "a"),
+                    row("0004", "b"),
+                    row("0003", "c1"),
+                ]),
+                Value::Int(0),
+            ])),
+        ),
+        // Window 2: FILTER '@sort_key <= "0003"' returns the already-seen tie
+        // "c1" plus the remaining unseen tie "c2" and "d" (3 rows == cap, so
+        // one final check window runs with boundary "0002").
+        MockCmd::new(
+            redis::cmd("FT.AGGREGATE")
+                .arg("test:_content_prefix_desc_sort_key_3e762c15")
+                .arg("@content_prefix_desc:{ Searchable }")
+                .arg("TIMEOUT")
+                .arg(10000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("version")
+                .arg("WITHCURSOR")
+                .arg("COUNT")
+                .arg(1500)
+                .arg("MAXIDLE")
+                .arg(30000)
+                .arg("FILTER")
+                .arg("@sort_key <= \"0003\"")
+                .arg("SORTBY")
+                .arg(2usize)
+                .arg("@sort_key")
+                .arg("DESC")
+                .arg("MAX")
+                .arg(1_000_000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("data"),
+            Ok(Value::Array(vec![
+                Value::Array(vec![
+                    Value::Int(5),
+                    row("0003", "c1"),
+                    row("0003", "c2"),
+                    row("0002", "d"),
+                ]),
+                Value::Int(0),
+            ])),
+        ),
+        // Window 3: FILTER '@sort_key <= "0002"' yields 2 < 3 (cap), terminating.
+        MockCmd::new(
+            redis::cmd("FT.AGGREGATE")
+                .arg("test:_content_prefix_desc_sort_key_3e762c15")
+                .arg("@content_prefix_desc:{ Searchable }")
+                .arg("TIMEOUT")
+                .arg(10000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("version")
+                .arg("WITHCURSOR")
+                .arg("COUNT")
+                .arg(1500)
+                .arg("MAXIDLE")
+                .arg(30000)
+                .arg("FILTER")
+                .arg("@sort_key <= \"0002\"")
+                .arg("SORTBY")
+                .arg(2usize)
+                .arg("@sort_key")
+                .arg("DESC")
+                .arg("MAX")
+                .arg(1_000_000_u64)
+                .arg("LOAD")
+                .arg(1)
+                .arg("data"),
+            Ok(Value::Array(vec![
+                Value::Array(vec![Value::Int(5), row("0002", "d"), row("0001", "e")]),
+                Value::Int(0),
+            ])),
+        ),
+    ];
+    let store = make_mock_store(commands).await;
+    let results: Vec<TestSchedulerDataUnversioned> = store
+        .search_by_index_prefix(SearchByContentPrefixDesc {
+            prefix: "Searchable".to_string(),
+        })
+        .await?
+        .try_collect()
+        .await?;
+    let contents: Vec<_> = results.into_iter().map(|r| r.content).collect();
+    assert_eq!(contents, vec!["a", "b", "c1", "c2", "d", "e"]);
+    Ok(())
+}
+
+/// Real-Redis verification of `LUA_VERSION_SET_SCRIPT` (`DEL` + `HSET`) racing
+/// a `load_after_sort` cursor on both RESP3 and RESP2: `RediSearch` 2.10.5 emits
+/// a nil/empty row for the rewritten document, which our parsers drop cleanly
+/// so the pass skips it and the next pass reads version 2.
+#[nativelink_test]
+async fn real_redis_cursor_drops_row_rewritten_by_version_script() -> Result<(), Error> {
+    let Ok(base_url) = std::env::var("NATIVELINK_REDIS_TEST_URL") else {
+        return Ok(());
+    };
+    let clean_base = base_url.split('?').next().unwrap_or(&base_url);
+    for proto in ["resp3", "resp2"] {
+        let url = format!("{clean_base}?protocol={proto}");
+        let mut raw = redis::Client::open(url.as_str())
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        let store = RedisStore::new_standard(RedisSpec {
+            addresses: vec![url],
+            max_count_per_cursor: 1,
+            ..RedisSpec::default()
+        })
+        .await?;
+        let prefix = format!("script{proto}{}", uuid::Uuid::new_v4().simple());
+        let initial: Vec<_> = store
+            .search_by_index_prefix(SearchByContentPrefix {
+                prefix: prefix.clone(),
+            })
+            .await?
+            .try_collect()
+            .await?;
+        assert_eq!(initial, Vec::new());
+        let keys: Vec<_> = (0..8).map(|i| format!("test:{prefix}-{i:02}")).collect();
+        for (i, key) in keys.iter().enumerate() {
+            let _: () = redis::cmd("HSET")
+                .arg(key)
+                .arg("data")
+                .arg(format!("body-{i:02}"))
+                .arg("version")
+                .arg(1)
+                .arg("content_prefix")
+                .arg(&prefix)
+                .arg("sort_key")
+                .arg(format!("{i:02}"))
+                .query_async(&mut raw)
+                .await
+                .unwrap();
+        }
+        let (listing, completeness) = store
+            .search_by_index_prefix_tracked(SearchByContentPrefix {
+                prefix: prefix.clone(),
+            })
+            .await?;
+        let mut listing = listing.boxed();
+        assert_eq!(listing.next().await.unwrap()?.content, "body-00");
+        // Rewrite the last document using the production Lua CAS script (DEL + HSET).
+        let updated: (i64, i64) = redis::Script::new(LUA_VERSION_SET_SCRIPT)
+            .key(&keys[7])
+            .arg(1)
+            .arg(0)
+            .arg("rewritten-by-script")
+            .arg("")
+            .arg("content_prefix")
+            .arg(&prefix)
+            .arg("sort_key")
+            .arg("07")
+            .invoke_async(&mut raw)
+            .await
+            .unwrap();
+        assert_eq!(updated, (1, 2));
+        let rest: Vec<_> = listing.try_collect().await?;
+        assert_eq!(
+            rest.len(),
+            6,
+            "protocol={proto}: DEL+HSET mid-cursor must drop the rewritten row cleanly"
+        );
+        assert!(
+            !completeness.is_complete(),
+            "protocol={proto}: dropped deferred-LOAD row must mark its listing incomplete"
+        );
+        assert!(rest.iter().all(|row| row.version == 1));
+        let (fresh_stream, fresh_completeness) = store
+            .search_by_index_prefix_tracked(SearchByContentPrefix { prefix })
+            .await?;
+        let fresh: Vec<_> = fresh_stream.try_collect().await?;
+        assert_eq!(fresh.len(), 8);
+        assert!(fresh_completeness.is_complete());
+        assert_eq!(fresh.last().unwrap().version, 2);
+        assert_eq!(fresh.last().unwrap().content, "rewritten-by-script");
+        let _: () = redis::cmd("DEL")
+            .arg(keys)
+            .query_async(&mut raw)
+            .await
+            .unwrap();
+    }
+    Ok(())
+}
+
+/// Real-Redis verification that `search_by_index_prefix` pages past
+/// `RediSearch`'s `MAXAGGREGATERESULTS` (10,000) cap without duplicates or loss,
+/// including ties at the 10,000-row seam.
+#[nativelink_test]
+async fn real_redis_search_pages_past_max_aggregate_results() -> Result<(), Error> {
+    const TOTAL: usize = 10_500;
+    let Ok(url) = std::env::var("NATIVELINK_REDIS_TEST_URL") else {
+        return Ok(());
+    };
+    let mut raw = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![url],
+        max_count_per_cursor: 1500,
+        ..RedisSpec::default()
+    })
+    .await?;
+    let prefix = format!("deepcap{}", uuid::Uuid::new_v4().simple());
+    // Ensure index exists.
+    let initial: Vec<_> = store
+        .search_by_index_prefix(SearchByContentPrefixDesc {
+            prefix: prefix.clone(),
+        })
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(initial, Vec::new());
+
+    let mut keys = Vec::with_capacity(TOTAL);
+    for chunk_start in (0..TOTAL).step_by(500) {
+        let mut p = redis::pipe();
+        for i in chunk_start..(chunk_start + 500).min(TOTAL) {
+            let key = format!("test:{prefix}-{i:05}");
+            // Place a 4-way sort_key tie right across the 10,000-row seam.
+            let sk_val = if (498..=501).contains(&i) { 500 } else { i };
+            p.cmd("HSET")
+                .arg(&key)
+                .arg("data")
+                .arg(format!("doc-{i:05}"))
+                .arg("version")
+                .arg(1)
+                .arg("content_prefix_desc")
+                .arg(&prefix)
+                .arg("sort_key")
+                .arg(format!("{sk_val:032x}"))
+                .ignore();
+            keys.push(key);
+        }
+        let _: () = p.query_async(&mut raw).await.unwrap();
+    }
+
+    let rows: Vec<_> = store
+        .search_by_index_prefix(SearchByContentPrefixDesc { prefix })
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(
+        rows.len(),
+        TOTAL,
+        "must page past MAXAGGREGATERESULTS=10000"
+    );
+    let unique: std::collections::HashSet<_> = rows.iter().map(|r| r.content.as_str()).collect();
+    assert_eq!(unique.len(), TOTAL, "no duplicate rows across window seam");
+    assert_eq!(
+        rows.first().unwrap().content,
+        format!("doc-{:05}", TOTAL - 1)
+    );
+    assert_eq!(rows.last().unwrap().content, "doc-00000");
+
+    for chunk in keys.chunks(500) {
+        let _: () = redis::cmd("DEL")
+            .arg(chunk)
+            .query_async(&mut raw)
+            .await
+            .unwrap();
+    }
+    Ok(())
+}
+
+/// Both RESP2 empty-array rows and RESP3 `extra_attributes: Nil` rows dropped
+/// during deferred `LOAD` must mark their own listing's `ListingCompleteness`
+/// incomplete without affecting another concurrent or clean listing on the same
+/// store.
+#[nativelink_test]
+async fn search_by_index_tracks_incomplete_listings_on_dropped_rows() -> Result<(), Error> {
+    let make_cmd = || {
+        let mut cmd = redis::cmd("FT.AGGREGATE");
+        cmd.arg("test:_content_prefix_sort_key_3e762c15")
+            .arg("@content_prefix:{ Searchable }")
+            .arg("TIMEOUT")
+            .arg(10000_u64)
+            .arg("LOAD")
+            .arg(1)
+            .arg("version")
+            .arg("WITHCURSOR")
+            .arg("COUNT")
+            .arg(1500)
+            .arg("MAXIDLE")
+            .arg(30000)
+            .arg("SORTBY")
+            .arg(2usize)
+            .arg("@sort_key")
+            .arg("ASC")
+            .arg("MAX")
+            .arg(1_000_000_u64)
+            .arg("LOAD")
+            .arg(1)
+            .arg("data");
+        cmd
+    };
+    let clean_resp2 = Value::Array(vec![
+        Value::Array(vec![
+            Value::Int(1),
+            Value::Array(vec![
+                Value::BulkString(b"data".to_vec()),
+                Value::BulkString(b"clean".to_vec()),
+                Value::BulkString(b"version".to_vec()),
+                Value::BulkString(b"1".to_vec()),
+            ]),
+        ]),
+        Value::Int(0),
+    ]);
+    let dropped_resp2 = Value::Array(vec![
+        Value::Array(vec![
+            Value::Int(2),
+            Value::Array(vec![
+                Value::BulkString(b"data".to_vec()),
+                Value::BulkString(b"kept-resp2".to_vec()),
+                Value::BulkString(b"version".to_vec()),
+                Value::BulkString(b"1".to_vec()),
+            ]),
+            Value::Array(vec![]),
+        ]),
+        Value::Int(0),
+    ]);
+    let dropped_resp3 = Value::Array(vec![
+        Value::Map(vec![
+            (Value::SimpleString("total_results".into()), Value::Int(2)),
+            (
+                Value::SimpleString("results".into()),
+                Value::Array(vec![
+                    Value::Map(vec![(
+                        Value::SimpleString("extra_attributes".into()),
+                        Value::Map(vec![
+                            (
+                                Value::BulkString(b"data".to_vec()),
+                                Value::BulkString(b"kept-resp3".to_vec()),
+                            ),
+                            (
+                                Value::BulkString(b"version".to_vec()),
+                                Value::BulkString(b"1".to_vec()),
+                            ),
+                        ]),
+                    )]),
+                    Value::Map(vec![(
+                        Value::SimpleString("extra_attributes".into()),
+                        Value::Nil,
+                    )]),
+                ]),
+            ),
+        ]),
+        Value::Int(0),
+    ]);
+
+    let store = make_mock_store(vec![
+        MockCmd::new(make_cmd(), Ok(clean_resp2)),
+        MockCmd::new(make_cmd(), Ok(dropped_resp2)),
+        MockCmd::new(make_cmd(), Ok(dropped_resp3)),
+    ])
+    .await;
+
+    let provider = || SearchByContentPrefix {
+        prefix: "Searchable".to_string(),
+    };
+
+    // Open a clean listing and an incomplete listing concurrently on the same
+    // store: the incomplete one must not taint the clean listing's handle.
+    let (clean_stream, clean_completeness) =
+        store.search_by_index_prefix_tracked(provider()).await?;
+    let (resp2_stream, resp2_completeness) =
+        store.search_by_index_prefix_tracked(provider()).await?;
+
+    let resp2: Vec<_> = resp2_stream.try_collect().await?;
+    assert_eq!(resp2.len(), 1);
+    assert_eq!(resp2[0].content, "kept-resp2");
+    assert!(!resp2_completeness.is_complete());
+    assert!(
+        clean_completeness.is_complete(),
+        "an incomplete listing must not taint another listing's completeness"
+    );
+
+    let clean: Vec<_> = clean_stream.try_collect().await?;
+    assert_eq!(clean.len(), 1);
+    assert_eq!(clean[0].content, "clean");
+    assert!(clean_completeness.is_complete());
+
+    let (resp3_stream, resp3_completeness) =
+        store.search_by_index_prefix_tracked(provider()).await?;
+    let resp3: Vec<_> = resp3_stream.try_collect().await?;
+    assert_eq!(resp3.len(), 1);
+    assert_eq!(resp3[0].content, "kept-resp3");
+    assert!(!resp3_completeness.is_complete());
+    Ok(())
+}
+
+/// Redis declares itself a cache tier, and a store that wraps it says so
+/// for it.
+#[nativelink_test]
+async fn redis_declares_itself_a_cache_tier_and_wrappers_forward_it() -> Result<(), Error> {
+    use nativelink_util::store_trait::StoreOptimizations;
+    let store = Store::new(Arc::new(make_mock_store(vec![]).await));
+    assert!(
+        store
+            .inner_store(None::<StoreKey<'_>>)
+            .optimized_for(StoreOptimizations::CacheTier)
+    );
+    assert!(!store.optimized_for(StoreOptimizations::NoopUpdates));
+    Ok(())
+}
+
+async fn make_mock_store_with_channel(
+    commands: Vec<MockCmd>,
+    key_ttl: Option<Duration>,
+) -> RedisStore<MockRedisConnection, ClusterRedisManager<MockRedisConnection>> {
+    let mut commands = commands;
+    commands.insert(
+        0,
+        MockCmd::new(
+            redis::cmd("SCRIPT").arg("LOAD").arg(LUA_VERSION_SET_SCRIPT),
+            Ok(FAKE_SCRIPT_SHA),
+        ),
+    );
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let manager = ClusterRedisManager::new(MockRedisConnection::new(commands))
+        .await
+        .unwrap();
+    RedisStore::new_from_builder_and_parts(
+        Some("BEP".to_string()),
+        mock_uuid_generator,
+        String::new(),
+        DEFAULT_READ_CHUNK_SIZE,
+        DEFAULT_MAX_CHUNK_UPLOADS_PER_UPDATE,
+        DEFAULT_SCAN_COUNT,
+        DEFAULT_MAX_PERMITS,
+        DEFAULT_MAX_COUNT_PER_CURSOR,
+        Duration::from_secs(4),
+        key_ttl,
+        rx,
+        manager,
+    )
+    .await
+    .unwrap()
+}
+
+const EVENT_KEY: &str = "BepEvent:be:build:invocation:7";
+
+/// `SET` of the whole value, with `EX` when the store has a TTL, and the
+/// change notice behind it when `notice` is set.
+fn set_and_notice(key: &str, data: &[u8], ttl_secs: Option<i64>, notice: bool) -> redis::Pipeline {
+    let mut write = redis::pipe();
+    write.cmd("SET").arg(key).arg(data);
+    if let Some(ttl_secs) = ttl_secs {
+        write.arg("EX").arg(ttl_secs);
+    }
+    if notice {
+        write.cmd("PUBLISH").arg("BEP").arg(key);
+    }
+    write
+}
+
+/// The reply Redis gives a command it refuses.
+fn refused(reply: &str) -> Value {
+    let value = redis::parse_redis_value(format!("-{reply}\r\n").as_bytes()).unwrap();
+    assert!(matches!(value, Value::ServerError(_)), "{value:?}");
+    value
+}
+
+fn connection_reset() -> RedisError {
+    RedisError::from(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "connection reset by peer",
+    ))
+}
+
+// A value in memory is one request: the SET and its change notice, not the
+// streamed path's temp key, chunk, length check and rename. The mock answers
+// exactly the requests listed, so a second one fails the test.
+#[nativelink_test]
+async fn update_oneshot_is_one_set_and_its_notice() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![MockCmd::with_values(
+            set_and_notice(EVENT_KEY, &data, None, true),
+            Ok(vec![Value::Okay, Value::Int(1)]),
+        )],
+        None,
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await
+}
+
+// With `key_ttl_s` the SET carries the TTL, counted from the write, as the
+// streamed path's EXPIRE after its rename does.
+#[nativelink_test]
+async fn update_oneshot_sets_the_store_ttl() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![MockCmd::with_values(
+            set_and_notice(EVENT_KEY, &data, Some(90), true),
+            Ok(vec![Value::Okay, Value::Int(1)]),
+        )],
+        Some(Duration::from_secs(90)),
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await
+}
+
+// Without a channel there is nothing to announce, and the key carries the
+// store's prefix as every other write's does.
+#[nativelink_test]
+async fn update_oneshot_without_a_channel_is_one_set() -> Result<(), Error> {
+    let data = Bytes::from_static(b"value");
+    let store = make_mock_store_with_prefix(
+        vec![MockCmd::with_values(
+            set_and_notice(&format!("prefix:{EVENT_KEY}"), &data, None, false),
+            Ok(vec![Value::Okay]),
+        )],
+        "prefix:".to_string(),
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await
+}
+
+#[nativelink_test]
+async fn update_oneshot_writes_nothing_for_the_empty_digest() -> Result<(), Error> {
+    let store = make_mock_store_with_channel(vec![], None).await;
+    store
+        .update_oneshot(ZERO_BYTE_DIGESTS[0], Bytes::new())
+        .await
+}
+
+// A failover mid-write sends the same SET again on the new connection, after
+// a pause that doubles.
+#[nativelink_test(start_paused = true)]
+async fn update_oneshot_retries_after_a_transient_error() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Err::<Vec<Value>, _>(connection_reset()),
+            ),
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Ok(vec![Value::Okay, Value::Int(1)]),
+            ),
+        ],
+        None,
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data.clone()).await
+}
+
+// A master that was demoted refuses the SET with READONLY; the write is sent
+// again, so its notice goes out twice, once from the replica that refused it.
+#[nativelink_test(start_paused = true)]
+async fn update_oneshot_retries_a_set_a_replica_refused() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Ok(vec![
+                    refused("READONLY You can't write against a read only replica."),
+                    Value::Int(0),
+                ]),
+            ),
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Ok(vec![Value::Okay, Value::Int(1)]),
+            ),
+        ],
+        None,
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await
+}
+
+// Attempts 0.2 s apart, doubling up to 2 s, until the deadline (20 s with
+// the default command timeout): thirteen, the last at 19 s. A fourteenth
+// would succeed, so a loop that outlives its deadline fails here.
+#[nativelink_test(start_paused = true)]
+async fn update_oneshot_retries_until_its_deadline() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let mut commands: Vec<MockCmd> = (0..13)
+        .map(|_| {
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Err::<Vec<Value>, _>(connection_reset()),
+            )
+        })
+        .collect();
+    commands.push(MockCmd::with_values(
+        set_and_notice(EVENT_KEY, &data, None, true),
+        Ok(vec![Value::Okay, Value::Int(1)]),
+    ));
+    let store = make_mock_store_with_channel(commands, None).await;
+    let start = tokio::time::Instant::now();
+    let err = store
+        .update_oneshot(EVENT_KEY, data)
+        .await
+        .expect_err("the deadline must end the write");
+    assert!(
+        err.to_string().contains(&format!(
+            "While writing {EVENT_KEY} in RedisStore::update_oneshot: no answer within 20s over 13 attempts"
+        )),
+        "{err:?}"
+    );
+    assert_eq!(start.elapsed(), Duration::from_secs(20));
+    Ok(())
+}
+
+/// Hands out one mock connection, and refuses to reconnect until `back_at`,
+/// as a Redis whose pod is being replaced does.
+struct ReconnectRefusedUntil {
+    connection: MockRedisConnection,
+    back_at: tokio::time::Instant,
+    script: redis::Script,
+}
+
+impl RedisManager<MockRedisConnection> for ReconnectRefusedUntil {
+    async fn get_connection(&self) -> Result<(MockRedisConnection, uuid::Uuid), Error> {
+        Ok((self.connection.clone(), uuid::Uuid::nil()))
+    }
+
+    async fn reconnect(
+        &self,
+        uuid: uuid::Uuid,
+    ) -> Result<(MockRedisConnection, uuid::Uuid), Error> {
+        if tokio::time::Instant::now() < self.back_at {
+            return Err(make_err!(
+                Code::Unavailable,
+                "Io: Connection refused (os error 111)"
+            ));
+        }
+        Ok((self.connection.clone(), uuid))
+    }
+
+    fn update_script(&self, key: &str) -> redis::ScriptInvocation<'_> {
+        self.script.key(key)
+    }
+
+    async fn psubscribe(&self, _pattern: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+// Redis goes away and comes back after 70 % of the 20 s deadline. Every
+// attempt and every reconnect before that fails; the attempt at 15 s lands.
+#[nativelink_test(start_paused = true)]
+async fn update_oneshot_lands_when_redis_returns_late_in_its_deadline() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let mut commands: Vec<MockCmd> = (0..10)
+        .map(|_| {
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Err::<Vec<Value>, _>(connection_reset()),
+            )
+        })
+        .collect();
+    commands.push(MockCmd::with_values(
+        set_and_notice(EVENT_KEY, &data, None, true),
+        Ok(vec![Value::Okay, Value::Int(1)]),
+    ));
+    let start = tokio::time::Instant::now();
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let store = RedisStore::new_from_builder_and_parts(
+        Some("BEP".to_string()),
+        mock_uuid_generator,
+        String::new(),
+        DEFAULT_READ_CHUNK_SIZE,
+        DEFAULT_MAX_CHUNK_UPLOADS_PER_UPDATE,
+        DEFAULT_SCAN_COUNT,
+        DEFAULT_MAX_PERMITS,
+        DEFAULT_MAX_COUNT_PER_CURSOR,
+        Duration::from_secs(4),
+        None,
+        rx,
+        ReconnectRefusedUntil {
+            connection: MockRedisConnection::new(commands),
+            back_at: start + Duration::from_secs(14),
+            script: redis::Script::new(LUA_VERSION_SET_SCRIPT),
+        },
+    )
+    .await?;
+    let writing = tokio::time::Instant::now();
+    store.update_oneshot(EVENT_KEY, data).await?;
+    // The timer wheel's millisecond ticks add a few milliseconds over ten pauses.
+    let waited = writing.elapsed();
+    assert!(
+        waited >= Duration::from_secs(15) && waited < Duration::from_millis(15_100),
+        "waited {waited:?}"
+    );
+    Ok(())
+}
+
+/// Hands out one mock connection, except that the first caller waits a
+/// minute for it, as a call stuck on a dead master does.
+struct FirstConnectionHangs {
+    connection: MockRedisConnection,
+    hung: core::sync::atomic::AtomicBool,
+    script: redis::Script,
+}
+
+impl RedisManager<MockRedisConnection> for FirstConnectionHangs {
+    async fn get_connection(&self) -> Result<(MockRedisConnection, uuid::Uuid), Error> {
+        if !self.hung.swap(true, core::sync::atomic::Ordering::SeqCst) {
+            sleep(Duration::from_mins(1)).await;
+        }
+        Ok((self.connection.clone(), uuid::Uuid::nil()))
+    }
+
+    async fn reconnect(
+        &self,
+        uuid: uuid::Uuid,
+    ) -> Result<(MockRedisConnection, uuid::Uuid), Error> {
+        Ok((self.connection.clone(), uuid))
+    }
+
+    fn update_script(&self, key: &str) -> redis::ScriptInvocation<'_> {
+        self.script.key(key)
+    }
+
+    async fn psubscribe(&self, _pattern: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+// With one client permit held by a call stuck on Redis for a minute (here an
+// existence check, which has no deadline), the write queued behind it waits
+// for the permit as long as it takes, then has its whole deadline for Redis:
+// it lands at 60 s instead of failing at 20 s without having sent anything.
+#[nativelink_test(start_paused = true)]
+async fn update_oneshot_deadline_starts_after_the_client_permit() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let store = RedisStore::new_from_builder_and_parts(
+        Some("BEP".to_string()),
+        mock_uuid_generator,
+        String::new(),
+        DEFAULT_READ_CHUNK_SIZE,
+        DEFAULT_MAX_CHUNK_UPLOADS_PER_UPDATE,
+        DEFAULT_SCAN_COUNT,
+        1,
+        DEFAULT_MAX_COUNT_PER_CURSOR,
+        Duration::from_secs(4),
+        None,
+        rx,
+        FirstConnectionHangs {
+            connection: MockRedisConnection::new(vec![
+                MockCmd::with_values(
+                    redis::pipe()
+                        .cmd("STRLEN")
+                        .arg("held")
+                        .cmd("EXISTS")
+                        .arg("held"),
+                    Ok(vec![Value::Int(0), Value::Boolean(false)]),
+                ),
+                MockCmd::with_values(
+                    set_and_notice("queued", &data, None, true),
+                    Ok(vec![Value::Okay, Value::Int(1)]),
+                ),
+            ]),
+            hung: core::sync::atomic::AtomicBool::new(false),
+            script: redis::Script::new(LUA_VERSION_SET_SCRIPT),
+        },
+    )
+    .await?;
+    let start = tokio::time::Instant::now();
+    let (held, queued) = futures::join!(store.has("held"), async {
+        sleep(Duration::from_millis(1)).await;
+        store.update_oneshot("queued", data.clone()).await
+    });
+    assert_eq!(held?, None);
+    queued?;
+    assert!(start.elapsed() >= Duration::from_mins(1));
+    Ok(())
+}
+
+// A SET Redis refuses for good (here a full Redis with noeviction) fails the
+// write at once; the next request would succeed, so a retry fails the test.
+#[nativelink_test]
+async fn update_oneshot_fails_when_redis_refuses_the_set() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Ok(vec![
+                    refused("OOM command not allowed when used memory > 'maxmemory'."),
+                    Value::Int(1),
+                ]),
+            ),
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Ok(vec![Value::Okay, Value::Int(1)]),
+            ),
+        ],
+        None,
+    )
+    .await;
+    let err = store
+        .update_oneshot(EVENT_KEY, data)
+        .await
+        .expect_err("a refused SET must fail the write");
+    assert!(err.to_string().contains("OOM"), "{err:?}");
+    Ok(())
+}
+
+// A notice Redis refuses does not undo a SET that landed: the write stands
+// and the refusal is logged, as on the streamed path.
+#[nativelink_test]
+async fn update_oneshot_keeps_a_write_whose_notice_was_refused() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![MockCmd::with_values(
+            set_and_notice(EVENT_KEY, &data, None, true),
+            Ok(vec![
+                Value::Okay,
+                refused("NOPERM User has no permissions to access the 'BEP' channel"),
+            ]),
+        )],
+        None,
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await?;
+    assert!(logs_contain("Could not publish a change notice"));
+    Ok(())
+}
+
+// In cluster mode redis-rs refuses the pair before sending it unless the key
+// and the channel hash to one slot. The SET then goes alone and the notice
+// after it, two requests instead of one.
+#[nativelink_test]
+async fn update_oneshot_sends_the_notice_apart_when_cluster_slots_differ() -> Result<(), Error> {
+    let data = Bytes::from_static(b"event");
+    let store = make_mock_store_with_channel(
+        vec![
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, true),
+                Err::<Vec<Value>, _>(RedisError::from((
+                    redis::ErrorKind::Server(redis::ServerErrorKind::CrossSlot),
+                    "Received crossed slots in pipeline",
+                ))),
+            ),
+            MockCmd::with_values(
+                set_and_notice(EVENT_KEY, &data, None, false),
+                Ok(vec![Value::Okay]),
+            ),
+            MockCmd::new(
+                redis::cmd("PUBLISH").arg("BEP").arg(EVENT_KEY),
+                Ok(Value::Int(1)),
+            ),
+        ],
+        None,
+    )
+    .await;
+    store.update_oneshot(EVENT_KEY, data).await
+}
+
+// A master that takes the connection and never answers fails the write
+// within twice the command timeout, retries included, as the staged write
+// did: one attempt times out, the next is cut short by the deadline.
+#[nativelink_test]
+async fn update_oneshot_fails_within_its_deadline_when_redis_never_answers() -> Result<(), Error> {
+    let port = make_fake_redis().await;
+    let store = RedisStore::new_standard(RedisSpec {
+        addresses: vec![format!("redis://127.0.0.1:{port}/")],
+        command_timeout_ms: 1000,
+        ..Default::default()
+    })
+    .await?;
+    let start = std::time::Instant::now();
+    let err = store
+        .update_oneshot(EVENT_KEY, Bytes::from_static(b"event"))
+        .await
+        .expect_err("a master that never answers must fail the write");
+    let waited = start.elapsed();
+    assert_eq!(err.code, Code::DeadlineExceeded, "{err:?}");
+    assert!(err.to_string().contains("over 2 attempts"), "{err:?}");
+    assert!(
+        waited < Duration::from_millis(2_500),
+        "waited {waited:?} past the 2 s deadline"
+    );
     Ok(())
 }

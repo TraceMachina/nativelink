@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod abort;
 pub mod action_messages;
 pub mod adaptive_permits;
 pub mod buf_channel;
@@ -33,6 +34,7 @@ pub mod origin_event;
 pub mod origin_event_publisher;
 pub mod platform_properties;
 pub mod proto_stream_utils;
+pub mod rep_max_cdc;
 pub mod resource_info;
 pub mod retry;
 pub mod shutdown_guard;

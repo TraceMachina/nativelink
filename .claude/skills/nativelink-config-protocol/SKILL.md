@@ -15,7 +15,7 @@ Check:
 
 - `nativelink-config/` for config structs and serialization behavior.
 - `nativelink-config/examples/` for JSON5 examples.
-- `deployment-examples/`, `deploy/`, `kubernetes/`, and `templates/` for user-facing config samples.
+- `deployment-examples/`, `deploy/`, and `templates/` for user-facing config samples.
 - Tests that load example config files.
 
 Preserve compatibility where practical:

@@ -17,7 +17,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use nativelink_config::schedulers::{
-    PlatformPropertyReplacement, PropertyModification, PropertyModifierSpec,
+    PlatformPropertyConditionalAddition, PlatformPropertyReplacement, PropertyModification,
+    PropertyModifierSpec,
 };
 use nativelink_error::{Error, ResultExt};
 use nativelink_metric::{MetricsComponent, RootMetricsComponent};
@@ -78,10 +79,14 @@ impl PropertyModifierScheduler {
         for modification in &self.modifications {
             match modification {
                 PropertyModification::Remove(name)
-                | PropertyModification::Replace(PlatformPropertyReplacement { name, .. }) => {
+                | PropertyModification::Replace(PlatformPropertyReplacement { name, .. })
+                | PropertyModification::AddWhenPresent(PlatformPropertyConditionalAddition {
+                    when_present: name,
+                    ..
+                }) => {
                     known_properties.insert(name.clone());
                 }
-                PropertyModification::Add(_) => (),
+                PropertyModification::Add(_) | PropertyModification::Default(_) => (),
             }
         }
         let final_known_properties: Vec<String> = known_properties.into_iter().collect();
@@ -104,6 +109,23 @@ impl PropertyModifierScheduler {
                     action_info_mut
                         .platform_properties
                         .insert(addition.name.clone(), addition.value.clone());
+                }
+                PropertyModification::Default(addition) => {
+                    action_info_mut
+                        .platform_properties
+                        .entry(addition.name.clone())
+                        .or_insert_with(|| addition.value.clone());
+                }
+                PropertyModification::AddWhenPresent(addition) => {
+                    if action_info_mut
+                        .platform_properties
+                        .get(&addition.when_present)
+                        .is_some_and(|value| !value.is_empty())
+                    {
+                        action_info_mut
+                            .platform_properties
+                            .insert(addition.name.clone(), addition.value.clone());
+                    }
                 }
                 PropertyModification::Remove(name) => {
                     action_info_mut.platform_properties.remove(name);

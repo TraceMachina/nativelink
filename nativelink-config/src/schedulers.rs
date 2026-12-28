@@ -147,6 +147,33 @@ pub struct SimpleSpec {
     /// enforce stricter matching.
     pub supported_platform_properties: Option<HashMap<String, PropertyType>>,
 
+    /// Property requirements a queued action drops once it has waited. When
+    /// the scheduler matches a queued action that carries the property
+    /// `name` (with `value`, when that is set) and has been queued for
+    /// `after_s` seconds or more, it matches the action as if the property
+    /// were not there, so any worker that fits the rest of the action can
+    /// take it. Nothing is written back: the stored action and the demand
+    /// listing of the admin API keep the property.
+    ///
+    /// The wait runs from when the action was first queued, the time
+    /// `unsatisfiable_action_timeout_s` also measures from, so an action
+    /// queued again after its worker was lost is usually past it. While one
+    /// of these requirements holds, `unsatisfiable_action_timeout_s` judges
+    /// the action as if it had lapsed, so the property alone never fails it.
+    ///
+    /// Meant for a property that a `property_modifier` adds and that is not
+    /// listed in `supported_platform_properties`: until the requirement
+    /// lapses, workers that advertise another value of the property do not
+    /// take the action, and workers that do not advertise it at all do.
+    /// Once it lapses the action can run on any pool that fits the rest of
+    /// it, so a property used here must not also be what fences other pools.
+    ///
+    /// Example: `[{ "name": "pool-role", "value": "persistent-workers", "after_s": 180 }]`
+    ///
+    /// Default: empty (no requirement lapses)
+    #[serde(default)]
+    pub expiring_requirements: Vec<ExpiringRequirement>,
+
     /// The amount of time to retain completed actions for in case
     /// a `WaitExecution` is called after the action has completed.
     /// Default: 60 seconds
@@ -365,16 +392,25 @@ pub struct SimpleSpec {
     /// then fills the room that opens with newer, smaller actions, so no
     /// worker ever drains for it. With this set, once such an action has
     /// waited `hold_after_s` and fits no busy worker until more than one
-    /// of that worker's actions finish (one finishing would make room for
-    /// an action that is only waiting its turn), the scheduler picks a
-    /// worker that would fit it idle and offers it nothing else until a
-    /// worker takes the action, it leaves the queue, or `max_hold_s`
-    /// passes. An action no connected worker would fit even idle gets no
-    /// hold. Each scheduler replica holds only workers connected to it;
-    /// replicas sharing a queue take turns per action, by a hash of the
-    /// action over the replicas whose workers would fit it as the fleet
-    /// census last read them, so one worker is held for it fleet-wide.
-    /// While a replica cannot read the census it holds on its own.
+    /// of that worker's actions finish, the scheduler picks a worker that
+    /// would fit it idle and offers it nothing else until a worker takes
+    /// the action, it leaves the queue, or `max_hold_s` passes. An action
+    /// one completion would make room for is waiting its turn and gets no
+    /// hold while turns are given. It gets one once the turn is not
+    /// coming: some worker that could run it has, since the action had
+    /// waited `hold_after_s`, given actions that joined the queue later
+    /// and are no more urgent enough room to have held it, whether they
+    /// joined before that moment or after. That is the case for every
+    /// queued action of a size while one of that size still runs
+    /// somewhere. An action no connected worker would fit even idle gets
+    /// no hold. Each scheduler replica holds only workers connected to
+    /// it; replicas sharing a queue take turns per action, by a hash of
+    /// the action over the replicas whose workers would fit it as the
+    /// fleet census last read them, so one worker is held for it
+    /// fleet-wide. A replica whose own workers go on giving such room
+    /// away while the turn is another's holds for the action itself once
+    /// that replica has had `max_hold_s` to. While a replica cannot read
+    /// the census it holds on its own.
     /// Default: unset (off)
     #[serde(default)]
     pub reservation_hold: Option<ReservationHoldSpec>,
@@ -443,6 +479,22 @@ pub struct SimpleSpec {
     pub fallback_match_interval_s: i64,
 }
 
+impl SimpleSpec {
+    /// The spec an empty `simple` section gives: `Default` plus what serde
+    /// fills in for a field left out. `Default` alone leaves the executing
+    /// sweep and the fallback matching pass off, which no config does;
+    /// whatever wants production's scheduler starts here.
+    #[must_use]
+    pub fn from_config_defaults() -> Self {
+        Self {
+            executing_sweep_interval_s: default_executing_sweep_interval_s(),
+            worker_match_logging_interval_s: default_worker_match_logging_interval_s(),
+            fallback_match_interval_s: default_fallback_match_interval_s(),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize, Debug)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
@@ -500,6 +552,16 @@ pub struct GrpcSpec {
     /// build metadata) are always forwarded.
     #[serde(default)]
     pub forward_headers: Vec<String>,
+
+    /// Seconds to wait for the upstream to answer a call, or to start the
+    /// stream of an Execute or `WaitExecution`, before giving it up. A
+    /// `WaitExecution` or capabilities call given up is tried again. An
+    /// Execute is not, since the upstream may have queued it already and
+    /// an action with `do_not_cache` set would run twice; the client gets
+    /// `DeadlineExceeded` instead.
+    /// Default: 30 seconds
+    #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
+    pub answer_timeout_s: u64,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -542,11 +604,33 @@ pub struct PlatformPropertyReplacement {
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct PlatformPropertyConditionalAddition {
+    /// The property whose presence is the condition. It is left as it is.
+    pub when_present: String,
+    /// The name of the property to add.
+    pub name: String,
+    /// The value to assign to the property.
+    pub value: String,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub enum PropertyModification {
     /// Add a property to the action properties.
     Add(PlatformPropertyAddition),
+    /// Add a property only when the action does not set it, keeping the
+    /// action's own value when it does.
+    Default(PlatformPropertyAddition),
+    /// Add a property, overwriting the action's own value, when the action
+    /// carries `when_present` with a value that is not empty. For example,
+    /// `{ "when_present": "persistentWorkerKey", "name": "pool-role",
+    /// "value": "persistent-workers" }` followed by a `default` of
+    /// `pool-role` to `general` marks every action with the kind of worker
+    /// it should go to.
+    AddWhenPresent(PlatformPropertyConditionalAddition),
     /// Remove a named property from the action.
     Remove(String),
     /// If a property is found, then replace it with another one.
@@ -574,6 +658,10 @@ const fn default_historical_resource_refresh_interval_s() -> u64 {
 
 const fn default_historical_resource_headroom_percent() -> u64 {
     20
+}
+
+const fn default_historical_resource_mnemonic_fallback() -> bool {
+    true
 }
 
 const fn default_historical_resource_window_days() -> u64 {
@@ -671,6 +759,40 @@ const fn default_memory_escalation_max_steps() -> u64 {
 
 const fn default_memory_escalation_percent() -> u64 {
     200
+}
+
+/// A property requirement that a queued action drops once it has waited.
+/// See `expiring_requirements`.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct ExpiringRequirement {
+    /// The name of the property.
+    pub name: String,
+    /// Only this value of the property lapses.
+    /// Default: unset (any value lapses)
+    #[serde(default)]
+    pub value: Option<String>,
+    /// Seconds from when the action was queued until the requirement lapses.
+    /// At most ten years.
+    #[serde(deserialize_with = "convert_expiring_after_s")]
+    pub after_s: u64,
+}
+
+/// The longest `after_s`: far beyond any queue wait, and far short of
+/// overflowing a timestamp.
+const MAX_EXPIRING_AFTER_S: u64 = 10 * 365 * 24 * 60 * 60;
+
+fn convert_expiring_after_s<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u64, D::Error> {
+    let after_s: u64 = convert_duration_with_shellexpand(deserializer)?;
+    if after_s > MAX_EXPIRING_AFTER_S {
+        return Err(serde::de::Error::custom(format!(
+            "after_s of {after_s} is above the limit of {MAX_EXPIRING_AFTER_S} seconds (ten years)"
+        )));
+    }
+    Ok(after_s)
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, Copy)]
@@ -834,6 +956,14 @@ fn default_disk_property_name_for_hints() -> String {
     "disk_kb".to_string()
 }
 
+fn default_gpu_property_name_for_hints() -> String {
+    "gpu_count".to_string()
+}
+
+fn default_gpu_memory_property_name_for_hints() -> String {
+    "gpu_memory_kb".to_string()
+}
+
 /// A named point on the fleet's size ladder. List them ascending; each
 /// should dominate the one before on every dimension it names. A zero
 /// leaves that dimension alone.
@@ -855,6 +985,27 @@ pub struct SizeClassSpec {
     /// Value for `disk_property_name`, in KiB.
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub disk_kb: u64,
+
+    /// Value for `gpu_property_name`, on the scale the workers advertise:
+    /// whole devices, or shares of one where a fleet counts a device in
+    /// parts. A share is never measured, so it plays no part in choosing a
+    /// class for a measured action. It reaches an action three ways: a
+    /// hints-file entry that names this class, one of the rules that pick a
+    /// class for an action (`class_by_mnemonic`, `class_by_timeout`,
+    /// `default_class`), or, for a class that also names `gpu_memory_kb`,
+    /// being the class an action's measured device memory fits.
+    #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
+    pub gpu_count: u64,
+
+    /// Value for `gpu_memory_property_name`, in KiB: the device memory of
+    /// the slice of a GPU this class stands for. A class that names it is
+    /// chosen only for an action that was measured holding device memory,
+    /// as the smallest such class that holds what it held, and a class that
+    /// does not name it is chosen only for an action that was not. Past the
+    /// largest such class the measured number stands by itself, so the
+    /// action is offered only to a worker advertising that much.
+    #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
+    pub gpu_memory_kb: u64,
 }
 
 /// A class for actions whose timeout is at least `min_timeout_s`. Bazel's
@@ -878,6 +1029,20 @@ pub struct HistoricalResourceSpec {
     /// interval. In learning mode the file is only a startup seed.
     #[serde(default)]
     pub learn_from_workers: bool,
+
+    /// Whether an action that nothing more specific sizes takes the size of
+    /// its mnemonic alone, across every target. For a broad mnemonic such as
+    /// `TestRunner` that is the size of the heaviest targets, which a new
+    /// target reserves until it has been measured itself. False skips that
+    /// step, in the learned sizes and in `hints_file` alike: the action goes
+    /// to `class_by_mnemonic`, `class_by_timeout`, `default_class` or
+    /// `cold_start`. Set one of those with it, or the action reserves
+    /// nothing. An action whose client names a mnemonic and no target is
+    /// learned by its mnemonic only, so with false it always takes those
+    /// rules.
+    /// Default: true
+    #[serde(default = "default_historical_resource_mnemonic_fallback")]
+    pub mnemonic_fallback: bool,
 
     /// JSON hints file. With learning disabled, reload it at `refresh_interval_s`
     /// and preserve the last usable hints if a reload fails. In learning mode,
@@ -954,7 +1119,8 @@ pub struct HistoricalResourceSpec {
     /// under the prefix if the store supports listing. Only one history is
     /// restored, never merged. Use a separate store prefix for each logical
     /// scheduler. Fallback scans at most 128 keys; retire old keys with a TTL.
-    /// Version 3 snapshots use wide histogram counters; older snapshots are
+    /// Version 4 snapshots add device memory, and version 3 snapshots still
+    /// load, without any. Version 3 uses wide histogram counters; older snapshots are
     /// skipped with a warning. Give the store eviction or a TTL for retired
     /// replica keys. It must support string keys; startup probes write/read.
     /// Ignored when `learn_from_workers` is false. Unset means memory only.
@@ -1006,6 +1172,49 @@ pub struct HistoricalResourceSpec {
     )]
     pub disk_property_name: String,
 
+    /// Platform property name used for GPU minimums, on the scale the
+    /// workers advertise. Declared as `minimum` on the nested scheduler,
+    /// like the CPU name.
+    ///
+    /// A share of a device is stated, never measured. It comes from a
+    /// hints-file entry carrying `gpu_count` (or naming a class that does)
+    /// while the file is what sizes actions, and otherwise from the class
+    /// the cold-start rules name for the action, which is applied even when
+    /// the other dimensions were learned. A value the client sent is never
+    /// lowered, and a class rule fills the property only when it is absent.
+    /// With `learn_from_workers`, a `gpu_count` in the hints file is not
+    /// seeded. An action measured holding device memory also takes the
+    /// share of the class that memory fits; see `gpu_memory_property_name`.
+    /// Default: `gpu_count`
+    #[serde(
+        default = "default_gpu_property_name_for_hints",
+        deserialize_with = "convert_string_with_shellexpand"
+    )]
+    pub gpu_property_name: String,
+
+    /// Platform property name used for device memory minimums, expressed in
+    /// KiB. Declared as `minimum` on the nested scheduler, like the CPU
+    /// name, and advertised by each worker as the device memory it holds.
+    ///
+    /// Unlike the share it is learned, where something measures it. A
+    /// worker reads no device itself: whatever wraps an action reports the
+    /// peak it held through the side channel file (`peak_gpu_memory_kb`),
+    /// and the scheduler reserves the most any run in the window held, plus
+    /// `headroom_percent`. With classes that name `gpu_memory_kb`, the
+    /// action takes the smallest one that holds it, with that class's
+    /// `gpu_count`. A measurement is reserved only when a class names
+    /// `gpu_memory_kb`: with no such class, or with no classes at all, it
+    /// is recorded and nothing is asked, since nothing says a worker
+    /// advertises device memory. A hints-file entry may state
+    /// `gpu_memory_kb` while the file is what sizes actions, and a stated
+    /// number is applied as written.
+    /// Default: `gpu_memory_kb`
+    #[serde(
+        default = "default_gpu_memory_property_name_for_hints",
+        deserialize_with = "convert_string_with_shellexpand"
+    )]
+    pub gpu_memory_property_name: String,
+
     /// The fleet's size ladder. A hint may name a `class` instead of
     /// numbers, and the cold-start policy below picks one for actions no
     /// hint matches. Empty means raw numbers only.
@@ -1036,6 +1245,107 @@ pub struct HistoricalResourceSpec {
     #[serde(default)]
     pub cold_start: Option<ColdStartSpec>,
 
+    /// Places an action whose inputs are large on a worker that has run it
+    /// before, so the worker finds most of those inputs in its local store
+    /// instead of downloading them again. Requires `learn_from_workers`:
+    /// what each worker fetched is learned from the usage it reports.
+    ///
+    /// Worker affinity is licensed under the Business Source License 1.1
+    /// and requires an enterprise license agreement for shared, production
+    /// or commercial use; see `nativelink-scheduler/src/worker_affinity.rs`.
+    /// Unset turns it off.
+    #[serde(default)]
+    pub worker_affinity: Option<WorkerAffinitySpec>,
+
     /// The nested scheduler to use after applying resource hints.
     pub scheduler: Box<SchedulerSpec>,
+}
+
+const fn default_worker_affinity_candidates() -> usize {
+    3
+}
+
+const fn default_worker_affinity_min_input_bytes() -> u64 {
+    1 << 30
+}
+
+const fn default_worker_affinity_max_wait_s() -> u64 {
+    60
+}
+
+const fn default_worker_affinity_max_keys() -> usize {
+    100_000
+}
+
+/// Worker affinity for actions with large inputs, under
+/// `historical_resource`. Licensed under the Business Source License 1.1;
+/// see `worker_affinity`.
+///
+/// An action's key is its target and mnemonic, or its command when the
+/// client names no target; never a mnemonic alone, which would send a whole
+/// class of actions to the same few workers. A key whose runs on workers
+/// that had not run it fetched at least `min_input_bytes` from the CAS is
+/// offered first to at most `candidates` workers that could take it: the
+/// ones that ran it most recently, then, to fill the set, workers chosen by
+/// a stable hash of the key, so repeated runs converge on the same few.
+/// When none of them is free and another worker is, the action waits only
+/// if one of them holds its inputs, and never longer than `max_wait_s` nor
+/// longer than its inputs took to fetch on a cold worker, since waiting
+/// longer than the download it saves is a loss. After that any worker that
+/// can run it may take it.
+#[derive(Deserialize, Serialize, Debug, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct WorkerAffinitySpec {
+    /// The most workers an action is preferred on. 1 to 16.
+    /// Default: 3
+    #[serde(
+        default = "default_worker_affinity_candidates",
+        deserialize_with = "convert_numeric_with_shellexpand"
+    )]
+    pub candidates: usize,
+
+    /// The input bytes a key's runs on cold workers must fetch from the CAS
+    /// for the key to get affinity. Bytes already in the worker's local
+    /// store do not count, so a toolchain every worker holds does not turn
+    /// it on. Only runs on workers that had not run the key measure it, each
+    /// new one weighing half: a warm worker reporting few bytes is the
+    /// affinity working and must not switch it off.
+    /// Default: 1 GiB
+    #[serde(
+        default = "default_worker_affinity_min_input_bytes",
+        deserialize_with = "convert_data_size_with_shellexpand"
+    )]
+    pub min_input_bytes: u64,
+
+    /// The longest an action waits for a preferred worker while another
+    /// could run it, counted from when it was last queued. Also capped by
+    /// the key's input fetch time on cold workers. Zero never waits: a
+    /// preferred worker is chosen only when one is free.
+    /// Default: 60 seconds
+    #[serde(
+        default = "default_worker_affinity_max_wait_s",
+        deserialize_with = "convert_duration_with_shellexpand"
+    )]
+    pub max_wait_s: u64,
+
+    /// The most keys remembered; the least recently run is forgotten first.
+    /// A key not run within the resource window is forgotten as well.
+    /// Default: 100000
+    #[serde(
+        default = "default_worker_affinity_max_keys",
+        deserialize_with = "convert_numeric_with_shellexpand"
+    )]
+    pub max_keys: usize,
+}
+
+impl Default for WorkerAffinitySpec {
+    fn default() -> Self {
+        Self {
+            candidates: default_worker_affinity_candidates(),
+            min_input_bytes: default_worker_affinity_min_input_bytes(),
+            max_wait_s: default_worker_affinity_max_wait_s(),
+            max_keys: default_worker_affinity_max_keys(),
+        }
+    }
 }

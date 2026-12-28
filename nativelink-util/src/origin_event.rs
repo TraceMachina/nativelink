@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use base64::Engine;
@@ -19,11 +20,16 @@ use base64::prelude::BASE64_STANDARD_NO_PAD;
 use nativelink_error::Error;
 use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use nativelink_proto::com::github::trace_machina::nativelink::events::{
-    Event, event, request_event, response_event, stream_event,
+    Event, OriginEvent, event, request_event, response_event, stream_event,
 };
 use prost::Message;
 use rand::RngCore;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+use tracing::{info, warn};
+
+use crate::metrics::record_origin_events_dropped;
 
 static NODE_ID: OnceLock<[u8; 6]> = OnceLock::new();
 
@@ -111,6 +117,100 @@ pub fn get_node_id(event: Option<&Event>) -> [u8; 6] {
     node_id[0] = (node_id[0] & 0xF0) | event_id[0];
     node_id[1] = event_id[1];
     node_id
+}
+
+/// The kind of a scheduler start event, as [`origin_event_kind`] names it.
+pub const KIND_SCHEDULER_START_EXECUTE: &str = "scheduler_start_execute";
+
+/// The kind of an origin event as a metric attribute. The scheduler emits
+/// three kinds; every other event shares one value, so the attribute stays
+/// bounded.
+pub const fn origin_event_kind(event: Option<&Event>) -> &'static str {
+    let Some(event) = event else {
+        return "other";
+    };
+    match &event.event {
+        Some(event::Event::Request(request)) => match request.event {
+            Some(request_event::Event::SchedulerStartExecute(_)) => KIND_SCHEDULER_START_EXECUTE,
+            _ => "other",
+        },
+        Some(event::Event::Response(response)) => match response.event {
+            Some(response_event::Event::ActionResourceUsage(_)) => "action_resource_usage",
+            Some(response_event::Event::ActionAttemptEnded(_)) => "action_attempt_ended",
+            _ => "other",
+        },
+        _ => "other",
+    }
+}
+
+/// One line per run of drops, not one per event.
+static DROPPING: AtomicBool = AtomicBool::new(false);
+
+fn note_queued() {
+    if DROPPING.load(Ordering::Relaxed) && DROPPING.swap(false, Ordering::Relaxed) {
+        info!("Origin events are being queued again");
+    }
+}
+
+fn note_dropped(reason: &'static str, kind: &'static str) {
+    record_origin_events_dropped(reason, kind, 1);
+    if !DROPPING.swap(true, Ordering::Relaxed) {
+        warn!(
+            reason,
+            kind, "Dropping origin events; telemetry.origin_events.dropped counts them"
+        );
+    }
+}
+
+/// Hands an event to the publisher without waiting and says whether it was
+/// queued. Origin events are telemetry: a queue that is full because the
+/// event store is slow must not hold the scheduler, so the event is dropped
+/// and counted instead.
+pub fn publish_origin_event(tx: &mpsc::Sender<OriginEvent>, origin_event: OriginEvent) -> bool {
+    let kind = origin_event_kind(origin_event.event.as_ref());
+    match tx.try_send(origin_event) {
+        Ok(()) => {
+            note_queued();
+            true
+        }
+        Err(err) => {
+            note_dropped(
+                match err {
+                    TrySendError::Full(_) => "full",
+                    TrySendError::Closed(_) => "closed",
+                },
+                kind,
+            );
+            false
+        }
+    }
+}
+
+/// Takes an event's place in the publisher's queue before the work the
+/// event reports, without waiting. With the place in hand the event cannot
+/// be dropped afterwards, so its id can be given out as the parent of later
+/// events. `None`, counted as a dropped event of `kind`, when the queue has
+/// no room.
+pub fn reserve_origin_event<'a>(
+    tx: &'a mpsc::Sender<OriginEvent>,
+    kind: &'static str,
+) -> Option<mpsc::Permit<'a, OriginEvent>> {
+    match tx.try_reserve() {
+        Ok(place) => {
+            note_queued();
+            Some(place)
+        }
+        Err(err) => {
+            note_dropped(
+                match err {
+                    TrySendError::Full(()) => "full",
+                    TrySendError::Closed(()) => "closed",
+                },
+                kind,
+            );
+            None
+        }
+    }
 }
 
 fn serialize_request_metadata<S>(

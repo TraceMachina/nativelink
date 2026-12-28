@@ -19,8 +19,10 @@ use std::path::{Path, PathBuf};
 
 use nativelink_error::{Code, Error, ResultExt, error_if, make_err};
 use tokio::fs;
+
+pub use crate::fs::sys::clone_file_pristine;
 #[cfg(target_os = "macos")]
-use tracing::debug;
+pub use crate::fs::sys::file_metadata_for_tests;
 
 /// Which kernel mechanism actually materialized the destination tree.
 /// Returned by [`hardlink_directory_tree`] so callers can record per-hit
@@ -91,50 +93,8 @@ pub async fn hardlink_directory_tree(src_dir: &Path, dst_dir: &Path) -> Result<C
         dst_dir.display()
     );
 
-    #[cfg(target_os = "macos")]
-    {
-        // clonefile(2) requires dst's parent to exist but dst itself must NOT
-        // exist. Make sure the parent is present without creating dst. The
-        // non-macOS fallback path below creates dst (and any missing parents)
-        // itself via `fs::create_dir_all(dst_dir)`, so this pre-step is only
-        // needed for the clonefile case.
-        if let Some(parent) = dst_dir.parent() {
-            fs::create_dir_all(parent).await.err_tip(|| {
-                format!(
-                    "Failed to create parent of destination: {}",
-                    parent.display()
-                )
-            })?;
-        }
-
-        match try_clonefile(src_dir, dst_dir).await {
-            Ok(()) => {
-                // `clonefile(2)` copies the source's modes verbatim. A
-                // directory cache entry locked down by
-                // `set_readonly_recursive` already has writable directories
-                // (0o755) and read-only files (0o555), so the clone is
-                // immediately usable: the worker can create declared outputs
-                // at any nested path and the hardlinked inputs stay
-                // immutable. No per-directory chmod walk is needed. The root
-                // is still chmod'd here as a defensive guarantee for callers
-                // that pass a source whose root was not pre-marked writable.
-                chmod_dir_writable(dst_dir)
-                    .await
-                    .err_tip(|| "Failed to chmod cloned tree root")?;
-                return Ok(CloneMethod::Clonefile);
-            }
-            Err(e) => {
-                debug!(
-                    src = %src_dir.display(),
-                    dst = %dst_dir.display(),
-                    error = %e,
-                    "clonefile failed, falling back to per-file hardlinks"
-                );
-                // clonefile(2) is atomic — on failure dst should not exist —
-                // but be defensive in case a partial tree was left behind.
-                let _cleanup = fs::remove_dir_all(dst_dir).await;
-            }
-        }
+    if crate::fs::sys::try_clone_dir_tree(src_dir, dst_dir).await? {
+        return Ok(CloneMethod::Clonefile);
     }
 
     // Create the root destination directory
@@ -144,93 +104,11 @@ pub async fn hardlink_directory_tree(src_dir: &Path, dst_dir: &Path) -> Result<C
             dst_dir.display()
         )
     })?;
-    chmod_dir_0o755(dst_dir).await?;
+    crate::fs::ensure_dir_writable_mode(dst_dir).await?;
 
     // Recursively hardlink the directory tree
     hardlink_directory_tree_recursive(src_dir, dst_dir).await?;
     Ok(CloneMethod::Hardlink)
-}
-
-/// Sets `dir` to mode 0o755 on unix; no-op elsewhere. The per-file hardlink
-/// walk creates destination directories fresh with `create_dir`, whose mode
-/// is `0o777 & !umask` — under a restrictive umask (027/077) combined with
-/// run-as-different-uid sandboxing that yields intermittent `EACCES` on the
-/// materialized tree. An explicit chmod keeps the documented "directories
-/// are 0o755" invariant umask-independent. (The macOS `clonefile` path is
-/// unaffected: it copies the source's modes verbatim, and cache-entry
-/// sources are built at 0o755.)
-async fn chmod_dir_0o755(dir: &Path) -> Result<(), Error> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
-            .await
-            .err_tip(|| format!("Failed to set directory mode: {}", dir.display()))?;
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
-}
-
-/// Recursively clones a directory tree using APFS `clonefile(2)`. On success
-/// the destination shares data blocks with the source via copy-on-write; the
-/// operation is O(1) in tree size regardless of file count.
-///
-/// Returns `Err` on EXDEV (cross-volume), ENOTSUP (filesystem doesn't support
-/// clones), or any other errno; callers are expected to fall back to per-file
-/// hardlinks.
-#[cfg(target_os = "macos")]
-async fn try_clonefile(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    // From <sys/clonefile.h>: don't follow symlinks at the top level. Symlinks
-    // *within* the cloned tree are cloned as symlinks regardless. The `libc`
-    // crate exposes `clonefile` but not this flag constant.
-    const CLONE_NOFOLLOW: u32 = 0x0001;
-
-    let src_c = CString::new(src.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "src path contains interior NUL byte",
-        )
-    })?;
-    let dst_c = CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "dst path contains interior NUL byte",
-        )
-    })?;
-
-    crate::spawn_blocking!("clonefile", move || {
-        // SAFETY: clonefile(2) takes two NUL-terminated C strings and a flag
-        // word. Both CStrings are owned by this closure for the duration of
-        // the call, so the pointers stay valid.
-        let res = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) };
-        if res == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    })
-    .await
-    .map_err(std::io::Error::other)?
-}
-
-/// Sets the directory `dir`'s mode to 0o755 so callers can create new
-/// entries inside it. Used after `clonefile(2)` on the materialized
-/// destination root as a defensive guarantee: a directory cache entry locked
-/// down by [`set_readonly_recursive`] already has writable directories, so
-/// for those callers this is a no-op, but it keeps `hardlink_directory_tree`
-/// correct for any source whose root was not pre-marked writable. Existing
-/// entries inside `dir` are intentionally left at their cloned perms — files
-/// stay read-only (the hermeticity contract), directories stay writable.
-#[cfg(target_os = "macos")]
-async fn chmod_dir_writable(dir: &Path) -> Result<(), Error> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
-        .await
-        .err_tip(|| format!("Failed to chmod {} to 0o755", dir.display()))
 }
 
 /// Internal recursive function to hardlink directory contents
@@ -277,34 +155,20 @@ fn hardlink_directory_tree_recursive<'a>(
                     .await
                     .err_tip(|| format!("Failed to read symlink: {}", entry_path.display()))?;
 
-                #[cfg(unix)]
-                fs::symlink(&target, &dst_path)
+                crate::fs::symlink(&target, &dst_path)
                     .await
                     .err_tip(|| format!("Failed to create symlink: {}", dst_path.display()))?;
-
-                #[cfg(windows)]
-                {
-                    if target.is_dir() {
-                        fs::symlink_dir(&target, &dst_path).await.err_tip(|| {
-                            format!("Failed to create directory symlink: {}", dst_path.display())
-                        })?;
-                    } else {
-                        fs::symlink_file(&target, &dst_path).await.err_tip(|| {
-                            format!("Failed to create file symlink: {}", dst_path.display())
-                        })?;
-                    }
-                }
             } else if metadata.is_dir() {
                 // Create subdirectory and recurse
                 fs::create_dir(&dst_path)
                     .await
                     .err_tip(|| format!("Failed to create directory: {}", dst_path.display()))?;
-                chmod_dir_0o755(&dst_path).await?;
+                crate::fs::ensure_dir_writable_mode(&dst_path).await?;
 
                 hardlink_directory_tree_recursive(&entry_path, &dst_path).await?;
             } else if metadata.is_file() {
                 // Hardlink the file
-                fs::hard_link(&entry_path, &dst_path)
+                crate::fs::hard_link(&entry_path, &dst_path)
                     .await
                     .err_tip(|| {
                         format!(
@@ -393,54 +257,11 @@ fn set_readonly_one_path(
         // accepts the nested output files Bazel actions declare, with no
         // separate per-materialization chmod walk.
         if metadata.is_dir() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = metadata.permissions();
-                perms.set_mode(0o755);
-
-                fs::set_permissions(&path, perms)
-                    .await
-                    .err_tip(|| format!("Failed to set permissions for: {}", path.display()))?;
-            }
-
-            // On Windows directories are already writable; clearing the
-            // read-only attribute here would be a no-op, so leave them alone.
-
-            return Ok(());
+            return crate::fs::ensure_dir_writable_mode(&path).await;
         }
 
         // Set the file to read-only.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = metadata.permissions();
-
-            // Files get r-xr-xr-x (0o555): read and execute for everyone,
-            // write for no one. Files use 0o555 rather than 0o444 so the
-            // execute bit survives on cached executables — a stripped +x bit
-            // makes an action's interpreter or wrapper script fail with
-            // EACCES once the tree is materialized into a workspace. The
-            // write bit stays cleared, so the hermeticity contract (inputs
-            // are immutable) is unchanged.
-            perms.set_mode(0o555);
-
-            fs::set_permissions(&path, perms)
-                .await
-                .err_tip(|| format!("Failed to set permissions for: {}", path.display()))?;
-        }
-
-        #[cfg(windows)]
-        {
-            let mut perms = metadata.permissions();
-            perms.set_readonly(true);
-
-            fs::set_permissions(&path, perms)
-                .await
-                .err_tip(|| format!("Failed to set permissions for: {}", path.display()))?;
-        }
-
-        Ok(())
+        crate::fs::sys::set_file_readonly_for_cache(&path, &metadata).await
     })
 }
 
@@ -456,28 +277,7 @@ fn set_dir_writable_one_path(
             return Ok(());
         }
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = metadata.permissions();
-            perms.set_mode(0o755);
-
-            fs::set_permissions(&path, perms)
-                .await
-                .err_tip(|| format!("Failed to set permissions for: {}", path.display()))?;
-        }
-
-        #[cfg(windows)]
-        {
-            let mut perms = metadata.permissions();
-            perms.set_readonly(false);
-
-            fs::set_permissions(&path, perms)
-                .await
-                .err_tip(|| format!("Failed to set permissions for: {}", path.display()))?;
-        }
-
-        Ok(())
+        crate::fs::sys::set_dir_writable(&path, &metadata).await
     })
 }
 
@@ -505,9 +305,16 @@ where
         // the action's input set) then fails the whole walk with ENOENT -
         // the cause of directory-cache actions falling back to the slow
         // download path.
-        let metadata = fs::symlink_metadata(&path)
-            .await
-            .err_tip(|| format!("Failed to get metadata for: {}", path.display()))?;
+        let metadata = match fs::symlink_metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(err) => {
+                return Err(err)
+                    .err_tip(|| format!("Failed to get metadata for: {}", path.display()));
+            }
+        };
 
         // Symlinks are skipped entirely: their own mode is not meaningful, a
         // `chmod` on the link path would follow it and touch the target, and
@@ -518,19 +325,37 @@ where
         }
 
         if metadata.is_dir() {
-            let mut entries = fs::read_dir(&path)
-                .await
-                .err_tip(|| format!("Failed to read directory: {}", path.display()))?;
+            let mut entries = match fs::read_dir(&path).await {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(());
+                }
+                Err(err) => {
+                    return Err(err)
+                        .err_tip(|| format!("Failed to read directory: {}", path.display()));
+                }
+            };
 
-            while let Some(entry) = entries
-                .next_entry()
-                .await
-                .err_tip(|| format!("Failed to get next entry in: {}", path.display()))?
-            {
-                set_perms_recursive_impl(entry.path(), perms_fn).await?;
+            loop {
+                match entries.next_entry().await {
+                    Ok(Some(entry)) => {
+                        set_perms_recursive_impl(entry.path(), perms_fn).await?;
+                    }
+                    Ok(None) => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(err) => {
+                        return Err(err).err_tip(|| {
+                            format!("Failed to get next entry in: {}", path.display())
+                        });
+                    }
+                }
             }
         }
-        perms_fn(path, metadata).await
+        match perms_fn(path, metadata).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.code == Code::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
     })
 }
 
@@ -810,6 +635,127 @@ mod tests {
         let dst_content = fs::read_to_string(&dst_file).await?;
         assert_eq!(dst_content, "mutated by clone");
 
+        Ok(())
+    }
+
+    /// `clone_file_pristine` on a clean file: the clone is a new inode with
+    /// the source's bytes and the requested mode, the source is untouched, an
+    /// existing destination is refused and left alone, and a missing source
+    /// creates nothing.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test("crate")]
+    async fn test_clone_file_pristine() -> Result<(), Error> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let temp_dir = TempDir::new()?;
+        let src = temp_dir.path().join("src");
+        let dst = temp_dir.path().join("dst");
+        fs::write(&src, b"blob bytes").await?;
+        fs::set_permissions(&src, std::fs::Permissions::from_mode(0o444)).await?;
+
+        clone_file_pristine(&src, &dst, 0o555).await?;
+        let (src_meta, dst_meta) = (fs::metadata(&src).await?, fs::metadata(&dst).await?);
+        assert_ne!(src_meta.ino(), dst_meta.ino(), "a clone is a new inode");
+        assert_eq!(src_meta.nlink(), 1, "a clone is not a hardlink");
+        assert_eq!(dst_meta.permissions().mode() & 0o7777, 0o555);
+        assert_eq!(src_meta.permissions().mode() & 0o7777, 0o444);
+        assert_eq!(fs::read(&dst).await?, b"blob bytes");
+
+        // An existing destination is an error and is not replaced.
+        let other = temp_dir.path().join("other");
+        fs::write(&other, b"other").await?;
+        let err = clone_file_pristine(&other, &dst, 0o555).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dst).await?, b"blob bytes");
+
+        // A missing source fails and creates nothing.
+        let never = temp_dir.path().join("never");
+        assert!(
+            clone_file_pristine(&temp_dir.path().join("missing"), &never, 0o555)
+                .await
+                .is_err()
+        );
+        assert!(fs::symlink_metadata(&never).await.is_err());
+        Ok(())
+    }
+
+    /// `clone_file_pristine` refuses, and leaves no destination behind for,
+    /// a source whose clone would carry more than its bytes: an extended
+    /// attribute, a BSD file flag (including the immutable one, which would
+    /// otherwise make the clone impossible to chmod or unlink), or a source
+    /// that is not a regular file.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test("crate")]
+    async fn test_clone_file_pristine_rejects_inherited_metadata() -> Result<(), Error> {
+        use super::file_metadata_for_tests::{
+            add_acl_entry, has_extended_acl, set_file_flags, set_xattr,
+        };
+
+        let temp_dir = TempDir::new()?;
+        let dst = temp_dir.path().join("dst");
+
+        let with_xattr = temp_dir.path().join("with_xattr");
+        fs::write(&with_xattr, b"x").await?;
+        set_xattr(&with_xattr, "com.apple.quarantine", b"0081;0;test;");
+        let err = clone_file_pristine(&with_xattr, &dst, 0o555)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("com.apple.quarantine"), "{err}");
+        assert!(fs::symlink_metadata(&dst).await.is_err(), "no clone left");
+
+        for (name, flags) in [("nodump", libc::UF_NODUMP), ("uchg", libc::UF_IMMUTABLE)] {
+            let flagged = temp_dir.path().join(name);
+            fs::write(&flagged, b"x").await?;
+            set_file_flags(&flagged, flags);
+            let result = clone_file_pristine(&flagged, &dst, 0o555).await;
+            // Clear before asserting so the temp dir can always be removed.
+            set_file_flags(&flagged, 0);
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("file flags"), "{name}: {err}");
+            assert!(
+                fs::symlink_metadata(&dst).await.is_err(),
+                "{name}: no clone left"
+            );
+        }
+
+        // An ACL on the source does not reach the clone: without CLONE_ACL,
+        // clonefile(2) gives the clone the target directory's inherited ACL,
+        // as a byte copy gets. So a `deny execute` on the blob cannot stop
+        // the action from running its clone.
+        let with_acl = temp_dir.path().join("with_acl");
+        fs::write(&with_acl, b"x").await?;
+        add_acl_entry(&with_acl, "everyone deny execute");
+        assert!(has_extended_acl(&with_acl));
+        let acl_dst = temp_dir.path().join("acl_dst");
+        clone_file_pristine(&with_acl, &acl_dst, 0o555).await?;
+        assert!(!has_extended_acl(&acl_dst), "the source's ACL was cloned");
+
+        // CLONE_NOFOLLOW clones a symlink as a symlink; that is not a file.
+        let link = temp_dir.path().join("link");
+        fs::symlink(temp_dir.path().join("with_xattr"), &link).await?;
+        assert!(clone_file_pristine(&link, &dst, 0o555).await.is_err());
+        assert!(fs::symlink_metadata(&dst).await.is_err(), "no clone left");
+
+        // The one attribute a fresh file may carry too is tolerated. The
+        // kernel owns it and may refuse to let a test set it; only a file
+        // that really carries it proves anything.
+        let provenance = temp_dir.path().join("provenance");
+        fs::write(&provenance, b"x").await?;
+        let path_c = file_metadata_for_tests::path_cstring(&provenance);
+        // SAFETY: both C strings and the value buffer outlive the call.
+        let rc = unsafe {
+            libc::setxattr(
+                path_c.as_ptr(),
+                c"com.apple.provenance".as_ptr(),
+                [1u8; 11].as_ptr().cast(),
+                11,
+                0,
+                0,
+            )
+        };
+        if rc == 0 {
+            clone_file_pristine(&provenance, &dst, 0o555).await?;
+        }
         Ok(())
     }
 

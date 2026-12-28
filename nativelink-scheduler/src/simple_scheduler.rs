@@ -13,13 +13,16 @@
 // limitations under the License.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
 use futures::{Future, FutureExt, StreamExt, future};
-use nativelink_config::schedulers::SimpleSpec;
+use nativelink_config::schedulers::{ExpiringRequirement, SimpleSpec};
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::{MetricsComponent, RootMetricsComponent};
 use nativelink_proto::com::github::trace_machina::nativelink::events::{
@@ -31,25 +34,29 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 use nativelink_util::action_messages::{ActionInfo, ActionState, OperationId, WorkerId};
 use nativelink_util::instant_wrapper::InstantWrapper;
 use nativelink_util::metrics::{
-    AgeBuckets, record_awaited_action_orphan, record_executing_ages, record_matching_pass,
-    record_parked_dispatched, record_queue_ages, record_queue_depth, record_sweep_failure,
-    record_unsatisfiable_failed, record_unsatisfiable_queued,
+    AgeBuckets, record_awaited_action_orphan, record_executing_ages, record_matching_dispatches,
+    record_matching_first_attempt, record_matching_pass, record_parked_dispatched,
+    record_queue_ages, record_queue_depth, record_sweep_failure, record_unsatisfiable_failed,
+    record_unsatisfiable_queued,
 };
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, MatchingEngineStateManager,
     OperationFilter, OperationStageFlags, OrderDirection, UpdateOperationType,
 };
-use nativelink_util::origin_event::{OriginMetadata, get_node_id};
+use nativelink_util::origin_event::{
+    KIND_SCHEDULER_START_EXECUTE, OriginMetadata, get_node_id, reserve_origin_event,
+};
 use nativelink_util::platform_properties::PlatformProperties;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::spawn;
+use nativelink_util::store_trait::ListingCompleteness;
 use nativelink_util::task::JoinHandleDropGuard;
 use opentelemetry::KeyValue;
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::{Context, FutureExt as OtelFutureExt};
 use opentelemetry_semantic_conventions::attribute::ENDUSER_ID;
 use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Duration;
 use tracing::{debug, error, info, info_span, warn};
 use uuid::Uuid;
@@ -59,13 +66,14 @@ use crate::awaited_action_db::{AwaitedActionDb, CLIENT_KEEPALIVE_DURATION, PeerS
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
 use crate::match_outcome::{MatchOutcome, PropertyShape, UnsatisfiableReason};
 use crate::platform_property_manager::PlatformPropertyManager;
-use crate::resource_sketch::ResourceSketch;
+use crate::resource_sketch::{ResourceSketch, SketchKey};
 use crate::simple_scheduler_state_manager::{
     RetryLimits, SimpleSchedulerStateManager, is_lost_record,
 };
 use crate::unsatisfiable_tracker::UnsatisfiableTracker;
-use crate::worker::{ActionInfoWithProps, Worker, WorkerTimestamp};
-use crate::worker_registry::WorkerRegistry;
+use crate::worker::{ActionInfoWithProps, DispatchReservation, Worker, WorkerTimestamp};
+use crate::worker_affinity;
+use crate::worker_registry::{SharedWorkerRegistry, WorkerRegistry};
 use crate::worker_scheduler::{WorkerScheduler, WorkerSummary};
 
 /// Default timeout for workers in seconds: four default keepalive intervals
@@ -169,6 +177,8 @@ impl ActionStateResult for SimpleSchedulerActionStateResult {
     }
 }
 
+type AbandonedSweep = Arc<dyn Fn() -> BoxFuture<'static, Result<u64, Error>> + Send + Sync>;
+
 /// Engine used to manage the queued/running tasks and relationship with
 /// the worker nodes. All state on how the workers and actions are interacting
 /// should be held in this struct.
@@ -202,6 +212,10 @@ pub struct SimpleScheduler {
     /// Dropped with the struct, like the matching task.
     task_abandoned_sweep_spawn: JoinHandleDropGuard<()>,
 
+    /// One pass of that sweep, for a test to run when its clock says so;
+    /// the task sleeps on real time.
+    abandoned_sweep: AbandonedSweep,
+
     /// Background task that retires executing actions whose worker has gone
     /// quiet or no longer runs them. Dropped with the struct; `None` when
     /// `executing_sweep_interval_s` disables it.
@@ -225,8 +239,11 @@ pub struct SimpleScheduler {
 
     /// When the earliest action the last pass left waiting, because only
     /// workers it failed on were free here, may be offered to one of them:
-    /// `AVOID_FALLBACK_AFTER` after its requeue. The matching task wakes
-    /// for it, so that fallback does not wait on some other event.
+    /// `AVOID_FALLBACK_AFTER` after its requeue; or, under worker affinity,
+    /// when the earliest action waiting for a worker that holds its inputs
+    /// may go to any worker; or when an expiring requirement of an action
+    /// left queued lapses. The matching task wakes for it, so that
+    /// fallback does not wait on some other event.
     avoid_fallback_due: Mutex<Option<SystemTime>>,
 
     /// Typed platform properties by the hash of the raw ones. Typing is a
@@ -236,6 +253,9 @@ pub struct SimpleScheduler {
     /// typed set. Cleared when full rather than evicted, like
     /// `static_verdicts`.
     typed_properties: Mutex<HashMap<u64, PlatformProperties>>,
+
+    /// Property requirements a queued action drops once it has waited.
+    expiring_requirements: Vec<ExpiringRequirement>,
 
     /// The number of unsatisfiable actions still queued at the end of the last
     /// matching pass, used to size the next pass's per-pass fail cap so a large
@@ -300,6 +320,42 @@ fn typed_properties_for(
     Ok(typed)
 }
 
+/// The raw properties a pass matches an action on: a pair an expiring
+/// requirement names is left out once the action has `waited` that long.
+/// Also how long until the next pair still in force lapses.
+fn properties_in_force<'a>(
+    raw: &'a HashMap<String, String>,
+    expiring: &[ExpiringRequirement],
+    waited: Duration,
+) -> (Cow<'a, HashMap<String, String>>, Option<Duration>) {
+    let mut in_force = Cow::Borrowed(raw);
+    let mut lapses_in: Option<Duration> = None;
+    for requirement in expiring {
+        let Some(value) = raw.get(&requirement.name) else {
+            continue;
+        };
+        if requirement.value.as_ref().is_some_and(|only| only != value) {
+            continue;
+        }
+        let left = Duration::from_secs(requirement.after_s).saturating_sub(waited);
+        if left.is_zero() {
+            in_force.to_mut().remove(&requirement.name);
+        } else {
+            lapses_in = Some(lapses_in.map_or(left, |sooner| sooner.min(left)));
+        }
+    }
+    (in_force, lapses_in)
+}
+
+/// When to wake for a requirement that lapses `left` after `now`: the next
+/// whole second, so that the lapses of a burst queued over a minute cost a
+/// pass a second rather than one each.
+fn lapse_wake(now: SystemTime, left: Duration) -> Option<SystemTime> {
+    let due = now.checked_add(left)?.duration_since(UNIX_EPOCH).ok()?;
+    let secs = due.as_secs() + u64::from(due.subsec_nanos() > 0);
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
 impl SimpleScheduler {
     fn origin_event_id(event: &Event) -> String {
         Uuid::now_v6(&get_node_id(Some(event)))
@@ -324,36 +380,6 @@ impl SimpleScheduler {
             event: Some(event::Event::Request(RequestEvent {
                 event: Some(request_event::Event::SchedulerStartExecute(start_execute)),
             })),
-        }
-    }
-
-    async fn publish_scheduler_start_execute(
-        maybe_origin_event_tx: Option<&mpsc::Sender<OriginEvent>>,
-        origin_metadata: &OriginMetadata,
-        event_id: String,
-        event: Event,
-    ) {
-        let Some(origin_event_tx) = maybe_origin_event_tx else {
-            return;
-        };
-
-        let origin_event = OriginEvent {
-            version: 0,
-            event_id,
-            parent_event_id: String::new(),
-            bazel_request_metadata: origin_metadata.bazel_metadata.clone(),
-            identity: origin_metadata.identity.clone(),
-            event: Some(event),
-        };
-
-        // Awaited send (not try_send): backpressure rather than drop, so the
-        // start-execute event that later resource-usage events reference as
-        // their parent isn't silently lost when the queue is full.
-        if let Err(err) = origin_event_tx.send(origin_event).await {
-            warn!(
-                ?err,
-                "Failed to publish scheduler start execute origin event"
-            );
         }
     }
 
@@ -390,20 +416,50 @@ impl SimpleScheduler {
             .err_tip(|| "In SimpleScheduler::find_by_client_operation_id getting filter result")
     }
 
-    async fn get_queued_operations(&self) -> Result<ActionStateResultStream<'_>, Error> {
+    async fn get_queued_operations(
+        &self,
+    ) -> Result<(ActionStateResultStream<'_>, ListingCompleteness), Error> {
         let filter = OperationFilter {
             stages: OperationStageFlags::Queued,
             order_by_priority_direction: Some(OrderDirection::Desc),
             ..Default::default()
         };
         self.matching_engine_state_manager
-            .filter_operations(filter)
+            .filter_operations_tracked(filter)
             .await
             .err_tip(|| "In SimpleScheduler::get_queued_operations getting filter result")
     }
 
+    /// An action's properties with every expiring pair left out, and why no
+    /// worker could run it so, if none could.
+    async fn lapsed_verdict(
+        &self,
+        raw: &HashMap<String, String>,
+        now: SystemTime,
+    ) -> Option<(PlatformProperties, Arc<UnsatisfiableReason>)> {
+        let (lapsed, _) = properties_in_force(raw, &self.expiring_requirements, Duration::MAX);
+        // A subset of pairs the pass has already typed, so this cannot fail.
+        let typed = typed_properties_for(
+            &self.typed_properties,
+            &self.platform_property_manager,
+            &lapsed,
+        )
+        .ok()?;
+        let reason = self
+            .worker_scheduler
+            .unsatisfiable_reason(&typed, now)
+            .await?;
+        Some((typed, reason))
+    }
+
     pub async fn do_try_match_for_test(&self) -> Result<(), Error> {
         self.do_try_match(true).await
+    }
+
+    /// Runs the abandoned-queue sweep once, as its task does every client
+    /// timeout; returns how many actions it retired.
+    pub async fn sweep_abandoned_queued_actions_for_test(&self) -> Result<u64, Error> {
+        (self.abandoned_sweep)().await
     }
 
     /// A pass as production runs it between logging intervals: cached
@@ -418,6 +474,7 @@ impl SimpleScheduler {
         self.set_peer_schedulers_for_test(vec![PeerScheduler {
             scheduler_id: "peer".to_string(),
             workers: peer_fleet,
+            renews_worker_leases: true,
         }])
         .await;
     }
@@ -430,6 +487,10 @@ impl SimpleScheduler {
     }
 
     /// The id this scheduler publishes to its peers under.
+    pub fn worker_registry_for_test(&self) -> &SharedWorkerRegistry {
+        self.worker_scheduler.worker_registry()
+    }
+
     pub fn scheduler_id_for_test(&self) -> &str {
         self.worker_scheduler.scheduler_id()
     }
@@ -437,6 +498,20 @@ impl SimpleScheduler {
     /// The workers held for a queued action right now.
     pub async fn held_workers_for_test(&self) -> Vec<WorkerId> {
         self.worker_scheduler.held_workers_for_test().await
+    }
+
+    /// The actions the last pass left waiting their turn, by how long they
+    /// have waited since they were last queued.
+    pub async fn waiting_turn_for_test(&self) -> AgeBuckets {
+        self.worker_scheduler.waiting_turn_for_test().await
+    }
+
+    /// Number of actions successfully sent to workers.
+    pub fn actions_dispatched_for_test(&self) -> u64 {
+        self.worker_scheduler
+            .get_metrics()
+            .actions_dispatched
+            .load(Ordering::Relaxed)
     }
 
     /// Stands in for a failed fleet exchange with peer schedulers.
@@ -464,7 +539,7 @@ impl SimpleScheduler {
 
     /// How long until a pass should run without being told to: for an
     /// unsatisfiable or a no-worker shape, or for an action whose avoidance
-    /// fallback comes due, whichever comes first.
+    /// fallback or expiring requirement comes due, whichever comes first.
     fn next_wake(&self, now: SystemTime) -> Option<Duration> {
         let unsatisfiable = self.unsatisfiable_tracker.lock().next_deadline(now);
         let no_worker = self
@@ -599,6 +674,7 @@ impl SimpleScheduler {
 
         /// A listed action with what matching needs of it.
         struct Loaded {
+            operation_id: Option<OperationId>,
             action_state_result: Box<dyn ActionStateResult>,
             action_info: ActionInfoWithProps,
             /// Workers a retry of this action should not go back to, and
@@ -607,6 +683,11 @@ impl SimpleScheduler {
             avoid_nodes: Vec<String>,
             /// When the action was last queued.
             queued_since: SystemTime,
+            /// The action's worker affinity key, when affinity is on.
+            affinity_key: Option<SketchKey>,
+            /// How long until an expiring requirement still in force for
+            /// it lapses.
+            requirement_lapses_in: Option<Duration>,
         }
 
         /// Reads what matching needs of a listed action. `None` when the
@@ -619,6 +700,9 @@ impl SimpleScheduler {
             action_state_result: Box<dyn ActionStateResult>,
             platform_property_manager: &PlatformPropertyManager,
             typed_properties: &Mutex<HashMap<u64, PlatformProperties>>,
+            expiring_requirements: &[ExpiringRequirement],
+            now: SystemTime,
+            worker_affinity: bool,
         ) -> Result<Option<Loaded>, Error> {
             let (action_info, maybe_origin_metadata) =
                 match action_state_result.as_action_info().await {
@@ -647,12 +731,17 @@ impl SimpleScheduler {
                     }
                 };
 
-            let platform_properties = typed_properties_for(
-                typed_properties,
-                platform_property_manager,
+            let (in_force, requirement_lapses_in) = properties_in_force(
                 &action_info.platform_properties,
-            )
-            .err_tip(|| "Failed to make platform properties in SimpleScheduler::do_try_match")?;
+                expiring_requirements,
+                now.duration_since(action_info.insert_timestamp)
+                    .unwrap_or_default(),
+            );
+            let platform_properties =
+                typed_properties_for(typed_properties, platform_property_manager, &in_force)
+                    .err_tip(
+                        || "Failed to make platform properties in SimpleScheduler::do_try_match",
+                    )?;
 
             // One read of the record for what the pass needs of it.
             let facts = action_state_result
@@ -660,17 +749,22 @@ impl SimpleScheduler {
                 .await
                 .unwrap_or_default();
             let queued_since = facts.queued_since.unwrap_or(action_info.insert_timestamp);
+            let action_info = ActionInfoWithProps {
+                inner: action_info,
+                platform_properties,
+                origin_metadata: maybe_origin_metadata.unwrap_or_default(),
+                scheduler_start_execute_event_id: None,
+            };
+            let affinity_key = worker_affinity.then(|| worker_affinity::key_for(&action_info));
             Ok(Some(Loaded {
+                operation_id: facts.operation_id,
                 action_state_result,
-                action_info: ActionInfoWithProps {
-                    inner: action_info,
-                    platform_properties,
-                    origin_metadata: maybe_origin_metadata.unwrap_or_default(),
-                    scheduler_start_execute_event_id: None,
-                },
+                action_info,
                 avoid: facts.avoid_worker_ids,
                 avoid_nodes: facts.avoid_node_names,
                 queued_since,
+                affinity_key,
+                requirement_lapses_in,
             }))
         }
 
@@ -681,17 +775,22 @@ impl SimpleScheduler {
             Sent,
             /// Another scheduler assigned the action first; nothing was sent.
             LostRace,
+            /// The matched worker left, reconnected, or had a full channel and
+            /// the action was cleanly requeued; nothing was sent.
+            NotSent,
         }
 
         /// Hands a matched action to its worker. `Ok(Dispatch::Sent)` means
         /// the worker was actually told; a lost assignment race is not an
         /// error but sends nothing.
+        #[expect(clippy::too_many_arguments)]
         async fn dispatch_to_worker(
             action_state_result: &dyn ActionStateResult,
             workers: &ApiWorkerScheduler,
             matching_engine_state_manager: &dyn MatchingEngineStateManager,
             maybe_origin_event_tx: Option<&mpsc::Sender<OriginEvent>>,
             worker_id: WorkerId,
+            reservation: DispatchReservation,
             action_info: ActionInfoWithProps,
             now_fn: &(dyn Fn() -> SystemTime + Send + Sync),
         ) -> Result<Dispatch, Error> {
@@ -708,10 +807,16 @@ impl SimpleScheduler {
                 };
 
                 // Tell the matching engine that the operation is being assigned to a worker.
-                let assign_result = matching_engine_state_manager
-                    .assign_operation(&operation_id, Ok(&worker_id))
-                    .await
-                    .err_tip(|| "Failed to assign operation in do_try_match");
+                let assign_result = match action_state_result.try_assign_to(&worker_id).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => {
+                        matching_engine_state_manager
+                            .assign_operation(&operation_id, Ok(&worker_id))
+                            .await
+                    }
+                    Err(err) => Err(err),
+                }
+                .err_tip(|| "Failed to assign operation in do_try_match");
                 if let Err(err) = assign_result {
                     if err.code == Code::Aborted {
                         // If the operation was aborted, it means that the operation was
@@ -723,37 +828,49 @@ impl SimpleScheduler {
                 }
 
                 let mut action_info = action_info;
-                let scheduler_start_execute_event = maybe_origin_event_tx.map(|_| {
-                    let event = SimpleScheduler::scheduler_start_execute_event(
-                        &worker_id,
-                        &operation_id,
-                        &action_info,
-                    );
-                    let event_id = SimpleScheduler::origin_event_id(&event);
-                    action_info.scheduler_start_execute_event_id = Some(event_id.clone());
-                    (event_id, event)
-                });
+                // The start event's place in the queue is taken before the
+                // worker is told. Later events of this attempt name the
+                // start event as their parent, so its id is only given out
+                // once it is known that the event will not be dropped.
+                let scheduler_start_execute_event = maybe_origin_event_tx
+                    .and_then(|tx| reserve_origin_event(tx, KIND_SCHEDULER_START_EXECUTE))
+                    .map(|place| {
+                        let event = SimpleScheduler::scheduler_start_execute_event(
+                            &worker_id,
+                            &operation_id,
+                            &action_info,
+                        );
+                        let event_id = SimpleScheduler::origin_event_id(&event);
+                        action_info.scheduler_start_execute_event_id = Some(event_id.clone());
+                        (place, event_id, event)
+                    });
 
                 debug!(%worker_id, %operation_id, ?action_info, "Notifying worker of operation");
                 let dispatched_at = now_fn()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                workers
-                    .worker_notify_run_action(worker_id, operation_id, action_info, dispatched_at)
+                let sent = workers
+                    .worker_notify_reserved_action(worker_id, operation_id, action_info, dispatched_at, reservation)
                     .await
                     .err_tip(|| {
                         "Failed to run worker_notify_run_action in SimpleScheduler::do_try_match"
                     })?;
+                if !sent {
+                    return Ok(Dispatch::NotSent);
+                }
 
-                if let Some((event_id, event)) = scheduler_start_execute_event {
-                    SimpleScheduler::publish_scheduler_start_execute(
-                        maybe_origin_event_tx,
-                        &event_origin_metadata,
+                // Only once the worker was told; an early return above gives
+                // the place back with nothing published.
+                if let Some((place, event_id, event)) = scheduler_start_execute_event {
+                    place.send(OriginEvent {
+                        version: 0,
                         event_id,
-                        event,
-                    )
-                    .await;
+                        parent_event_id: String::new(),
+                        bazel_request_metadata: event_origin_metadata.bazel_metadata.clone(),
+                        identity: event_origin_metadata.identity.clone(),
+                        event: Some(event),
+                    });
                 }
 
                 Ok(Dispatch::Sent)
@@ -785,6 +902,11 @@ impl SimpleScheduler {
             queue: VecDeque<(PropertyShape, Loaded)>,
             /// Actions that were not parked because the list was full.
             cap_dropped: u64,
+            /// The earliest time an action this pass left waiting for a
+            /// worker that holds its inputs (worker affinity) stops
+            /// waiting. Kept even for an action the cap did not park, so
+            /// the wake-up that ends its wait is never lost.
+            affinity_due: Option<SystemTime>,
         }
 
         /// Past this many parked actions a pass stops parking, so a newer
@@ -801,6 +923,13 @@ impl SimpleScheduler {
                 }
                 let shape = PropertyShape::from(&loaded.action_info.platform_properties);
                 self.queue.push_back((shape, loaded));
+            }
+
+            /// Parks an action waiting, until `until`, for a worker that
+            /// holds its inputs.
+            fn park_awaiting_preferred(&mut self, loaded: Loaded, until: SystemTime) {
+                self.affinity_due = Some(self.affinity_due.map_or(until, |due| due.min(until)));
+                self.park(loaded);
             }
 
             fn is_empty(&self) -> bool {
@@ -821,69 +950,161 @@ impl SimpleScheduler {
             failed: u64,
         }
 
+        /// Bound assignments independently of queue depth. Reservations are
+        /// acquired in queue order; store writes may finish in any order.
+        const MAX_DISPATCHES: usize = 32;
+        #[derive(Default)]
+        struct Dispatches<'a> {
+            pending: FuturesUnordered<BoxFuture<'a, (Result<Dispatch, Error>, bool)>>,
+            dispatched: u64,
+            placement: Placement,
+        }
+        impl<'a> Dispatches<'a> {
+            fn push(
+                &mut self,
+                dispatch: impl Future<Output = Result<Dispatch, Error>> + Send + 'a,
+                parked: bool,
+            ) {
+                if parked {
+                    self.placement.attempted += 1;
+                }
+                self.pending
+                    .push(async move { (dispatch.await, parked) }.boxed());
+            }
+
+            async fn next(&mut self) -> Result<(), Error> {
+                let Some((result, parked)) = self.pending.next().await else {
+                    return Ok(());
+                };
+                match result {
+                    Ok(Dispatch::Sent) => {
+                        self.dispatched += 1;
+                        if parked {
+                            self.placement.dispatched += 1;
+                        }
+                        Ok(())
+                    }
+                    Ok(Dispatch::LostRace) => {
+                        if parked {
+                            self.placement.lost_race += 1;
+                        }
+                        Ok(())
+                    }
+                    Ok(Dispatch::NotSent) => Ok(()),
+                    Err(err) => {
+                        if parked {
+                            self.placement.failed += 1;
+                        }
+                        Err(err)
+                    }
+                }
+            }
+
+            async fn drain(&mut self) -> Result<(), Error> {
+                let mut result = Ok(());
+                while !self.pending.is_empty() {
+                    result = result.merge(self.next().await);
+                }
+                result
+            }
+
+            /// Dispatch futures run inside this pass. A dispatch can already
+            /// be queued ahead of placement for the worker mutex, even when
+            /// it does not yet hold the mutex. Keep polling those futures
+            /// while other pass work waits, or FIFO mutex ordering deadlocks
+            /// placement behind a dispatch that this task stopped polling.
+            async fn while_waiting<T>(
+                &mut self,
+                future: impl Future<Output = T>,
+            ) -> (T, Result<(), Error>) {
+                tokio::pin!(future);
+                let mut result = Ok(());
+                loop {
+                    tokio::select! {
+                        biased;
+                        output = &mut future => return (output, result),
+                        completed = self.next(), if !self.pending.is_empty() => {
+                            result = result.merge(completed);
+                        }
+                    }
+                }
+            }
+        }
+
         /// Offers the room that opened since the pass last looked to the
         /// parked actions in listing order. Every parked action that found
         /// a worker leaves the list, whatever its dispatch came to.
         #[expect(clippy::too_many_arguments)]
-        async fn place_parked(
+        async fn place_parked<'a>(
             parked: &mut Parked,
-            placement: &mut Placement,
-            contended: &mut HashSet<PropertyShape>,
-            workers: &ApiWorkerScheduler,
-            matching_engine_state_manager: &dyn MatchingEngineStateManager,
-            maybe_origin_event_tx: Option<&mpsc::Sender<OriginEvent>>,
+            dispatches: &mut Dispatches<'a>,
+            workers: &'a ApiWorkerScheduler,
+            matching_engine_state_manager: &'a dyn MatchingEngineStateManager,
+            maybe_origin_event_tx: Option<&'a mpsc::Sender<OriginEvent>>,
             full_worker_logging: bool,
             now: SystemTime,
-            now_fn: &(dyn Fn() -> SystemTime + Send + Sync),
+            now_fn: &'a (dyn Fn() -> SystemTime + Send + Sync),
+            hold_pass: u64,
         ) -> Result<(), Error> {
             let mut result = Ok(());
             let mut blocked: HashSet<PropertyShape> = HashSet::new();
             let mut still_parked = VecDeque::with_capacity(parked.queue.len());
             while let Some((shape, loaded)) = parked.queue.pop_front() {
-                if blocked.contains(&shape) || contended.contains(&shape) {
+                if blocked.contains(&shape) {
                     still_parked.push_back((shape, loaded));
                     continue;
                 }
-                let MatchOutcome::Matched(worker_id) = workers
-                    .find_worker_for_action(
+                let ((outcome, _, reservation), completed) = dispatches
+                    .while_waiting(workers.reserve_worker_for_action(
                         &loaded.action_info.platform_properties,
                         full_worker_logging,
                         now,
                         Some(QueuedAction {
                             unique_qualifier: &loaded.action_info.inner.unique_qualifier,
+                            operation_id: loaded.operation_id.as_ref(),
                             insert_timestamp: loaded.action_info.inner.insert_timestamp,
+                            priority: loaded.action_info.inner.priority,
                             avoid: &loaded.avoid,
                             avoid_nodes: &loaded.avoid_nodes,
                             queued_since: loaded.queued_since,
+                            pass: hold_pass,
+                            affinity_key: loaded.affinity_key.as_ref(),
                         }),
-                    )
-                    .await
+                    ))
+                    .await;
+                result = result.merge(completed);
+                let (MatchOutcome::Matched(worker_id), Some(reservation)) = (&outcome, reservation)
                 else {
-                    still_parked.push_back((shape.clone(), loaded));
-                    blocked.insert(shape);
+                    // An action waiting for a worker that holds its inputs
+                    // says nothing about room for the rest of its shape.
+                    if let MatchOutcome::AwaitingPreferredWorker { until } = outcome {
+                        parked.affinity_due =
+                            Some(parked.affinity_due.map_or(until, |due| due.min(until)));
+                    } else {
+                        blocked.insert(shape.clone());
+                    }
+                    still_parked.push_back((shape, loaded));
                     continue;
                 };
-                placement.attempted += 1;
-                match dispatch_to_worker(
-                    loaded.action_state_result.as_ref(),
-                    workers,
-                    matching_engine_state_manager,
-                    maybe_origin_event_tx,
-                    worker_id,
-                    loaded.action_info,
-                    now_fn,
-                )
-                .await
-                {
-                    Ok(Dispatch::Sent) => placement.dispatched += 1,
-                    Ok(Dispatch::LostRace) => {
-                        placement.lost_race += 1;
-                        contended.insert(shape);
-                    }
-                    Err(err) => {
-                        placement.failed += 1;
-                        result = result.merge(Err(err));
-                    }
+                let worker_id = worker_id.clone();
+                dispatches.push(
+                    async move {
+                        dispatch_to_worker(
+                            loaded.action_state_result.as_ref(),
+                            workers,
+                            matching_engine_state_manager,
+                            maybe_origin_event_tx,
+                            worker_id,
+                            reservation,
+                            loaded.action_info,
+                            now_fn,
+                        )
+                        .await
+                    },
+                    true,
+                );
+                if dispatches.pending.len() >= MAX_DISPATCHES {
+                    result = result.merge(dispatches.next().await);
                 }
             }
             parked.queue = still_parked;
@@ -923,7 +1144,7 @@ impl SimpleScheduler {
         };
         let no_workers_reason = UnsatisfiableReason::no_workers();
 
-        let mut stream = self
+        let (mut stream, listing_completeness) = self
             .get_queued_operations()
             .await
             .err_tip(|| "Failed to get queued operations in do_try_match")?;
@@ -937,34 +1158,53 @@ impl SimpleScheduler {
         }
 
         let workers = self.worker_scheduler.as_ref();
+        let worker_affinity = workers.worker_affinity_enabled();
         let matching_engine_state_manager = self.matching_engine_state_manager.as_ref();
         let maybe_origin_event_tx = self.maybe_origin_event_tx.as_ref();
         let mut parked = Parked::default();
-        let mut placement = Placement::default();
-        // Once a peer wins an assignment, let it advance through that
-        // property shape for this pass. Other shapes can still use this
-        // scheduler's workers, and the next pass tries every shape again.
-        let mut contended = HashSet::new();
+        let mut dispatches = Dispatches::default();
         let mut oldest_queued = Vec::new();
         let hold_pass = workers.begin_pass_holds().await;
         let mut capacity_seen = workers.capacity_generation();
         let mut queued_seen: u64 = 0;
+        let mut stream_had_error = false;
+        let mut first_attempt = Some(start);
         // How long each action read has waited since its client submitted
         // it, requeues included: the pass already reads every queued action,
         // so the ages cost nothing more from the store.
         let mut queued_ages = AgeBuckets::default();
-        'actions: while let Some(action_state_result) = stream.next().await {
+        // How long until the first expiring requirement keeping an action
+        // queued lapses.
+        let mut requirement_lapses_in: Option<Duration> = None;
+        loop {
+            let action_state_result = tokio::select! {
+                biased;
+                completed = dispatches.next(), if !dispatches.pending.is_empty() => {
+                    result = result.merge(completed);
+                    continue;
+                }
+                listed = stream.next(), if dispatches.pending.len() < MAX_DISPATCHES => {
+                    let Some(listed) = listed else { break; };
+                    listed
+                }
+            };
             queued_seen += 1;
-            let loaded = match load_action(
-                action_state_result,
-                self.platform_property_manager.as_ref(),
-                &self.typed_properties,
-            )
-            .await
-            {
+            let (loaded, completed) = dispatches
+                .while_waiting(load_action(
+                    action_state_result,
+                    self.platform_property_manager.as_ref(),
+                    &self.typed_properties,
+                    &self.expiring_requirements,
+                    unsatisfiable_pass.now,
+                    worker_affinity,
+                ))
+                .await;
+            result = result.merge(completed);
+            let loaded = match loaded {
                 Ok(Some(loaded)) => loaded,
                 Ok(None) => continue,
                 Err(err) => {
+                    stream_had_error = true;
                     result = result.merge(Err(err));
                     continue;
                 }
@@ -978,72 +1218,82 @@ impl SimpleScheduler {
                 oldest_queued.sort_unstable_by_key(|action| action.insert_timestamp);
                 oldest_queued.truncate(5);
             }
-            let shape = PropertyShape::from(&loaded.action_info.platform_properties);
-            if contended.contains(&shape) {
-                continue;
-            }
-
             // Room that opened since the pass last placed anything belongs
             // to the oldest action still waiting, not to this one, which is
             // newer than everything parked. The generation is read under the
             // placement lock, so a change cannot slip between the two.
-            let outcome = loop {
-                let (outcome, generation) = workers
-                    .find_worker_for_action_observed(
+            if let Some(start) = first_attempt.take() {
+                record_matching_first_attempt(start.elapsed().as_secs_f64());
+            }
+            let (outcome, reservation) = loop {
+                let ((outcome, generation, reservation), completed) = dispatches
+                    .while_waiting(workers.reserve_worker_for_action(
                         &loaded.action_info.platform_properties,
                         full_worker_logging,
                         unsatisfiable_pass.now,
                         Some(QueuedAction {
                             unique_qualifier: &loaded.action_info.inner.unique_qualifier,
+                            operation_id: loaded.operation_id.as_ref(),
                             insert_timestamp: loaded.action_info.inner.insert_timestamp,
+                            priority: loaded.action_info.inner.priority,
                             avoid: &loaded.avoid,
                             avoid_nodes: &loaded.avoid_nodes,
                             queued_since: loaded.queued_since,
+                            pass: hold_pass,
+                            affinity_key: loaded.affinity_key.as_ref(),
                         }),
-                    )
+                    ))
                     .await;
+                result = result.merge(completed);
                 if generation == capacity_seen || parked.is_empty() {
                     capacity_seen = generation;
-                    break outcome;
+                    break (outcome, reservation);
                 }
-                capacity_seen = generation;
+                // Offer newly freed room to older parked actions first.
+                drop(reservation);
+                capacity_seen = workers.capacity_generation();
                 result = result.merge(
                     place_parked(
                         &mut parked,
-                        &mut placement,
-                        &mut contended,
+                        &mut dispatches,
                         workers,
                         matching_engine_state_manager,
                         maybe_origin_event_tx,
                         full_worker_logging,
                         unsatisfiable_pass.now,
                         self.now_fn.as_ref(),
+                        hold_pass,
                     )
                     .await,
                 );
-                if contended.contains(&shape) {
-                    continue 'actions;
-                }
             };
 
+            if !matches!(
+                outcome,
+                MatchOutcome::Matched(_) | MatchOutcome::NoWorkersConnected
+            ) && let Some(left) = loaded.requirement_lapses_in
+            {
+                requirement_lapses_in =
+                    Some(requirement_lapses_in.map_or(left, |sooner| sooner.min(left)));
+            }
             match outcome {
                 MatchOutcome::Matched(worker_id) => {
-                    result = result.merge(
-                        dispatch_to_worker(
-                            loaded.action_state_result.as_ref(),
-                            workers,
-                            matching_engine_state_manager,
-                            maybe_origin_event_tx,
-                            worker_id,
-                            loaded.action_info,
-                            self.now_fn.as_ref(),
-                        )
-                        .await
-                        .map(|dispatch| {
-                            if dispatch == Dispatch::LostRace {
-                                contended.insert(shape);
-                            }
-                        }),
+                    let reservation = reservation.expect("a matched worker is reserved");
+                    dispatches.push(
+                        async move {
+                            dispatch_to_worker(
+                                loaded.action_state_result.as_ref(),
+                                workers,
+                                matching_engine_state_manager,
+                                maybe_origin_event_tx,
+                                worker_id,
+                                reservation,
+                                loaded.action_info,
+                                self.now_fn.as_ref(),
+                            )
+                            .await
+                        },
+                        false,
                     );
                 }
                 // A worker could run it once one has room. The match
@@ -1051,12 +1301,18 @@ impl SimpleScheduler {
                 MatchOutcome::WaitingForCapacity => {
                     parked.park(loaded);
                 }
+                // A worker is free but the action waits for one that holds
+                // its inputs (worker affinity); the pass wakes when it may
+                // stop waiting.
+                MatchOutcome::AwaitingPreferredWorker { until } => {
+                    parked.park_awaiting_preferred(loaded, until);
+                }
                 // Nothing to wait for; a worker connecting starts a new pass,
                 // unless the no-worker clock is running.
                 MatchOutcome::NoWorkersConnected => {
                     if let Some(no_worker_pass) = &no_worker_pass {
-                        result = result.merge(
-                            handle_unsatisfiable(
+                        let (failed, completed) = dispatches
+                            .while_waiting(handle_unsatisfiable(
                                 loaded.action_state_result.as_ref(),
                                 matching_engine_state_manager,
                                 workers,
@@ -1064,60 +1320,128 @@ impl SimpleScheduler {
                                 loaded.action_info.inner.insert_timestamp,
                                 &no_workers_reason,
                                 no_worker_pass,
-                            )
-                            .await,
-                        );
+                            ))
+                            .await;
+                        result = result.merge(completed).merge(failed);
                     }
                 }
                 MatchOutcome::Unsatisfiable(reason) => {
-                    result = result.merge(
-                        handle_unsatisfiable(
+                    // An expiring requirement never fails an action by
+                    // itself: while one holds, judge the form it lapses to.
+                    let lapsed = if loaded.requirement_lapses_in.is_some() {
+                        let (lapsed, completed) = dispatches
+                            .while_waiting(self.lapsed_verdict(
+                                &loaded.action_info.inner.platform_properties,
+                                unsatisfiable_pass.now,
+                            ))
+                            .await;
+                        result = result.merge(completed);
+                        let Some(lapsed) = lapsed else {
+                            continue;
+                        };
+                        Some(lapsed)
+                    } else {
+                        None
+                    };
+                    let (platform_properties, reason) = lapsed.as_ref().map_or(
+                        (&loaded.action_info.platform_properties, &reason),
+                        |(properties, reason)| (properties, reason),
+                    );
+                    let (failed, completed) = dispatches
+                        .while_waiting(handle_unsatisfiable(
                             loaded.action_state_result.as_ref(),
                             matching_engine_state_manager,
                             workers,
-                            &loaded.action_info.platform_properties,
+                            platform_properties,
                             loaded.action_info.inner.insert_timestamp,
-                            &reason,
+                            reason,
                             &unsatisfiable_pass,
-                        )
-                        .await,
-                    );
+                        ))
+                        .await;
+                    result = result.merge(completed).merge(failed);
                 }
             }
         }
+        result = result.merge(dispatches.drain().await);
         // Room that opened after the last action was read.
         if !parked.is_empty() && workers.capacity_generation() != capacity_seen {
             result = result.merge(
                 place_parked(
                     &mut parked,
-                    &mut placement,
-                    &mut contended,
+                    &mut dispatches,
                     workers,
                     matching_engine_state_manager,
                     maybe_origin_event_tx,
                     full_worker_logging,
                     unsatisfiable_pass.now,
                     self.now_fn.as_ref(),
+                    hold_pass,
                 )
                 .await,
             );
         }
+        result = result.merge(dispatches.drain().await);
+        let placement = &dispatches.placement;
         // An action left waiting because only workers it failed on were
         // free here goes to one of them once it has waited
         // AVOID_FALLBACK_AFTER (RFC-0017). Nothing else need happen by
         // then, so the pass arranges the wake-up for the earliest one.
+        // An action left waiting for a worker that holds its inputs (worker
+        // affinity) may go to any worker once its wait is over, and so may
+        // an action whose expiring requirement lapses; the same wake-up
+        // serves both.
         *self.avoid_fallback_due.lock() = parked
             .queue
             .iter()
             .filter(|(_, loaded)| !loaded.avoid.is_empty() || !loaded.avoid_nodes.is_empty())
             .filter_map(|(_, loaded)| loaded.queued_since.checked_add(AVOID_FALLBACK_AFTER))
+            .chain(parked.affinity_due)
+            .chain(requirement_lapses_in.and_then(|left| lapse_wake(unsatisfiable_pass.now, left)))
             .min();
-        // The whole queue was read: a held action the pass did not meet
-        // is gone, and a hold past its time is given up.
+        // If the listing read the whole queue without dropping rows or
+        // erroring, any held action the pass did not meet is gone and its hold
+        // can be released. When the listing was incomplete, check each unseen
+        // held action directly in the store (at most `max_held_workers` point
+        // reads) so actions placed by a peer or cancelled still release their
+        // holds promptly while actions merely skipped by the listing keep theirs.
+        let listing_complete = !stream_had_error && listing_completeness.is_complete();
+        let mut confirmed_gone = HashSet::new();
+        if !listing_complete {
+            for (action, maybe_op_id) in workers
+                .unseen_held_actions(hold_pass, unsatisfiable_pass.now)
+                .await
+            {
+                let Some(op_id) = maybe_op_id else {
+                    continue;
+                };
+                match matching_engine_state_manager
+                    .is_operation_queued(&op_id)
+                    .await
+                {
+                    Ok(false) => {
+                        confirmed_gone.insert(action);
+                    }
+                    Ok(true) => {}
+                    Err(err) => {
+                        warn!(
+                            %op_id,
+                            ?err,
+                            "Could not verify whether an unseen held action is still queued; keeping hold"
+                        );
+                    }
+                }
+            }
+        }
         workers
-            .end_pass_holds(hold_pass, unsatisfiable_pass.now)
+            .end_pass_holds(
+                hold_pass,
+                unsatisfiable_pass.now,
+                listing_complete,
+                &confirmed_gone,
+            )
             .await;
         record_parked_dispatched(placement.dispatched);
+        record_matching_dispatches(dispatches.dispatched);
         if placement.attempted > 0 || parked.cap_dropped > 0 {
             debug!(
                 attempted = placement.attempted,
@@ -1396,6 +1720,19 @@ impl SimpleScheduler {
         // the client timeout bounds how long one can sit there to roughly
         // twice that.
         let sweep_interval = Duration::from_secs(client_action_timeout_s);
+        let abandoned_sweep: AbandonedSweep = {
+            let state_manager = Arc::downgrade(&state_manager);
+            Arc::new(move || {
+                let state_manager = state_manager.clone();
+                async move {
+                    match state_manager.upgrade() {
+                        Some(state_manager) => state_manager.sweep_abandoned_queued_actions().await,
+                        None => Ok(0),
+                    }
+                }
+                .boxed()
+            })
+        };
         let sweep_state_manager = Arc::downgrade(&state_manager);
         let task_abandoned_sweep_spawn =
             spawn!("simple_scheduler_task_abandoned_sweep", async move {
@@ -1465,11 +1802,27 @@ impl SimpleScheduler {
                                     )
                                     .await;
                             }
-                            if report.retired + report.requeued + report.failed > 0 {
+                            for (worker_id, operation_id) in &report.results_written {
+                                worker_scheduler
+                                    .settle_held_result(worker_id, operation_id, true)
+                                    .await;
+                            }
+                            for (worker_id, operation_id) in &report.results_stale {
+                                worker_scheduler
+                                    .settle_held_result(worker_id, operation_id, false)
+                                    .await;
+                            }
+                            if report.retired
+                                + report.requeued
+                                + report.failed
+                                + report.results_written.len() as u64
+                                > 0
+                            {
                                 info!(
                                     retired = report.retired,
                                     requeued = report.requeued,
                                     failed = report.failed,
+                                    results_written = report.results_written.len(),
                                     "Executing sweep"
                                 );
                             }
@@ -1512,6 +1865,11 @@ impl SimpleScheduler {
                                 info!("Exchanging fleet capabilities with peer schedulers again");
                             }
                             last_exchange_ok = true;
+                            // A missing lease means a dead worker only once
+                            // no older peer, which renews none, is running.
+                            worker_scheduler.worker_registry().set_peers_renew_leases(
+                                peer_fleet.iter().all(|peer| peer.renews_worker_leases),
+                            );
                             worker_scheduler
                                 .set_peer_fleet(Some(peer_fleet), exchange_now_fn())
                                 .await;
@@ -1528,6 +1886,9 @@ impl SimpleScheduler {
                             }
                             last_exchange_ok = false;
                             worker_scheduler
+                                .worker_registry()
+                                .set_peers_renew_leases(false);
+                            worker_scheduler
                                 .set_peer_fleet(None, exchange_now_fn())
                                 .await;
                         }
@@ -1543,56 +1904,101 @@ impl SimpleScheduler {
             })
         };
 
+        // The matching task starts before `new_cyclic` returns, while its weak
+        // handle cannot upgrade yet; woken then (a change notice is often
+        // waiting), it would read that as shutdown and never run again.
+        let (built_tx, built_rx) = oneshot::channel::<()>();
         let action_scheduler = Arc::new_cyclic(move |weak_self| -> Self {
             let weak_inner = weak_self.clone();
             let task_worker_matching_spawn =
                 spawn!("simple_scheduler_task_worker_matching", async move {
+                    /// Coalesce `task_change_notify` wakeups while every
+                    /// connected worker is full (or none is connected). No
+                    /// queued action can be dispatched until a worker frees
+                    /// capacity (`worker_change_notify`, which still wakes
+                    /// immediately); scanning the entire queue on every
+                    /// arriving action would hammer the store with full-queue
+                    /// listings during submission bursts for zero dispatches.
+                    const FULL_FLEET_TASK_COALESCE: Duration = Duration::from_millis(250);
+
+                    if built_rx.await.is_err() {
+                        return;
+                    }
                     let mut last_match_successful = true;
+                    let mut last_full_fleet_pass: Option<SystemTime> = None;
                     let mut worker_match_logging_last: Option<Instant> = None;
                     // Break out of the loop only when the inner is dropped.
                     loop {
-                        let task_change_fut = task_change_notify.notified();
-                        let worker_change_fut = worker_change_notify.notified();
-                        tokio::pin!(task_change_fut);
-                        tokio::pin!(worker_change_fut);
-                        // Wait for either of these futures to be ready.
-                        let state_changed = future::select(task_change_fut, worker_change_fut);
-                        let max_wait = if last_match_successful {
-                            // Even on success, periodically re-run the match as a
-                            // fallback for missed notifications and eventually
-                            // consistent backends (e.g. a re-queued operation that
-                            // was not yet visible to the search triggered by its
-                            // own notification). Without this, such an operation
-                            // can stay queued until an unrelated event triggers
-                            // another matching pass.
-                            fallback_match_interval
-                        } else {
-                            // If the last match failed, then run again after a short sleep.
-                            // This resolves issues where we tried to re-schedule a job to
-                            // a disconnected worker.  The sleep ensures we don't enter a
-                            // hard loop if there's something wrong inside do_try_match.
-                            Some(Duration::from_millis(100))
+                        let next_wake = match weak_inner.upgrade() {
+                            Some(scheduler) => scheduler.next_wake((scheduler.now_fn)()),
+                            None => return,
                         };
-                        // Wake in time to fail actions no worker can run,
-                        // and to offer an action back to the workers it
-                        // failed on, even when nothing else triggers a pass.
-                        let next_wake = weak_inner.upgrade().and_then(|scheduler| {
-                            let now = (scheduler.now_fn)();
-                            scheduler.next_wake(now)
-                        });
-                        let max_wait = match (max_wait, next_wake) {
-                            (Some(max_wait), Some(deadline)) => Some(max_wait.min(deadline)),
-                            (max_wait, deadline) => max_wait.or(deadline),
-                        };
-                        if let Some(max_wait) = max_wait {
-                            let sleep_fut = tokio::time::sleep(max_wait);
-                            tokio::pin!(sleep_fut);
-                            let _ = future::select(state_changed, sleep_fut).await;
-                        } else {
-                            let _ = state_changed.await;
+                        // The wait is a scope of its own so that its futures are
+                        // dropped before the pass starts. `task_change_fut` can be
+                        // left waiting for the worker-pool mutex when the other arm
+                        // wins; alive but never polled again, it keeps its place in
+                        // the mutex's wait queue, takes the wake-up meant for the
+                        // next waiter, and the pass below then waits for that mutex
+                        // behind it for good.
+                        {
+                            let last_full_fleet = last_full_fleet_pass;
+                            let task_change_fut = async {
+                                task_change_notify.notified().await;
+                                if let Some(last_full) = last_full_fleet
+                                    && let Some(scheduler) = weak_inner.upgrade()
+                                    && !scheduler
+                                        .worker_scheduler
+                                        .any_worker_can_accept_work()
+                                        .await
+                                {
+                                    let remaining = FULL_FLEET_TASK_COALESCE.saturating_sub(
+                                        (scheduler.now_fn)()
+                                            .duration_since(last_full)
+                                            .unwrap_or_default(),
+                                    );
+                                    if !remaining.is_zero() {
+                                        tokio::time::sleep(remaining).await;
+                                    }
+                                }
+                            };
+                            let worker_change_fut = worker_change_notify.notified();
+                            tokio::pin!(task_change_fut);
+                            tokio::pin!(worker_change_fut);
+                            // Wait for either of these futures to be ready.
+                            let state_changed = future::select(task_change_fut, worker_change_fut);
+                            let max_wait = if last_match_successful {
+                                // Even on success, periodically re-run the match as a
+                                // fallback for missed notifications and eventually
+                                // consistent backends (e.g. a re-queued operation that
+                                // was not yet visible to the search triggered by its
+                                // own notification). Without this, such an operation
+                                // can stay queued until an unrelated event triggers
+                                // another matching pass.
+                                fallback_match_interval
+                            } else {
+                                // If the last match failed, then run again after a short sleep.
+                                // This resolves issues where we tried to re-schedule a job to
+                                // a disconnected worker.  The sleep ensures we don't enter a
+                                // hard loop if there's something wrong inside do_try_match.
+                                Some(Duration::from_millis(100))
+                            };
+                            // Wake in time to fail actions no worker can run,
+                            // and to offer an action back to the workers it
+                            // failed on, even when nothing else triggers a pass.
+                            let max_wait = match (max_wait, next_wake) {
+                                (Some(max_wait), Some(deadline)) => Some(max_wait.min(deadline)),
+                                (max_wait, deadline) => max_wait.or(deadline),
+                            };
+                            if let Some(max_wait) = max_wait {
+                                let sleep_fut = tokio::time::sleep(max_wait);
+                                tokio::pin!(sleep_fut);
+                                let _ = future::select(state_changed, sleep_fut).await;
+                            } else {
+                                let _ = state_changed.await;
+                            }
                         }
 
-                        let result = match weak_inner.upgrade() {
+                        let (result, full_fleet_now) = match weak_inner.upgrade() {
                             Some(scheduler) => {
                                 let now = Instant::now();
                                 let full_worker_logging = {
@@ -1609,13 +2015,24 @@ impl SimpleScheduler {
                                 if full_worker_logging {
                                     worker_match_logging_last.replace(now);
                                 }
-                                res
+                                let full_fleet_now = if res.is_ok()
+                                    && !scheduler
+                                        .worker_scheduler
+                                        .any_worker_can_accept_work()
+                                        .await
+                                {
+                                    Some((scheduler.now_fn)())
+                                } else {
+                                    None
+                                };
+                                (res, full_fleet_now)
                             }
                             // If the inner went away it means the scheduler is shutting
                             // down, so we need to resolve our future.
                             None => return,
                         };
                         last_match_successful = result.is_ok();
+                        last_full_fleet_pass = full_fleet_now;
                         if let Err(err) = result {
                             error!(?err, "Error while running do_try_match");
                         }
@@ -1648,10 +2065,12 @@ impl SimpleScheduler {
                 maybe_origin_event_tx,
                 task_worker_matching_spawn,
                 task_abandoned_sweep_spawn,
+                abandoned_sweep,
                 task_executing_sweep_spawn,
                 task_fleet_exchange_spawn,
                 worker_match_logging_interval,
                 typed_properties: Mutex::new(HashMap::new()),
+                expiring_requirements: spec.expiring_requirements.clone(),
                 unsatisfiable_tracker: Mutex::new(UnsatisfiableTracker::new(
                     unsatisfiable_action_timeout,
                 )),
@@ -1662,6 +2081,7 @@ impl SimpleScheduler {
                 now_fn: scheduler_now_fn,
             }
         });
+        let _ = built_tx.send(());
         (action_scheduler, worker_scheduler_clone)
     }
 }
@@ -1782,12 +2202,34 @@ impl WorkerScheduler for SimpleScheduler {
             .await
     }
 
+    async fn worker_message_received(&self, worker_id: &WorkerId, timestamp: WorkerTimestamp) {
+        self.worker_scheduler
+            .worker_message_received(worker_id, timestamp)
+            .await;
+    }
+
     async fn remove_worker(&self, worker_id: &WorkerId) -> Result<(), Error> {
         self.worker_scheduler.remove_worker(worker_id).await
     }
 
-    async fn worker_disconnected(&self, worker_id: &WorkerId) -> Result<(), Error> {
-        self.worker_scheduler.worker_disconnected(worker_id).await
+    async fn worker_result_settled(
+        &self,
+        worker_id: &WorkerId,
+        operation_id: &OperationId,
+    ) -> Result<(), Error> {
+        self.worker_scheduler
+            .worker_result_settled(worker_id, operation_id)
+            .await
+    }
+
+    async fn worker_disconnected(
+        &self,
+        worker_id: &WorkerId,
+        connection: u64,
+    ) -> Result<(), Error> {
+        self.worker_scheduler
+            .worker_disconnected(worker_id, connection)
+            .await
     }
 
     async fn shutdown(&self, shutdown_guard: ShutdownGuard) {

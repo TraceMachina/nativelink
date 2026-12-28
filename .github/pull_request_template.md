@@ -5,7 +5,13 @@ replace the prompts below with your own words. The comments themselves are
 invisible once posted; leaving them in is fine.
 
 You do not need to confirm that tests, formatting or lints pass. CI checks
-that, and it is better at it than either of us. -->
+that, and it is better at it than either of us.
+
+Add the labels that fit this change before requesting review. Reviewers
+filter the queue by label. Use any that apply: type:bug,
+type:enhancement, type:question, type:documentation, dependencies,
+security, area:macos, area:windows, no-effect-in-production.
+Leave a label off when unsure. CI sets the size: label. -->
 
 ## What and why
 

@@ -30,8 +30,9 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use nativelink_config::stores::Retry;
-use nativelink_error::Error;
+use nativelink_error::{Code, Error};
 use nativelink_macro::nativelink_test;
+use nativelink_proto::google::bytestream::byte_stream_client::ByteStreamClient;
 use nativelink_proto::google::bytestream::byte_stream_server::{ByteStream, ByteStreamServer};
 use nativelink_proto::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
@@ -197,5 +198,112 @@ async fn extra_request_above_max_blocks_until_a_release() -> Result<(), Error> {
 
     drop(c2);
     drop(c3);
+    Ok(())
+}
+
+/// With a wait timeout, a request made while no connection can open fails
+/// `Unavailable` once the timeout passes; without one it keeps waiting. Once
+/// the upstream is listening, both get a connection.
+#[nativelink_test]
+async fn wait_timeout_bounds_the_wait_while_no_connection_opens() -> Result<(), Error> {
+    const WAIT: Duration = Duration::from_secs(1);
+    // A port nothing listens on, until the server below takes it.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{port}")).unwrap();
+    let manager = |wait_timeout| {
+        Arc::new(
+            ConnectionManager::new(vec![endpoint.clone()], 1, 0, Retry::default(), no_jitter())
+                .with_wait_timeout(wait_timeout),
+        )
+    };
+    let bounded = manager(WAIT);
+    let unbounded = manager(Duration::ZERO);
+
+    let started = std::time::Instant::now();
+    let err = timeout(
+        Duration::from_secs(10),
+        bounded.connection("bounded".into()),
+    )
+    .await
+    .expect("a bounded request waited past its timeout")
+    .unwrap_err();
+    assert_eq!(err.code, Code::Unavailable, "{err:?}");
+    assert!(started.elapsed() >= WAIT, "{:?}", started.elapsed());
+
+    let waiting = {
+        let unbounded = unbounded.clone();
+        background_spawn!("unbounded_request", async move {
+            unbounded.connection("unbounded".into()).await
+        })
+    };
+    tokio::time::sleep(WAIT * 2).await;
+    assert!(!waiting.is_finished(), "an unbounded request gave up");
+
+    let listener = TcpIncoming::bind(format!("127.0.0.1:{port}").parse().unwrap()).unwrap();
+    background_spawn!("returning_server", async move {
+        Server::builder()
+            .add_service(ByteStreamServer::new(FakeByteStream))
+            .serve_with_incoming(listener)
+            .await
+            .unwrap();
+    });
+    timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the waiting request did not get a connection")
+        .unwrap()?;
+    timeout(Duration::from_secs(10), bounded.connection("after".into()))
+        .await
+        .expect("a request after the upstream returned did not get a connection")?;
+    Ok(())
+}
+
+/// A connection whose call failed is not handed to the request made right
+/// after: the manager hears of the failure first, drops the connection and
+/// opens another. Here the upstream is gone, so that request waits for a
+/// connection that cannot open instead of getting the dead one. The order
+/// the two messages are read in was a coin toss, so this tries several
+/// times.
+#[nativelink_test]
+async fn a_failed_connection_is_not_handed_to_the_next_request() -> Result<(), Error> {
+    for attempt in 0..8 {
+        // Takes the connection and never answers, until told to go away.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+        background_spawn!("silent_upstream", async move {
+            let accepted = listener.accept().await;
+            drop(close_rx.await);
+            drop((listener, accepted));
+        });
+        let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{port}")).unwrap();
+        let manager = ConnectionManager::new(vec![endpoint], 1, 0, Retry::default(), no_jitter());
+
+        {
+            let mut client = ByteStreamClient::new(manager.connection("first".into()).await?);
+            let call = client.query_write_status(QueryWriteStatusRequest::default());
+            tokio::pin!(call);
+            assert!(
+                timeout(Duration::from_millis(100), &mut call)
+                    .await
+                    .is_err(),
+                "attempt {attempt}: the silent upstream answered"
+            );
+            close_tx.send(()).unwrap();
+            assert!(call.await.is_err(), "attempt {attempt}: the call survived");
+        }
+
+        // Handed the dead connection, it would return at once.
+        let next = timeout(
+            Duration::from_millis(300),
+            manager.connection("next".into()),
+        )
+        .await;
+        assert!(
+            !matches!(next, Ok(Ok(_))),
+            "attempt {attempt}: handed the failed connection"
+        );
+    }
     Ok(())
 }

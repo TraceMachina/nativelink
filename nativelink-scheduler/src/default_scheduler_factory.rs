@@ -38,6 +38,7 @@ use crate::property_modifier_scheduler::PropertyModifierScheduler;
 use crate::resource_sketch::ResourceSketch;
 use crate::simple_scheduler::SimpleScheduler;
 use crate::store_awaited_action_db::StoreAwaitedActionDb;
+use crate::worker_affinity::WorkerAffinity;
 use crate::worker_scheduler::WorkerScheduler;
 
 /// Default timeout for recently completed actions in seconds.
@@ -150,6 +151,13 @@ async fn inner_scheduler_factory(
             // API lists it. A snapshot in the named store is what a restart
             // starts from; the hints file only seeds an empty sketch.
             let sketch = Arc::new(HistoricalResourceScheduler::sketch_from_spec(spec));
+            if let Some(affinity) = &spec.worker_affinity {
+                // Business Source License: see worker_affinity.rs.
+                sketch.set_worker_affinity(Arc::new(WorkerAffinity::new(
+                    affinity,
+                    Duration::from_secs(spec.window_days.saturating_mul(86_400)),
+                )));
+            }
             let mut snapshot_store = match (&spec.snapshot_store, spec.learn_from_workers) {
                 (Some(name), true) => {
                     let store = store_manager.get_store(name);
@@ -308,11 +316,7 @@ async fn simple_scheduler_factory(
                 // Same normalisation SimpleScheduler applies, so the
                 // keepalive stops being kept exactly when the timeout that
                 // reads it comes due.
-                if spec.client_action_timeout_s == 0 {
-                    crate::simple_scheduler::DEFAULT_CLIENT_ACTION_TIMEOUT_S
-                } else {
-                    spec.client_action_timeout_s
-                },
+                client_action_timeout_s(spec.client_action_timeout_s),
                 spec.enable_active_action_count_metric,
             )
             .await
@@ -335,6 +339,17 @@ async fn simple_scheduler_factory(
 pub const fn retain_completed_for_s(configured: u32) -> u32 {
     if configured == 0 {
         DEFAULT_RETAIN_COMPLETED_FOR_S
+    } else {
+        configured
+    }
+}
+
+/// The client action timeout a configured value means: 0 is the default.
+/// The Redis db takes it as the keepalive key's TTL, where 0 would be an
+/// `EXPIRE 0` that deletes the keepalive as it is written.
+pub const fn client_action_timeout_s(configured: u64) -> u64 {
+    if configured == 0 {
+        crate::simple_scheduler::DEFAULT_CLIENT_ACTION_TIMEOUT_S
     } else {
         configured
     }

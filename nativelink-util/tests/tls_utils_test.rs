@@ -38,6 +38,38 @@ async fn test_load_client_config_native_roots() -> Result<(), Error> {
 }
 
 #[nativelink_test]
+async fn client_tls_native_roots_keeps_the_client_identity() -> Result<(), Error> {
+    let temp_file = NamedTempFile::new()?;
+    let path = temp_file.path().to_str().unwrap().to_string();
+    let with_identity = |cert_file: Option<String>, key_file: Option<String>| {
+        load_client_config(&Some(ClientTlsConfig {
+            use_native_roots: Some(true),
+            ca_file: None,
+            cert_file,
+            key_file,
+        }))
+    };
+    let config = with_identity(Some(path.clone()), Some(path.clone()))?;
+    assert!(
+        format!("{config:?}").contains("identity: Some("),
+        "{config:?}"
+    );
+    let config = with_identity(None, None)?;
+    assert!(
+        format!("{config:?}").contains("identity: None"),
+        "{config:?}"
+    );
+    // A half-configured identity is refused with native roots too.
+    let err = with_identity(Some(path), None).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Client certificate specified, but no key"),
+        "{err:?}"
+    );
+    Ok(())
+}
+
+#[nativelink_test]
 async fn test_load_client_config_missing_ca() -> Result<(), Error> {
     let result = load_client_config(&Some(ClientTlsConfig {
         use_native_roots: None,

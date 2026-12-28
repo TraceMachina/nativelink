@@ -1,7 +1,9 @@
 .cache
+.claude
 .config
 .direnv
 .devenv
+.worktrees
 bazel-bin
 bazel-out
 bazel-remote-bin

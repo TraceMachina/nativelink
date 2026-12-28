@@ -49,8 +49,6 @@ and invokes `siso ninja`:
 autoninja -C out/Default chrome
 ```
 
-The repository's own Chromium example does the same thing from a script:
-<SourceLink file="deploy/chromium-example/build_chromium_tests.sh" symbol="deploy/chromium-example/build_chromium_tests.sh" />.
 Chromium's Siso config also expects a `backend.star` that names the
 platform properties (`OSFamily`, `container-image`) your workers must
 advertise; see [Chromium](/getting-started/connect-your-build/chromium#worker-requirements).

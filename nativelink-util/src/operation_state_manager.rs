@@ -18,7 +18,7 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use bitflags::bitflags;
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use nativelink_error::Error;
 use nativelink_metric::MetricsComponent;
 
@@ -27,6 +27,7 @@ use crate::action_messages::{
 };
 use crate::common::DigestInfo;
 use crate::origin_event::OriginMetadata;
+use crate::store_trait::ListingCompleteness;
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,12 +65,24 @@ pub trait ActionStateResult: Send + Sync + 'static {
     async fn dispatch_facts(&self) -> Result<DispatchFacts, Error> {
         Ok(DispatchFacts::default())
     }
+
+    /// Assigns the queued record this result describes, using its listed
+    /// version. `true` means assigned; `false` means this implementation
+    /// needs the matching state manager's ordinary assignment path.
+    /// A stale version returns `Aborted`: callers must rematch a new
+    /// snapshot, never dispatch the stale action's resource requirements.
+    async fn try_assign_to(&self, _worker_id: &WorkerId) -> Result<bool, Error> {
+        Ok(false)
+    }
 }
 
 /// The facts a matching pass reads of a queued action, together, so a pass
 /// over the queue borrows each record once.
 #[derive(Debug, Default, Clone)]
 pub struct DispatchFacts {
+    /// The scheduler's operation id for this action, when the listing
+    /// knows it without an extra read.
+    pub operation_id: Option<OperationId>,
     /// Workers a retry of this action should not go back to while another
     /// can take it: the ones it failed or timed out on.
     pub avoid_worker_ids: Vec<WorkerId>,
@@ -264,4 +277,36 @@ pub trait MatchingEngineStateManager: Sync + Send + MetricsComponent {
         operation_id: &OperationId,
         err: Error,
     ) -> Result<bool, Error>;
+
+    /// Returns a stream of operations that match the filter together with a
+    /// per-listing [`ListingCompleteness`] handle that records whether this
+    /// specific listing dropped or skipped rows.
+    async fn filter_operations_tracked<'a>(
+        &'a self,
+        filter: OperationFilter,
+    ) -> Result<(ActionStateResultStream<'a>, ListingCompleteness), Error> {
+        let stream = self.filter_operations(filter).await?;
+        Ok((stream, ListingCompleteness::new()))
+    }
+
+    /// Direct point check for whether `operation_id` is still `Queued` in the
+    /// backing store. Used when a matching pass's listing was incomplete to
+    /// verify unseen holds directly instead of keeping stale holds until
+    /// `max_hold_s`.
+    async fn is_operation_queued(&self, operation_id: &OperationId) -> Result<bool, Error> {
+        let mut stream = self
+            .filter_operations(OperationFilter {
+                stages: OperationStageFlags::Queued,
+                operation_id: Some(operation_id.clone()),
+                ..Default::default()
+            })
+            .await?;
+        let Some(result) = stream.next().await else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            result.as_state().await?.0.stage,
+            ActionStage::Queued
+        ))
+    }
 }

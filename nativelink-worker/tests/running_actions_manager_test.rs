@@ -31,7 +31,9 @@ mod tests {
     use std::io::{Cursor, Write};
     #[cfg(target_family = "unix")]
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    #[cfg(target_family = "unix")]
+    use std::path::PathBuf;
     use std::sync::{Arc, LazyLock, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -45,8 +47,9 @@ mod tests {
     };
     use nativelink_config::stores::{
         EvictionPolicy, FastSlowSpec, FilesystemSpec, MemorySpec, StoreDirection, StoreSpec,
+        VerifySpec,
     };
-    #[cfg(target_family = "unix")]
+    #[cfg(any(target_family = "unix", target_os = "windows"))]
     use nativelink_error::make_err;
     use nativelink_error::{Code, Error, ResultExt, make_input_err};
     use nativelink_macro::nativelink_test;
@@ -71,6 +74,7 @@ mod tests {
     use nativelink_store::fast_slow_store::FastSlowStore;
     use nativelink_store::filesystem_store::FilesystemStore;
     use nativelink_store::memory_store::MemoryStore;
+    use nativelink_store::verify_store::VerifyStore;
     #[cfg(target_family = "unix")]
     use nativelink_util::action_messages::DirectoryInfo;
     #[cfg(target_family = "unix")]
@@ -93,22 +97,25 @@ mod tests {
     #[cfg(target_os = "linux")]
     use nativelink_worker::namespace_utils;
     #[cfg(target_family = "unix")]
+    use nativelink_worker::persistent_worker::PoolConfig;
+    #[cfg(target_family = "unix")]
     use nativelink_worker::running_actions_manager::MemoryLimit;
     #[cfg(target_family = "unix")]
     use nativelink_worker::running_actions_manager::download_to_directory_bounded;
-    #[cfg(target_family = "unix")]
-    use nativelink_worker::running_actions_manager::free_disk_kb;
     use nativelink_worker::running_actions_manager::{
         Callbacks, ExecutionConfiguration, KillReason, PersistentWorkersSettings,
         ResourceEnforcement, RunningAction, RunningActionImpl, RunningActionsManager,
         RunningActionsManagerArgs, RunningActionsManagerImpl, classify_outcome,
         download_to_directory, log_excerpt, parse_kb_field, with_input_fetch_stats, with_phases,
     };
+    #[cfg(target_family = "unix")]
+    use nativelink_worker::running_actions_manager::{disk_capacity_kb, free_disk_kb};
     use pretty_assertions::assert_eq;
     use prost::Message;
     #[cfg(target_family = "unix")]
     use tokio::sync::watch;
     use tokio::sync::{Semaphore, oneshot};
+    #[cfg(target_os = "linux")]
     use tracing::info;
 
     const DEFAULT_MAX_UPLOAD_TIMEOUT: u64 = 600;
@@ -214,6 +221,38 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[nativelink_test]
     async fn readonly_inputs_reuse_subtrees_and_fall_back_for_outputs() -> Result<(), Error> {
+        readonly_inputs(&[], true).await
+    }
+
+    /// A persistent worker tool's action keeps its input mounts when the
+    /// worker does not pool processes; only a pooled run goes without them.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn readonly_inputs_for_a_worker_tool_with_the_pool_off() -> Result<(), Error> {
+        readonly_inputs(&[("persistentWorkerKey", "tool-v1")], false).await
+    }
+
+    /// With the pool on, a worker tool's action that will run one-shot
+    /// anyway (its command names no flagfile) keeps its input mounts.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn readonly_inputs_for_a_worker_tool_that_runs_one_shot() -> Result<(), Error> {
+        readonly_inputs(&[("persistentWorkerKey", "tool-v1")], true).await
+    }
+
+    /// Runs the read-only input mount cases with `properties` on each
+    /// action's platform and the pool on or off.
+    #[cfg(target_os = "linux")]
+    async fn readonly_inputs(properties: &[(&str, &str)], pool: bool) -> Result<(), Error> {
+        let platform = Platform {
+            properties: properties
+                .iter()
+                .map(|(name, value)| Property {
+                    name: (*name).to_string(),
+                    value: (*value).to_string(),
+                })
+                .collect(),
+        };
         if !namespace_utils::namespaces_supported(true, true) {
             assert!(
                 env::var_os("NATIVELINK_REQUIRE_MOUNT_TESTS").is_none(),
@@ -237,7 +276,13 @@ mod tests {
         );
         let manager = Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
             root_action_directory: root.clone(),
-            execution_configuration: ExecutionConfiguration::default(),
+            execution_configuration: ExecutionConfiguration {
+                persistent_workers: PersistentWorkersSettings {
+                    enabled: pool,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
             cas_store: cas.clone(),
             ac_store: None,
             historical_store: Store::new(cas.clone()),
@@ -384,6 +429,7 @@ mod tests {
                 &Action {
                     command_digest: Some(command_digest.into()),
                     input_root_digest: Some(input_digest.into()),
+                    platform: Some(platform.clone()),
                     ..Default::default()
                 },
                 cas.as_pin(),
@@ -400,6 +446,7 @@ mod tests {
                             ..Default::default()
                         }),
                         operation_id: OperationId::default().to_string(),
+                        platform: Some(platform.clone()),
                         ..Default::default()
                     },
                 )
@@ -513,18 +560,17 @@ mod tests {
 
         let root_directory_digest = {
             // Make and insert (into store) our digest info needed to create our directory & files.
-            let file1_content_digest = DigestInfo::new([2u8; 32], 32);
+            let file1_content_digest = DigestInfo::new([2u8; 32], FILE1_CONTENT.len() as u64);
             slow_store
                 .as_ref()
                 .update_oneshot(file1_content_digest, FILE1_CONTENT.into())
                 .await?;
-            let file2_content_digest = DigestInfo::new([3u8; 32], 32);
+            let file2_content_digest = DigestInfo::new([3u8; 32], FILE2_CONTENT.len() as u64);
             slow_store
                 .as_ref()
                 .update_oneshot(file2_content_digest, FILE2_CONTENT.into())
                 .await?;
 
-            let root_directory_digest = DigestInfo::new([1u8; 32], 32);
             let root_directory = Directory {
                 files: vec![
                     FileNode {
@@ -552,6 +598,8 @@ mod tests {
                 ..Default::default()
             };
 
+            let root_directory_digest =
+                DigestInfo::new([1u8; 32], root_directory.encoded_len() as u64);
             slow_store
                 .as_ref()
                 .update_oneshot(root_directory_digest, root_directory.encode_to_vec().into())
@@ -989,9 +1037,8 @@ mod tests {
 
         let root_directory_digest = {
             // Make and insert (into store) our digest info needed to create our directory & files.
-            let directory1_digest = DigestInfo::new([1u8; 32], 32);
-            {
-                let file1_content_digest = DigestInfo::new([2u8; 32], 32);
+            let directory1_digest = {
+                let file1_content_digest = DigestInfo::new([2u8; 32], FILE1_CONTENT.len() as u64);
                 slow_store
                     .as_ref()
                     .update_oneshot(file1_content_digest, FILE1_CONTENT.into())
@@ -1004,12 +1051,14 @@ mod tests {
                     }],
                     ..Default::default()
                 };
+                let directory1_digest = DigestInfo::new([1u8; 32], directory1.encoded_len() as u64);
                 slow_store
                     .as_ref()
                     .update_oneshot(directory1_digest, directory1.encode_to_vec().into())
                     .await?;
-            }
-            let directory2_digest = DigestInfo::new([3u8; 32], 32);
+                directory1_digest
+            };
+            let directory2_digest = DigestInfo::new([3u8; 32], 0);
             {
                 // Now upload an empty directory.
                 slow_store
@@ -1020,7 +1069,6 @@ mod tests {
                     )
                     .await?;
             }
-            let root_directory_digest = DigestInfo::new([5u8; 32], 32);
             {
                 let root_directory = Directory {
                     directories: vec![
@@ -1035,12 +1083,14 @@ mod tests {
                     ],
                     ..Default::default()
                 };
+                let root_directory_digest =
+                    DigestInfo::new([5u8; 32], root_directory.encoded_len() as u64);
                 slow_store
                     .as_ref()
                     .update_oneshot(root_directory_digest, root_directory.encode_to_vec().into())
                     .await?;
+                root_directory_digest
             }
-            root_directory_digest
         };
 
         let download_dir = {
@@ -1286,6 +1336,580 @@ mod tests {
         Ok(())
     }
 
+    /// The start of a thin 64-bit Mach-O file of `filetype`.
+    #[cfg(target_os = "macos")]
+    fn mach_o(filetype: u32) -> Bytes {
+        let mut file: Vec<u8> = [0xfeed_facf_u32, 0x0100_000c, 0, filetype]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        file.resize(64, 0);
+        file.into()
+    }
+
+    #[cfg(target_os = "macos")]
+    const MH_EXECUTE: u32 = 0x2;
+    #[cfg(target_os = "macos")]
+    const MH_DYLIB: u32 = 0x6;
+
+    /// dyld resolves `@executable_path` through whichever name the kernel last
+    /// gave the main executable's inode, so two actions sharing that inode can
+    /// load each other's libraries, or none. Each action gets the main
+    /// executable as an inode of its own, while a library, and a header that
+    /// clang must see as one file through every path to it, stay shared; all
+    /// three arrive marked executable, as Bazel marks every input.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn download_to_directory_gives_main_executables_a_private_inode()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const HEADER: &str = "#import <Foundation/Foundation.h>\n";
+
+        let (fast_store, slow_store, cas_store, _ac_store) = setup_stores().await?;
+        let mut files = Vec::new();
+        for (index, (name, content)) in [
+            ("tool", mach_o(MH_EXECUTE)),
+            ("libtool.dylib", mach_o(MH_DYLIB)),
+            ("tool.h", Bytes::from(HEADER)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let digest = DigestInfo::new([36 + u8::try_from(index)?; 32], content.len() as u64);
+            slow_store.as_ref().update_oneshot(digest, content).await?;
+            files.push(FileNode {
+                name: name.to_string(),
+                digest: Some(digest.into()),
+                is_executable: true,
+                ..Default::default()
+            });
+        }
+
+        let first = stage_tree(&slow_store, &cas_store, &fast_store, files.clone()).await?;
+        let second = stage_tree(&slow_store, &cas_store, &fast_store, files).await?;
+
+        let (tool1, tool2) = (
+            std::fs::metadata(format!("{first}/tool"))?,
+            std::fs::metadata(format!("{second}/tool"))?,
+        );
+        assert_ne!(tool1.ino(), tool2.ino(), "each action has its own tool");
+        assert_eq!(tool1.nlink(), 1, "the tool must be no other file's link");
+        assert_eq!(tool2.nlink(), 1, "the tool must be no other file's link");
+        assert_eq!(tool1.mode() & 0o777, 0o555);
+        assert_eq!(std::fs::read(format!("{second}/tool"))?, mach_o(MH_EXECUTE));
+        for name in ["libtool.dylib", "tool.h"] {
+            assert_eq!(
+                std::fs::metadata(format!("{first}/{name}"))?.ino(),
+                std::fs::metadata(format!("{second}/{name}"))?.ino(),
+                "{name} must stay shared"
+            );
+        }
+        Ok(())
+    }
+
+    /// A main executable whose variant is deleted before the batch reaches it
+    /// is cloned again from a fresh fetch, never hardlinked: the private copy
+    /// fetched after it evicts it from a store that holds one blob.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn download_to_directory_clones_a_relinked_main_executable()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const STAMPED_CONTENT: &str = "stamped";
+
+        let (fast_store, slow_store, cas_store, _ac_store) =
+            setup_stores_with_eviction_policy(Some(EvictionPolicy {
+                max_count: 1,
+                ..Default::default()
+            }))
+            .await?;
+        let tool_digest = DigestInfo::new([39u8; 32], 64);
+        slow_store
+            .as_ref()
+            .update_oneshot(tool_digest, mach_o(MH_EXECUTE))
+            .await?;
+        let stamped_digest = DigestInfo::new([40u8; 32], STAMPED_CONTENT.len() as u64);
+        slow_store
+            .as_ref()
+            .update_oneshot(stamped_digest, STAMPED_CONTENT.into())
+            .await?;
+
+        let download_dir = stage_tree(
+            &slow_store,
+            &cas_store,
+            &fast_store,
+            vec![
+                FileNode {
+                    name: "tool".to_string(),
+                    digest: Some(tool_digest.into()),
+                    is_executable: true,
+                    ..Default::default()
+                },
+                FileNode {
+                    name: "stamped.txt".to_string(),
+                    digest: Some(stamped_digest.into()),
+                    node_properties: Some(NodeProperties {
+                        unix_mode: Some(0o640),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await?;
+
+        let tool_path = format!("{download_dir}/tool");
+        assert_eq!(std::fs::read(&tool_path)?, mach_o(MH_EXECUTE));
+        let tool = std::fs::metadata(&tool_path)?;
+        assert_eq!(
+            tool.nlink(),
+            1,
+            "a relinked tool must still be its own inode"
+        );
+        assert_eq!(tool.mode() & 0o777, 0o555);
+        Ok(())
+    }
+
+    /// Uploads a one-level input tree and stages it into a fresh directory,
+    /// giving the libraries named in `libraries` an inode of their own.
+    #[cfg(target_family = "unix")]
+    async fn stage_tree_with_libraries(
+        slow_store: &Arc<MemoryStore>,
+        cas_store: &Arc<FastSlowStore>,
+        fast_store: &Arc<FilesystemStore>,
+        files: Vec<FileNode>,
+        libraries: &[String],
+    ) -> Result<String, Error> {
+        let root_digest = serialize_and_upload_message(
+            &Directory {
+                files,
+                ..Default::default()
+            },
+            slow_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let download_dir = make_temp_path("download_dir");
+        fs::create_dir_all(&download_dir).await?;
+        let downloads = Semaphore::new(Semaphore::MAX_PERMITS);
+        download_to_directory_bounded(
+            cas_store.as_ref(),
+            fast_store.as_pin(),
+            &root_digest,
+            &download_dir,
+            &downloads,
+            libraries,
+        )
+        .await?;
+        Ok(download_dir)
+    }
+
+    /// One blob under two names, `libjvm.dylib` and `libjava.dylib`, so that
+    /// the name alone tells which of them a worker clones.
+    #[cfg(target_family = "unix")]
+    fn library_nodes(digest: DigestInfo, is_executable: bool) -> Vec<FileNode> {
+        ["libjvm.dylib", "libjava.dylib"]
+            .into_iter()
+            .map(|name| FileNode {
+                name: name.to_string(),
+                digest: Some(digest.into()),
+                is_executable,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// `dladdr` answers with the name the kernel last gave a library's inode,
+    /// as `dyld` does for `@executable_path`, so a library that acts on the
+    /// answer, as the JVM does with `libjvm.dylib`, needs an inode of its own.
+    /// Only the library the worker is told to clone gets one: the same blob
+    /// under another name stays shared. Both arrive marked executable, as
+    /// Bazel marks every input.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn download_to_directory_gives_listed_libraries_a_private_inode()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (fast_store, slow_store, cas_store, _ac_store) = setup_stores().await?;
+        let digest = DigestInfo::new([41u8; 32], 64);
+        slow_store
+            .as_ref()
+            .update_oneshot(digest, mach_o(MH_DYLIB))
+            .await?;
+        let libraries = vec!["libjvm.dylib".to_string()];
+        let files = library_nodes(digest, true);
+
+        let first = stage_tree_with_libraries(
+            &slow_store,
+            &cas_store,
+            &fast_store,
+            files.clone(),
+            &libraries,
+        )
+        .await?;
+        let second =
+            stage_tree_with_libraries(&slow_store, &cas_store, &fast_store, files, &libraries)
+                .await?;
+
+        let (jvm1, jvm2) = (
+            std::fs::metadata(format!("{first}/libjvm.dylib"))?,
+            std::fs::metadata(format!("{second}/libjvm.dylib"))?,
+        );
+        assert_ne!(jvm1.ino(), jvm2.ino(), "each action has its own libjvm");
+        assert_eq!(jvm1.nlink(), 1, "libjvm must be no other file's link");
+        assert_eq!(jvm2.nlink(), 1, "libjvm must be no other file's link");
+        assert_eq!(jvm1.mode() & 0o777, 0o555);
+        assert_eq!(
+            std::fs::read(format!("{second}/libjvm.dylib"))?,
+            mach_o(MH_DYLIB)
+        );
+        assert_eq!(
+            std::fs::metadata(format!("{first}/libjava.dylib"))?.ino(),
+            std::fs::metadata(format!("{second}/libjava.dylib"))?.ino(),
+            "a library the list does not name must stay shared"
+        );
+        Ok(())
+    }
+
+    /// A client that does not mark its inputs executable has the library
+    /// staged from the CAS blob itself, and it still gets an inode of its own.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn download_to_directory_gives_an_unmarked_listed_library_a_private_inode()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (fast_store, slow_store, cas_store, _ac_store) = setup_stores().await?;
+        let digest = DigestInfo::new([42u8; 32], 64);
+        slow_store
+            .as_ref()
+            .update_oneshot(digest, mach_o(MH_DYLIB))
+            .await?;
+        let libraries = vec!["libjvm.dylib".to_string()];
+        let files = library_nodes(digest, false);
+
+        let first = stage_tree_with_libraries(
+            &slow_store,
+            &cas_store,
+            &fast_store,
+            files.clone(),
+            &libraries,
+        )
+        .await?;
+        let second =
+            stage_tree_with_libraries(&slow_store, &cas_store, &fast_store, files, &libraries)
+                .await?;
+
+        let (jvm1, jvm2) = (
+            std::fs::metadata(format!("{first}/libjvm.dylib"))?,
+            std::fs::metadata(format!("{second}/libjvm.dylib"))?,
+        );
+        assert_ne!(jvm1.ino(), jvm2.ino(), "each action has its own libjvm");
+        assert_eq!(jvm1.nlink(), 1, "libjvm must be no other file's link");
+        assert_eq!(jvm2.nlink(), 1, "libjvm must be no other file's link");
+        assert_eq!(
+            std::fs::read(format!("{first}/libjvm.dylib"))?,
+            mach_o(MH_DYLIB)
+        );
+        assert_eq!(
+            std::fs::metadata(format!("{first}/libjava.dylib"))?.ino(),
+            std::fs::metadata(format!("{second}/libjava.dylib"))?.ino(),
+            "a library the list does not name must stay shared"
+        );
+        Ok(())
+    }
+
+    /// A listed library whose variant is deleted before the batch reaches it
+    /// is cloned again from a fresh fetch, never hardlinked: the private copy
+    /// fetched after it evicts it from a store that holds one blob.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn download_to_directory_clones_a_relinked_listed_library()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const STAMPED_CONTENT: &str = "stamped";
+
+        let (fast_store, slow_store, cas_store, _ac_store) =
+            setup_stores_with_eviction_policy(Some(EvictionPolicy {
+                max_count: 1,
+                ..Default::default()
+            }))
+            .await?;
+        let library_digest = DigestInfo::new([44u8; 32], 64);
+        slow_store
+            .as_ref()
+            .update_oneshot(library_digest, mach_o(MH_DYLIB))
+            .await?;
+        let stamped_digest = DigestInfo::new([45u8; 32], STAMPED_CONTENT.len() as u64);
+        slow_store
+            .as_ref()
+            .update_oneshot(stamped_digest, STAMPED_CONTENT.into())
+            .await?;
+
+        let download_dir = stage_tree_with_libraries(
+            &slow_store,
+            &cas_store,
+            &fast_store,
+            vec![
+                FileNode {
+                    name: "libjvm.dylib".to_string(),
+                    digest: Some(library_digest.into()),
+                    is_executable: true,
+                    ..Default::default()
+                },
+                FileNode {
+                    name: "stamped.txt".to_string(),
+                    digest: Some(stamped_digest.into()),
+                    node_properties: Some(NodeProperties {
+                        unix_mode: Some(0o640),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+            &["libjvm.dylib".to_string()],
+        )
+        .await?;
+
+        let library_path = format!("{download_dir}/libjvm.dylib");
+        assert_eq!(std::fs::read(&library_path)?, mach_o(MH_DYLIB));
+        let library = std::fs::metadata(&library_path)?;
+        assert_eq!(
+            library.nlink(),
+            1,
+            "a relinked library must still be its own inode"
+        );
+        assert_eq!(library.mode() & 0o777, 0o555);
+        Ok(())
+    }
+
+    /// The same when the library is not marked executable: its blob is
+    /// evicted while the tree is staged, and the link made again from a fresh
+    /// fetch is a clone.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn download_to_directory_clones_a_relinked_unmarked_listed_library()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const EXEC_CONTENT: &str = "#!/bin/sh\nexit 0\n";
+
+        let (fast_store, slow_store, cas_store, _ac_store) =
+            setup_stores_with_eviction_policy(Some(EvictionPolicy {
+                max_count: 1,
+                ..Default::default()
+            }))
+            .await?;
+        let library_digest = DigestInfo::new([46u8; 32], 64);
+        slow_store
+            .as_ref()
+            .update_oneshot(library_digest, mach_o(MH_DYLIB))
+            .await?;
+        let exec_digest = DigestInfo::new([47u8; 32], EXEC_CONTENT.len() as u64);
+        slow_store
+            .as_ref()
+            .update_oneshot(exec_digest, EXEC_CONTENT.into())
+            .await?;
+
+        let download_dir = stage_tree_with_libraries(
+            &slow_store,
+            &cas_store,
+            &fast_store,
+            vec![
+                FileNode {
+                    name: "libjvm.dylib".to_string(),
+                    digest: Some(library_digest.into()),
+                    ..Default::default()
+                },
+                FileNode {
+                    name: "tool".to_string(),
+                    digest: Some(exec_digest.into()),
+                    is_executable: true,
+                    ..Default::default()
+                },
+            ],
+            &["libjvm.dylib".to_string()],
+        )
+        .await?;
+
+        let library_path = format!("{download_dir}/libjvm.dylib");
+        assert_eq!(std::fs::read(&library_path)?, mach_o(MH_DYLIB));
+        assert_eq!(
+            std::fs::metadata(&library_path)?.nlink(),
+            1,
+            "a relinked library must still be its own inode"
+        );
+        assert_eq!(
+            from_utf8(&std::fs::read(format!("{download_dir}/tool"))?)?,
+            EXEC_CONTENT
+        );
+        Ok(())
+    }
+
+    /// The libraries `private_inode_libraries` names reach the staging of an
+    /// action's inputs through the manager, not only through the helper that
+    /// the tests above call.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn prepared_action_stages_the_configured_libraries_as_private_inodes()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (_fast_store, slow_store, cas_store, _ac_store) = setup_stores().await?;
+        let library_digest = DigestInfo::new([49u8; 32], 64);
+        slow_store
+            .as_ref()
+            .update_oneshot(library_digest, mach_o(MH_DYLIB))
+            .await?;
+        let input_root_digest = serialize_and_upload_message(
+            &Directory {
+                files: library_nodes(library_digest, true),
+                ..Default::default()
+            },
+            slow_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let command_digest = serialize_and_upload_message(
+            &Command::default(),
+            slow_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action_digest = serialize_and_upload_message(
+            &Action {
+                command_digest: Some(command_digest.into()),
+                input_root_digest: Some(input_root_digest.into()),
+                ..Default::default()
+            },
+            slow_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory,
+                execution_configuration: ExecutionConfiguration {
+                    private_inode_libraries: vec!["libjvm.dylib".to_string()],
+                    ..Default::default()
+                },
+                cas_store: cas_store.clone(),
+                ac_store: None,
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::from_mins(10),
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                directory_cache: None,
+            })?);
+
+        let action = running_actions_manager
+            .create_and_add_action(
+                "test-worker".to_string(),
+                StartExecute {
+                    request_metadata: None,
+                    execute_request: Some(ExecuteRequest {
+                        action_digest: Some(action_digest.into()),
+                        digest_function: ProtoDigestFunction::Sha256.into(),
+                        ..Default::default()
+                    }),
+                    operation_id: OperationId::default().to_string(),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .prepare_action()
+            .await?;
+
+        let work_directory = action.get_work_directory();
+        let jvm = std::fs::metadata(format!("{work_directory}/libjvm.dylib"))?;
+        let java = std::fs::metadata(format!("{work_directory}/libjava.dylib"))?;
+        assert_eq!(jvm.nlink(), 1, "the named library must be its own inode");
+        assert!(
+            java.nlink() > 1,
+            "a library the list does not name must stay a link"
+        );
+        action.cleanup().await?;
+        Ok(())
+    }
+
+    /// Only dyld reads the names of an inode, so off macOS a listed library is
+    /// linked like any other input.
+    #[cfg(all(target_family = "unix", not(target_os = "macos")))]
+    #[nativelink_test]
+    async fn download_to_directory_links_listed_libraries_off_macos()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const LIBRARY_CONTENT: &str = "library";
+
+        let (fast_store, slow_store, cas_store, _ac_store) = setup_stores().await?;
+        let digest = DigestInfo::new([48u8; 32], LIBRARY_CONTENT.len() as u64);
+        slow_store
+            .as_ref()
+            .update_oneshot(digest, LIBRARY_CONTENT.into())
+            .await?;
+        let libraries = vec!["libjvm.dylib".to_string()];
+        let files = library_nodes(digest, true);
+
+        let first = stage_tree_with_libraries(
+            &slow_store,
+            &cas_store,
+            &fast_store,
+            files.clone(),
+            &libraries,
+        )
+        .await?;
+        let second =
+            stage_tree_with_libraries(&slow_store, &cas_store, &fast_store, files, &libraries)
+                .await?;
+
+        assert_eq!(
+            std::fs::metadata(format!("{first}/libjvm.dylib"))?.ino(),
+            std::fs::metadata(format!("{second}/libjvm.dylib"))?.ino(),
+            "a listed library is a hardlink off macOS"
+        );
+        Ok(())
+    }
+
+    /// `private_inode_libraries` names files. An entry that is a path, or
+    /// empty, could never match one, so the worker refuses to start with it.
+    #[nativelink_test]
+    async fn running_actions_manager_refuses_a_path_in_private_inode_libraries()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (_fast_store, _slow_store, cas_store, ac_store) = setup_stores().await?;
+        for entry in ["jdk/lib/server/libjvm.dylib", ""] {
+            let error = RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory: make_temp_path("root"),
+                execution_configuration: ExecutionConfiguration {
+                    private_inode_libraries: vec![entry.to_string()],
+                    ..Default::default()
+                },
+                cas_store: cas_store.clone(),
+                ac_store: Some(Store::new(ac_store.clone())),
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig::default(),
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            })
+            .unwrap_err();
+            assert_eq!(error.code, Code::InvalidArgument);
+            assert!(
+                error.to_string().contains("file names, not paths"),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
+
     #[nativelink_test]
     async fn download_to_directory_zero_digest_empty_file_test()
     -> Result<(), Box<dyn core::error::Error>> {
@@ -1413,6 +2037,123 @@ mod tests {
         Ok(())
     }
 
+    /// The CAS already holds a copy of an output under its digest, but an
+    /// empty one, as a failed upload leaves. The worker's presence check
+    /// counts it missing and uploads the output over it, so the result it
+    /// reports names a blob that reads back whole.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn upload_file_replaces_a_copy_of_another_length()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+
+        fn test_monotonic_clock() -> SystemTime {
+            static CLOCK: AtomicU64 = AtomicU64::new(0);
+            monotonic_clock(&CLOCK)
+        }
+
+        let (_, slow_store, cas_store, ac_store) = setup_stores().await?;
+        let output_digest = DigestInfo::try_new(
+            "c69e10a5f54f4e28e33897fbd4f8701595443fa8c3004aeaa20dd4d9a463483b",
+            4,
+        )?;
+        slow_store.update_oneshot(output_digest, "".into()).await?;
+
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        let running_actions_manager = Arc::new(RunningActionsManagerImpl::new_with_callbacks(
+            RunningActionsManagerArgs {
+                root_action_directory,
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store: cas_store.clone(),
+                ac_store: Some(Store::new(ac_store.clone())),
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            },
+            Callbacks {
+                now_fn: test_monotonic_clock,
+                sleep_fn: |_duration| Box::pin(future::pending()),
+            },
+        )?);
+        let command = Command {
+            arguments: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "printf '123 ' > ./test.txt".to_string(),
+            ],
+            output_paths: vec!["test.txt".to_string()],
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".to_string(),
+                value: env::var("PATH").unwrap(),
+            }],
+            ..Default::default()
+        };
+        let command_digest = serialize_and_upload_message(
+            &command,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_root_digest = serialize_and_upload_message(
+            &Directory::default(),
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action = Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(input_root_digest.into()),
+            ..Default::default()
+        };
+        let action_digest = serialize_and_upload_message(
+            &action,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let running_action_impl = running_actions_manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                StartExecute {
+                    request_metadata: None,
+                    execute_request: Some(ExecuteRequest {
+                        action_digest: Some(action_digest.into()),
+                        digest_function: ProtoDigestFunction::Sha256.into(),
+                        ..Default::default()
+                    }),
+                    operation_id: OperationId::default().to_string(),
+                    queued_timestamp: None,
+                    platform: action.platform.clone(),
+                    worker_id: WORKER_ID.to_string(),
+                },
+            )
+            .await?;
+        let action_result = run_action(running_action_impl).await?;
+
+        assert_eq!(action_result.output_files[0].digest, output_digest);
+        let file_content = slow_store
+            .as_ref()
+            .get_part_unchunked(output_digest, 0, None)
+            .await?;
+        assert_eq!(from_utf8(&file_content)?, "123 ");
+        Ok(())
+    }
+
     // Windows does not support symlinks.
     #[cfg(not(target_family = "windows"))]
     #[nativelink_test]
@@ -1427,13 +2168,12 @@ mod tests {
 
         let root_directory_digest = {
             // Make and insert (into store) our digest info needed to create our directory & files.
-            let file_content_digest = DigestInfo::new([1u8; 32], 32);
+            let file_content_digest = DigestInfo::new([1u8; 32], FILE_CONTENT.len() as u64);
             slow_store
                 .as_ref()
                 .update_oneshot(file_content_digest, FILE_CONTENT.into())
                 .await?;
 
-            let root_directory_digest = DigestInfo::new([2u8; 32], 32);
             let root_directory = Directory {
                 files: vec![FileNode {
                     name: FILE_NAME.to_string(),
@@ -1449,6 +2189,8 @@ mod tests {
                 ..Default::default()
             };
 
+            let root_directory_digest =
+                DigestInfo::new([2u8; 32], root_directory.encoded_len() as u64);
             slow_store
                 .as_ref()
                 .update_oneshot(root_directory_digest, root_directory.encode_to_vec().into())
@@ -2585,6 +3327,456 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn upload_non_searchable_and_unreadable_output_directories()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+
+        let (_, slow_store, cas_store, ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory,
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store: cas_store.clone(),
+                ac_store: Some(Store::new(ac_store.clone())),
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            })?);
+
+        // Mirrors npm tarballs extracted with `bsdtar --no-same-permissions`
+        // whose directories are archived as 0666 (leaving 0644, readable but
+        // not searchable), as well as 0000 directories, three-level nested
+        // 0644 directories, symlinks inside 0644 directories, relative output
+        // symlinks targeting files/dirs inside a 0644 directory, declared
+        // outputs nested beneath non-searchable ancestors, and `work_directory`
+        // itself left at 0644.
+        let command = Command {
+            arguments: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "mkdir -p pkg/dist/nested/leaf pkg/locked locked_parent locked_target/subdir && \
+                 printf 'root' > pkg/file.txt && \
+                 printf 'types' > pkg/dist/types.d.ts && \
+                 printf '#!/bin/sh\\n' > pkg/dist/run.sh && \
+                 chmod 0755 pkg/dist/run.sh && \
+                 ln -s ../file.txt pkg/dist/link && \
+                 printf 'deep' > pkg/dist/nested/leaf/deep.txt && \
+                 printf 'secret' > pkg/locked/secret.txt && \
+                 printf 'out' > locked_parent/out.txt && \
+                 ln -s out.txt locked_parent/out_link && \
+                 printf 'target' > locked_target/file.txt && \
+                 ln -s locked_target/file.txt rel_file_to_locked && \
+                 ln -s locked_target/subdir rel_dir_to_locked && \
+                 chmod 0644 pkg/dist/nested/leaf && \
+                 chmod 0644 pkg/dist/nested && \
+                 chmod 0644 pkg/dist && \
+                 chmod 0000 pkg/locked && \
+                 chmod 0644 pkg && \
+                 chmod 0644 locked_parent && \
+                 chmod 0644 locked_target && \
+                 chmod 0644 ."
+                    .to_string(),
+            ],
+            output_paths: vec![
+                "pkg".to_string(),
+                "locked_parent/out.txt".to_string(),
+                "locked_parent/out_link".to_string(),
+                "locked_parent/missing.txt".to_string(),
+                "rel_file_to_locked".to_string(),
+                "rel_dir_to_locked".to_string(),
+            ],
+            working_directory: ".".to_string(),
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".to_string(),
+                value: env::var("PATH").unwrap(),
+            }],
+            ..Default::default()
+        };
+        let command_digest = serialize_and_upload_message(
+            &command,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_root_digest = serialize_and_upload_message(
+            &Directory::default(),
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action = Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(input_root_digest.into()),
+            ..Default::default()
+        };
+        let action_digest = serialize_and_upload_message(
+            &action,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let running_action_impl = running_actions_manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                StartExecute {
+                    request_metadata: None,
+                    execute_request: Some(ExecuteRequest {
+                        action_digest: Some(action_digest.into()),
+                        digest_function: ProtoDigestFunction::Sha256.into(),
+                        ..Default::default()
+                    }),
+                    operation_id: OperationId::default().to_string(),
+                    queued_timestamp: Some(make_system_time(1000).into()),
+                    platform: action.platform.clone(),
+                    worker_id: WORKER_ID.to_string(),
+                },
+            )
+            .await?;
+
+        let action_result = run_action(running_action_impl).await?;
+        assert_eq!(action_result.exit_code, 0);
+        assert_eq!(action_result.output_files.len(), 1);
+        assert_eq!(
+            action_result.output_files[0].name_or_path,
+            NameOrPath::Path("locked_parent/out.txt".to_string())
+        );
+        assert_eq!(action_result.output_file_symlinks.len(), 2);
+        assert_eq!(
+            action_result.output_file_symlinks[0].name_or_path,
+            NameOrPath::Path("locked_parent/out_link".to_string())
+        );
+        assert_eq!(action_result.output_file_symlinks[0].target, "out.txt");
+        assert_eq!(
+            action_result.output_file_symlinks[1].name_or_path,
+            NameOrPath::Path("rel_file_to_locked".to_string())
+        );
+        assert_eq!(
+            action_result.output_file_symlinks[1].target,
+            "locked_target/file.txt"
+        );
+        assert_eq!(action_result.output_directory_symlinks.len(), 1);
+        assert_eq!(
+            action_result.output_directory_symlinks[0].name_or_path,
+            NameOrPath::Path("rel_dir_to_locked".to_string())
+        );
+        assert_eq!(
+            action_result.output_directory_symlinks[0].target,
+            "locked_target/subdir"
+        );
+        assert_eq!(action_result.output_folders.len(), 1);
+        assert_eq!(action_result.output_folders[0].path, "pkg");
+
+        let tree = get_and_decode_digest::<Tree>(
+            slow_store.as_ref(),
+            action_result.output_folders[0].tree_digest.into(),
+        )
+        .await?;
+        let root = tree.root.expect("Tree root should be present");
+        assert_eq!(root.files.len(), 1);
+        assert_eq!(root.files[0].name, "file.txt");
+        assert_eq!(root.directories.len(), 2);
+        assert_eq!(root.directories[0].name, "dist");
+        assert_eq!(root.directories[1].name, "locked");
+
+        let dist_dir = get_and_decode_digest::<Directory>(
+            slow_store.as_ref(),
+            DigestInfo::try_from(root.directories[0].digest.clone().unwrap())?.into(),
+        )
+        .await?;
+        assert_eq!(dist_dir.files.len(), 2);
+        assert_eq!(dist_dir.files[0].name, "run.sh");
+        assert!(dist_dir.files[0].is_executable);
+        assert_eq!(dist_dir.files[1].name, "types.d.ts");
+        assert!(!dist_dir.files[1].is_executable);
+        assert_eq!(dist_dir.symlinks.len(), 1);
+        assert_eq!(dist_dir.symlinks[0].name, "link");
+        assert_eq!(dist_dir.symlinks[0].target, "../file.txt");
+        assert_eq!(dist_dir.directories.len(), 1);
+        assert_eq!(dist_dir.directories[0].name, "nested");
+
+        let nested_dir = get_and_decode_digest::<Directory>(
+            slow_store.as_ref(),
+            DigestInfo::try_from(dist_dir.directories[0].digest.clone().unwrap())?.into(),
+        )
+        .await?;
+        assert_eq!(nested_dir.directories.len(), 1);
+        assert_eq!(nested_dir.directories[0].name, "leaf");
+
+        let leaf_dir = get_and_decode_digest::<Directory>(
+            slow_store.as_ref(),
+            DigestInfo::try_from(nested_dir.directories[0].digest.clone().unwrap())?.into(),
+        )
+        .await?;
+        assert_eq!(leaf_dir.files.len(), 1);
+        assert_eq!(leaf_dir.files[0].name, "deep.txt");
+
+        let locked_dir = get_and_decode_digest::<Directory>(
+            slow_store.as_ref(),
+            DigestInfo::try_from(root.directories[1].digest.clone().unwrap())?.into(),
+        )
+        .await?;
+        assert_eq!(locked_dir.files.len(), 1);
+        assert_eq!(locked_dir.files[0].name, "secret.txt");
+
+        Ok(())
+    }
+
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn upload_unreadable_output_file_fails_with_permission_denied()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+
+        let (_, _, cas_store, ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+
+        // Root bypasses 0000 file permissions, so the negative assertion only
+        // applies when the test runs unprivileged.
+        if fs::metadata(&root_action_directory).await?.uid() == 0 {
+            return Ok(());
+        }
+
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory,
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store: cas_store.clone(),
+                ac_store: Some(Store::new(ac_store.clone())),
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            })?);
+
+        let command = Command {
+            arguments: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "mkdir -p dir && printf 'nope' > dir/unreadable && chmod 0000 dir/unreadable"
+                    .to_string(),
+            ],
+            output_paths: vec!["dir".to_string()],
+            working_directory: ".".to_string(),
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".to_string(),
+                value: env::var("PATH").unwrap(),
+            }],
+            ..Default::default()
+        };
+        let command_digest = serialize_and_upload_message(
+            &command,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_root_digest = serialize_and_upload_message(
+            &Directory::default(),
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action = Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(input_root_digest.into()),
+            ..Default::default()
+        };
+        let action_digest = serialize_and_upload_message(
+            &action,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let running_action_impl = running_actions_manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                StartExecute {
+                    request_metadata: None,
+                    execute_request: Some(ExecuteRequest {
+                        action_digest: Some(action_digest.into()),
+                        digest_function: ProtoDigestFunction::Sha256.into(),
+                        ..Default::default()
+                    }),
+                    operation_id: OperationId::default().to_string(),
+                    queued_timestamp: Some(make_system_time(1000).into()),
+                    platform: action.platform.clone(),
+                    worker_id: WORKER_ID.to_string(),
+                },
+            )
+            .await?;
+
+        let err = run_action(running_action_impl)
+            .await
+            .expect_err("Uploading an unreadable file must still fail");
+        assert_eq!(err.code, Code::PermissionDenied);
+
+        Ok(())
+    }
+
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn upload_does_not_chmod_directories_outside_work_directory()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+
+        let (_, _, cas_store, ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+
+        if fs::metadata(&root_action_directory).await?.uid() == 0 {
+            return Ok(());
+        }
+
+        // Create a non-searchable directory outside each action's `work`
+        // directory, and ensure an absolute symlink output (`out -> host`), an
+        // output path crossing a symlink (`link/sub`), and an escaping relative
+        // symlink (`rel_escape -> ../../outside_dir/sub/file.txt`) all leave
+        // its mode untouched.
+        let outside_dir = format!("{root_action_directory}/outside_dir");
+        let outside_sub = format!("{outside_dir}/sub");
+        fs::create_dir_all(&outside_sub).await?;
+        std::fs::write(format!("{outside_sub}/file.txt"), b"outside")?;
+        std::fs::set_permissions(&outside_sub, std::fs::Permissions::from_mode(0o644))?;
+
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory,
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store: cas_store.clone(),
+                ac_store: Some(Store::new(ac_store.clone())),
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            })?);
+
+        for (script, output_path) in [
+            (format!("ln -s '{outside_sub}' out"), "out"),
+            (
+                format!("rm -rf link && ln -s '{outside_dir}' link"),
+                "link/sub",
+            ),
+            (
+                "ln -s '../../outside_dir/sub/file.txt' rel_escape".to_string(),
+                "rel_escape",
+            ),
+        ] {
+            let command = Command {
+                arguments: vec!["sh".to_string(), "-c".to_string(), script],
+                output_paths: vec![output_path.to_string()],
+                working_directory: ".".to_string(),
+                environment_variables: vec![EnvironmentVariable {
+                    name: "PATH".to_string(),
+                    value: env::var("PATH").unwrap(),
+                }],
+                ..Default::default()
+            };
+            let command_digest = serialize_and_upload_message(
+                &command,
+                cas_store.as_pin(),
+                &mut DigestHasherFunc::Sha256.hasher(),
+            )
+            .await?;
+            let input_root_digest = serialize_and_upload_message(
+                &Directory::default(),
+                cas_store.as_pin(),
+                &mut DigestHasherFunc::Sha256.hasher(),
+            )
+            .await?;
+            let action = Action {
+                command_digest: Some(command_digest.into()),
+                input_root_digest: Some(input_root_digest.into()),
+                ..Default::default()
+            };
+            let action_digest = serialize_and_upload_message(
+                &action,
+                cas_store.as_pin(),
+                &mut DigestHasherFunc::Sha256.hasher(),
+            )
+            .await?;
+            let running_action_impl = running_actions_manager
+                .create_and_add_action(
+                    WORKER_ID.to_string(),
+                    StartExecute {
+                        request_metadata: None,
+                        execute_request: Some(ExecuteRequest {
+                            action_digest: Some(action_digest.into()),
+                            digest_function: ProtoDigestFunction::Sha256.into(),
+                            ..Default::default()
+                        }),
+                        operation_id: OperationId::default().to_string(),
+                        queued_timestamp: Some(make_system_time(1000).into()),
+                        platform: action.platform.clone(),
+                        worker_id: WORKER_ID.to_string(),
+                    },
+                )
+                .await?;
+
+            let err = run_action(running_action_impl)
+                .await
+                .expect_err("Uploading non-searchable directory outside work tree must fail");
+            assert_eq!(err.code, Code::PermissionDenied);
+            assert_eq!(
+                std::fs::symlink_metadata(&outside_sub)?
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644,
+                "directory outside work_directory must not be chmodded for {output_path}"
+            );
+        }
+
+        std::fs::set_permissions(&outside_sub, std::fs::Permissions::from_mode(0o755))?;
+        fs::remove_dir_all(&outside_dir).await?;
+
+        Ok(())
+    }
+
     // The fixture is built with the `ln -s` shell builtin (matching the
     // convention used by `upload_dir_and_symlink_test` above), so this test
     // only runs on Unix-like platforms. Windows itself does support symlinks
@@ -3294,6 +4486,7 @@ exit 0
                 root_action_directory: root_action_directory.clone(),
                 execution_configuration: ExecutionConfiguration {
                     max_concurrent_input_downloads: 0,
+                    private_inode_libraries: Vec::new(),
                     persistent_workers: PersistentWorkersSettings::default(),
                     max_captured_output_bytes: 0,
                     resource_enforcement: None,
@@ -3469,6 +4662,7 @@ exit 0
                 root_action_directory: root_action_directory.clone(),
                 execution_configuration: ExecutionConfiguration {
                     max_concurrent_input_downloads: 0,
+                    private_inode_libraries: Vec::new(),
                     persistent_workers: PersistentWorkersSettings::default(),
                     max_captured_output_bytes: 0,
                     resource_enforcement: None,
@@ -3916,102 +5110,73 @@ exit 0
         let root_action_directory = make_temp_path("root_action_directory");
         fs::create_dir_all(&root_action_directory).await?;
 
-        let running_actions_manager =
-            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
-                root_action_directory: root_action_directory.clone(),
-                execution_configuration: ExecutionConfiguration {
-                    persistent_workers: PersistentWorkersSettings::default(),
-                    // The guard alone: the memory axis is off.
-                    resource_enforcement: Some(ResourceEnforcement {
-                        memory: None,
-                        disk_property_name: Some("disk_kb".to_string()),
-                        disk_soft: false,
-                        disk_headroom_percent: 20,
-                        pressure_kill: None,
-                    }),
-                    ..Default::default()
-                },
-                cas_store: cas_store.clone(),
-                ac_store: None,
-                historical_store: Store::new(cas_store.clone()),
-                upload_action_result_config: &UploadActionResultConfig {
-                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
-                    ..Default::default()
-                },
-                max_action_timeout: Duration::MAX,
-                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
-                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
-                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
-                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
-                timeout_handled_externally: false,
-                active_input_leases: false,
-                #[cfg(target_os = "linux")]
-                readonly_input_mounts: Vec::new(),
-                directory_cache: None,
-                #[cfg(target_os = "linux")]
-                use_namespaces: use_namespaces(),
-            })?);
-        let command = Command {
-            arguments: vec!["true".to_string()],
-            working_directory: ".".to_string(),
-            ..Default::default()
-        };
-        let command_digest = serialize_and_upload_message(
-            &command,
-            cas_store.as_pin(),
-            &mut DigestHasherFunc::Sha256.hasher(),
+        // The guard alone: the memory axis is off.
+        let running_actions_manager = enforcing_manager(
+            &root_action_directory,
+            &cas_store,
+            ExecutionConfiguration {
+                resource_enforcement: Some(ResourceEnforcement {
+                    memory: None,
+                    disk_property_name: Some("disk_kb".to_string()),
+                    disk_soft: false,
+                    disk_headroom_percent: 20,
+                    pressure_kill: None,
+                }),
+                ..Default::default()
+            },
         )
         .await?;
-        let input_root_digest = serialize_and_upload_message(
-            &Directory::default(),
-            cas_store.as_pin(),
-            &mut DigestHasherFunc::Sha256.hasher(),
+        let action_digest = upload_action(
+            &cas_store,
+            &Command {
+                arguments: vec!["true".to_string()],
+                working_directory: ".".to_string(),
+                ..Default::default()
+            },
         )
         .await?;
-        let action = Action {
-            command_digest: Some(command_digest.into()),
-            input_root_digest: Some(input_root_digest.into()),
-            ..Default::default()
-        };
-        let action_digest = serialize_and_upload_message(
-            &action,
-            cas_store.as_pin(),
-            &mut DigestHasherFunc::Sha256.hasher(),
-        )
-        .await?;
+        // More than any test disk holds.
+        let too_large =
+            || dispatch_with_properties(action_digest, &[("disk_kb", (u64::MAX / 2).to_string())]);
 
-        let running_action_impl = running_actions_manager
+        let other = running_actions_manager
             .create_and_add_action(
                 WORKER_ID.to_string(),
-                StartExecute {
-                    request_metadata: None,
-                    execute_request: Some(ExecuteRequest {
-                        action_digest: Some(action_digest.into()),
-                        digest_function: ProtoDigestFunction::Sha256.into(),
-                        ..Default::default()
-                    }),
-                    operation_id: OperationId::default().to_string(),
-                    queued_timestamp: None,
-                    // More than any test machine has free.
-                    platform: Some(Platform {
-                        properties: vec![Property {
-                            name: "disk_kb".into(),
-                            value: (u64::MAX / 2).to_string(),
-                        }],
-                    }),
-                    worker_id: WORKER_ID.to_string(),
-                },
+                dispatch_with_properties(action_digest, &[]),
             )
             .await?;
-
-        let err = run_action(running_action_impl)
+        let refused = running_actions_manager
+            .create_and_add_action(WORKER_ID.to_string(), too_large())
+            .await?;
+        let err = run_action(refused)
             .await
-            .expect_err("an action reserving more disk than is free must be refused");
+            .expect_err("with another action running it must wait");
         assert_eq!(err.code, Code::ResourceExhausted, "{err}");
         assert!(
             err.to_string().contains("Not enough free disk"),
             "the refusal should name the disk: {err}"
         );
+        other.cleanup().await?;
+
+        // Alone on a disk with less free than an empty one would have: a
+        // full disk, which must still send the action to a worker with room.
+        let capacity_kb = disk_capacity_kb(&root_action_directory).expect("statvfs on unix");
+        let full_disk = running_actions_manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                dispatch_with_properties(action_digest, &[("disk_kb", capacity_kb.to_string())]),
+            )
+            .await?;
+        let err = run_action(full_disk)
+            .await
+            .expect_err("alone on a full disk it must still be refused");
+        assert_eq!(err.code, Code::ResourceExhausted, "{err}");
+
+        let alone = running_actions_manager
+            .create_and_add_action(WORKER_ID.to_string(), too_large())
+            .await?;
+        let result = run_action(alone).await?;
+        assert_eq!(result.exit_code, 0, "alone, more than the disk holds runs");
         Ok(())
     }
 
@@ -4401,6 +5566,7 @@ exit 0
             &root_digest,
             &download_dir,
             &downloads,
+            &[],
         )
         .await?;
 
@@ -4438,6 +5604,7 @@ exit 0
                 &root_a,
                 &dir_a,
                 &downloads,
+                &[],
             ),
             download_to_directory_bounded(
                 cas_store.as_ref(),
@@ -4445,6 +5612,7 @@ exit 0
                 &root_b,
                 &dir_b,
                 &downloads,
+                &[],
             ),
         )?;
 
@@ -4732,6 +5900,10 @@ exit 0
         failures: u64,
         code: Code,
         reads: AtomicU64,
+        /// Uploads of the flaky digest still to refuse, with `code`. A
+        /// refused upload takes the first chunk and gives up, so what it
+        /// read is gone.
+        refused_updates: AtomicU64,
     }
 
     #[cfg(target_family = "unix")]
@@ -4748,6 +5920,7 @@ exit 0
                 failures,
                 code,
                 reads: AtomicU64::new(0),
+                refused_updates: AtomicU64::new(0),
             })
         }
 
@@ -4760,6 +5933,15 @@ exit 0
         /// digest the setup only knows once it has uploaded it.
         fn retarget(&self, digest: DigestInfo) {
             *self.fail_on.lock().unwrap() = digest;
+        }
+
+        /// Refuses the next `times` uploads of the flaky digest.
+        fn refuse_updates(&self, times: u64) {
+            self.refused_updates.store(times, Ordering::SeqCst);
+        }
+
+        fn refusals_left(&self) -> u64 {
+            self.refused_updates.load(Ordering::SeqCst)
         }
     }
 
@@ -4793,9 +5975,20 @@ exit 0
         async fn update(
             self: Pin<&Self>,
             key: StoreKey<'_>,
-            reader: DropCloserReadHalf,
+            mut reader: DropCloserReadHalf,
             size_info: UploadSizeInfo,
         ) -> Result<u64, Error> {
+            if key == StoreKey::Digest(*self.fail_on.lock().unwrap())
+                && self
+                    .refused_updates
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                drop(reader.recv().await);
+                return Err(make_err!(self.code, "flaky store refused an upload"));
+            }
             self.inner
                 .as_store_driver_pin()
                 .update(key, reader, size_info)
@@ -4838,6 +6031,274 @@ exit 0
 
     #[cfg(target_family = "unix")]
     default_health_status_indicator!(FlakyStore);
+
+    /// A manager whose CAS has a filesystem fast store over `slow`, with
+    /// that CAS.
+    #[cfg(target_family = "unix")]
+    async fn manager_over(
+        slow: Store,
+        max_upload_timeout: Duration,
+    ) -> Result<(Arc<RunningActionsManagerImpl>, Arc<FastSlowStore>), Error> {
+        let fast_config = FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: make_temp_path("temp_path"),
+            eviction_policy: None,
+            ..Default::default()
+        };
+        let fast_store: Arc<FilesystemStore> = FilesystemStore::new(&fast_config).await?;
+        let cas_store = FastSlowStore::new(
+            &FastSlowSpec {
+                fast: StoreSpec::Filesystem(fast_config),
+                slow: StoreSpec::Memory(MemorySpec::default()),
+                fast_direction: StoreDirection::default(),
+                slow_direction: StoreDirection::default(),
+                bypass_dedup_threshold_bytes: 0,
+                has_slow_write_wait_timeout_s: 0,
+                leader_inactivity_timeout_s: 0,
+            },
+            Store::new(fast_store),
+            slow,
+        );
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory: root_action_directory.clone(),
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store: cas_store.clone(),
+                ac_store: None,
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout,
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            })?);
+        Ok((running_actions_manager, cas_store))
+    }
+
+    /// Runs `script` under `sh` as an action declaring `outputs`, through
+    /// `execute`, leaving its upload to the caller.
+    #[cfg(target_family = "unix")]
+    async fn executed_action(
+        running_actions_manager: &Arc<RunningActionsManagerImpl>,
+        cas_store: &Arc<FastSlowStore>,
+        script: String,
+        outputs: &[&str],
+    ) -> Result<Arc<RunningActionImpl>, Error> {
+        const WORKER_ID: &str = "foo_worker_id";
+        let command = Command {
+            arguments: vec!["sh".to_string(), "-c".to_string(), script],
+            working_directory: ".".to_string(),
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".to_string(),
+                value: env::var("PATH").unwrap(),
+            }],
+            output_paths: outputs.iter().map(ToString::to_string).collect(),
+            ..Default::default()
+        };
+        let command_digest = serialize_and_upload_message(
+            &command,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_root_digest = serialize_and_upload_message(
+            &Directory::default(),
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action = Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(input_root_digest.into()),
+            ..Default::default()
+        };
+        let action_digest = serialize_and_upload_message(
+            &action,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        running_actions_manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                StartExecute {
+                    request_metadata: None,
+                    execute_request: Some(ExecuteRequest {
+                        action_digest: Some(action_digest.into()),
+                        digest_function: ProtoDigestFunction::Sha256.into(),
+                        ..Default::default()
+                    }),
+                    operation_id: OperationId::default().to_string(),
+                    queued_timestamp: None,
+                    platform: None,
+                    worker_id: WORKER_ID.to_string(),
+                },
+            )
+            .await?
+            .prepare_action()
+            .and_then(RunningAction::execute)
+            .await
+    }
+
+    /// Runs `script` declaring `outputs` on a manager whose slow store
+    /// refuses the first `refusals` uploads of `digest` with `code`, then
+    /// uploads its results. Returns the result and the store.
+    #[cfg(target_family = "unix")]
+    async fn upload_against_refusals(
+        script: &str,
+        outputs: &[&str],
+        digest: DigestInfo,
+        refusals: u64,
+        code: Code,
+        max_upload_timeout: Duration,
+    ) -> Result<(Result<ActionResult, Error>, Arc<FlakyStore>), Error> {
+        let flaky = FlakyStore::new(MemoryStore::new(&MemorySpec::default()), digest, 0, code);
+        let (running_actions_manager, cas_store) =
+            manager_over(Store::new(flaky.clone()), max_upload_timeout).await?;
+        let action = executed_action(
+            &running_actions_manager,
+            &cas_store,
+            script.to_string(),
+            outputs,
+        )
+        .await?;
+        flaky.refuse_updates(refusals);
+        let result = match action.clone().upload_results().await {
+            Ok(action) => action.get_finished_result().await,
+            Err(err) => Err(err),
+        };
+        action.cleanup().await?;
+        Ok((result, flaky))
+    }
+
+    /// One MiB of zeros: many chunks, so a refusal leaves most of it unread.
+    #[cfg(target_family = "unix")]
+    const REFUSED_FILE_SIZE: usize = 1 << 20;
+
+    #[cfg(target_family = "unix")]
+    fn refused_file_digest() -> DigestInfo {
+        compute_buf_digest(
+            &vec![0u8; REFUSED_FILE_SIZE],
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+    }
+
+    /// An output the CAS took part of and then refused with `Unavailable`
+    /// is sent again whole from the file, and the action completes once
+    /// instead of failing to the scheduler to be run again.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn an_output_the_cas_refused_is_uploaded_again_from_the_file()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let digest = refused_file_digest();
+        let (result, flaky) = upload_against_refusals(
+            &format!("head -c {REFUSED_FILE_SIZE} /dev/zero > out.bin"),
+            &["out.bin"],
+            digest,
+            2,
+            Code::Unavailable,
+            Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+        )
+        .await?;
+        let result = result?;
+        assert_eq!(flaky.refusals_left(), 0, "both refusals were met");
+        assert_eq!(result.output_files.len(), 1, "{result:?}");
+        assert_eq!(result.output_files[0].digest, digest);
+        let stored = flaky.inner.get_part_unchunked(digest, 0, None).await?;
+        assert!(
+            stored.len() == REFUSED_FILE_SIZE && stored.iter().all(|byte| *byte == 0),
+            "the retry sent the whole file"
+        );
+        Ok(())
+    }
+
+    /// Captured output is sent again the same way.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn captured_output_the_cas_refused_is_uploaded_again()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const STDOUT: &[u8] = b"refused once\n";
+        let digest = compute_buf_digest(STDOUT, &mut DigestHasherFunc::Sha256.hasher());
+        let (result, flaky) = upload_against_refusals(
+            "echo refused once",
+            &[],
+            digest,
+            1,
+            Code::Unavailable,
+            Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+        )
+        .await?;
+        let result = result?;
+        assert_eq!(flaky.refusals_left(), 0, "the refusal was met");
+        assert_eq!(result.stdout_digest, digest);
+        assert_eq!(
+            flaky.inner.get_part_unchunked(digest, 0, None).await?,
+            Bytes::from_static(STDOUT)
+        );
+        Ok(())
+    }
+
+    /// An upload the CAS refuses for good is not sent again, and fails with
+    /// the store's code, not that of the pipe the refusal broke.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn an_upload_refused_for_good_fails_with_the_stores_code()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (result, flaky) = upload_against_refusals(
+            &format!("head -c {REFUSED_FILE_SIZE} /dev/zero > out.bin"),
+            &["out.bin"],
+            refused_file_digest(),
+            1,
+            Code::InvalidArgument,
+            Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+        )
+        .await?;
+        let err = result.expect_err("a second attempt would have been taken");
+        assert_eq!(err.code, Code::InvalidArgument, "{err:?}");
+        assert_eq!(flaky.refusals_left(), 0);
+        Ok(())
+    }
+
+    /// A CAS that keeps refusing is tried again only while
+    /// `max_upload_timeout` leaves room for another attempt. The upload then
+    /// fails with the store's code, before the timeout would, saying the
+    /// worker could not reach its store.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn an_upload_refused_until_the_upload_timeout_fails_short_of_it()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (result, flaky) = upload_against_refusals(
+            &format!("head -c {REFUSED_FILE_SIZE} /dev/zero > out.bin"),
+            &["out.bin"],
+            refused_file_digest(),
+            u64::MAX,
+            Code::Unavailable,
+            Duration::from_secs(3),
+        )
+        .await?;
+        let err = result.expect_err("every attempt is refused");
+        assert_eq!(err.code, Code::Unavailable, "{err:?}");
+        assert!(err.to_string().contains("max_upload_timeout"), "{err:?}");
+        assert!(
+            err.to_string().contains(STORE_UNREACHABLE_ERROR_TIP),
+            "{err:?}"
+        );
+        assert!(u64::MAX - flaky.refusals_left() >= 2, "it was retried");
+        Ok(())
+    }
 
     /// The one input file of the actions `fetch_setup` builds.
     #[cfg(target_family = "unix")]
@@ -6413,6 +7874,31 @@ exit 0
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[nativelink_test]
+    async fn a_fault_of_the_actions_own_is_its_exit_not_a_kill()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use nativelink_worker::running_actions_manager::signal_exit_code;
+
+        const SIGKILL: i32 = 9;
+        const SIGSEGV: i32 = 11;
+        assert_eq!(
+            classify_outcome(None, Some(SIGSEGV), 1000, Some(1000)),
+            (ResourceOutcome::Completed, false)
+        );
+        assert_eq!(signal_exit_code(None, Some(SIGSEGV)), 139);
+        assert_eq!(
+            classify_outcome(Some(KillReason::Timeout), Some(SIGSEGV), 0, None),
+            (ResourceOutcome::KilledTimeout, false)
+        );
+        assert_eq!(
+            signal_exit_code(Some(KillReason::Timeout), Some(SIGSEGV)),
+            9
+        );
+        assert_eq!(signal_exit_code(None, Some(SIGKILL)), 9);
+        Ok(())
+    }
+
     /// Output past the cap spills to disk and is uploaded whole; the worker
     /// keeps only the cap in memory.
     #[cfg(target_family = "unix")]
@@ -7145,6 +8631,136 @@ exit 0
         Ok(())
     }
 
+    /// One sample over the ceiling is not a kill while the worker has room,
+    /// so a spike passes; with the worker's cgroup near its limit it is.
+    /// Two samples over it, or one at twice it, always are.
+    #[test]
+    fn a_first_sample_over_the_ceiling_kills_only_near_the_pod_limit() {
+        use nativelink_worker::running_actions_manager::{
+            memory_ceiling_breached, pod_near_memory_limit,
+        };
+        assert!(!memory_ceiling_breached(1001, 1000, 1, false));
+        assert!(memory_ceiling_breached(1001, 1000, 1, true));
+        assert!(!memory_ceiling_breached(1000, 1000, 0, true));
+        assert!(memory_ceiling_breached(1001, 1000, 2, false));
+        assert!(memory_ceiling_breached(2000, 1000, 1, false));
+        assert!(pod_near_memory_limit(99, 1000));
+        assert!(!pod_near_memory_limit(100, 1000));
+        // Packed to its advertisement with 20% headroom, reservations are
+        // the limit over 1.2; actions using them must not be near.
+        assert!(!pod_near_memory_limit(1000 - 1000 * 100 / 120, 1000));
+    }
+
+    /// The failure this guards against, on a real kernel: the test process
+    /// in a cgroup limited to 2 GiB with `memory.oom.group` set, as
+    /// Kubernetes sets a container's, so a kernel OOM kill takes all of it.
+    /// One action holds 500 MiB inside its reservation; a second, reserving
+    /// 850 MiB, allocates 1.8 GiB at once, from its ceiling to the limit in
+    /// less than one sampler interval. The second must end as a memory kill,
+    /// the first must finish, and the kernel must kill nothing.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test(flavor = "multi_thread")]
+    #[ignore = "moves the test process into a new cgroup: needs root and a writable cgroup v2 mount (a privileged container); run alone with --ignored"]
+    async fn an_overrun_near_the_pod_limit_is_killed_before_the_kernel_kills_the_worker()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+        let root = Path::new("/sys/fs/cgroup");
+        // A cgroup with processes in it cannot give its children controllers.
+        let init = root.join("init");
+        std::fs::create_dir_all(&init)?;
+        for pid in std::fs::read_to_string(root.join("cgroup.procs"))?.lines() {
+            drop(std::fs::write(init.join("cgroup.procs"), pid));
+        }
+        std::fs::write(root.join("cgroup.subtree_control"), "+memory")?;
+        let pod = root.join(format!("pod-{}", std::process::id()));
+        std::fs::create_dir_all(&pod)?;
+        std::fs::write(pod.join("memory.max"), (2u64 << 30).to_string())?;
+        drop(std::fs::write(pod.join("memory.swap.max"), "0"));
+        std::fs::write(pod.join("memory.oom.group"), "1")?;
+        std::fs::write(pod.join("cgroup.procs"), std::process::id().to_string())?;
+
+        let (_, _, cas_store, _ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+        let manager = enforcing_manager(
+            &root_action_directory,
+            &cas_store,
+            ExecutionConfiguration {
+                resource_enforcement: Some(ResourceEnforcement {
+                    memory: Some(MemoryLimit {
+                        property_name: "memory_kb".to_string(),
+                        headroom_percent: 20,
+                    }),
+                    disk_property_name: None,
+                    disk_soft: false,
+                    disk_headroom_percent: 20,
+                    pressure_kill: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        // Grows a string to `mib` in one zero fill and holds it.
+        let hog = |mib: u64, hold_s: u64| Command {
+            arguments: vec![
+                "perl".to_string(),
+                "-e".to_string(),
+                format!("vec($x, {mib} * 1024 * 1024 - 1, 8) = 1; sleep {hold_s}"),
+            ],
+            working_directory: ".".to_string(),
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".to_string(),
+                value: env::var("PATH").unwrap(),
+            }],
+            ..Default::default()
+        };
+        let within = manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                dispatch_with_properties(
+                    upload_action(&cas_store, &hog(500, 4)).await?,
+                    &[("memory_kb", (600 * 1024).to_string())],
+                ),
+            )
+            .await?;
+        let over = manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                dispatch_with_properties(
+                    upload_action(&cas_store, &hog(1800, 10)).await?,
+                    &[("memory_kb", (850 * 1024).to_string())],
+                ),
+            )
+            .await?;
+        // Boxed: two actions' futures side by side overflow the test's stack.
+        let (within_result, over_result) =
+            tokio::join!(Box::pin(run_action(within.clone())), async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Box::pin(run_action(over.clone())).await
+            });
+
+        let events = std::fs::read_to_string(pod.join("memory.events"))?;
+        std::fs::write(init.join("cgroup.procs"), std::process::id().to_string())?;
+        drop(std::fs::remove_dir(&pod));
+        assert!(
+            events.lines().any(|line| line == "oom_kill 0"),
+            "the kernel killed in the pod: {events}"
+        );
+        assert_eq!(within_result?.exit_code, 0);
+        let err = over_result?
+            .error
+            .expect("the overrunning action must fail with an error");
+        assert!(err.to_string().contains("memory reservation"), "{err}");
+        let usage = over.resource_usage().expect("usage is reported");
+        assert_eq!(
+            usage.outcome,
+            ResourceOutcome::KilledMemory as i32,
+            "{usage:?}"
+        );
+        assert!(usage.enforced, "{usage:?}");
+        Ok(())
+    }
+
     #[cfg_attr(feature = "nix", ignore)]
     #[nativelink_test]
     async fn entrypoint_sends_timeout_via_side_channel() -> Result<(), Box<dyn core::error::Error>>
@@ -7203,6 +8819,7 @@ exit 1
                 root_action_directory: root_action_directory.clone(),
                 execution_configuration: ExecutionConfiguration {
                     max_concurrent_input_downloads: 0,
+                    private_inode_libraries: Vec::new(),
                     persistent_workers: PersistentWorkersSettings::default(),
                     max_captured_output_bytes: 0,
                     resource_enforcement: None,
@@ -7303,6 +8920,149 @@ exit 1
         Ok(())
     }
 
+    /// The worker reads no device. A wrapper that measured what the action
+    /// held on its GPU says so in the side channel file, and the figure
+    /// travels to the scheduler in the action's resource usage, beside the
+    /// memory and disk the worker sampled itself.
+    #[cfg(target_family = "unix")]
+    #[cfg_attr(feature = "nix", ignore)]
+    #[nativelink_test]
+    async fn entrypoint_reports_gpu_memory_via_side_channel()
+    -> Result<(), Box<dyn core::error::Error>> {
+        const TEST_WRAPPER_SCRIPT_CONTENT: &str = "\
+#!/bin/bash
+echo '{\"peak_gpu_memory_kb\": 5242880}' > \"$SIDE_CHANNEL_FILE\"
+exec \"$@\"
+";
+        const WORKER_ID: &str = "foo_worker_id";
+
+        let (_, _, cas_store, ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+
+        let test_wrapper_script = {
+            let test_wrapper_dir = make_temp_path("wrapper_dir");
+            fs::create_dir_all(&test_wrapper_dir).await?;
+            let test_wrapper_script = OsString::from(test_wrapper_dir + "/test_wrapper_script.sh");
+            {
+                let mut file_options = std::fs::OpenOptions::new();
+                file_options.create(true);
+                file_options.truncate(true);
+                file_options.write(true);
+                file_options.mode(0o777);
+                let mut test_wrapper_script_handle = file_options
+                    .open(OsString::from(&test_wrapper_script))
+                    .unwrap();
+                test_wrapper_script_handle
+                    .write_all(TEST_WRAPPER_SCRIPT_CONTENT.as_bytes())
+                    .unwrap();
+                test_wrapper_script_handle.sync_all().unwrap();
+                // See `entrypoint_sends_timeout_via_side_channel`.
+                std::process::Command::new("sync").output().unwrap();
+            }
+            test_wrapper_script
+        };
+
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory: root_action_directory.clone(),
+                execution_configuration: ExecutionConfiguration {
+                    max_concurrent_input_downloads: 0,
+                    private_inode_libraries: Vec::new(),
+                    persistent_workers: PersistentWorkersSettings::default(),
+                    max_captured_output_bytes: 0,
+                    resource_enforcement: None,
+                    kill_grace: Duration::ZERO,
+                    set_tmpdir: false,
+                    buck2_file_capture: None,
+                    entrypoint: Some(test_wrapper_script.into_string().unwrap()),
+                    additional_environment: Some(HashMap::from([(
+                        "SIDE_CHANNEL_FILE".to_string(),
+                        EnvironmentSource::SideChannelFile,
+                    )])),
+                },
+                cas_store: cas_store.clone(),
+                ac_store: Some(Store::new(ac_store.clone())),
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            })?);
+        let command = Command {
+            arguments: vec!["true".to_string()],
+            working_directory: ".".to_string(),
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".to_string(),
+                value: env::var("PATH").unwrap(),
+            }],
+            ..Default::default()
+        };
+        let command_digest = serialize_and_upload_message(
+            &command,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_root_digest = serialize_and_upload_message(
+            &Directory::default(),
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action = Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(input_root_digest.into()),
+            ..Default::default()
+        };
+        let action_digest = serialize_and_upload_message(
+            &action,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+
+        let running_action_impl = running_actions_manager
+            .clone()
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                StartExecute {
+                    request_metadata: None,
+                    execute_request: Some(ExecuteRequest {
+                        action_digest: Some(action_digest.into()),
+                        digest_function: ProtoDigestFunction::Sha256.into(),
+                        ..Default::default()
+                    }),
+                    operation_id: OperationId::default().to_string(),
+                    queued_timestamp: Some(make_system_time(1000).into()),
+                    platform: action.platform.clone(),
+                    worker_id: WORKER_ID.to_string(),
+                },
+            )
+            .await?;
+
+        let result = run_action(running_action_impl.clone()).await?;
+        assert_eq!(result.exit_code, 0, "the wrapped command ran: {result:?}");
+        assert!(result.error.is_none(), "a report is not a failure");
+        let usage = running_action_impl
+            .resource_usage()
+            .expect("usage is reported for every executed action");
+        assert_eq!(usage.peak_gpu_memory_kb, 5_242_880, "{usage:?}");
+        Ok(())
+    }
+
     #[nativelink_test]
     async fn caches_results_in_action_cache_store() -> Result<(), Box<dyn core::error::Error>> {
         let (_, _, cas_store, ac_store) = setup_stores().await?;
@@ -7371,7 +9131,12 @@ exit 1
             message: String::new(),
         };
         running_actions_manager
-            .cache_action_result(action_digest, &mut action_result, DigestHasherFunc::Sha256)
+            .cache_action_result(
+                action_digest,
+                &mut action_result,
+                DigestHasherFunc::Sha256,
+                false,
+            )
             .await?;
 
         let retrieved_result =
@@ -7453,7 +9218,12 @@ exit 1
             message: String::new(),
         };
         running_actions_manager
-            .cache_action_result(action_digest, &mut action_result, DigestHasherFunc::Sha256)
+            .cache_action_result(
+                action_digest,
+                &mut action_result,
+                DigestHasherFunc::Sha256,
+                false,
+            )
             .await?;
 
         let retrieved_result =
@@ -7462,6 +9232,299 @@ exit 1
 
         let proto_result: ProtoActionResult = action_result.try_into()?;
         assert_eq!(proto_result, retrieved_result);
+
+        Ok(())
+    }
+
+    // REv2 `Action.do_not_cache`: "If true, then the Action's result cannot be
+    // cached". The worker reads the flag from the Action it fetches.
+    #[nativelink_test]
+    async fn create_and_add_action_reads_do_not_cache() -> Result<(), Box<dyn core::error::Error>> {
+        let (_, _, cas_store, ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory,
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store: cas_store.clone(),
+                ac_store: Some(Store::new(ac_store.clone())),
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig::default(),
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            })?);
+
+        let command_digest = serialize_and_upload_message(
+            &Command::default(),
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_root_digest = serialize_and_upload_message(
+            &Directory::default(),
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        for do_not_cache in [true, false] {
+            let action_digest = serialize_and_upload_message(
+                &Action {
+                    command_digest: Some(command_digest.into()),
+                    input_root_digest: Some(input_root_digest.into()),
+                    do_not_cache,
+                    ..Default::default()
+                },
+                cas_store.as_pin(),
+                &mut DigestHasherFunc::Sha256.hasher(),
+            )
+            .await?;
+            let running_action = running_actions_manager
+                .create_and_add_action(
+                    "test-worker".into(),
+                    StartExecute {
+                        execute_request: Some(ExecuteRequest {
+                            action_digest: Some(action_digest.into()),
+                            digest_function: ProtoDigestFunction::Sha256.into(),
+                            ..Default::default()
+                        }),
+                        operation_id: OperationId::default().to_string(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            assert_eq!(running_action.do_not_cache(), do_not_cache);
+        }
+
+        Ok(())
+    }
+
+    // REv2 `Action.do_not_cache`: "If true, then the Action's result cannot be
+    // cached, and in-flight requests for the same Action may not be merged."
+    #[nativelink_test]
+    async fn do_not_cache_skips_action_cache() -> Result<(), Box<dyn core::error::Error>> {
+        let (_, _, cas_store, ac_store) = setup_stores().await?;
+        let ac = Store::new(ac_store.clone());
+
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory: String::new(),
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store: cas_store.clone(),
+                ac_store: Some(ac.clone()),
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Everything,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            })?);
+
+        let action_digest = DigestInfo::new([2u8; 32], 32);
+        let action_result = ActionResult::default();
+
+        // A strategy that caches every result leaves the Action Cache
+        // untouched when the action set `do_not_cache`.
+        running_actions_manager
+            .cache_action_result(
+                action_digest,
+                &mut action_result.clone(),
+                DigestHasherFunc::Sha256,
+                true,
+            )
+            .await?;
+        assert_eq!(ac.has(action_digest).await?, None);
+
+        // The same result without `do_not_cache` is written.
+        running_actions_manager
+            .cache_action_result(
+                action_digest,
+                &mut action_result.clone(),
+                DigestHasherFunc::Sha256,
+                false,
+            )
+            .await?;
+        assert!(ac.has(action_digest).await?.is_some());
+
+        Ok(())
+    }
+
+    // REv2 `Action.do_not_cache`: "If true, then the Action's result cannot be
+    // cached". The historical results store is a debugging record under its
+    // own digest, not the Action Cache, so it still gets the result.
+    #[nativelink_test]
+    async fn do_not_cache_still_uploads_historical_results()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (_, _, cas_store, ac_store) = setup_stores().await?;
+        let ac = Store::new(ac_store.clone());
+
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory: String::new(),
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store: cas_store.clone(),
+                ac_store: Some(ac.clone()),
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Everything,
+                    upload_historical_results_strategy: Some(
+                        UploadCacheResultsStrategy::FailuresOnly,
+                    ),
+                    #[expect(
+                        clippy::literal_string_with_formatting_args,
+                        reason = "passed to `formatx` crate for runtime interpretation"
+                    )]
+                    failure_message_template: "{historical_results_hash}-{historical_results_size}"
+                        .to_string(),
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            })?);
+
+        let action_digest = DigestInfo::new([2u8; 32], 32);
+        let mut action_result = ActionResult {
+            exit_code: 1,
+            ..ActionResult::default()
+        };
+        running_actions_manager
+            .cache_action_result(
+                action_digest,
+                &mut action_result,
+                DigestHasherFunc::Sha256,
+                true,
+            )
+            .await?;
+
+        assert_eq!(ac.has(action_digest).await?, None);
+
+        let historical_digest = {
+            let (historical_results_hash, historical_results_size) = action_result
+                .message
+                .split_once('-')
+                .expect("Message should be in format {hash}-{size}");
+            DigestInfo::try_new(
+                historical_results_hash,
+                historical_results_size.parse::<i64>()?,
+            )?
+        };
+        let retrieved_result = get_and_decode_digest::<HistoricalExecuteResponse>(
+            cas_store.as_ref(),
+            historical_digest.into(),
+        )
+        .await?;
+        assert_eq!(retrieved_result.action_digest, Some(action_digest.into()));
+
+        Ok(())
+    }
+
+    // The caller's context does not name the action's digest function, as on
+    // the worker's save task, so the store must still hash with the one given.
+    #[nativelink_test]
+    async fn blake3_failure_uploads_historical_results_to_a_verifying_cas()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (_, _, cas_store, _) = setup_stores().await?;
+        let historical = MemoryStore::new(&MemorySpec::default());
+        let verifying = VerifyStore::new(
+            &VerifySpec {
+                backend: StoreSpec::Memory(MemorySpec::default()),
+                verify_size: true,
+                verify_hash: true,
+            },
+            Store::new(historical.clone()),
+        );
+
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory: String::new(),
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store,
+                ac_store: None,
+                historical_store: Store::new(verifying),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    #[expect(
+                        clippy::literal_string_with_formatting_args,
+                        reason = "passed to `formatx` crate for runtime interpretation"
+                    )]
+                    failure_message_template: "{historical_results_hash}-{historical_results_size}"
+                        .to_string(),
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                directory_cache: None,
+                #[cfg(target_os = "linux")]
+                use_namespaces: use_namespaces(),
+            })?);
+
+        let action_digest = DigestInfo::new([2u8; 32], 32);
+        let mut action_result = ActionResult {
+            exit_code: 1,
+            ..ActionResult::default()
+        };
+        running_actions_manager
+            .cache_action_result(
+                action_digest,
+                &mut action_result,
+                DigestHasherFunc::Blake3,
+                false,
+            )
+            .await?;
+
+        let (historical_results_hash, historical_results_size) = action_result
+            .message
+            .split_once('-')
+            .expect("Message should be in format {hash}-{size}");
+        let historical_digest = DigestInfo::try_new(
+            historical_results_hash,
+            historical_results_size.parse::<i64>()?,
+        )?;
+        let retrieved_result = get_and_decode_digest::<HistoricalExecuteResponse>(
+            historical.as_ref(),
+            historical_digest.into(),
+        )
+        .await?;
+        assert_eq!(retrieved_result.action_digest, Some(action_digest.into()));
 
         Ok(())
     }
@@ -7542,7 +9605,12 @@ exit 1
             message: String::new(),
         };
         running_actions_manager
-            .cache_action_result(action_digest, &mut action_result, DigestHasherFunc::Sha256)
+            .cache_action_result(
+                action_digest,
+                &mut action_result,
+                DigestHasherFunc::Sha256,
+                false,
+            )
             .await?;
 
         assert!(!action_result.message.is_empty(), "Message should be set");
@@ -7619,7 +9687,12 @@ exit 1
             ..Default::default()
         };
         running_actions_manager
-            .cache_action_result(action_digest, &mut action_result, DigestHasherFunc::Sha256)
+            .cache_action_result(
+                action_digest,
+                &mut action_result,
+                DigestHasherFunc::Sha256,
+                false,
+            )
             .await?;
 
         assert!(
@@ -7674,7 +9747,12 @@ exit 1
             ..Default::default()
         };
         running_actions_manager
-            .cache_action_result(action_digest, &mut action_result, DigestHasherFunc::Sha256)
+            .cache_action_result(
+                action_digest,
+                &mut action_result,
+                DigestHasherFunc::Sha256,
+                false,
+            )
             .await?;
 
         assert!(!action_result.message.is_empty(), "Message should be set");
@@ -7748,7 +9826,12 @@ exit 1
             ..Default::default()
         };
         running_actions_manager
-            .cache_action_result(action_digest, &mut action_result, DigestHasherFunc::Sha256)
+            .cache_action_result(
+                action_digest,
+                &mut action_result,
+                DigestHasherFunc::Sha256,
+                false,
+            )
             .await?;
 
         assert!(!action_result.message.is_empty(), "Message should be set");
@@ -9256,100 +11339,219 @@ while [ ! -f "$0.d/release" ]; do "{sleep}" 0.01; done
         Ok(())
     }
 
-    #[nativelink_test]
+    /// A JSON persistent worker in sh. Started with `--persistent_worker`
+    /// it counts the requests it serves; run once (one-shot) it writes
+    /// `oneshot`. Either way into `count.txt` relative to its working
+    /// directory, as a Bazel worker writes its outputs. `PERSISTENT_EXIT`
+    /// replaced by `exit 3` makes a tool that is not a worker at all.
     #[cfg(target_family = "unix")]
-    async fn persistent_worker_reuses_json_worker_between_actions()
-    -> Result<(), Box<dyn core::error::Error>> {
-        const WORKER_ID: &str = "foo_worker_id";
-        const WORKER_SCRIPT_NAME: &str = "worker.sh";
+    const COUNTING_WORKER: &str = r#"#!/bin/sh
+case " $* " in
+  *" --persistent_worker "*) ;;
+  *) printf oneshot > count.txt; exit 0 ;;
+esac
+PERSISTENT_EXIT
+count=0
+while IFS= read -r request; do
+  count=$((count + 1))
+  i=0
+  while [ "$i" -lt 100000 ]; do i=$((i + 1)); done
+  case "$request" in
+    *'"arguments":["count.txt"]'*) ;;
+    *) printf '{"exitCode":9,"output":"flagfile not expanded: %s"}\n' "$request"; continue ;;
+  esac
+  printf '%s' "$count" > count.txt
+  printf '{"exitCode":0,"output":"count=%s"}\n' "$count"
+done
+"#;
 
-        fn test_monotonic_clock() -> SystemTime {
-            static CLOCK: AtomicU64 = AtomicU64::new(0);
-            monotonic_clock(&CLOCK)
+    #[cfg(target_family = "unix")]
+    struct PersistentWorkerHarness {
+        manager: Arc<RunningActionsManagerImpl>,
+        slow_store: Arc<MemoryStore>,
+        cas_store: Arc<FastSlowStore>,
+        operations: AtomicU64,
+    }
+
+    #[cfg(target_family = "unix")]
+    impl PersistentWorkerHarness {
+        async fn new() -> Result<Self, Error> {
+            Self::with_pool(PoolConfig::default()).await
         }
 
-        async fn create_action(
-            cas_store: &Arc<FastSlowStore>,
-            worker_script_digest: DigestInfo,
-        ) -> Result<(Action, DigestInfo), Error> {
+        async fn with_pool(pool: PoolConfig) -> Result<Self, Error> {
+            fn test_monotonic_clock() -> SystemTime {
+                static CLOCK: AtomicU64 = AtomicU64::new(0);
+                monotonic_clock(&CLOCK)
+            }
+            let (_, slow_store, cas_store, ac_store) = setup_stores().await?;
+            let root_action_directory = make_temp_path("root_action_directory");
+            fs::create_dir_all(&root_action_directory).await?;
+            let manager = Arc::new(RunningActionsManagerImpl::new_with_callbacks(
+                RunningActionsManagerArgs {
+                    root_action_directory,
+                    execution_configuration: ExecutionConfiguration {
+                        persistent_workers: PersistentWorkersSettings {
+                            enabled: true,
+                            pool,
+                        },
+                        ..Default::default()
+                    },
+                    cas_store: cas_store.clone(),
+                    ac_store: Some(Store::new(ac_store.clone())),
+                    historical_store: Store::new(cas_store.clone()),
+                    upload_action_result_config: &UploadActionResultConfig {
+                        upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                        ..Default::default()
+                    },
+                    max_action_timeout: Duration::from_secs(30),
+                    max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                    max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                    max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                    max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                    timeout_handled_externally: false,
+                    active_input_leases: false,
+                    #[cfg(target_os = "linux")]
+                    readonly_input_mounts: Vec::new(),
+                    directory_cache: None,
+                    #[cfg(target_os = "linux")]
+                    use_namespaces: use_namespaces(),
+                },
+                Callbacks {
+                    now_fn: test_monotonic_clock,
+                    sleep_fn: |_duration| Box::pin(future::pending()),
+                },
+            )?);
+            Ok(Self {
+                manager,
+                slow_store,
+                cas_store,
+                operations: AtomicU64::new(0),
+            })
+        }
+
+        async fn upload(&self, bytes: &str) -> Result<DigestInfo, Error> {
+            let bytes = Bytes::copy_from_slice(bytes.as_bytes());
+            let digest = compute_buf_digest(&bytes, &mut DigestHasherFunc::Sha256.hasher());
+            self.cas_store.update_oneshot(digest, bytes).await?;
+            Ok(digest)
+        }
+
+        /// Run `./worker.sh @args.txt` (args.txt naming `count.txt`) with
+        /// `worker` as the tool and `properties` on its platform; returns
+        /// what it wrote to count.txt and its exit code.
+        async fn run(
+            &self,
+            worker: &str,
+            properties: &[(&str, &str)],
+        ) -> Result<(String, i32), Error> {
+            self.run_with_timeout(worker, properties, None).await
+        }
+
+        async fn run_with_timeout(
+            &self,
+            worker: &str,
+            properties: &[(&str, &str)],
+            timeout: Option<Duration>,
+        ) -> Result<(String, i32), Error> {
+            // Boxed: an action's future is large, and a test that awaits
+            // several inline holds them on the test thread's stack.
+            Box::pin(self.run_boxed(worker, properties, timeout)).await
+        }
+
+        async fn run_boxed(
+            &self,
+            worker: &str,
+            properties: &[(&str, &str)],
+            timeout: Option<Duration>,
+        ) -> Result<(String, i32), Error> {
+            let (result, _) = self.run_full(worker, properties, timeout).await?;
+            let Some(output) = result.output_files.first() else {
+                return Ok((String::new(), result.exit_code));
+            };
+            let content = self
+                .slow_store
+                .as_ref()
+                .get_part_unchunked(output.digest, 0, None)
+                .await?;
+            Ok((
+                String::from_utf8_lossy(&content).into_owned(),
+                result.exit_code,
+            ))
+        }
+
+        /// The whole result, and the usage the action reported.
+        async fn run_full(
+            &self,
+            worker: &str,
+            properties: &[(&str, &str)],
+            timeout: Option<Duration>,
+        ) -> Result<(ActionResult, Option<ActionResourceUsage>), Error> {
+            let platform = Platform {
+                properties: properties
+                    .iter()
+                    .map(|(name, value)| Property {
+                        name: (*name).to_string(),
+                        value: (*value).to_string(),
+                    })
+                    .collect(),
+            };
             let command = Command {
-                arguments: vec![format!("./{WORKER_SCRIPT_NAME}"), "@args.txt".to_string()],
+                arguments: vec!["./worker.sh".to_string(), "@args.txt".to_string()],
                 // The worker process gets the action's environment and no
-                // more, as Bazel sends it; the script needs PATH for sed.
+                // more, as Bazel sends it; the script needs PATH.
                 environment_variables: vec![EnvironmentVariable {
                     name: "PATH".to_string(),
                     value: env::var("PATH").unwrap_or_default(),
                 }],
                 output_paths: vec!["count.txt".to_string()],
-                platform: Some(Platform {
-                    properties: vec![
-                        Property {
-                            name: "supports-workers".to_string(),
-                            value: "1".to_string(),
-                        },
-                        Property {
-                            name: "requires-worker-protocol".to_string(),
-                            value: "json".to_string(),
-                        },
-                    ],
-                }),
+                platform: Some(platform.clone()),
                 ..Default::default()
             };
-            let command_digest = serialize_and_upload_message(
-                &command,
-                cas_store.as_pin(),
-                &mut DigestHasherFunc::Sha256.hasher(),
-            )
-            .await?;
-            let args_digest = DigestInfo::new([9u8; 32], 0);
-            cas_store.update_oneshot(args_digest, Bytes::new()).await?;
+            let hasher = || DigestHasherFunc::Sha256.hasher();
+            let command_digest =
+                serialize_and_upload_message(&command, self.cas_store.as_pin(), &mut hasher())
+                    .await?;
             let input_root_digest = serialize_and_upload_message(
                 &Directory {
                     files: vec![
                         FileNode {
-                            name: WORKER_SCRIPT_NAME.to_string(),
-                            digest: Some(worker_script_digest.into()),
-                            is_executable: true,
+                            name: "args.txt".to_string(),
+                            digest: Some(self.upload("count.txt\n").await?.into()),
+                            is_executable: false,
                             node_properties: None,
                         },
                         FileNode {
-                            name: "args.txt".to_string(),
-                            digest: Some(args_digest.into()),
-                            is_executable: false,
+                            name: "worker.sh".to_string(),
+                            digest: Some(self.upload(worker).await?.into()),
+                            is_executable: true,
                             node_properties: None,
                         },
                     ],
                     ..Default::default()
                 },
-                cas_store.as_pin(),
-                &mut DigestHasherFunc::Sha256.hasher(),
+                self.cas_store.as_pin(),
+                &mut hasher(),
             )
             .await?;
             let action = Action {
                 command_digest: Some(command_digest.into()),
                 input_root_digest: Some(input_root_digest.into()),
-                platform: command.platform.clone(),
+                platform: Some(platform),
+                timeout: timeout.map(|timeout| prost_types::Duration {
+                    seconds: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+                    nanos: 0,
+                }),
                 ..Default::default()
             };
-            let action_digest = serialize_and_upload_message(
-                &action,
-                cas_store.as_pin(),
-                &mut DigestHasherFunc::Sha256.hasher(),
-            )
-            .await?;
-            Ok((action, action_digest))
-        }
-
-        async fn run_persistent_action(
-            running_actions_manager: &Arc<RunningActionsManagerImpl>,
-            slow_store: &Arc<MemoryStore>,
-            action: &Action,
-            action_digest: DigestInfo,
-            operation_id: &str,
-        ) -> Result<(String, ActionResourceUsage), Error> {
-            let running_action_impl = running_actions_manager
+            let action_digest =
+                serialize_and_upload_message(&action, self.cas_store.as_pin(), &mut hasher())
+                    .await?;
+            let operation = self.operations.fetch_add(1, Ordering::Relaxed);
+            let running_action = self
+                .manager
                 .create_and_add_action(
-                    WORKER_ID.to_string(),
+                    "foo_worker_id".to_string(),
                     StartExecute {
                         request_metadata: None,
                         execute_request: Some(ExecuteRequest {
@@ -9357,116 +11559,335 @@ while [ ! -f "$0.d/release" ]; do "{sleep}" 0.01; done
                             digest_function: ProtoDigestFunction::Sha256.into(),
                             ..Default::default()
                         }),
-                        operation_id: operation_id.to_string(),
+                        operation_id: format!("persistent_worker_{operation}"),
                         queued_timestamp: None,
                         platform: action.platform.clone(),
-                        worker_id: WORKER_ID.to_string(),
+                        worker_id: "foo_worker_id".to_string(),
                     },
                 )
                 .await?;
-            let action_result = run_action(running_action_impl.clone()).await?;
-            let count = slow_store
-                .as_ref()
-                .get_part_unchunked(action_result.output_files[0].digest, 0, None)
-                .await
-                .and_then(|content| {
-                    String::from_utf8(content.to_vec()).map_err(|err| {
-                        Error::from_std_err(Code::Internal, &err)
-                            .append("Decoding persistent worker count.txt")
-                    })
-                })?;
-            let usage = running_action_impl
-                .resource_usage()
-                .expect("usage is reported for every executed action");
-            Ok((count, usage))
+            let result = run_action(running_action.clone()).await?;
+            Ok((result, running_action.resource_usage()))
         }
+    }
 
-        let (_, slow_store, cas_store, ac_store) = setup_stores().await?;
-        let root_action_directory = make_temp_path("root_action_directory");
-        fs::create_dir_all(&root_action_directory).await?;
+    #[cfg(target_family = "unix")]
+    const WORKER_PROPERTIES: [(&str, &str); 3] = [
+        ("supports-workers", "1"),
+        ("requires-worker-protocol", "json"),
+        ("persistentWorkerKey", "tool-v1"),
+    ];
 
-        let running_actions_manager = Arc::new(RunningActionsManagerImpl::new_with_callbacks(
-            RunningActionsManagerArgs {
-                root_action_directory,
-                execution_configuration: ExecutionConfiguration::default(),
-                cas_store: cas_store.clone(),
-                ac_store: Some(Store::new(ac_store.clone())),
-                historical_store: Store::new(cas_store.clone()),
-                upload_action_result_config: &UploadActionResultConfig {
-                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
-                    ..Default::default()
-                },
-                max_action_timeout: Duration::from_secs(30),
-                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
-                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
-                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
-                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
-                timeout_handled_externally: false,
-                active_input_leases: false,
-                #[cfg(target_os = "linux")]
-                readonly_input_mounts: Vec::new(),
-                directory_cache: None,
-                #[cfg(target_os = "linux")]
-                use_namespaces: use_namespaces(),
-            },
-            Callbacks {
-                now_fn: test_monotonic_clock,
-                sleep_fn: |_duration| Box::pin(future::pending()),
-            },
-        )?);
-
-        let worker_script = r#"#!/bin/sh
-count=0
-while IFS= read -r request; do
-  if ! pwd -P >/dev/null 2>&1; then
-    printf '{"exitCode":1,"output":"worker cwd was removed"}\n'
-    continue
-  fi
-  count=$((count + 1))
-  i=0
-  while [ "$i" -lt 100000 ]; do i=$((i + 1)); done
-  sandbox_dir=$(printf '%s' "$request" | sed -n 's/.*"sandboxDir":"\([^"]*\)".*/\1/p')
-  printf '%s' "$count" > "$sandbox_dir/count.txt"
-  printf '{"exitCode":0,"output":"count=%s"}\n' "$count"
-done
-"#;
-        let worker_script_bytes = Bytes::from(worker_script);
-        let worker_script_digest =
-            compute_buf_digest(&worker_script_bytes, &mut DigestHasherFunc::Sha256.hasher());
-        cas_store
-            .update_oneshot(worker_script_digest, worker_script_bytes)
-            .await?;
-        let (action, action_digest) = create_action(&cas_store, worker_script_digest).await?;
-
-        let (first, first_usage) = run_persistent_action(
-            &running_actions_manager,
-            &slow_store,
-            &action,
-            action_digest,
-            "persistent_worker_first",
-        )
-        .await?;
-        let (second, second_usage) = run_persistent_action(
-            &running_actions_manager,
-            &slow_store,
-            &action,
-            action_digest,
-            "persistent_worker_second",
-        )
-        .await?;
-
-        assert_eq!(first, "1");
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_reuses_json_worker_between_actions()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        // The output is written relative to the process's working
+        // directory, which is its exec root, and still reaches the action's
+        // results; the request carries args.txt's lines, not `@args.txt`.
         assert_eq!(
-            second, "2",
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        assert_eq!(
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
+            ("2".into(), 0),
             "second action must reuse the already-running persistent worker"
         );
-        // Each request spins for well under one process-table snapshot's
-        // lifetime, so CPU read from the snapshot would measure nothing; and
-        // the pooled process is single-threaded, so a request charged more
-        // than its own wall time carries another request's work.
-        for usage in [&first_usage, &second_usage] {
-            assert!(usage.cpu_time_ms > 0, "{usage:?}");
-            assert!(usage.cpu_time_ms <= usage.wall_time_ms + 20, "{usage:?}");
+        Ok(())
+    }
+
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_changed_tool_gets_a_new_process()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        assert_eq!(
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        // Same path, same arguments: only Bazel's persistentWorkerKey says
+        // the tool behind them changed. The warm process must not serve it.
+        let changed = [
+            ("supports-workers", "1"),
+            ("requires-worker-protocol", "json"),
+            ("persistentWorkerKey", "tool-v2"),
+        ];
+        assert_eq!(harness.run(&worker, &changed).await?, ("1".into(), 0));
+        assert_eq!(harness.run(&worker, &changed).await?, ("2".into(), 0));
+        Ok(())
+    }
+
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_needs_persistent_worker_key()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        // supports-workers=1 set on a whole execution platform reaches
+        // genrules and tests too. Without the key Bazel adds only to worker
+        // spawns, the action runs once, the ordinary way.
+        let platform_wide = [
+            ("supports-workers", "1"),
+            ("requires-worker-protocol", "proto"),
+        ];
+        assert_eq!(
+            harness.run(&worker, &platform_wide).await?,
+            ("oneshot".into(), 0)
+        );
+        // An explicit opt-out wins over the key.
+        let opted_out = [
+            ("supports-workers", "0"),
+            ("persistentWorkerKey", "tool-v1"),
+        ];
+        assert_eq!(
+            harness.run(&worker, &opted_out).await?,
+            ("oneshot".into(), 0)
+        );
+        Ok(())
+    }
+
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_tool_that_is_not_a_worker_runs_one_shot()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let not_a_worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "exit 3");
+        // Marked worker-capable (Bazel copies a platform's supports-workers
+        // into every action's execution info), but the tool exits when
+        // started as a worker. The action still succeeds, one-shot, and so
+        // does the next one for the same tool without another try.
+        for _ in 0..2 {
+            assert_eq!(
+                harness.run(&not_a_worker, &WORKER_PROPERTIES).await?,
+                ("oneshot".into(), 0)
+            );
+        }
+        Ok(())
+    }
+
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn persistent_worker_killed_on_its_first_request_is_not_judged()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        // The first process is SIGKILLed (as the OOM killer would) while it
+        // serves its first request. That action runs one-shot; the tool is
+        // still a worker, so the next action gets a new process.
+        let marker = make_temp_path("killed_once");
+        fs::create_dir_all(Path::new(&marker).parent().expect("temp path has a parent")).await?;
+        let crashes_once = COUNTING_WORKER.replace(
+            "PERSISTENT_EXIT",
+            &format!(
+                "if [ ! -e '{marker}' ]; then : > '{marker}'; IFS= read -r request; kill -9 $$; fi"
+            ),
+        );
+        assert_eq!(
+            harness.run(&crashes_once, &WORKER_PROPERTIES).await?,
+            ("oneshot".into(), 0)
+        );
+        assert_eq!(
+            harness.run(&crashes_once, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        Ok(())
+    }
+
+    /// The pool's acquire timeout bounds only a wait at a key's cap: a
+    /// process that takes longer than it to start and stage still serves
+    /// the action, which the action's own timeout bounds.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn spawn_not_bounded_by_acquire_timeout() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::with_pool(PoolConfig {
+            acquire_timeout: Duration::ZERO,
+            ..PoolConfig::default()
+        })
+        .await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        assert_eq!(
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        Ok(())
+    }
+
+    /// An action's timeout measures its own request to the worker process:
+    /// waiting for the process another action holds is the worker's time.
+    /// Each request takes 2 s of a 3 s timeout; the second action first
+    /// waits about 2 s for the one process.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn worker_side_wait_is_not_the_actions_time() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::with_pool(PoolConfig {
+            max_workers_per_key: 1,
+            ..PoolConfig::default()
+        })
+        .await?;
+        let worker = COUNTING_WORKER
+            .replace("PERSISTENT_EXIT", "")
+            .replace("count=$((count + 1))", "count=$((count + 1)); sleep 2");
+        let timeout = Some(Duration::from_secs(3));
+        let (first, second) = tokio::join!(
+            harness.run_with_timeout(&worker, &WORKER_PROPERTIES, timeout),
+            harness.run_with_timeout(&worker, &WORKER_PROPERTIES, timeout),
+        );
+        let mut results = vec![first?, second?];
+        results.sort();
+        assert_eq!(results, vec![("1".into(), 0), ("2".into(), 0)]);
+        Ok(())
+    }
+
+    /// The scheduler ends an action that outlives its own timeout by the
+    /// grace, counted from the assignment, and runs it again. An action with
+    /// a timeout therefore waits only briefly for a process, then runs
+    /// one-shot; one without waits for the process.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn action_with_a_timeout_waits_only_briefly_for_a_process()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "").replace(
+            "count=$((count + 1))",
+            "count=$((count + 1)); [ $count -gt 1 ] || sleep 7",
+        );
+        let pair = async |timeout| {
+            let harness = PersistentWorkerHarness::with_pool(PoolConfig {
+                max_workers_per_key: 1,
+                ..PoolConfig::default()
+            })
+            .await?;
+            let (a, b) = tokio::join!(
+                harness.run_with_timeout(&worker, &WORKER_PROPERTIES, timeout),
+                harness.run_with_timeout(&worker, &WORKER_PROPERTIES, timeout),
+            );
+            let mut results = vec![a?, b?];
+            results.sort();
+            Ok::<_, Error>(results)
+        };
+        let (with_timeout, without) = tokio::join!(pair(Some(Duration::from_secs(20))), pair(None));
+        assert_eq!(with_timeout?, vec![("1".into(), 0), ("oneshot".into(), 0)]);
+        assert_eq!(without?, vec![("1".into(), 0), ("2".into(), 0)]);
+        Ok(())
+    }
+
+    /// Bazel 10 names the wire format `persistentWorkerProtocol`, Bazel 9
+    /// `requires-worker-protocol`; the newer key wins when both are sent.
+    /// The worker speaks JSON only, and every action below is pooled on it.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn protocol_key_precedence() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        let timeout = Some(Duration::from_secs(5));
+        let runs: [&[(&str, &str)]; 3] = [
+            &[
+                ("persistentWorkerProtocol", "json"),
+                ("persistentWorkerKey", "tool-v1"),
+            ],
+            &[
+                ("persistentWorkerProtocol", "json"),
+                ("requires-worker-protocol", "proto"),
+                ("persistentWorkerKey", "tool-v1"),
+            ],
+            &[
+                ("requires-worker-protocol", "json"),
+                ("persistentWorkerKey", "tool-v1"),
+            ],
+        ];
+        for (count, properties) in (1..).zip(runs) {
+            assert_eq!(
+                harness
+                    .run_with_timeout(&worker, properties, timeout)
+                    .await?,
+                (count.to_string(), 0),
+                "{properties:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// What the keepalive reports free counts an idle persistent worker's
+    /// memory, by its last sample, on top of the worker's reading, and
+    /// stops counting it once the process is ended. The reading is fixed
+    /// here, so nothing else on the host moves the figures.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn idle_memory_reads_as_free() -> Result<(), Box<dyn core::error::Error>> {
+        use nativelink_worker::capacity::free_memory_with_idle_kb;
+        const HELD_KB: u64 = 128 * 1024;
+        const READ_KB: u64 = 4 * 1024 * 1024;
+        let harness = PersistentWorkerHarness::new().await?;
+        // Holds 128 MiB for as long as it lives.
+        let worker = COUNTING_WORKER.replace(
+            "PERSISTENT_EXIT",
+            &format!("held=$(head -c {} /dev/zero | tr '\\0' x)", HELD_KB * 1024),
+        );
+        assert_eq!(
+            harness.run(&worker, &WORKER_PROPERTIES).await?,
+            ("1".into(), 0)
+        );
+        let idle_kb = harness.manager.idle_memory_kb();
+        assert!(idle_kb >= HELD_KB, "idle process sampled at {idle_kb} KiB");
+        assert_eq!(
+            free_memory_with_idle_kb(Some(READ_KB), harness.manager.idle_memory_kb()),
+            Some(READ_KB + idle_kb)
+        );
+        harness.manager.shutdown_persistent_workers(false).await;
+        assert_eq!(
+            free_memory_with_idle_kb(Some(READ_KB), harness.manager.idle_memory_kb()),
+            Some(READ_KB)
+        );
+        assert_eq!(free_memory_with_idle_kb(None, idle_kb), None);
+        Ok(())
+    }
+
+    /// A pooled action's usage says so: its peak is the whole warm
+    /// process. A one-shot run of the same tool's is not marked.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn pooled_usage_is_marked() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let worker = COUNTING_WORKER.replace("PERSISTENT_EXIT", "");
+        let (_, usage) = Box::pin(harness.run_full(&worker, &WORKER_PROPERTIES, None)).await?;
+        assert!(usage.is_some_and(|usage| usage.pooled));
+        let one_shot = [("supports-workers", "1")];
+        let (_, usage) = Box::pin(harness.run_full(&worker, &one_shot, None)).await?;
+        assert!(usage.is_some_and(|usage| !usage.pooled));
+        Ok(())
+    }
+
+    /// A pooled action that runs out of time ends the way a one-shot one
+    /// does: a completed attempt that carries `DeadlineExceeded`, which the
+    /// scheduler reports instead of retrying. A hang is no proof the tool is
+    /// not a worker, so the next action is pooled again.
+    #[nativelink_test]
+    #[cfg(target_family = "unix")]
+    async fn pooled_timeout_is_a_result() -> Result<(), Box<dyn core::error::Error>> {
+        let harness = PersistentWorkerHarness::new().await?;
+        let hangs = COUNTING_WORKER.replace("PERSISTENT_EXIT", "exec sleep 600");
+        let timeout = Some(Duration::from_secs(1));
+        for _ in 0..2 {
+            let (result, usage) = Box::pin(harness.run_full(&hangs, &WORKER_PROPERTIES, timeout))
+                .await
+                .expect("a timeout is a result, not a failed attempt");
+            let err = result
+                .error
+                .as_ref()
+                .expect("the result carries the timeout");
+            assert_eq!(err.code, Code::DeadlineExceeded, "{err}");
+            assert!(err.to_string().contains("timed out"), "{err}");
+            // Not run one-shot, which would have exited 0.
+            assert_eq!(result.exit_code, 9, "{result:?}");
+            let usage = usage.expect("a timed-out pooled action reports its usage");
+            assert_eq!(
+                usage.outcome,
+                ResourceOutcome::KilledTimeout as i32,
+                "{usage:?}"
+            );
+            assert!(usage.pooled, "{usage:?}");
         }
         Ok(())
     }
@@ -9818,6 +12239,7 @@ done
                 root_action_directory: root_action_directory.clone(),
                 execution_configuration: ExecutionConfiguration {
                     max_concurrent_input_downloads: 0,
+                    private_inode_libraries: Vec::new(),
                     persistent_workers: PersistentWorkersSettings::default(),
                     max_captured_output_bytes: 0,
                     resource_enforcement: None,
@@ -9975,6 +12397,7 @@ done
                 root_action_directory: root_action_directory.clone(),
                 execution_configuration: ExecutionConfiguration {
                     max_concurrent_input_downloads: 0,
+                    private_inode_libraries: Vec::new(),
                     persistent_workers: PersistentWorkersSettings::default(),
                     max_captured_output_bytes: 0,
                     resource_enforcement: None,
@@ -10188,47 +12611,42 @@ done
             )
             .await?;
 
-        let mut bash_path = which::which("bash")
-            .map_err(|e| Error::from_std_err(Code::Internal, &e))
-            .err_tip(|| "Getting bash path")?;
-        while let Ok(ref new_path) = std::fs::read_link(&bash_path) {
-            bash_path = new_path
-                .to_owned()
-                .canonicalize()
-                .err_tip(|| format!("Canonicalising {}", new_path.display()))?;
-        }
-        let cwd: PathBuf = env::current_dir()?;
-        let relative_bash = pathdiff::diff_paths(&bash_path, &cwd).ok_or_else(|| {
-            Error::new(
-                Code::Internal,
-                format!(
-                    "Getting diff for {} and {}",
-                    bash_path.display(),
-                    cwd.display()
-                ),
-            )
-        })?;
-        info!(?relative_bash, ?cwd, "Canonicalise input");
+        // Homebrew's bash is `bin/bash` -> `../Cellar/bash/<version>/bin/bash`.
+        // Canonicalizing that relative target from the process cwd fails even
+        // though the file exists beside the link. The path passed to
+        // `canonicalise_path` is the link, resolved from the layout root.
+        let layout = make_temp_path("canonical_bash_layout");
+        let real_bash = Path::new(&layout).join("opt/homebrew/Cellar/bash/5.3.20/bin/bash");
+        fs::create_dir_all(real_bash.parent().unwrap()).await?;
+        tokio::fs::write(&real_bash, b"").await?;
+        let link_dir = Path::new(&layout).join("opt/homebrew/bin");
+        fs::create_dir_all(&link_dir).await?;
+        let link = link_dir.join("bash");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../Cellar/bash/5.3.20/bin/bash", &link)
+            .err_tip(|| format!("Creating symlink {}", link.display()))?;
+        #[cfg(not(unix))]
+        tokio::fs::write(&link, b"").await?;
+
         let canonical_path = running_action_impl
-            .canonicalise_path(relative_bash.as_os_str(), &cwd.to_string_lossy().into())
-            .err_tip(|| {
-                format!(
-                    "Canonicalising with {} and {}",
-                    relative_bash.display(),
-                    cwd.display()
+            .canonicalise_path(std::ffi::OsStr::new("opt/homebrew/bin/bash"), &layout)
+            .err_tip(|| "Canonicalising opt/homebrew/bin/bash")?;
+        let expected = std::fs::canonicalize(&link)
+            .err_tip(|| format!("Canonicalising {}", link.display()))?;
+        // `canonicalise_path` uses `dunce::canonicalize` on Windows, which drops
+        // the `\\?\` prefix that `std::fs::canonicalize` keeps.
+        #[cfg(target_os = "windows")]
+        let expected = std::path::PathBuf::from({
+            let text = expected.to_str().ok_or_else(|| {
+                make_err!(
+                    Code::Internal,
+                    "Canonical path {} is not utf-8",
+                    expected.display()
                 )
             })?;
-
-        // Because of how pathdiff works, we get a relative_bash starting with
-        // ../../../bin/bash in many test cases, so /usr/bin/bash is a good answer
-        // But the initial bash path may well be /bin/bash, so permit this case
-        // Note the canonicalisation like this only happens if both paths exist
-        if canonical_path.to_str().unwrap() != "/usr/bin/bash"
-            || bash_path.to_str().unwrap() != "/bin/bash"
-        {
-            // If it's anything else, check
-            assert_eq!(canonical_path, bash_path);
-        }
+            text.strip_prefix(r"\\?\").unwrap_or(text)
+        });
+        assert_eq!(canonical_path, expected);
         Ok(())
     }
 
@@ -10882,6 +13300,39 @@ done
         assert_eq!(unlimited.reuse(50_000, at(250)), Some(40_000));
     }
 
+    /// On macOS the exact figure sits above the footprint it is gated on,
+    /// by the pages the footprint does not charge: a reused figure keeps
+    /// them, never falls below the footprint, and near the ceiling is read
+    /// again though the footprint is far from it.
+    #[test]
+    fn exact_memory_above_its_counter_is_kept_and_judged() {
+        use nativelink_worker::running_actions_manager::ExactMemoryGate;
+        use tokio::time::Instant;
+        let t0 = Instant::now();
+        let at = |millis| t0 + Duration::from_millis(millis);
+
+        let mut gate = ExactMemoryGate::new(Some(10_000));
+        gate.record(1_000, 5_000, at(0));
+        assert_eq!(gate.reuse(1_050, at(250)), Some(5_000));
+        assert_eq!(gate.reuse(800, at(250)), None, "the footprint fell 20%");
+
+        gate.record(5_000, 5_200, at(0));
+        assert_eq!(
+            gate.reuse(5_400, at(250)),
+            Some(5_400),
+            "never below the footprint"
+        );
+
+        gate.record(1_000, 8_950, at(0));
+        assert_eq!(gate.reuse(1_000, at(250)), Some(8_950), "under 90%");
+        gate.record(1_000, 9_000, at(0));
+        assert_eq!(
+            gate.reuse(1_000, at(250)),
+            None,
+            "at 90% of the ceiling though the footprint is at 10%"
+        );
+    }
+
     /// RFC-0018: the peak the keepalive reports only rises; the last figure
     /// follows every sample.
     #[test]
@@ -11009,6 +13460,8 @@ done
     async fn pressure_armed_action(
         arguments: Vec<String>,
     ) -> Result<Arc<RunningActionImpl>, Box<dyn core::error::Error>> {
+        #[cfg(target_os = "linux")]
+        use nativelink_worker::running_actions_manager::UseNamespaces;
         use nativelink_worker::running_actions_manager::{MemoryLimit, PressureKill};
         const WORKER_ID: &str = "foo_worker_id";
         let (_, _, cas_store, _ac_store) = setup_stores().await?;
@@ -11055,7 +13508,7 @@ done
                 readonly_input_mounts: Vec::new(),
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
-                use_namespaces: use_namespaces(),
+                use_namespaces: UseNamespaces::No,
             })?);
         let command = Command {
             arguments,
@@ -11165,6 +13618,51 @@ done
         Ok(())
     }
 
+    /// The kill chosen from `memory.events` on a kernel without PSI ends the
+    /// action the same way, as a memory kill the scheduler requeues larger,
+    /// and its error says what the worker saw instead of a stall figure.
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn action_killed_at_the_memory_limit_without_psi_is_a_memory_kill()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let running_action_impl =
+            pressure_armed_action(vec!["sleep".to_string(), "30".to_string()]).await?;
+
+        let started = std::time::Instant::now();
+        let run = tokio::spawn(run_action(running_action_impl.clone()));
+        while running_action_impl.last_memory_kb() == 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "the sampler never reported the sleeping action's memory"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        running_action_impl.request_memory_limit_kill(93);
+        let result = run.await??;
+        let err = result
+            .error
+            .expect("a pressure-killed action must fail with an error");
+        assert_eq!(err.code, Code::FailedPrecondition, "{err}");
+        let text = err.to_string();
+        assert!(
+            text.contains("memory pressure")
+                && text.contains("93% of that limit")
+                && text.contains("no memory.pressure")
+                && !text.contains("stalled"),
+            "error should name the limit, not a stall: {err}"
+        );
+        let usage = running_action_impl
+            .resource_usage()
+            .expect("usage is reported for every executed action");
+        assert_eq!(
+            usage.outcome,
+            ResourceOutcome::KilledMemory as i32,
+            "{usage:?}"
+        );
+        assert!(usage.enforced, "the worker ended it: {usage:?}");
+        Ok(())
+    }
+
     /// Whether a pid is still a running process; a zombie waiting for a
     /// reaper that is not the test counts as gone.
     #[cfg(target_os = "linux")]
@@ -11233,8 +13731,10 @@ done
         }
         let survived = process_running(job_pid);
         if survived {
+            info!(job_pid, "Process survived, killing");
             // SAFETY: the job this test started.
-            unsafe { libc::kill(job_pid.cast_signed(), libc::SIGKILL) };
+            let res = unsafe { libc::kill(job_pid.cast_signed(), libc::SIGKILL) };
+            info!(job_pid, res, "Kill result");
         }
         assert!(!survived, "the set -m job survived the kill");
         Ok(())
@@ -11257,10 +13757,262 @@ done
         let job_pid = read_job_pid(&pid_file).await;
         let survived = process_running(job_pid);
         if survived {
+            info!(job_pid, "Process survived, killing");
             // SAFETY: the job this test started.
-            unsafe { libc::kill(job_pid.cast_signed(), libc::SIGKILL) };
+            let res = unsafe { libc::kill(job_pid.cast_signed(), libc::SIGKILL) };
+            info!(job_pid, res, "Kill result");
         }
         assert!(!survived, "the orphaned set -m job survived the sweep");
+        Ok(())
+    }
+
+    /// A killed action must not leave helper processes behind: the kill path
+    /// signals the entire process group, so a grandchild that would survive a
+    /// leader-only `SIGKILL` (it reparents to init but keeps its pgid) must
+    /// also die.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn kill_reaps_entire_process_group() -> Result<(), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+
+        let (_, _, cas_store, ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory: root_action_directory.clone(),
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store: cas_store.clone(),
+                ac_store: Some(Store::new(ac_store.clone())),
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                directory_cache: None,
+            })?);
+
+        // A unique sleep duration doubles as a pgrep-able marker for the
+        // grandchild process.
+        let marker_seconds = format!("9{}.271828", std::process::id() % 1000);
+        let process_started_file = {
+            let tmp_dir = make_temp_path("process_started_dir");
+            fs::create_dir_all(&tmp_dir).await.unwrap();
+            format!("{tmp_dir}/process_started")
+        };
+        let command = Command {
+            arguments: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!("sleep {marker_seconds} & touch {process_started_file} && sleep 24h"),
+            ],
+            output_paths: vec![],
+            working_directory: ".".to_string(),
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".to_string(),
+                value: env::var("PATH").unwrap(),
+            }],
+            ..Default::default()
+        };
+        let command_digest = serialize_and_upload_message(
+            &command,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_root_digest = serialize_and_upload_message(
+            &Directory::default(),
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action = Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(input_root_digest.into()),
+            ..Default::default()
+        };
+        let action_digest = serialize_and_upload_message(
+            &action,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+
+        let running_action_impl = running_actions_manager
+            .clone()
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                StartExecute {
+                    request_metadata: None,
+                    execute_request: Some(ExecuteRequest {
+                        action_digest: Some(action_digest.into()),
+                        digest_function: ProtoDigestFunction::Sha256.into(),
+                        ..Default::default()
+                    }),
+                    operation_id: OperationId::default().to_string(),
+                    queued_timestamp: Some(make_system_time(1000).into()),
+                    platform: action.platform.clone(),
+                    worker_id: WORKER_ID.to_string(),
+                },
+            )
+            .await?;
+
+        let run_action_fut = run_action(running_action_impl);
+        tokio::pin!(run_action_fut);
+
+        // Wait until the leader has spawned its children.
+        loop {
+            assert_eq!(futures::poll!(&mut run_action_fut), Poll::Pending);
+            tokio::task::yield_now().await;
+            match fs::metadata(&process_started_file).await {
+                Ok(_) => break,
+                Err(err) => {
+                    assert_eq!(err.code, Code::NotFound, "Unknown error {err:?}");
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+
+        drop(futures::join!(run_action_fut, running_actions_manager.kill_all()).0);
+
+        // The grandchild must be reaped by the group kill; poll briefly since
+        // signal delivery is asynchronous.
+        let marker = format!("sleep {marker_seconds}");
+        let mut grandchild_alive = true;
+        for _ in 0..300 {
+            let output = tokio::process::Command::new("pgrep")
+                .args(["-f", &marker])
+                .output()
+                .await?;
+            if !output.status.success() {
+                grandchild_alive = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !grandchild_alive,
+            "Expected the grandchild '{marker}' to be killed with the process group"
+        );
+        Ok(())
+    }
+
+    /// The macOS resource-usage sampler must report both peak memory and CPU
+    /// time for an action that burns CPU in a helper process.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn resource_usage_reports_cpu_and_memory() -> Result<(), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+
+        let (_, _, cas_store, ac_store) = setup_stores().await?;
+        let root_action_directory = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root_action_directory).await?;
+
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory: root_action_directory.clone(),
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store: cas_store.clone(),
+                ac_store: Some(Store::new(ac_store.clone())),
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                active_input_leases: false,
+                directory_cache: None,
+            })?);
+
+        // Burn CPU in a helper for ~0.7s so the 250ms sampler observes it.
+        let command = Command {
+            arguments: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "yes > /dev/null & Y=$!; sleep 0.7; kill $Y 2>/dev/null; true".to_string(),
+            ],
+            output_paths: vec![],
+            working_directory: ".".to_string(),
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".to_string(),
+                value: env::var("PATH").unwrap(),
+            }],
+            ..Default::default()
+        };
+        let command_digest = serialize_and_upload_message(
+            &command,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_root_digest = serialize_and_upload_message(
+            &Directory::default(),
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action = Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(input_root_digest.into()),
+            ..Default::default()
+        };
+        let action_digest = serialize_and_upload_message(
+            &action,
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+
+        let running_action = running_actions_manager
+            .clone()
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                StartExecute {
+                    request_metadata: None,
+                    execute_request: Some(ExecuteRequest {
+                        action_digest: Some(action_digest.into()),
+                        digest_function: ProtoDigestFunction::Sha256.into(),
+                        ..Default::default()
+                    }),
+                    operation_id: OperationId::default().to_string(),
+                    queued_timestamp: Some(make_system_time(1000).into()),
+                    platform: action.platform.clone(),
+                    worker_id: WORKER_ID.to_string(),
+                },
+            )
+            .await?
+            .prepare_action()
+            .and_then(RunningAction::execute)
+            .and_then(RunningAction::upload_results)
+            .await?;
+
+        let resource_usage = running_action
+            .resource_usage()
+            .expect("expected sampled resource usage on macOS");
+        running_action.cleanup().await?;
+
+        assert!(resource_usage.sampled, "usage must be marked sampled");
+        assert!(
+            resource_usage.peak_memory_kb > 0,
+            "expected nonzero peak memory, got {resource_usage:?}"
+        );
+        assert!(
+            (10..120_000).contains(&resource_usage.cpu_time_ms),
+            "expected plausible CPU time (10ms..120s), got {resource_usage:?}"
+        );
         Ok(())
     }
 }

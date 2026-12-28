@@ -34,6 +34,12 @@ use crate::{fs, spawn_blocking};
 static DEFAULT_DIGEST_HASHER_FUNC: OnceLock<DigestHasherFunc> = OnceLock::new();
 
 /// Utility function to make a context with a specific hasher function set.
+///
+/// It extends the current context, so make it inside the span the future is
+/// instrumented with, `span.in_scope(|| make_ctx_for_hash_func(f))`, and
+/// attach it inside that span: entering a span makes the span's own context
+/// current, so a context made or attached outside it loses either the span
+/// or this value.
 pub fn make_ctx_for_hash_func<H>(hasher: H) -> Result<Context, Error>
 where
     H: TryInto<DigestHasherFunc>,
@@ -95,6 +101,18 @@ impl DigestHasherFunc {
         match self {
             Self::Sha256 => ProtoDigestFunction::Sha256,
             Self::Blake3 => ProtoDigestFunction::Blake3,
+        }
+    }
+
+    /// The `{digest_function/}` segment `REv2` puts in blob resource names
+    /// and `MISSING` violation subjects. It MUST be omitted for SHA256 (and
+    /// the other functions identifiable by hash length), and present for
+    /// the rest, which here means BLAKE3.
+    #[must_use]
+    pub const fn resource_name_segment(&self) -> Option<&'static str> {
+        match self {
+            Self::Sha256 => None,
+            Self::Blake3 => Some("blake3"),
         }
     }
 }

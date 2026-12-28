@@ -304,10 +304,21 @@ fn test_split_grpc_path() {
         split_grpc_path("/google.bytestream.ByteStream/Write"),
         ("google.bytestream.ByteStream", "Write")
     );
-    // Not a gRPC route. Reported whole rather than dropped, so an unexpected
-    // path is still visible.
-    assert_eq!(split_grpc_path("/healthz"), ("healthz", "unknown"));
-    assert_eq!(split_grpc_path(""), ("", "unknown"));
+    // Any path outside the static allowlist (including unknown methods on real
+    // services or arbitrary HTTP probes) collapses to ("unknown", "unknown")
+    // so untrusted clients cannot blow up metric cardinality.
+    assert_eq!(split_grpc_path("/healthz"), ("unknown", "unknown"));
+    assert_eq!(split_grpc_path(""), ("unknown", "unknown"));
+    assert_eq!(
+        split_grpc_path(
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/AttackerRandomMethod123"
+        ),
+        ("unknown", "unknown")
+    );
+    assert_eq!(
+        split_grpc_path("/evil.Service/Method"),
+        ("unknown", "unknown")
+    );
 }
 
 #[test]

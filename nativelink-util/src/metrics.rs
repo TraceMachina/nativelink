@@ -35,7 +35,6 @@ pub const EXECUTION_WORKER_ID: &str = "execution.worker_id";
 pub const EXECUTION_OUTCOME: &str = "execution.outcome";
 pub const EXECUTION_ACTION_MNEMONIC: &str = "execution.action_mnemonic";
 pub const EXECUTION_EXIT_CODE: &str = "execution.exit_code";
-pub const EXECUTION_ACTION_DIGEST: &str = "execution.action_digest";
 
 // Metric attribute keys for gRPC serving, following OTel rpc semconv.
 pub const RPC_SERVICE: &str = "rpc.service";
@@ -1167,31 +1166,119 @@ pub struct RpcMetrics {
 
 /// Records a served gRPC call.
 ///
-/// `full_path` is the HTTP path tonic routes on, `/package.Service/Method`.
+/// `full_path` is matched against the static allowlist of gRPC routes
+/// `NativeLink` registers, so untrusted or malformed client paths never create
+/// unbounded metric cardinality.
 pub fn record_rpc_served(full_path: &str, grpc_status: i32, duration_secs: f64) {
     let (service, method) = split_grpc_path(full_path);
     RPC_METRICS.rpc_server_duration.record(
         duration_secs,
         &[
-            KeyValue::new(RPC_SERVICE, service.to_string()),
-            KeyValue::new(RPC_METHOD, method.to_string()),
+            KeyValue::new(RPC_SERVICE, service),
+            KeyValue::new(RPC_METHOD, method),
             KeyValue::new(RPC_STATUS_CODE, i64::from(grpc_status)),
         ],
     );
 }
 
-/// Splits `/package.Service/Method` into its service and method halves.
+/// Validates and splits `/package.Service/Method` against the static set of
+/// gRPC services and methods `NativeLink` serves.
 ///
-/// Anything that does not look like a gRPC path is reported whole under an
-/// `unknown` method, so an unexpected route still shows up rather than
-/// silently vanishing. Both halves come from the route table, not user input,
-/// so the label set stays bounded.
+/// Because `OtlpMiddleware` wraps the Axum router before Tonic matches method
+/// names, arbitrary client paths (e.g. fuzzing or probes) must never be emitted
+/// directly as metric labels. Any path outside the allowlist maps to
+/// `("unknown", "unknown")` so metric cardinality stays strictly bounded.
 #[must_use]
-pub fn split_grpc_path(full_path: &str) -> (&str, &str) {
-    let trimmed = full_path.strip_prefix('/').unwrap_or(full_path);
-    trimmed
-        .split_once('/')
-        .map_or((trimmed, "unknown"), |(service, method)| (service, method))
+pub fn split_grpc_path(full_path: &str) -> (&'static str, &'static str) {
+    match full_path {
+        "/build.bazel.remote.execution.v2.ActionCache/GetActionResult" => (
+            "build.bazel.remote.execution.v2.ActionCache",
+            "GetActionResult",
+        ),
+        "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult" => (
+            "build.bazel.remote.execution.v2.ActionCache",
+            "UpdateActionResult",
+        ),
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs" => (
+            "build.bazel.remote.execution.v2.ContentAddressableStorage",
+            "FindMissingBlobs",
+        ),
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs" => (
+            "build.bazel.remote.execution.v2.ContentAddressableStorage",
+            "BatchUpdateBlobs",
+        ),
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs" => (
+            "build.bazel.remote.execution.v2.ContentAddressableStorage",
+            "BatchReadBlobs",
+        ),
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/GetTree" => (
+            "build.bazel.remote.execution.v2.ContentAddressableStorage",
+            "GetTree",
+        ),
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/SplitBlob" => (
+            "build.bazel.remote.execution.v2.ContentAddressableStorage",
+            "SplitBlob",
+        ),
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/SpliceBlob" => (
+            "build.bazel.remote.execution.v2.ContentAddressableStorage",
+            "SpliceBlob",
+        ),
+        "/build.bazel.remote.execution.v2.Execution/Execute" => {
+            ("build.bazel.remote.execution.v2.Execution", "Execute")
+        }
+        "/build.bazel.remote.execution.v2.Execution/WaitExecution" => {
+            ("build.bazel.remote.execution.v2.Execution", "WaitExecution")
+        }
+        "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities" => (
+            "build.bazel.remote.execution.v2.Capabilities",
+            "GetCapabilities",
+        ),
+        "/build.bazel.remote.asset.v1.Fetch/FetchBlob" => {
+            ("build.bazel.remote.asset.v1.Fetch", "FetchBlob")
+        }
+        "/build.bazel.remote.asset.v1.Fetch/FetchDirectory" => {
+            ("build.bazel.remote.asset.v1.Fetch", "FetchDirectory")
+        }
+        "/build.bazel.remote.asset.v1.Push/PushBlob" => {
+            ("build.bazel.remote.asset.v1.Push", "PushBlob")
+        }
+        "/build.bazel.remote.asset.v1.Push/PushDirectory" => {
+            ("build.bazel.remote.asset.v1.Push", "PushDirectory")
+        }
+        "/google.bytestream.ByteStream/Read" => ("google.bytestream.ByteStream", "Read"),
+        "/google.bytestream.ByteStream/Write" => ("google.bytestream.ByteStream", "Write"),
+        "/google.bytestream.ByteStream/QueryWriteStatus" => {
+            ("google.bytestream.ByteStream", "QueryWriteStatus")
+        }
+        "/google.devtools.build.v1.PublishBuildEvent/PublishLifecycleEvent" => (
+            "google.devtools.build.v1.PublishBuildEvent",
+            "PublishLifecycleEvent",
+        ),
+        "/google.devtools.build.v1.PublishBuildEvent/PublishBuildToolEventStream" => (
+            "google.devtools.build.v1.PublishBuildEvent",
+            "PublishBuildToolEventStream",
+        ),
+        "/google.longrunning.Operations/ListOperations" => {
+            ("google.longrunning.Operations", "ListOperations")
+        }
+        "/google.longrunning.Operations/GetOperation" => {
+            ("google.longrunning.Operations", "GetOperation")
+        }
+        "/google.longrunning.Operations/DeleteOperation" => {
+            ("google.longrunning.Operations", "DeleteOperation")
+        }
+        "/google.longrunning.Operations/CancelOperation" => {
+            ("google.longrunning.Operations", "CancelOperation")
+        }
+        "/google.longrunning.Operations/WaitOperation" => {
+            ("google.longrunning.Operations", "WaitOperation")
+        }
+        "/com.github.trace_machina.nativelink.remote_execution.WorkerApi/ConnectWorker" => (
+            "com.github.trace_machina.nativelink.remote_execution.WorkerApi",
+            "ConnectWorker",
+        ),
+        _ => ("unknown", "unknown"),
+    }
 }
 
 /// Global scheduler metrics.
@@ -1212,6 +1299,19 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .u64_counter("scheduler.matching.passes")
             .with_description("Matching passes run, by result")
             .with_unit("{pass}")
+            .build(),
+
+        matching_dispatched: meter
+            .u64_counter("scheduler.matching.dispatched")
+            .with_description("Actions sent to workers, counted at the end of each matching pass")
+            .with_unit("{action}")
+            .build(),
+
+        matching_first_attempt: meter
+            .f64_histogram("scheduler.matching.first_attempt")
+            .with_description("Time from the start of a matching pass to its first worker match attempt; empty passes are excluded")
+            .with_unit("s")
+            .with_boundaries(vec![0.0001, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0])
             .build(),
 
         unsatisfiable_queued: meter
@@ -1272,6 +1372,14 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("{action}")
             .build(),
 
+        worker_affinity: meter
+            .u64_counter("scheduler.matching.worker_affinity")
+            .with_description(
+                "Placements of actions with large inputs under worker affinity, by outcome: warm (a worker that ran it before), filled (a worker its key hashes to), deferred (another worker was free and the action waited), fell_back (the wait ran out and any worker took it)",
+            )
+            .with_unit("{action}")
+            .build(),
+
         parked_dispatched: meter
             .u64_counter("scheduler.matching.parked_dispatched")
             .with_description(
@@ -1292,6 +1400,14 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .u64_gauge("scheduler.worker.held")
             .with_description("Workers this scheduler holds for a queued action right now")
             .with_unit("{worker}")
+            .build(),
+
+        hold_waiting_turn: meter
+            .u64_gauge("scheduler.hold.waiting_turn")
+            .with_description(
+                "Queued actions the last matching pass could have held a worker for and left waiting their turn, by how long they have waited since they were last queued: one action finishing on some worker would make room for them, and no worker has given actions behind them in the queue room that would have held them. Nothing is counted while as many workers are held as may be, nor an action whose last hold expired and is not yet due another",
+            )
+            .with_unit("{action}")
             .build(),
 
         awaited_action_orphans: meter
@@ -1371,6 +1487,11 @@ pub struct SchedulerOtlpMetrics {
     pub matching_duration: metrics::Histogram<f64>,
     /// Matching passes, by result.
     pub matching_passes: metrics::Counter<u64>,
+    /// Successful sends counted once at the end of each pass. Dividing by
+    /// `matching_passes` gives actions dispatched per pass.
+    pub matching_dispatched: metrics::Counter<u64>,
+    /// Time until a nonempty pass first attempts to place an action.
+    pub matching_first_attempt: metrics::Histogram<f64>,
     /// Queued actions seen in the last matching pass that no worker
     /// connected to this scheduler could run even when idle. Per scheduler
     /// instance, judged against that instance's own workers.
@@ -1391,6 +1512,8 @@ pub struct SchedulerOtlpMetrics {
     pub executing_oldest_age: metrics::Gauge<f64>,
     /// Queued actions retired for having no client.
     pub queue_retired: metrics::Counter<u64>,
+    /// Worker affinity decisions for actions with large inputs, by outcome.
+    pub worker_affinity: metrics::Counter<u64>,
     /// Actions a pass parked for want of room and dispatched when room
     /// opened before the pass ended, ahead of the newer actions it was reading.
     pub parked_dispatched: metrics::Counter<u64>,
@@ -1399,6 +1522,9 @@ pub struct SchedulerOtlpMetrics {
     pub worker_holds: metrics::Counter<u64>,
     /// Workers held for such an action right now.
     pub held_workers: metrics::Gauge<u64>,
+    /// Queued actions the last pass left waiting their turn rather than
+    /// hold a worker for, by age bucket.
+    pub hold_waiting_turn: metrics::Gauge<u64>,
     /// Listed operations whose record was gone on read, by site.
     pub awaited_action_orphans: metrics::Counter<u64>,
     /// Abandoned-queue sweeps that failed before finishing.
@@ -1467,6 +1593,18 @@ pub fn record_matching_pass(duration_secs: f64, succeeded: bool) {
             if succeeded { "ok" } else { "error" },
         )],
     );
+}
+
+/// Records successful dispatches in one pass, including parked actions.
+pub fn record_matching_dispatches(count: u64) {
+    SCHEDULER_METRICS.matching_dispatched.add(count, &[]);
+}
+
+/// Records the first placement attempt of a nonempty matching pass.
+pub fn record_matching_first_attempt(duration_secs: f64) {
+    SCHEDULER_METRICS
+        .matching_first_attempt
+        .record(duration_secs, &[]);
 }
 
 /// Records how many unsatisfiable queued actions a matching pass saw.
@@ -1571,6 +1709,14 @@ pub fn record_queue_retired(count: u64) {
     }
 }
 
+/// Records one worker affinity decision: `warm`, `filled`, `deferred` or
+/// `fell_back`. The label set is fixed, so it stays bounded.
+pub fn record_worker_affinity(outcome: &'static str) {
+    SCHEDULER_METRICS
+        .worker_affinity
+        .add(1, &[KeyValue::new("outcome", outcome)]);
+}
+
 /// Records parked actions a pass sent to a worker onto room that opened
 /// mid-pass: confirmed sends, not attempts. A dispatch that failed or lost
 /// the assignment race to another scheduler is not counted.
@@ -1596,6 +1742,18 @@ pub fn record_held_workers(count: usize) {
     SCHEDULER_METRICS
         .held_workers
         .record(u64::try_from(count).unwrap_or(u64::MAX), &[]);
+}
+
+/// Records the queued actions a matching pass considered holding a worker
+/// for and left waiting their turn, by how long they have waited. Every
+/// bucket is written, empty ones as zero. A count that stays in the older
+/// buckets is a size of action whose turn is not coming.
+pub fn record_hold_waiting_turn(ages: &AgeBuckets) {
+    for (label, count) in AGE_BUCKET_LABELS.iter().zip(ages.counts()) {
+        SCHEDULER_METRICS
+            .hold_waiting_turn
+            .record(count, &[KeyValue::new(SCHEDULER_ACTION_AGE, *label)]);
+    }
 }
 
 /// Records an operation state re-sent on an idle `Execute`/`WaitExecution`
@@ -1936,6 +2094,43 @@ pub fn record_retry_outcome(client: &'static str, outcome: &'static str) {
         &[
             KeyValue::new(RETRY_CLIENT, client),
             KeyValue::new(RETRY_OUTCOME, outcome),
+        ],
+    );
+}
+
+// Metric attribute keys for build telemetry delivery.
+pub const TELEMETRY_DROP_REASON: &str = "telemetry.drop.reason";
+pub const TELEMETRY_EVENT_KIND: &str = "telemetry.event.kind";
+
+/// Global metrics for the delivery of scheduler origin events.
+pub static TELEMETRY_METRICS: LazyLock<TelemetryMetrics> = LazyLock::new(|| {
+    let meter = global::meter_with_scope(InstrumentationScope::builder("nativelink").build());
+
+    TelemetryMetrics {
+        origin_events_dropped: meter
+            .u64_counter("telemetry.origin_events.dropped")
+            .with_description(
+                "Origin events that were not published, by kind (scheduler_start_execute, action_resource_usage, action_attempt_ended, other) and reason: the queue was full (full) or the publisher had stopped (closed)",
+            )
+            .with_unit("{event}")
+            .build(),
+    }
+});
+
+/// Metrics for the delivery of scheduler origin events.
+#[derive(Debug)]
+pub struct TelemetryMetrics {
+    /// Origin events that were not published, by reason and kind.
+    pub origin_events_dropped: metrics::Counter<u64>,
+}
+
+/// Counts origin events that were not published.
+pub fn record_origin_events_dropped(reason: &'static str, kind: &'static str, events: u64) {
+    TELEMETRY_METRICS.origin_events_dropped.add(
+        events,
+        &[
+            KeyValue::new(TELEMETRY_DROP_REASON, reason),
+            KeyValue::new(TELEMETRY_EVENT_KIND, kind),
         ],
     );
 }

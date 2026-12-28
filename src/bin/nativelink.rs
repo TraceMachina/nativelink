@@ -26,20 +26,20 @@ use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_util::common::fs::set_open_file_limit;
 use nativelink_util::digest_hasher::{DigestHasherFunc, set_default_digest_hasher_func};
 use nativelink_util::fs;
-#[cfg(target_family = "unix")]
+#[cfg(any(target_family = "unix", windows))]
 use nativelink_util::shutdown_guard::Priority;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::store_trait::{
     DEFAULT_DIGEST_SIZE_HEALTH_CHECK_CFG, set_default_digest_size_health_check,
 };
-use nativelink_util::telemetry::init_tracing;
+use nativelink_util::telemetry::{init_stderr_tracing, init_tracing};
 use tokio::select;
 #[cfg(target_family = "unix")]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot::Sender;
 use tokio::sync::{broadcast, oneshot};
 use tracing::trace_span;
-#[cfg(target_family = "unix")]
+#[cfg(any(target_family = "unix", windows))]
 use tracing::warn;
 
 #[global_allocator]
@@ -65,6 +65,10 @@ struct Args {
     /// Config file to use.
     #[clap(value_parser)]
     config_file: String,
+
+    /// Validate the configuration and exit without starting any services.
+    #[clap(long)]
+    check: bool,
 }
 
 async fn inner_main(
@@ -87,13 +91,26 @@ async fn inner_main(
     Ok(())
 }
 
-fn get_config() -> Result<CasConfig, Error> {
-    let args = Args::parse();
-    CasConfig::try_from_json5_file(&args.config_file)
-}
-
 fn main() -> Result<(), Box<dyn core::error::Error>> {
+    nativelink_util::abort::exit_on_abort();
     install_default_rustls_crypto_provider();
+
+    let args = Args::parse();
+
+    // `--check` runs before any runtime is built, so it validates fully
+    // offline and exits without starting a serving runtime, binding a
+    // socket, connecting to a backend, or creating any store directories.
+    if args.check {
+        // The parser logs deprecations through `tracing`; without a
+        // subscriber they would be dropped.
+        init_stderr_tracing();
+        let code = nativelink::check_config(
+            &args.config_file,
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        )?;
+        std::process::exit(code);
+    }
 
     // Set QoS to USER_INITIATED on the main thread *before* the tokio
     // runtime is built so the spawned worker threads inherit P-core
@@ -104,7 +121,14 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     let _ = nativelink_worker::qos::set_user_initiated();
 
     #[expect(clippy::disallowed_methods, reason = "starting main runtime")]
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    // An unoptimized build keeps copies of each awaited future on the stack,
+    // and a worker's deepest store reads come close to the 2 MiB default.
+    // `RUST_MIN_STACK` still decides when it is set.
+    if cfg!(debug_assertions) && std::env::var_os("RUST_MIN_STACK").is_none() {
+        builder.thread_stack_size(8 * 1024 * 1024);
+    }
+    let runtime = builder
         .on_thread_start(|| {
             let _ = nativelink_worker::qos::set_user_initiated();
         })
@@ -116,7 +140,8 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     #[expect(clippy::disallowed_methods, reason = "tracing init on main runtime")]
     runtime.block_on(async { tokio::spawn(async { init_tracing().await }).await? })?;
 
-    let mut cfg = get_config()?;
+    // Parse after tracing is up, so the parser's warnings are logged.
+    let mut cfg = CasConfig::try_from_json5_file(&args.config_file)?;
 
     let global_cfg = if let Some(global_cfg) = &mut cfg.global {
         if global_cfg.max_open_files == 0 {
@@ -146,15 +171,15 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     // Each listener will perform its cleanup and then drop its `oneshot::Sender`, signaling completion.
     // Once all `oneshot::Sender` instances are dropped, the worker knows it can safely terminate.
     let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(BROADCAST_CAPACITY);
-    #[cfg(target_family = "unix")]
+    #[cfg(any(target_family = "unix", windows))]
     let shutdown_tx_clone = shutdown_tx.clone();
-    #[cfg(target_family = "unix")]
+    #[cfg(any(target_family = "unix", windows))]
     let mut shutdown_guard = ShutdownGuard::default();
 
     let (scheduler_shutdown_tx, scheduler_shutdown_rx) = oneshot::channel();
 
-    // Not used in non-unix targets
-    #[cfg(not(target_family = "unix"))]
+    // Not used on platforms without a signal handler
+    #[cfg(not(any(target_family = "unix", windows)))]
     drop(scheduler_shutdown_rx);
 
     // SIGINT takes the SIGTERM path: a worker stopped from a terminal
@@ -172,6 +197,38 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         tokio::spawn(async move {
             sigint.recv().await;
             eprintln!("User terminated process via second SIGINT");
+            std::process::exit(130);
+        });
+        drop(shutdown_tx_clone.send(shutdown_guard.clone()));
+        scheduler_shutdown_rx
+            .await
+            .expect("Failed to receive scheduler shutdown");
+        let () = shutdown_guard.wait_for(Priority::P0).await;
+        warn!("Successfully shut down nativelink.");
+        std::process::exit(exit_code);
+    });
+
+    // Keep shutdown_tx alive on Windows and drain cleanly on console/supervisor
+    // termination signals. CTRL_LOGOFF is deliberately omitted because Windows
+    // delivers it to services whenever any interactive user logs off.
+    #[cfg(windows)]
+    #[expect(clippy::disallowed_methods, reason = "signal handler on main runtime")]
+    runtime.spawn(async move {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+
+        let mut sig_ctrl_c = ctrl_c().expect("Failed to listen to CTRL_C");
+        let mut sig_ctrl_break = ctrl_break().expect("Failed to listen to CTRL_BREAK");
+        let mut sig_ctrl_close = ctrl_close().expect("Failed to listen to CTRL_CLOSE");
+        let mut sig_ctrl_shutdown = ctrl_shutdown().expect("Failed to listen to CTRL_SHUTDOWN");
+        let exit_code = tokio::select! {
+            _ = sig_ctrl_c.recv() => { warn!("Process terminated via CTRL_C, draining; send it again to exit at once"); 130 }
+            _ = sig_ctrl_break.recv() => { warn!("Process terminated via CTRL_BREAK"); 143 }
+            _ = sig_ctrl_close.recv() => { warn!("Process terminated via CTRL_CLOSE"); 143 }
+            _ = sig_ctrl_shutdown.recv() => { warn!("Process terminated via CTRL_SHUTDOWN"); 143 }
+        };
+        tokio::spawn(async move {
+            sig_ctrl_c.recv().await;
+            eprintln!("User terminated process via second CTRL_C");
             std::process::exit(130);
         });
         drop(shutdown_tx_clone.send(shutdown_guard.clone()));

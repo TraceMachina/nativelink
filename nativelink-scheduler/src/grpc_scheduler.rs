@@ -43,7 +43,7 @@ use nativelink_util::{background_spawn, tls_utils};
 use parking_lot::Mutex;
 use tokio::select;
 use tokio::sync::watch;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tonic::{Request, Streaming};
 use tracing::{error, info, warn};
 
@@ -52,6 +52,8 @@ use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
 struct GrpcActionStateResult {
     client_operation_id: OperationId,
     rx: watch::Receiver<Arc<ActionState>>,
+    /// Why the upstream's stream ended, when it ended with an error.
+    ended_by: Arc<Mutex<Option<Error>>>,
 }
 
 #[async_trait]
@@ -65,10 +67,24 @@ impl ActionStateResult for GrpcActionStateResult {
     }
 
     async fn changed(&mut self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error> {
-        self.rx.changed().await.map_err(|e| {
-            Error::from_std_err(Code::Internal, &e)
-                .append("Channel closed in GrpcActionStateResult::changed")
-        })?;
+        // The channel closes when the upstream's stream ends, which before
+        // the operation finishes means the upstream scheduler went away. That
+        // is `Unavailable`, so the client retries; `Internal` it would not.
+        if self.rx.changed().await.is_err() {
+            let err = make_err!(
+                Code::Unavailable,
+                "The upstream scheduler's stream ended before the operation finished"
+            );
+            let upstream = self.ended_by.lock().take();
+            return Err(match upstream {
+                Some(upstream) => err.append(format!(
+                    "upstream: {:?}: {}",
+                    upstream.code,
+                    upstream.message_string()
+                )),
+                None => err,
+            });
+        }
         let mut action_state = self.rx.borrow().clone();
         Arc::make_mut(&mut action_state).client_operation_id = self.client_operation_id.clone();
         // TODO(palfrey) We currently don't support OriginMetadata in this implementation, but
@@ -93,7 +109,14 @@ pub struct GrpcScheduler {
     retrier: Retrier,
     connection_manager: ConnectionManager,
     forward_headers: Vec<String>,
+    /// How long one call to the upstream may go unanswered before it is
+    /// given up.
+    answer_within: Duration,
 }
+
+/// Room for what an Execute's answer waits on, yet well inside a client's
+/// own timeout.
+const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 
 impl GrpcScheduler {
     pub fn new(spec: &GrpcSpec) -> Result<Self, Error> {
@@ -125,6 +148,11 @@ impl GrpcScheduler {
                 .iter()
                 .map(|name| name.to_lowercase())
                 .collect(),
+            answer_within: if spec.answer_timeout_s == 0 {
+                ANSWER_WITHIN
+            } else {
+                Duration::from_secs(spec.answer_timeout_s)
+            },
         })
     }
 
@@ -140,22 +168,38 @@ impl GrpcScheduler {
         request
     }
 
-    async fn perform_request<F, Fut, R, I>(&self, input: I, mut request: F) -> Result<R, Error>
+    async fn perform_request<F, Fut, R, I>(
+        &self,
+        input: I,
+        retry_unanswered: bool,
+        mut request: F,
+    ) -> Result<R, Error>
     where
         F: FnMut(I) -> Fut + Send + Copy,
         Fut: Future<Output = Result<R, Error>> + Send,
         R: Send,
         I: Send + Clone,
     {
+        // A call never answered would hold its client for good.
+        let answer_within = self.answer_within;
         self.retrier
             .retry(unfold(input, move |input| async move {
                 let input_clone = input.clone();
-                Some((
-                    request(input_clone)
-                        .await
-                        .map_or_else(RetryResult::Retry, RetryResult::Ok),
-                    input,
-                ))
+                let result = if let Ok(result) = timeout(answer_within, request(input_clone)).await
+                {
+                    result.map_or_else(RetryResult::Retry, RetryResult::Ok)
+                } else {
+                    let err = make_err!(
+                        Code::DeadlineExceeded,
+                        "No answer from the upstream scheduler within {answer_within:?}"
+                    );
+                    if retry_unanswered {
+                        RetryResult::Retry(err)
+                    } else {
+                        RetryResult::Err(err)
+                    }
+                };
+                Some((result, input))
             }))
             .await
     }
@@ -177,6 +221,8 @@ impl GrpcScheduler {
                     .err_tip(|| "In GrpcScheduler::stream_state")?;
             let (tx, mut rx) = watch::channel(Arc::new(action_state));
             rx.mark_changed();
+            let ended_by = Arc::new(Mutex::new(None));
+            let stream_ended_by = ended_by.clone();
             background_spawn!("grpc_scheduler_stream_state", async move {
                 loop {
                     select!(
@@ -188,9 +234,14 @@ impl GrpcScheduler {
                         }
                         response = result_stream.message() => {
                             // When the upstream closes the channel, close the
-                            // downstream too.
-                            let Ok(Some(response)) = response else {
-                                return;
+                            // downstream too, saying why if it said.
+                            let response = match response {
+                                Ok(Some(response)) => response,
+                                Ok(None) => return,
+                                Err(status) => {
+                                    *stream_ended_by.lock() = Some(status.into());
+                                    return;
+                                }
                             };
                             let maybe_action_state = ActionState::try_from_operation(response, operation_id.clone());
                             match maybe_action_state {
@@ -218,11 +269,13 @@ impl GrpcScheduler {
             return Ok(Box::new(GrpcActionStateResult {
                 client_operation_id,
                 rx,
+                ended_by,
             }));
         }
+        // Closed before its first message: the upstream went away.
         Err(make_err!(
-            Code::Internal,
-            "Upstream scheduler didn't accept action."
+            Code::Unavailable,
+            "Upstream scheduler closed the stream before answering"
         ))
     }
 
@@ -231,7 +284,7 @@ impl GrpcScheduler {
             return Ok(supported_props.clone());
         }
 
-        self.perform_request(instance_name, |instance_name| async move {
+        self.perform_request(instance_name, true, |instance_name| async move {
             // Not in the cache, lookup the capabilities with the upstream.
             let channel = self
                 .connection_manager
@@ -294,8 +347,10 @@ impl GrpcScheduler {
             inline_stderr: false,
             inline_output_files: Vec::new(),
         };
+        // Not sent again once unanswered: the upstream may have queued it,
+        // and an uncacheable action is never merged, so it would run twice.
         let result_stream = self
-            .perform_request(request, |request| async move {
+            .perform_request(request, false, |request| async move {
                 let channel = self
                     .connection_manager
                     .connection(format!("add_action: {:?}", request.action_digest))
@@ -330,7 +385,7 @@ impl GrpcScheduler {
             name: client_operation_id.to_string(),
         };
         let result_stream = self
-            .perform_request(request, |request| async move {
+            .perform_request(request, true, |request| async move {
                 let channel = self
                     .connection_manager
                     .connection(format!("filter_operations: {}", request.name))

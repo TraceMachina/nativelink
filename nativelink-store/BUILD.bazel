@@ -1,4 +1,3 @@
-load("@rules_cc//cc:defs.bzl", "cc_library")
 load(
     "@rules_rust//rust:defs.bzl",
     "rust_doc",
@@ -6,20 +5,6 @@ load(
     "rust_library",
     "rust_test",
     "rust_test_suite",
-)
-
-# Definitions for the glibc-only symbol names AWS-LC ends up referencing when
-# it is linked against musl (see aws_lc_musl_shims.c). Empty everywhere else.
-# Linked into aws-lc-sys through the crate annotation in MODULE.bazel;
-# `alwayslink` keeps the objects wherever the archive lands on the link line.
-cc_library(
-    name = "aws_lc_musl_shims",
-    srcs = select({
-        "@local-remote-execution//libc:musl": ["aws_lc_musl_shims.c"],
-        "//conditions:default": [],
-    }),
-    visibility = ["//visibility:public"],
-    alwayslink = True,
 )
 
 rust_library(
@@ -35,7 +20,10 @@ rust_library(
         "src/compression_store.rs",
         "src/dedup_store.rs",
         "src/default_store_factory.rs",
+        "src/durability/mod.rs",
+        "src/durability/sys/mod.rs",
         "src/existence_cache_store.rs",
+        "src/external_store.rs",
         "src/fast_slow_store.rs",
         "src/filesystem_store.rs",
         "src/gcs_client/client.rs",
@@ -68,7 +56,14 @@ rust_library(
         "src/size_partitioning_store.rs",
         "src/store_manager.rs",
         "src/verify_store.rs",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["src/durability/sys/linux.rs"],
+        "@platforms//os:macos": [
+            "src/durability/sys/coalescer.rs",
+            "src/durability/sys/macos.rs",
+        ],
+        "@platforms//os:windows": ["src/durability/sys/windows.rs"],
+    }),
     proc_macro_deps = [
         "@crates//:async-trait",
     ],
@@ -153,6 +148,7 @@ rust_test_suite(
         "tests/compression_store_test.rs",
         "tests/dedup_store_test.rs",
         "tests/existence_store_test.rs",
+        "tests/external_store_test.rs",
         "tests/fast_slow_store_test.rs",
         "tests/filesystem_store_test.rs",
         "tests/gcs_client_test.rs",
@@ -168,6 +164,8 @@ rust_test_suite(
         "tests/r2_store_test.rs",
         "tests/redis_store_test.rs",
         "tests/ref_store_test.rs",
+        "tests/s3_abort_cap_test.rs",
+        "tests/s3_stall_bound_test.rs",
         "tests/s3_store_test.rs",
         "tests/shard_store_test.rs",
         "tests/size_partitioning_store_test.rs",
@@ -217,6 +215,9 @@ rust_test_suite(
         "@crates//:hmac",
         "@crates//:http",
         "@crates//:http-body",
+        "@crates//:http-body-util",
+        "@crates//:hyper-rustls",
+        "@crates//:hyper-util",
         "@crates//:jiff",
         "@crates//:libc",
         "@crates//:memory-stats",
@@ -225,6 +226,7 @@ rust_test_suite(
         "@crates//:opentelemetry",
         "@crates//:parking_lot",
         "@crates//:pretty_assertions",
+        "@crates//:prost",
         "@crates//:rand",
         "@crates//:rcgen",
         "@crates//:redis",
@@ -276,6 +278,8 @@ rust_test(
         "@crates//:redis",
         "@crates//:serde_json",
         "@crates//:sha2",
+        "@crates//:tempfile",
+        "@crates//:tracing-test",
     ],
 )
 
