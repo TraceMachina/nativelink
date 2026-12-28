@@ -13,10 +13,16 @@
 // limitations under the License.
 
 use core::time::Duration;
+use std::path::Path;
 use std::sync::Arc;
 
 use aws_sdk_s3::config::{BehaviorVersion, Builder, Region};
 use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
+use aws_smithy_runtime_api::client::http::{
+    HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpConnector,
+};
+use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use aws_smithy_types::body::SdkBody;
 use bytes::Bytes;
 use http::status::StatusCode;
@@ -39,6 +45,7 @@ use nativelink_util::store_trait::{Store, StoreLike};
 use pretty_assertions::assert_eq;
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
+use tokio::sync::Notify;
 
 const BUCKET_NAME: &str = "ontap-test-bucket";
 const VALID_HASH1: &str = "0123456789abcdef000000000000000000010000000000000123456789abcdef";
@@ -608,5 +615,177 @@ async fn remove_cached_keeps_index_entry_and_forwards_to_inner_store() -> Result
             .await?,
         VALUE.as_bytes()
     );
+    Ok(())
+}
+
+/// Answers every bucket listing with an empty bucket, but only once released.
+#[derive(Clone, Debug, Default)]
+struct HeldListing {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl HttpConnector for HeldListing {
+    fn call(&self, _request: HttpRequest) -> HttpConnectorFuture {
+        let this = self.clone();
+        HttpConnectorFuture::new(async move {
+            this.started.notify_one();
+            this.release.notified().await;
+            let response = http::Response::builder()
+                .status(StatusCode::OK)
+                .body(SdkBody::from("<ListBucketResult></ListBucketResult>"))
+                .unwrap();
+            Ok(response.try_into().unwrap())
+        })
+    }
+}
+
+impl HttpClient for HeldListing {
+    fn http_connector(
+        &self,
+        _settings: &HttpConnectorSettings,
+        _components: &RuntimeComponents,
+    ) -> SharedHttpConnector {
+        SharedHttpConnector::new(self.clone())
+    }
+}
+
+fn listing_of(digest: DigestInfo) -> ReplayEvent {
+    ReplayEvent::new(
+        http::Request::builder().body(SdkBody::empty()).unwrap(),
+        http::Response::builder()
+            .status(StatusCode::OK)
+            .body(SdkBody::from(format!(
+                "<ListBucketResult><Contents><Key>{digest}</Key></Contents></ListBucketResult>"
+            )))
+            .unwrap(),
+    )
+}
+
+/// An existence cache with an empty index over `inner`, which stands in for the
+/// objects in the bucket. Only bucket listings go to `http_client`.
+fn cache_over(
+    inner: Arc<MemoryStore>,
+    http_client: impl HttpClient + 'static,
+    index_path: &Path,
+    sync_interval_seconds: u32,
+) -> Arc<OntapS3ExistenceCache<MockInstantWrapped, fn() -> MockInstantWrapped>> {
+    let config = Builder::new()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::from_static(VSERVER_NAME))
+        .http_client(http_client)
+        .build();
+    OntapS3ExistenceCache::new_for_testing(
+        Store::new(inner),
+        Arc::new(aws_sdk_s3::Client::from_conf(config)),
+        index_path.to_str().unwrap().to_string(),
+        std::collections::HashSet::new(),
+        sync_interval_seconds,
+        MockInstantWrapped::default,
+    )
+}
+
+/// Gives the background sync up to 10 seconds of paused time to index `digest`.
+async fn wait_until_indexed(store: &Store, digest: DigestInfo) -> Result<Option<u64>, Error> {
+    for _ in 0..100 {
+        if store.has(digest).await?.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    store.has(digest).await
+}
+
+#[nativelink_test]
+async fn background_sync_outlives_construction() -> Result<(), Error> {
+    let _store = create_test_store(StaticReplayClient::new(vec![])).await?;
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(logs_contain("Starting periodic cache sync"));
+    Ok(())
+}
+
+#[nativelink_test]
+async fn background_sync_indexes_objects_already_in_the_bucket() -> Result<(), Error> {
+    const VALUE: &str = "123";
+    let temp_dir = tempdir().expect("Failed to create temporary directory");
+    let index_path = temp_dir.path().join("cache_index.json");
+    let digest = DigestInfo::try_new(VALID_HASH1, VALUE.len())?;
+    let inner = MemoryStore::new(&MemorySpec::default());
+    Store::new(inner.clone())
+        .update_oneshot(digest, VALUE.into())
+        .await?;
+
+    let http_client = StaticReplayClient::new(vec![listing_of(digest)]);
+    let cache = cache_over(inner, http_client, &index_path, 300);
+    let weak_cache = Arc::downgrade(&cache);
+    let store = Store::new(cache);
+    assert_eq!(store.has(digest).await?, None, "The index starts out empty");
+
+    tokio::time::pause();
+    assert_eq!(
+        wait_until_indexed(&store, digest).await?,
+        Some(VALUE.len() as u64)
+    );
+    assert_eq!(
+        store.get_part_unchunked(digest, 0, None).await?,
+        VALUE.as_bytes()
+    );
+    let index = tokio::fs::read_to_string(&index_path).await?;
+    assert!(index.contains(VALID_HASH1), "Index on disk: {index}");
+
+    drop(store);
+    assert!(
+        weak_cache.upgrade().is_none(),
+        "The background sync must not keep the cache alive"
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn sync_keeps_uploads_that_finish_during_the_listing() -> Result<(), Error> {
+    const VALUE: &str = "123";
+    let temp_dir = tempdir().expect("Failed to create temporary directory");
+    let digest = DigestInfo::try_new(VALID_HASH1, VALUE.len())?;
+    let http_client = HeldListing::default();
+    let cache = cache_over(
+        MemoryStore::new(&MemorySpec::default()),
+        http_client.clone(),
+        &temp_dir.path().join("cache_index.json"),
+        300,
+    );
+    let store = Store::new(cache.clone());
+
+    let sync = spawn!("held_sync", async move { cache.run_sync().await });
+    http_client.started.notified().await;
+    store.update_oneshot(digest, VALUE.into()).await?;
+    http_client.release.notify_one();
+    sync.await.unwrap()?;
+
+    assert_eq!(store.has(digest).await?, Some(VALUE.len() as u64));
+    Ok(())
+}
+
+#[nativelink_test]
+async fn zero_sync_interval_syncs_once_at_startup() -> Result<(), Error> {
+    const VALUE: &str = "123";
+    let temp_dir = tempdir().expect("Failed to create temporary directory");
+    let digest = DigestInfo::try_new(VALID_HASH1, VALUE.len())?;
+    let inner = MemoryStore::new(&MemorySpec::default());
+    Store::new(inner.clone())
+        .update_oneshot(digest, VALUE.into())
+        .await?;
+
+    let http_client = StaticReplayClient::new(vec![listing_of(digest), listing_of(digest)]);
+    let index_path = temp_dir.path().join("cache_index.json");
+    let store = Store::new(cache_over(inner, http_client.clone(), &index_path, 0));
+
+    tokio::time::pause();
+    assert_eq!(
+        wait_until_indexed(&store, digest).await?,
+        Some(VALUE.len() as u64)
+    );
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(http_client.actual_requests().count(), 1);
     Ok(())
 }
