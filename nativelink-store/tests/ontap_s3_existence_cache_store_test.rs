@@ -785,7 +785,7 @@ async fn zero_sync_interval_syncs_once_at_startup() -> Result<(), Error> {
         wait_until_indexed(&store, digest).await?,
         Some(VALUE.len() as u64)
     );
-    tokio::time::sleep(Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_mins(1)).await;
     assert_eq!(http_client.actual_requests().count(), 1);
     Ok(())
 }
