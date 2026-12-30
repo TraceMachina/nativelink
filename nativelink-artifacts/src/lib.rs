@@ -38,6 +38,7 @@ pub mod disk_cache;
 pub mod http_origin;
 pub mod retention;
 
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -46,10 +47,13 @@ use nativelink_error::{Code, Error, make_err};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-pub use crate::cas_client::{CasClient, CasClientConfig, PushOptions, PushResult, ResolvedAsset};
+pub use crate::cas_client::{
+    CHECKSUM_SRI_QUALIFIER, CasClient, CasClientConfig, PushOptions, PushResult, ResolvedAsset,
+};
 pub use crate::digest::{ArtifactRef, HashAlgorithm, hash_file};
 pub use crate::disk_cache::{
-    CacheGcReport, CachedArtifact, DiskCache, DiskCacheConfig, MaterializeMode, StagingWriter,
+    BlobLease, CacheGcReport, CachedArtifact, DiskCache, DiskCacheConfig, MaterializeMode,
+    StagingWriter, default_cache_dir,
 };
 pub use crate::http_origin::{HttpOriginClient, HttpOriginConfig};
 pub use crate::retention::{
@@ -73,34 +77,50 @@ pub enum FetchSource {
 #[derive(Clone, Debug, Default)]
 pub struct FetchOptions {
     /// Optional destination path where the artifact should be materialized.
-    /// When `None`, [`MaterializeMode::Path`] returns the read-only disk cache
-    /// path directly.
+    /// Must be `None` when [`MaterializeMode::Path`] is used, and `Some` for
+    /// `Hardlink`, `Symlink`, or `Copy`.
     pub destination: Option<PathBuf>,
     /// How to expose the cached blob to the caller (`path`, `hardlink`,
     /// `symlink`, or `copy`).
     pub materialize: MaterializeMode,
     /// Allow resolving a Remote Asset record whose `expires_at` is in the past.
     pub allow_expired: bool,
-    /// Optional HTTP(S) fallback URL (e.g. Artifactory) used on a CAS miss.
+    /// Optional HTTP(S) origin URIs forwarded to `NativeLink`'s server-side
+    /// Remote Asset `Fetch` downloader (along with `checksum.sri`) for central
+    /// read-through caching.
+    pub server_fetch_uris: Vec<String>,
+    /// Optional HTTP(S) fallback URL (e.g. Artifactory) used client-side on a
+    /// CAS miss.
     pub fallback_url: Option<String>,
     /// Optional HTTP headers used when fetching from `fallback_url`.
     pub fallback_headers: BTreeMap<String, String>,
+    /// Optional override for the HTTP fallback per-chunk read timeout (uses
+    /// [`HttpOriginConfig::default`] when `None`).
+    pub fallback_read_timeout: Option<Duration>,
     /// When `true` and the artifact was fetched from `fallback_url`, backfill
     /// it into `NativeLink` CAS (and register its Remote Asset entry) so future
     /// workers hit CAS instead of Artifactory.
     pub backfill_cas: bool,
+    /// Optional separate writable `NativeLink` endpoint configuration used for
+    /// `backfill_cas` when workers read from a read-only public listener.
+    /// Defaults to the client's primary CAS connection when `None`.
+    pub backfill_cas_config: Option<CasClientConfig>,
     /// Retention policy used if `backfill_cas` registers the artifact in CAS.
     pub backfill_retention: RetentionPolicy,
     /// Optional local pin policy applied in the worker's [`DiskCache`] so local
     /// LRU GC protects this baseline.
     pub pin_local: Option<RetentionPolicy>,
+    /// Optional monotonic local TTL lease applied in the worker's [`DiskCache`]
+    /// to protect `Path` / `Symlink` consumers after the fetch process exits
+    /// without shortening an existing longer local pin.
+    pub lease_ttl: Option<Duration>,
     /// Optional Remote Asset qualifiers to match when resolving checksum-only
-    /// references.
+    /// references (canonical `checksum.sri` is added automatically).
     pub qualifiers: BTreeMap<String, String>,
 }
 
 /// Result returned by [`ArtifactClient::fetch`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FetchResult {
     /// Verified artifact reference with exact `size_bytes`.
     pub artifact: ArtifactRef,
@@ -113,6 +133,36 @@ pub struct FetchResult {
     pub source: FetchSource,
     /// `true` if a fallback download was backfilled into `NativeLink` CAS.
     pub backfilled_to_cas: bool,
+    /// Shared OS lease protecting the cached blob in `Path` and `Symlink`
+    /// modes for as long as this result (or its taken lease) remains alive.
+    #[serde(skip)]
+    lease: Option<BlobLease>,
+}
+
+impl PartialEq for FetchResult {
+    fn eq(&self, other: &Self) -> bool {
+        self.artifact == other.artifact
+            && self.cache_path == other.cache_path
+            && self.materialized_path == other.materialized_path
+            && self.source == other.source
+            && self.backfilled_to_cas == other.backfilled_to_cas
+    }
+}
+
+impl Eq for FetchResult {}
+
+impl FetchResult {
+    /// Returns a reference to the active [`BlobLease`], if held.
+    #[must_use]
+    pub const fn lease(&self) -> Option<&BlobLease> {
+        self.lease.as_ref()
+    }
+
+    /// Takes ownership of the active [`BlobLease`], if held.
+    #[must_use]
+    pub const fn take_lease(&mut self) -> Option<BlobLease> {
+        self.lease.take()
+    }
 }
 
 /// Status of an artifact across local disk cache and remote `NativeLink` CAS.
@@ -141,7 +191,10 @@ pub struct MigrateOptions {
     pub expected_ref: ArtifactRef,
     /// Optional HTTP headers (e.g. `X-JFrog-Art-Api`, `Authorization`).
     pub http_headers: BTreeMap<String, String>,
-    /// Retention policy for the migrated artifact in `NativeLink`.
+    /// Optional override for the HTTP per-chunk read timeout.
+    pub http_read_timeout: Option<Duration>,
+    /// Retention policy for the migrated artifact in `NativeLink` (existing
+    /// longer or `Permanent` retention is preserved automatically).
     pub retention: RetentionPolicy,
     /// Whether to register a Remote Asset `PushBlob` record (including the
     /// checksum URN and optionally `source_url` as an alias URI).
@@ -151,6 +204,10 @@ pub struct MigrateOptions {
     pub alias_source_url: bool,
     /// Extra qualifiers to attach to the Remote Asset registration.
     pub qualifiers: BTreeMap<String, String>,
+    /// When `false` (default), streams into a temporary staging file that is
+    /// deleted immediately after upload so bulk migrations do not fill the
+    /// local disk. Set `true` to also retain the blob in `DiskCache`.
+    pub keep_in_local_cache: bool,
 }
 
 /// Result returned by [`ArtifactClient::migrate_from_http`].
@@ -217,8 +274,8 @@ impl ArtifactClient {
 
     /// Retrieves an artifact by checksum (or full digest), serving from the
     /// worker's local disk cache when warm, otherwise streaming from `NativeLink`
-    /// CAS (with optional HTTP/Artifactory fallback and automatic CAS
-    /// backfill).
+    /// CAS (with optional server-side `Fetch` downloader URIs or client-side
+    /// HTTP/Artifactory fallback and automatic CAS backfill).
     pub async fn fetch(
         &self,
         requested: &ArtifactRef,
@@ -227,34 +284,43 @@ impl ArtifactClient {
         // 1. Fast path: serve and materialize directly from the worker disk
         //    cache (zero network RPCs on warm workers). If the entry is absent
         //    or evicted concurrently, cleanly falls through to CAS.
-        if let Some(materialized) = self
+        if let Some(mut materialized) = self
             .cache
-            .try_materialize_cached(
+            .try_materialize_cached_with_lease(
                 requested,
                 options.destination.as_deref(),
                 options.materialize,
                 options.pin_local,
+                options.lease_ttl,
             )
             .await?
         {
+            let lease = materialized.take_lease();
             return Ok(FetchResult {
                 artifact: materialized.artifact,
                 cache_path: materialized.cache_path,
                 materialized_path: materialized.materialized_path,
                 source: FetchSource::LocalDiskCache,
                 backfilled_to_cas: false,
+                lease,
             });
         }
 
         // 2. If `size_bytes` was not supplied, resolve via NativeLink's Remote
-        //    Asset `Fetch` service. If that misses and a fallback URL is set,
-        //    fall back to HTTP directly.
+        //    Asset `Fetch` service (passing any `server_fetch_uris` for Option
+        //    B server-side read-through). If that misses and a client-side
+        //    fallback URL is set, fall back to HTTP directly.
         let mut resolved_for_cas = requested.clone();
         let mut cas_available = true;
         if resolved_for_cas.size_bytes.is_none() {
             match self
                 .cas
-                .resolve_asset(requested, &[], &options.qualifiers, options.allow_expired)
+                .resolve_asset(
+                    requested,
+                    &options.server_fetch_uris,
+                    &options.qualifiers,
+                    options.allow_expired,
+                )
                 .await
             {
                 Ok(asset) => resolved_for_cas = asset.artifact,
@@ -271,12 +337,11 @@ impl ArtifactClient {
         }
 
         // 3. Populate local disk cache under per-digest single-flight lock,
-        //    applying `pin_local` atomically before auto-eviction and keeping
-        //    an open read handle when `backfill_cas` may upload the file.
-        let cas = self.cas.clone();
-        let cas_ref = resolved_for_cas.clone();
-
-        let (cached, source, backfill_reader) = if cas_available {
+        //    applying `pin_local` / `lease_ttl` atomically before auto-eviction
+        //    and keeping an open read handle when `backfill_cas` may upload.
+        let (mut cached, source, backfill_reader) = if cas_available {
+            let cas = self.cas.clone();
+            let cas_ref = resolved_for_cas.clone();
             match self
                 .cache
                 .get_or_populate_with_options(
@@ -284,6 +349,7 @@ impl ArtifactClient {
                     options.destination.as_deref(),
                     options.materialize,
                     options.pin_local,
+                    options.lease_ttl,
                     false,
                     |staging| async move { cas.download_to_staging(&cas_ref, staging).await },
                 )
@@ -298,6 +364,66 @@ impl ArtifactClient {
                     (c, src, None)
                 }
                 Err(cas_err) => {
+                    // If the caller supplied a sized ref AND server-side fetch
+                    // URIs (Option B), ask FetchServer to pull through into CAS
+                    // once before giving up or falling back client-side.
+                    if requested.size_bytes.is_some() && !options.server_fetch_uris.is_empty() {
+                        match self
+                            .cas
+                            .resolve_asset(
+                                requested,
+                                &options.server_fetch_uris,
+                                &options.qualifiers,
+                                options.allow_expired,
+                            )
+                            .await
+                        {
+                            Ok(asset) => {
+                                let cas_retry = self.cas.clone();
+                                let retry_ref = asset.artifact.clone();
+                                let (c, _) = self
+                                    .cache
+                                    .get_or_populate_with_options(
+                                        &asset.artifact,
+                                        options.destination.as_deref(),
+                                        options.materialize,
+                                        options.pin_local,
+                                        options.lease_ttl,
+                                        false,
+                                        |staging| async move {
+                                            cas_retry.download_to_staging(&retry_ref, staging).await
+                                        },
+                                    )
+                                    .await?;
+                                let src = if c.cache_hit {
+                                    FetchSource::LocalDiskCache
+                                } else {
+                                    FetchSource::NativelinkCas
+                                };
+                                let mut c = c;
+                                let lease = c.take_lease();
+                                return Ok(FetchResult {
+                                    artifact: c.artifact,
+                                    cache_path: c.cache_path,
+                                    materialized_path: c.materialized_path,
+                                    source: src,
+                                    backfilled_to_cas: false,
+                                    lease,
+                                });
+                            }
+                            Err(fetch_err) if options.fallback_url.is_none() => {
+                                return Err(fetch_err);
+                            }
+                            Err(fetch_err) => {
+                                warn!(
+                                    %resolved_for_cas,
+                                    ?fetch_err,
+                                    "Server-side Fetch read-through failed; trying client HTTP fallback"
+                                );
+                            }
+                        }
+                    }
+
                     let Some(url) = options.fallback_url.as_ref() else {
                         return Err(cas_err);
                     };
@@ -307,10 +433,10 @@ impl ArtifactClient {
                         %url,
                         "CAS transfer missed or failed; streaming from HTTP fallback into fresh staging file"
                     );
-                    let origin = HttpOriginClient::new(&HttpOriginConfig {
-                        headers: options.fallback_headers.clone(),
-                        ..HttpOriginConfig::default()
-                    })?;
+                    let origin = build_http_origin(
+                        options.fallback_headers.clone(),
+                        options.fallback_read_timeout,
+                    )?;
                     let (c, reader) = self
                         .cache
                         .get_or_populate_with_options(
@@ -318,6 +444,7 @@ impl ArtifactClient {
                             options.destination.as_deref(),
                             options.materialize,
                             options.pin_local,
+                            options.lease_ttl,
                             options.backfill_cas,
                             |staging| async move { origin.download_to_staging(url, staging).await },
                         )
@@ -337,10 +464,10 @@ impl ArtifactClient {
                     "Artifact {requested} not found in Remote Asset index and no fallback URL configured"
                 )
             })?;
-            let origin = HttpOriginClient::new(&HttpOriginConfig {
-                headers: options.fallback_headers.clone(),
-                ..HttpOriginConfig::default()
-            })?;
+            let origin = build_http_origin(
+                options.fallback_headers.clone(),
+                options.fallback_read_timeout,
+            )?;
             let (c, reader) = self
                 .cache
                 .get_or_populate_with_options(
@@ -348,6 +475,7 @@ impl ArtifactClient {
                     options.destination.as_deref(),
                     options.materialize,
                     options.pin_local,
+                    options.lease_ttl,
                     options.backfill_cas,
                     |staging| async move { origin.download_to_staging(url, staging).await },
                 )
@@ -368,41 +496,65 @@ impl ArtifactClient {
             && options.backfill_cas
             && let Some(reader) = backfill_reader
         {
-            let push_opts = PushOptions {
-                algorithm: cached.artifact.algorithm,
-                retention: options.backfill_retention,
-                register_asset: true,
-                alias_uris: options.fallback_url.iter().cloned().collect(),
-                qualifiers: options.qualifiers.clone(),
+            let backfill_client = match &options.backfill_cas_config {
+                Some(cfg) => CasClient::connect(cfg.clone()).await,
+                None => Ok(self.cas.clone()),
             };
-            match self
-                .cas
-                .push_opened_artifact(reader, &cached.artifact, &push_opts)
-                .await
-            {
-                Ok(_) => {
-                    backfilled_to_cas = true;
-                    info!(
-                        artifact = %cached.artifact,
-                        "Backfilled artifact from HTTP fallback into NativeLink CAS"
-                    );
+            match backfill_client {
+                Ok(target_cas) => {
+                    let push_opts = PushOptions {
+                        algorithm: cached.artifact.algorithm,
+                        retention: options.backfill_retention,
+                        register_asset: true,
+                        alias_uris: options.fallback_url.iter().cloned().collect(),
+                        qualifiers: options.qualifiers.clone(),
+                        allow_shorten_retention: false,
+                    };
+                    match target_cas
+                        .push_opened_artifact(reader, &cached.artifact, &push_opts)
+                        .await
+                    {
+                        Ok(_) => {
+                            backfilled_to_cas = true;
+                            info!(
+                                artifact = %cached.artifact,
+                                "Backfilled artifact from HTTP fallback into NativeLink CAS"
+                            );
+                        }
+                        Err(err) if err.code == Code::PermissionDenied => {
+                            warn!(
+                                artifact = %cached.artifact,
+                                ?err,
+                                "Backfill rejected (read-only endpoint); configure --backfill-endpoint pointing at the writable listener (returning local file anyway)"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                artifact = %cached.artifact,
+                                ?err,
+                                "Failed to backfill artifact into NativeLink CAS (returning local file anyway)"
+                            );
+                        }
+                    }
                 }
                 Err(err) => {
                     warn!(
                         artifact = %cached.artifact,
                         ?err,
-                        "Failed to backfill artifact into NativeLink CAS (returning local file anyway)"
+                        "Failed to connect to backfill endpoint (returning local file anyway)"
                     );
                 }
             }
         }
 
+        let lease = cached.take_lease();
         Ok(FetchResult {
             artifact: cached.artifact,
             cache_path: cached.cache_path,
             materialized_path: cached.materialized_path,
             source,
             backfilled_to_cas,
+            lease,
         })
     }
 
@@ -411,6 +563,7 @@ impl ArtifactClient {
     pub async fn status(
         &self,
         requested: &ArtifactRef,
+        qualifiers: &BTreeMap<String, String>,
         allow_expired: bool,
     ) -> Result<ArtifactStatus, Error> {
         let local = self.cache.get_if_present(requested).await?;
@@ -418,7 +571,7 @@ impl ArtifactClient {
 
         let remote_asset = self
             .cas
-            .resolve_asset(requested, &[], &BTreeMap::new(), allow_expired)
+            .resolve_asset(requested, &[], qualifiers, allow_expired)
             .await
             .ok();
 
@@ -444,23 +597,29 @@ impl ArtifactClient {
 
     /// Migrates an artifact from an HTTP origin (e.g. Artifactory) into
     /// `NativeLink` CAS with streaming checksum verification and deduplication.
+    ///
+    /// By default (`options.keep_in_local_cache == false`), the download is
+    /// spooled into a temporary staging file and deleted immediately after
+    /// uploading so bulk migrations never fill the local disk. Existing active
+    /// longer or `Permanent` retention is preserved automatically.
     pub async fn migrate_from_http(
         &self,
         options: &MigrateOptions,
     ) -> Result<MigrateResult, Error> {
+        let alias_uris = if options.alias_source_url {
+            vec![options.source_url.clone()]
+        } else {
+            Vec::new()
+        };
+
         // Fast path: if full digest is known and already exists in NativeLink
         // CAS, skip the Artifactory download completely.
         if options.expected_ref.size_bytes.is_some()
             && self.cas.blob_exists(&options.expected_ref).await?
         {
             let expires_at_unix_secs = if options.register_asset {
-                let alias_uris = if options.alias_source_url {
-                    vec![options.source_url.clone()]
-                } else {
-                    Vec::new()
-                };
                 self.cas
-                    .register_asset(
+                    .register_asset_preserving_retention(
                         &options.expected_ref,
                         options.retention,
                         &alias_uris,
@@ -479,49 +638,84 @@ impl ArtifactClient {
             });
         }
 
-        let origin = HttpOriginClient::new(&HttpOriginConfig {
-            headers: options.http_headers.clone(),
-            ..HttpOriginConfig::default()
-        })?;
+        let origin = build_http_origin(options.http_headers.clone(), options.http_read_timeout)?;
         let url = options.source_url.clone();
-        let (cached, reader) = self
+
+        if options.keep_in_local_cache {
+            let (cached, reader) = self
+                .cache
+                .get_or_populate_with_options(
+                    &options.expected_ref,
+                    None,
+                    MaterializeMode::Path,
+                    None,
+                    None,
+                    true,
+                    |staging| async move { origin.download_to_staging(&url, staging).await },
+                )
+                .await?;
+            let reader = reader.ok_or_else(|| {
+                make_err!(
+                    Code::Internal,
+                    "Disk cache did not return an open reader for migrated artifact {}",
+                    cached.artifact
+                )
+            })?;
+            let push_result = self
+                .cas
+                .push_opened_artifact(
+                    reader,
+                    &cached.artifact,
+                    &PushOptions {
+                        algorithm: cached.artifact.algorithm,
+                        retention: options.retention,
+                        register_asset: options.register_asset,
+                        alias_uris,
+                        qualifiers: options.qualifiers.clone(),
+                        allow_shorten_retention: false,
+                    },
+                )
+                .await?;
+            return Ok(MigrateResult {
+                artifact: push_result.artifact,
+                already_in_cas: push_result.already_existed,
+                asset_registered: push_result.asset_registered,
+                expires_at_unix_secs: push_result.expires_at_unix_secs,
+            });
+        }
+
+        // Default path: stream into a temporary verified spool and discard it
+        // immediately after upload so bulk migrations never accumulate blobs
+        // in local disk cache.
+        let mut spool = self
             .cache
-            .get_or_populate_with_options(
-                &options.expected_ref,
-                None,
-                MaterializeMode::Path,
-                None,
-                true,
-                |staging| async move { origin.download_to_staging(&url, staging).await },
-            )
+            .stage_temp_verified(&options.expected_ref, |staging| async move {
+                origin.download_to_staging(&url, staging).await
+            })
             .await?;
-        let reader = reader.ok_or_else(|| {
+        let reader = spool.file.take().ok_or_else(|| {
             make_err!(
                 Code::Internal,
-                "Disk cache did not return an open reader for migrated artifact {}",
-                cached.artifact
+                "Temporary spool did not return an open reader for migrated artifact {}",
+                spool.artifact
             )
         })?;
-
-        let alias_uris = if options.alias_source_url {
-            vec![options.source_url.clone()]
-        } else {
-            Vec::new()
-        };
         let push_result = self
             .cas
             .push_opened_artifact(
                 reader,
-                &cached.artifact,
+                &spool.artifact,
                 &PushOptions {
-                    algorithm: cached.artifact.algorithm,
+                    algorithm: spool.artifact.algorithm,
                     retention: options.retention,
                     register_asset: options.register_asset,
                     alias_uris,
                     qualifiers: options.qualifiers.clone(),
+                    allow_shorten_retention: false,
                 },
             )
             .await?;
+        drop(spool);
 
         Ok(MigrateResult {
             artifact: push_result.artifact,
@@ -530,4 +724,18 @@ impl ArtifactClient {
             expires_at_unix_secs: push_result.expires_at_unix_secs,
         })
     }
+}
+
+fn build_http_origin(
+    headers: BTreeMap<String, String>,
+    read_timeout_override: Option<Duration>,
+) -> Result<HttpOriginClient, Error> {
+    let mut cfg = HttpOriginConfig {
+        headers,
+        ..HttpOriginConfig::default()
+    };
+    if let Some(rt) = read_timeout_override {
+        cfg.read_timeout = Some(rt);
+    }
+    HttpOriginClient::new(&cfg)
 }

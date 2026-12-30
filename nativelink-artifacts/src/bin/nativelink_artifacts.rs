@@ -17,6 +17,7 @@
 //! CLI for pushing, fetching, pinning, migrating, and garbage-collecting large
 //! checksum-addressed artifacts on `NativeLink` CAS.
 
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -26,13 +27,18 @@ use clap::{Args, Parser, Subcommand};
 use nativelink_artifacts::{
     ArtifactClient, ArtifactRef, CasClient, CasClientConfig, DiskCache, DiskCacheConfig,
     FetchOptions, HashAlgorithm, MaterializeMode, MigrateOptions, PinManifest, PushOptions,
-    RetentionPolicy, hash_file,
+    RetentionPolicy, default_cache_dir, hash_file, parse_duration_spec,
 };
 use nativelink_error::{Error, make_input_err};
 use serde::Serialize;
 
 const DEFAULT_ENDPOINT: &str = "grpc://127.0.0.1:50051";
 const DEFAULT_INSTANCE_NAME: &str = "artifacts";
+
+/// Default local TTL lease applied by `fetch` when returning a `path` or
+/// `symlink` pointing into the worker disk cache so concurrent GC does not
+/// unlink the file while the calling test binary runs.
+const DEFAULT_PATH_LEASE: Duration = Duration::from_mins(30);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -77,7 +83,8 @@ struct ConnectionArgs {
 #[derive(Args, Debug, Clone)]
 struct CacheArgs {
     /// Worker-local disk cache directory (env:
-    /// `NATIVELINK_ARTIFACTS_CACHE_DIR`).
+    /// `NATIVELINK_ARTIFACTS_CACHE_DIR`; defaults to a per-user mode-0700
+    /// directory).
     #[arg(long)]
     cache_dir: Option<PathBuf>,
 
@@ -109,6 +116,8 @@ enum Command {
         #[arg(long, default_value = "sha256")]
         algorithm: HashAlgorithm,
         /// Explicit retention policy (permanent, 90d, 180d, 1y, unix:<secs>).
+        /// Existing active longer or permanent retention is preserved unless
+        /// overridden with `pin`.
         #[arg(long, default_value = "90d")]
         retention: RetentionPolicy,
         #[arg(
@@ -121,9 +130,14 @@ enum Command {
             help = "Additional alias URIs to bind in Remote Asset PushBlob, repeatable"
         )]
         alias_uris: Vec<String>,
-        /// Metadata qualifiers (key=value), repeatable.
+        /// Manifest metadata labels (key=value), repeatable. Stored only in
+        /// `--manifest` so checksum-only `fetch` does not need to repeat them.
         #[arg(long = "meta")]
         metadata: Vec<String>,
+        /// Remote Asset lookup qualifiers (key=value), repeatable. Must be
+        /// matched by `fetch`/`status`/`unpin` when used.
+        #[arg(long = "qualifier")]
+        qualifiers: Vec<String>,
         #[arg(
             long,
             help = "Optional path to a PinManifest JSON ledger to record this pin in"
@@ -142,29 +156,55 @@ enum Command {
         #[command(flatten)]
         cache: CacheArgs,
         /// Optional output path where the artifact should be materialized.
+        /// Defaults `--materialize` to `hardlink` when provided.
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Materialization strategy (path, hardlink, symlink, copy).
-        #[arg(long, default_value = "path")]
-        materialize: MaterializeMode,
+        /// Materialization strategy (path, hardlink, symlink, copy). Defaults
+        /// to `hardlink` when `--output` is set, or `path` otherwise.
+        #[arg(long)]
+        materialize: Option<MaterializeMode>,
         /// Allow resolving expired Remote Asset records.
         #[arg(long)]
         allow_expired: bool,
+        /// Remote Asset lookup qualifiers (key=value), repeatable.
+        #[arg(long = "qualifier")]
+        qualifiers: Vec<String>,
+        /// Optional HTTP(S) origin URL(s) forwarded to `NativeLink`'s server-side
+        /// Remote Asset `Fetch` downloader (Option B), repeatable.
+        #[arg(long = "origin-url")]
+        origin_urls: Vec<String>,
         /// Optional HTTP(S) fallback URL (e.g. Artifactory) on a CAS miss.
         #[arg(long)]
         fallback_url: Option<String>,
         /// HTTP headers for fallback URL (Name: Value), repeatable.
         #[arg(long = "fallback-header")]
         fallback_headers: Vec<String>,
-        /// Backfill into CAS after a fallback download.
+        /// Backfill into CAS after a client-side fallback download.
         #[arg(long)]
         backfill_cas: bool,
+        /// Writable `NativeLink` gRPC endpoint used for `--backfill-cas` when
+        /// `--endpoint` is read-only (env: `NATIVELINK_ARTIFACTS_BACKFILL_ENDPOINT`).
+        #[arg(long)]
+        backfill_endpoint: Option<String>,
+        /// Optional API key for `--backfill-endpoint` (env:
+        /// `NATIVELINK_BACKFILL_API_KEY`).
+        #[arg(long)]
+        backfill_api_key: Option<String>,
+        /// Extra gRPC metadata headers for `--backfill-endpoint` (`key=value`),
+        /// repeatable.
+        #[arg(long = "backfill-header")]
+        backfill_headers: Vec<String>,
         /// Retention policy used when backfilling into CAS.
         #[arg(long, default_value = "90d")]
         backfill_retention: RetentionPolicy,
         /// Pin the fetched artifact in the worker's local disk cache.
         #[arg(long)]
         pin_local: Option<RetentionPolicy>,
+        /// Local disk-cache lease duration protecting `path`/`symlink`
+        /// artifacts from concurrent GC after `fetch` exits (e.g. `30m`, `2h`,
+        /// or `0s` to disable; defaults to `30m` in `path`/`symlink` modes).
+        #[arg(long)]
+        lease: Option<String>,
     },
 
     #[command(
@@ -177,6 +217,9 @@ enum Command {
         conn: ConnectionArgs,
         #[command(flatten)]
         cache: CacheArgs,
+        /// Remote Asset lookup qualifiers (key=value), repeatable.
+        #[arg(long = "qualifier")]
+        qualifiers: Vec<String>,
         /// Include expired Remote Asset entries.
         #[arg(long)]
         allow_expired: bool,
@@ -190,9 +233,12 @@ enum Command {
         /// Retention policy (permanent, 180d, unix:<secs>).
         #[arg(long, default_value = "permanent")]
         retention: RetentionPolicy,
-        /// Metadata (key=value), repeatable.
+        /// Manifest / local pin metadata labels (key=value), repeatable.
         #[arg(long = "meta")]
         metadata: Vec<String>,
+        /// Remote Asset lookup qualifiers (key=value), repeatable.
+        #[arg(long = "qualifier")]
+        qualifiers: Vec<String>,
         /// Optional local worker disk cache directory to pin in.
         #[arg(long)]
         cache_dir: Option<PathBuf>,
@@ -207,15 +253,18 @@ enum Command {
         conn: ConnectionArgs,
     },
 
-    /// Unpin an artifact from local cache, manifest, and/or expire its Remote
-    /// Asset entry.
+    /// Unpin an artifact from local cache, mark it expired in the manifest for
+    /// `gc`, and/or expire its Remote Asset entry.
     Unpin {
         /// Checksum or full digest.
         artifact: ArtifactRef,
         /// Optional local worker disk cache directory to unpin from.
         #[arg(long)]
         cache_dir: Option<PathBuf>,
-        #[arg(long, help = "Optional PinManifest JSON file to update")]
+        #[arg(
+            long,
+            help = "Optional PinManifest JSON file to mark this artifact expired in (removed on gc --apply)"
+        )]
         manifest: Option<PathBuf>,
         #[arg(long, help = "Also expire the Remote Asset entry on NativeLink")]
         remote: bool,
@@ -224,9 +273,10 @@ enum Command {
             help = "Additional alias URIs to expire in Remote Asset PushBlob, repeatable"
         )]
         alias_uris: Vec<String>,
-        /// Metadata qualifiers (key=value) matching the registered asset, repeatable.
-        #[arg(long = "meta")]
-        metadata: Vec<String>,
+        /// Remote Asset lookup qualifiers (key=value) matching the registered
+        /// asset, repeatable.
+        #[arg(long = "qualifier")]
+        qualifiers: Vec<String>,
         #[command(flatten)]
         conn: ConnectionArgs,
     },
@@ -277,10 +327,24 @@ enum Command {
         /// HTTP headers for the source URL (Name: Value), repeatable.
         #[arg(long = "http-header")]
         http_headers: Vec<String>,
-        #[arg(long, default_value = "180d", help = "Retention policy in NativeLink")]
+        #[arg(
+            long,
+            default_value = "180d",
+            help = "Retention policy in NativeLink (never shortens existing longer retention)"
+        )]
         retention: RetentionPolicy,
         #[arg(long, help = "Bind url as an alias URI in Remote Asset PushBlob")]
         alias_source_url: bool,
+        /// Manifest metadata labels (key=value), repeatable.
+        #[arg(long = "meta")]
+        metadata: Vec<String>,
+        /// Remote Asset lookup qualifiers (key=value), repeatable.
+        #[arg(long = "qualifier")]
+        qualifiers: Vec<String>,
+        /// Keep the migrated blob in the local disk cache instead of discarding
+        /// the temporary spool after uploading.
+        #[arg(long)]
+        keep_local_cache: bool,
         #[arg(
             long,
             help = "Optional PinManifest JSON ledger to record the migrated artifact"
@@ -319,6 +383,34 @@ fn build_cas_config(args: &ConnectionArgs) -> Result<CasClientConfig, Error> {
     Ok(cfg)
 }
 
+fn build_backfill_cas_config(
+    base_conn: &ConnectionArgs,
+    backfill_endpoint: Option<String>,
+    backfill_api_key: Option<String>,
+    backfill_headers: &[String],
+) -> Result<Option<CasClientConfig>, Error> {
+    let endpoint = backfill_endpoint
+        .or_else(|| std::env::var("NATIVELINK_ARTIFACTS_BACKFILL_ENDPOINT").ok())
+        .filter(|s| !s.trim().is_empty());
+    let Some(endpoint) = endpoint else {
+        return Ok(None);
+    };
+    let mut cfg = build_cas_config(base_conn)?;
+    cfg.endpoint = endpoint;
+    if let Some(api_key) = backfill_api_key
+        .or_else(|| std::env::var("NATIVELINK_BACKFILL_API_KEY").ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        cfg.headers
+            .insert("x-nativelink-api-key".to_owned(), api_key);
+    }
+    for raw in backfill_headers {
+        let (k, v) = parse_kv(raw, '=')?;
+        cfg.headers.insert(k, v);
+    }
+    Ok(Some(cfg))
+}
+
 fn build_cache_config(args: &CacheArgs) -> DiskCacheConfig {
     let root_dir = args
         .cache_dir
@@ -326,10 +418,59 @@ fn build_cache_config(args: &CacheArgs) -> DiskCacheConfig {
         .or_else(|| {
             std::env::var("NATIVELINK_ARTIFACTS_CACHE_DIR")
                 .ok()
+                .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
         })
-        .unwrap_or_else(|| std::env::temp_dir().join("nativelink-artifacts-cache"));
+        .unwrap_or_else(default_cache_dir);
     DiskCacheConfig::new(root_dir, args.max_cache_bytes)
+}
+
+fn resolve_materialize_mode(
+    output: Option<&PathBuf>,
+    explicit_mode: Option<MaterializeMode>,
+) -> Result<MaterializeMode, Error> {
+    match (output, explicit_mode) {
+        (Some(dst), Some(MaterializeMode::Path)) => Err(make_input_err!(
+            "--materialize path cannot be combined with --output '{}'; use hardlink, symlink, or copy",
+            dst.display()
+        )),
+        (Some(_), Some(mode)) => Ok(mode),
+        (Some(_), None) => Ok(MaterializeMode::Hardlink),
+        (None, Some(MaterializeMode::Path) | None) => Ok(MaterializeMode::Path),
+        (None, Some(mode)) => Err(make_input_err!(
+            "--materialize {mode} requires --output <path>"
+        )),
+    }
+}
+
+fn resolve_lease_ttl(
+    mode: MaterializeMode,
+    pin_local: Option<RetentionPolicy>,
+    lease_flag: Option<&str>,
+) -> Result<Option<Duration>, Error> {
+    if let Some(raw) = lease_flag {
+        let dur = parse_duration_spec(raw)?;
+        return Ok((!dur.is_zero()).then_some(dur));
+    }
+    if matches!(mode, MaterializeMode::Path | MaterializeMode::Symlink) && pin_local.is_none() {
+        Ok(Some(DEFAULT_PATH_LEASE))
+    } else {
+        Ok(None)
+    }
+}
+
+const fn effective_manifest_policy(
+    requested: RetentionPolicy,
+    remote_registered: bool,
+    remote_expires_at: Option<u64>,
+) -> RetentionPolicy {
+    if !remote_registered {
+        return requested;
+    }
+    match remote_expires_at {
+        None => RetentionPolicy::Permanent,
+        Some(unix_seconds) => RetentionPolicy::ExpiresAt { unix_seconds },
+    }
 }
 
 fn parse_kv(raw: &str, sep: char) -> Result<(String, String), Error> {
@@ -394,10 +535,12 @@ async fn run(cli: Cli) -> Result<(), Error> {
             no_register_asset,
             alias_uris,
             metadata,
+            qualifiers,
             manifest,
         } => {
             let cas = CasClient::connect(build_cas_config(&conn)?).await?;
-            let qualifiers = parse_kv_list(&metadata, '=')?;
+            let meta = parse_kv_list(&metadata, '=')?;
+            let quals = parse_kv_list(&qualifiers, '=')?;
             let result = cas
                 .push_file(
                     &file,
@@ -406,17 +549,23 @@ async fn run(cli: Cli) -> Result<(), Error> {
                         retention,
                         register_asset: !no_register_asset,
                         alias_uris,
-                        qualifiers: qualifiers.clone(),
+                        qualifiers: quals,
+                        allow_shorten_retention: false,
                     },
                 )
                 .await?;
             if let Some(manifest_path) = manifest {
+                let effective = effective_manifest_policy(
+                    retention,
+                    result.asset_registered,
+                    result.expires_at_unix_secs,
+                );
                 PinManifest::update_locked(&manifest_path, |m| {
-                    m.record_pin(
+                    m.record_pin_monotonic(
                         result.artifact.clone(),
-                        retention,
+                        effective,
                         SystemTime::now(),
-                        qualifiers,
+                        meta,
                     );
                     Ok((true, ()))
                 })?;
@@ -434,29 +583,48 @@ async fn run(cli: Cli) -> Result<(), Error> {
             output,
             materialize,
             allow_expired,
+            qualifiers,
+            origin_urls,
             fallback_url,
             fallback_headers,
             backfill_cas,
+            backfill_endpoint,
+            backfill_api_key,
+            backfill_headers,
             backfill_retention,
             pin_local,
+            lease,
         } => {
+            let mode = resolve_materialize_mode(output.as_ref(), materialize)?;
+            let lease_ttl = resolve_lease_ttl(mode, pin_local, lease.as_deref())?;
+            let backfill_cas_config = build_backfill_cas_config(
+                &conn,
+                backfill_endpoint,
+                backfill_api_key,
+                &backfill_headers,
+            )?;
             let client =
                 ArtifactClient::connect(build_cas_config(&conn)?, build_cache_config(&cache))
                     .await?;
             let fallback_headers = parse_kv_list(&fallback_headers, ':')?;
+            let quals = parse_kv_list(&qualifiers, '=')?;
             let result = client
                 .fetch(
                     &artifact,
                     &FetchOptions {
                         destination: output,
-                        materialize,
+                        materialize: mode,
                         allow_expired,
+                        server_fetch_uris: origin_urls,
                         fallback_url,
                         fallback_headers,
+                        fallback_read_timeout: None,
                         backfill_cas,
+                        backfill_cas_config,
                         backfill_retention,
                         pin_local,
-                        qualifiers: BTreeMap::new(),
+                        lease_ttl,
+                        qualifiers: quals,
                     },
                 )
                 .await?;
@@ -470,12 +638,14 @@ async fn run(cli: Cli) -> Result<(), Error> {
             artifact,
             conn,
             cache,
+            qualifiers,
             allow_expired,
         } => {
             let client =
                 ArtifactClient::connect(build_cas_config(&conn)?, build_cache_config(&cache))
                     .await?;
-            let status = client.status(&artifact, allow_expired).await?;
+            let quals = parse_kv_list(&qualifiers, '=')?;
+            let status = client.status(&artifact, &quals, allow_expired).await?;
             if cli.json {
                 write_json(&status)?;
             } else {
@@ -489,32 +659,82 @@ async fn run(cli: Cli) -> Result<(), Error> {
             artifact,
             retention,
             metadata,
+            qualifiers,
             cache_dir,
             manifest,
             remote,
             conn,
         } => {
             let meta = parse_kv_list(&metadata, '=')?;
+            let quals = parse_kv_list(&qualifiers, '=')?;
             let now = SystemTime::now();
-            if let Some(dir) = cache_dir {
-                let cache = DiskCache::new(DiskCacheConfig::new(dir, 0))?;
-                cache.pin(&artifact, retention, now, meta.clone()).await?;
+
+            // Resolve `size_bytes` and validate upfront BEFORE mutating any
+            // local cache, manifest, or remote state so a missing size or
+            // remote failure never leaves half-applied pins.
+            let cache = cache_dir
+                .map(|dir| DiskCache::new(DiskCacheConfig::new(dir, 0)))
+                .transpose()?;
+            let cas = if remote {
+                Some(CasClient::connect(build_cas_config(&conn)?).await?)
+            } else {
+                None
+            };
+
+            let mut resolved = artifact;
+            if resolved.size_bytes.is_none()
+                && let Some(local_cache) = &cache
+                && let Some(found) = local_cache.get_if_present(&resolved).await?
+            {
+                resolved = found;
+            }
+            if resolved.size_bytes.is_none()
+                && let Some(manifest_path) = &manifest
+            {
+                let existing = PinManifest::load_or_default(manifest_path)?;
+                if let Some(rec) = existing.entries.get(&PinManifest::entry_key(&resolved))
+                    && let Some(sz) = rec.artifact.size_bytes
+                {
+                    resolved = resolved.with_size(sz);
+                }
+            }
+            if resolved.size_bytes.is_none()
+                && let Some(cas_client) = &cas
+            {
+                let asset = cas_client
+                    .resolve_asset(&resolved, &[], &quals, true)
+                    .await?;
+                resolved = asset.artifact;
+            }
+
+            if resolved.size_bytes.is_none() && (remote || manifest.is_some()) {
+                return Err(make_input_err!(
+                    "Cannot pin checksum-only reference '{resolved}' without knowing size_bytes; pass a full digest (sha256:<hash>/<size>) or ensure the artifact exists in --cache-dir, --manifest, or remote CAS"
+                ));
+            }
+
+            // Apply remote update first so an RPC error does not leave local
+            // pin or manifest diverged from the server.
+            if let Some(cas_client) = &cas {
+                cas_client
+                    .register_asset(&resolved, retention, &[], &quals, now)
+                    .await?;
+            }
+            if let Some(local_cache) = &cache {
+                local_cache
+                    .pin(&resolved, retention, now, meta.clone())
+                    .await?;
             }
             if let Some(manifest_path) = manifest {
                 PinManifest::update_locked(&manifest_path, |m| {
-                    m.record_pin(artifact.clone(), retention, now, meta.clone());
+                    m.record_pin(resolved.clone(), retention, now, meta.clone());
                     Ok((true, ()))
                 })?;
             }
-            if remote {
-                let cas = CasClient::connect(build_cas_config(&conn)?).await?;
-                cas.register_asset(&artifact, retention, &[], &meta, now)
-                    .await?;
-            }
             if cli.json {
-                write_json(&artifact)?;
+                write_json(&resolved)?;
             } else {
-                write_stdout(&format!("pinned {artifact} ({retention})"))?;
+                write_stdout(&format!("pinned {resolved} ({retention})"))?;
             }
         }
         Command::Unpin {
@@ -523,24 +743,25 @@ async fn run(cli: Cli) -> Result<(), Error> {
             manifest,
             remote,
             alias_uris,
-            metadata,
+            qualifiers,
             conn,
         } => {
-            let qualifiers = parse_kv_list(&metadata, '=')?;
+            let quals = parse_kv_list(&qualifiers, '=')?;
+            // Expire remote first so a transient RPC or NotFound error does not
+            // half-unpin local state or manifest.
+            if remote {
+                let cas = CasClient::connect(build_cas_config(&conn)?).await?;
+                cas.expire_asset(&artifact, &alias_uris, &quals).await?;
+            }
             if let Some(dir) = cache_dir {
                 let cache = DiskCache::new(DiskCacheConfig::new(dir, 0))?;
                 cache.unpin(&artifact).await?;
             }
             if let Some(manifest_path) = manifest {
                 PinManifest::update_locked(&manifest_path, |m| {
-                    let removed = m.unpin(&artifact).is_some();
-                    Ok((removed, ()))
+                    let marked = m.mark_expired(&artifact).is_some();
+                    Ok((marked, ()))
                 })?;
-            }
-            if remote {
-                let cas = CasClient::connect(build_cas_config(&conn)?).await?;
-                cas.expire_asset(&artifact, &alias_uris, &qualifiers)
-                    .await?;
             }
             if cli.json {
                 write_json(&artifact)?;
@@ -600,8 +821,13 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 }
                 if let Some(local) = &out.local_cache {
                     write_stdout(&format!(
-                        "local_gc evicted_blobs={} evicted_bytes={} protected_pins={}",
-                        local.evicted_blobs, local.evicted_bytes, local.protected_pins
+                        "local_gc evicted_blobs={} evicted_bytes={} protected_pins={} protected_leases={} orphaned_tmp_files={} orphaned_tmp_bytes={}",
+                        local.evicted_blobs,
+                        local.evicted_bytes,
+                        local.protected_pins,
+                        local.protected_leases,
+                        local.orphaned_tmp_files,
+                        local.orphaned_tmp_bytes
                     ))?;
                 }
             }
@@ -614,30 +840,42 @@ async fn run(cli: Cli) -> Result<(), Error> {
             http_headers,
             retention,
             alias_source_url,
+            metadata,
+            qualifiers,
+            keep_local_cache,
             manifest,
         } => {
             let client =
                 ArtifactClient::connect(build_cas_config(&conn)?, build_cache_config(&cache))
                     .await?;
             let http_headers = parse_kv_list(&http_headers, ':')?;
+            let meta = parse_kv_list(&metadata, '=')?;
+            let quals = parse_kv_list(&qualifiers, '=')?;
             let result = client
                 .migrate_from_http(&MigrateOptions {
                     source_url: url,
                     expected_ref: checksum,
                     http_headers,
+                    http_read_timeout: None,
                     retention,
                     register_asset: true,
                     alias_source_url,
-                    qualifiers: BTreeMap::new(),
+                    qualifiers: quals,
+                    keep_in_local_cache: keep_local_cache,
                 })
                 .await?;
             if let Some(manifest_path) = manifest {
+                let effective = effective_manifest_policy(
+                    retention,
+                    result.asset_registered,
+                    result.expires_at_unix_secs,
+                );
                 PinManifest::update_locked(&manifest_path, |m| {
-                    m.record_pin(
+                    m.record_pin_monotonic(
                         result.artifact.clone(),
-                        retention,
+                        effective,
                         SystemTime::now(),
-                        BTreeMap::new(),
+                        meta,
                     );
                     Ok((true, ()))
                 })?;

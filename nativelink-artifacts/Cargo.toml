@@ -67,6 +67,9 @@ tracing = { version = "0.1.41", default-features = false }
 uuid = { version = "1.16.0", default-features = false, features = ["v4"] }
 zstd = { version = "0.14.3", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2.177", default-features = false }
+
 [dev-dependencies]
 nativelink-config = { path = "../nativelink-config" }
 nativelink-macro = { path = "../nativelink-macro" }

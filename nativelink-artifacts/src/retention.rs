@@ -30,6 +30,7 @@ use core::fmt::{self, Display, Formatter};
 use core::str::FromStr;
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -99,6 +100,27 @@ impl RetentionPolicy {
         let seconds = i64::try_from(secs)
             .map_err(|_| make_input_err!("Expiration timestamp {secs} exceeds i64 range"))?;
         Ok(Some(Timestamp { seconds, nanos: 0 }))
+    }
+
+    /// Merges `requested` with an existing active expiration timestamp
+    /// (`None` = permanent, `Some(unix_secs)` = finite expiry) without ever
+    /// shortening retention or downgrading a permanent pin.
+    #[must_use]
+    pub fn merge_preserving_longer(
+        existing_expires_at: Option<u64>,
+        requested: Self,
+        now: SystemTime,
+    ) -> Self {
+        let Some(existing_secs) = existing_expires_at else {
+            return Self::Permanent;
+        };
+        match requested.expire_at_unix_secs(now) {
+            None => Self::Permanent,
+            Some(requested_secs) if existing_secs > requested_secs => Self::ExpiresAt {
+                unix_seconds: existing_secs,
+            },
+            Some(_) => requested,
+        }
     }
 }
 
@@ -285,13 +307,31 @@ impl PinManifest {
         let encoded = serde_json::to_vec_pretty(self)
             .map_err(|err| make_err!(Code::Internal, "Failed to serialize pin manifest: {err}"))?;
         let tmp_path = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
-        std::fs::write(&tmp_path, encoded).map_err(|err| {
-            make_err!(
-                Code::Internal,
-                "Failed to write temporary manifest '{}': {err}",
-                tmp_path.display()
-            )
-        })?;
+        {
+            let mut file = std::fs::File::create(&tmp_path).map_err(|err| {
+                make_err!(
+                    Code::Internal,
+                    "Failed to create temporary manifest '{}': {err}",
+                    tmp_path.display()
+                )
+            })?;
+            file.write_all(&encoded).map_err(|err| {
+                drop(std::fs::remove_file(&tmp_path));
+                make_err!(
+                    Code::Internal,
+                    "Failed to write temporary manifest '{}': {err}",
+                    tmp_path.display()
+                )
+            })?;
+            file.sync_all().map_err(|err| {
+                drop(std::fs::remove_file(&tmp_path));
+                make_err!(
+                    Code::Internal,
+                    "Failed to sync temporary manifest '{}': {err}",
+                    tmp_path.display()
+                )
+            })?;
+        }
         std::fs::rename(&tmp_path, path).map_err(|err| {
             drop(std::fs::remove_file(&tmp_path));
             make_err!(
@@ -363,16 +403,25 @@ impl PinManifest {
         format!("{}:{}", artifact.algorithm, artifact.hash)
     }
 
-    /// Records or updates a pinned artifact.
+    /// Records or updates a pinned artifact (explicitly applying `policy`).
+    ///
+    /// If `artifact.size_bytes` is `None` and an existing entry for the same
+    /// key already records a byte size, the existing size is preserved so GC
+    /// object keys remain complete.
     pub fn record_pin(
         &mut self,
-        artifact: ArtifactRef,
+        mut artifact: ArtifactRef,
         policy: RetentionPolicy,
         now: SystemTime,
         metadata: BTreeMap<String, String>,
     ) -> PinnedArtifactRecord {
         let now_secs = system_time_to_unix_secs(now);
         let key = Self::entry_key(&artifact);
+        if artifact.size_bytes.is_none()
+            && let Some(existing) = self.entries.get(&key)
+        {
+            artifact.size_bytes = existing.artifact.size_bytes;
+        }
         let record = PinnedArtifactRecord {
             artifact,
             pinned_at_unix_secs: now_secs,
@@ -383,9 +432,71 @@ impl PinManifest {
         record
     }
 
-    /// Explicitly removes a pin from the manifest.
+    /// Records or refreshes a pinned artifact without shortening an existing
+    /// active retention policy (or downgrading an active `Permanent` pin).
+    ///
+    /// If an existing entry for the key is already expired at `now`, `policy`
+    /// replaces it cleanly. Existing metadata keys are preserved and merged
+    /// with any new entries in `metadata`.
+    pub fn record_pin_monotonic(
+        &mut self,
+        mut artifact: ArtifactRef,
+        policy: RetentionPolicy,
+        now: SystemTime,
+        metadata: BTreeMap<String, String>,
+    ) -> PinnedArtifactRecord {
+        let now_secs = system_time_to_unix_secs(now);
+        let key = Self::entry_key(&artifact);
+        let (effective_policy, merged_metadata) = match self.entries.get(&key) {
+            Some(existing) => {
+                if artifact.size_bytes.is_none() {
+                    artifact.size_bytes = existing.artifact.size_bytes;
+                }
+                let mut merged = existing.metadata.clone();
+                merged.extend(metadata);
+                if existing.is_expired(now_secs) {
+                    (policy, merged)
+                } else {
+                    (
+                        RetentionPolicy::merge_preserving_longer(
+                            existing.expires_at_unix_secs,
+                            policy,
+                            now,
+                        ),
+                        merged,
+                    )
+                }
+            }
+            None => (policy, metadata),
+        };
+        let record = PinnedArtifactRecord {
+            artifact,
+            pinned_at_unix_secs: now_secs,
+            expires_at_unix_secs: effective_policy.expire_at_unix_secs(now),
+            metadata: merged_metadata,
+        };
+        self.entries.insert(key, record.clone());
+        record
+    }
+
+    /// Explicitly removes a pin from the manifest (used for local disk-cache
+    /// pin lists where GC scans `blobs/` directly).
     pub fn unpin(&mut self, artifact: &ArtifactRef) -> Option<PinnedArtifactRecord> {
         self.entries.remove(&Self::entry_key(artifact))
+    }
+
+    /// Marks an existing pin entry as expired (`expires_at_unix_secs = Some(1)`)
+    /// without removing it from the manifest, so the next `gc --manifest` run
+    /// emits its backend object-store key and `gc --manifest --apply` removes
+    /// the entry after backend cleanup.
+    pub fn mark_expired(&mut self, artifact: &ArtifactRef) -> Option<PinnedArtifactRecord> {
+        let key = Self::entry_key(artifact);
+        let record = self.entries.get_mut(&key)?;
+        if record.artifact.size_bytes.is_none() {
+            record.artifact.size_bytes = artifact.size_bytes;
+        }
+        record.expires_at_unix_secs = Some(1);
+        Some(record.clone())
     }
 
     /// Computes which entries stay pinned and which are eligible for eviction,
@@ -546,5 +657,104 @@ mod tests {
 
         let final_manifest = PinManifest::load_or_default(&manifest_path).unwrap();
         assert_eq!(final_manifest.entries.len(), 8);
+    }
+
+    #[test]
+    fn monotonic_pin_preserves_permanent_and_longer_retention() {
+        let mut manifest = PinManifest::new();
+        let artifact = ArtifactRef::new(HashAlgorithm::Sha256, "aa".repeat(32), Some(512)).unwrap();
+        let t0 = UNIX_EPOCH + Duration::from_secs(10_000);
+        let t1 = t0 + Duration::from_secs(1_000);
+
+        let mut initial_meta = BTreeMap::new();
+        initial_meta.insert("release".to_owned(), "v1".to_owned());
+        manifest.record_pin(
+            artifact.clone(),
+            RetentionPolicy::Permanent,
+            t0,
+            initial_meta,
+        );
+
+        // Re-pushing with a 90d TTL must NOT downgrade a permanent pin.
+        let mut push_meta = BTreeMap::new();
+        push_meta.insert("git_commit".to_owned(), "abc123".to_owned());
+        let after = manifest.record_pin_monotonic(
+            artifact,
+            RetentionPolicy::from_ttl(Duration::from_hours(90 * 24)),
+            t1,
+            push_meta,
+        );
+        assert_eq!(after.expires_at_unix_secs, None);
+        assert_eq!(
+            after.metadata.get("release").map(String::as_str),
+            Some("v1")
+        );
+        assert_eq!(
+            after.metadata.get("git_commit").map(String::as_str),
+            Some("abc123")
+        );
+
+        // Finite retention: 365d must not be shortened to 90d, but 400d extends it.
+        let finite = ArtifactRef::new(HashAlgorithm::Sha256, "bb".repeat(32), Some(256)).unwrap();
+        let r1 = manifest.record_pin_monotonic(
+            finite.clone(),
+            RetentionPolicy::from_ttl(Duration::from_hours(365 * 24)),
+            t0,
+            BTreeMap::new(),
+        );
+        let r2 = manifest.record_pin_monotonic(
+            finite.clone(),
+            RetentionPolicy::from_ttl(Duration::from_hours(90 * 24)),
+            t1,
+            BTreeMap::new(),
+        );
+        assert_eq!(r2.expires_at_unix_secs, r1.expires_at_unix_secs);
+
+        let r3 = manifest.record_pin_monotonic(
+            finite.clone(),
+            RetentionPolicy::from_ttl(Duration::from_hours(400 * 24)),
+            t1,
+            BTreeMap::new(),
+        );
+        assert!(r3.expires_at_unix_secs.unwrap() > r1.expires_at_unix_secs.unwrap());
+
+        // Expired entry is re-activated cleanly with the new retention.
+        let expired = manifest.mark_expired(&finite).unwrap();
+        assert_eq!(expired.expires_at_unix_secs, Some(1));
+        let revived = manifest.record_pin_monotonic(
+            finite,
+            RetentionPolicy::from_ttl(Duration::from_hours(90 * 24)),
+            t1,
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            revived.expires_at_unix_secs,
+            Some(system_time_to_unix_secs(t1) + 90 * 86_400)
+        );
+    }
+
+    #[test]
+    fn mark_expired_retains_entry_for_gc_key_emission_until_applied() {
+        let mut manifest = PinManifest::new();
+        let artifact =
+            ArtifactRef::new(HashAlgorithm::Sha256, "cc".repeat(32), Some(4096)).unwrap();
+        let t0 = UNIX_EPOCH + Duration::from_secs(5_000);
+        manifest.record_pin(artifact, RetentionPolicy::Permanent, t0, BTreeMap::new());
+
+        let checksum_only = ArtifactRef::new(HashAlgorithm::Sha256, "cc".repeat(32), None).unwrap();
+        let marked = manifest.mark_expired(&checksum_only).unwrap();
+        assert_eq!(marked.expires_at_unix_secs, Some(1));
+        assert_eq!(marked.artifact.size_bytes, Some(4096));
+
+        let plan = manifest.plan_eviction(t0 + Duration::from_secs(10), None);
+        assert_eq!(plan.retained.len(), 0);
+        assert_eq!(plan.evictable.len(), 1);
+        assert_eq!(
+            plan.evictable[0].object_store_key("artifacts/"),
+            format!("artifacts/{}-4096", "cc".repeat(32))
+        );
+
+        manifest.apply_eviction_plan(&plan);
+        assert!(manifest.entries.is_empty());
     }
 }

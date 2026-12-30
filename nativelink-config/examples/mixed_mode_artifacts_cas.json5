@@ -13,9 +13,13 @@
 //   - Port 50051 ("public") : Serves build traffic on "main" and read-only
 //                             artifact resolution/downloads on "artifacts"
 //                             (used by remote execution workers and tests).
+//                             `CAS_ARTIFACTS_READ_ONLY` discards any CAS /
+//                             ByteStream uploads to port 50051, and `push`
+//                             rejects mutations with PermissionDenied.
 //   - Port 50052 ("ci_admin"): Internal/CI listener where main-branch merge
-//                             jobs push new baselines and update explicit
-//                             retention timestamps via `nativelink-artifacts`.
+//                             jobs push new baselines, run Option A backfill,
+//                             and update explicit retention timestamps via
+//                             `nativelink-artifacts`.
 //
 // In cloud production deployments, replace the filesystem slow tiers below with
 // `experimental_cloud_object_store` pointing at separate prefixes (for example
@@ -132,6 +136,24 @@
       },
     },
     {
+      // Read-only view of CAS_ARTIFACTS_STORE exposed on the public/worker
+      // listener (port 50051). Reads and FindMissingBlobs pass straight through
+      // to CAS_ARTIFACTS_STORE, while any ByteStream/CAS upload sent to port
+      // 50051 is drained and discarded without touching the unbounded store.
+      name: "CAS_ARTIFACTS_READ_ONLY",
+      fast_slow: {
+        fast: {
+          noop: {},
+        },
+        slow: {
+          ref_store: {
+            name: "CAS_ARTIFACTS_STORE",
+          },
+        },
+        slow_direction: "read_only",
+      },
+    },
+    {
       // Stores Remote Asset metadata (`urn:nativelink:artifact:<algo>:<hash>` ->
       // CAS digest + explicit `expire_at` timestamp + qualifiers). Must NOT
       // wrap in `verify` because keys are asset query hashes, not payload hashes.
@@ -163,7 +185,7 @@
           },
           {
             instance_name: "artifacts",
-            cas_store: "CAS_ARTIFACTS_STORE",
+            cas_store: "CAS_ARTIFACTS_READ_ONLY",
           },
         ],
         ac: [
@@ -179,7 +201,7 @@
           },
           {
             instance_name: "artifacts",
-            cas_store: "CAS_ARTIFACTS_STORE",
+            cas_store: "CAS_ARTIFACTS_READ_ONLY",
           },
         ],
 

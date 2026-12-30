@@ -2991,6 +2991,7 @@ dependencies = [
  "bytes",
  "clap",
  "hex",
+ "libc",
  "nativelink-config",
  "nativelink-error",
  "nativelink-macro",

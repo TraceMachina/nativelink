@@ -51,18 +51,22 @@ separation.
     50 GiB).
   - Optional `zstd` wire compression (`--zstd`) reduces network transfer time.
 - **Worker-local disk cache (`DiskCache`)**:
-  - Sharded layout (`blobs/<algo>/<h0..2>/<h2..4>/<hash>`), atomic staging into
-    `tmp/` with on-the-fly checksum verification, read-only permissions (`0444`),
-    and atomic `rename`.
+  - Sharded layout (`blobs/<algo>/<h0..2>/<h2..4>/<hash>`), per-user mode-`0700`
+    default directory (refusing symlinks, world-writable directories, or roots owned by
+    another user), crash-safe staging into `tmp/` with on-the-fly checksum
+    verification and `sync_all`, read-only permissions (`0444`), and atomic
+    `rename`.
   - **Cross-process and in-process single-flight locking**: if 8 parallel test
     actions on the same worker request the same 5 GiB baseline at once, only
     one downloads it while the other 7 wait on the per-digest lock and reuse
     the warm file.
   - **Zero-copy materialization**: expose cached files via direct read-only
-    `path`, `hardlink` (with automatic cross-device fallback), `symlink`, or
-    `copy`.
-  - **Pin-aware local LRU GC**: explicitly pinned entries are protected from
-    local worker disk eviction until unpinned or expired.
+    `path` (protected by a shared OS `BlobLease` and CLI `--lease` TTL),
+    `hardlink` (default when `--output` is specified, with automatic
+    cross-device fallback), `symlink`, or `copy`.
+  - **Pin- and lease-aware local LRU GC**: explicitly pinned entries and
+    actively leased blobs are protected from local worker disk eviction, and
+    orphaned `.part` files left by killed downloads are swept automatically.
 - **Explicit retention & eviction control**:
   - Attach `permanent`, TTL (`90d`, `180d`, `1y`), or explicit UNIX timestamps
     via Remote Asset `PushBlob` (`expire_at`) and an optional `PinManifest`
@@ -90,8 +94,10 @@ nativelink-artifacts push ./generated_baseline.bin \
 This prints the content-addressed reference (e.g.
 `sha256:<64-hex>/5368709120`), skips upload automatically if the exact blob is
 already in CAS (`FindMissingBlobs`), registers the checksum-to-digest +
-expiration mapping in NativeLink's `Push` service, and updates the retention
-manifest.
+expiration mapping in NativeLink's `Push` service (preserving any existing
+active longer or `permanent` retention), and records `--meta` labels in the
+retention manifest without requiring consumers to pass those labels when
+fetching by checksum.
 
 ### 2. Fetch inside a remote test action (worker)
 
@@ -128,7 +134,7 @@ nativelink-artifacts pin sha256:<64-hex>/5368709120 \
   --remote \
   --endpoint grpc://ci-nativelink.internal:50052
 
-# Explicitly retire a baseline (unpins locally and expires remote asset lookup)
+# Explicitly retire a baseline (unpins locally, marks expired in manifest for gc, and expires remote asset lookup)
 nativelink-artifacts unpin sha256:<64-hex> \
   --cache-dir /var/cache/nativelink-artifacts \
   --manifest ./ci/baseline_pins.json \
@@ -229,8 +235,8 @@ NativeLink configuration (see
   lifecycle rule.
 - Enable `dedup` + `compression` (`lz4`) + `fast_slow` NVMe hot tier for
   multi-gigabyte baselines.
-- Expose `"artifacts"` read-only (`push.read_only: true`) on the worker
-  listener and read-write on the internal CI publisher listener.
+- Expose `"artifacts"` read-only (`CAS_ARTIFACTS_READ_ONLY` + `push.read_only: true`)
+  on the worker listener and read-write on the internal CI publisher listener.
 
 Existing builds on `"main"` are completely unaffected.
 
@@ -241,11 +247,14 @@ Artifactory as an automatic fallback during the transition. You have two
 zero-downtime options:
 
 - **Option A — Client-side fallback with automatic backfill** (works even when
-  Artifactory requires per-request API keys or custom headers):
+  Artifactory requires per-request API keys or custom headers; note that custom
+  headers are automatically stripped on cross-origin redirects such as 302s to
+  S3/CloudFront):
 
   ```bash
   nativelink-artifacts fetch sha256:<64-hex> \
     --endpoint grpc://nativelink.internal:50051 \
+    --backfill-endpoint grpc://ci-nativelink.internal:50052 \
     --instance-name artifacts \
     --cache-dir /var/cache/nativelink-artifacts \
     --fallback-url "https://artifactory.internal/artifactory/baselines/<name>.bin" \
@@ -255,16 +264,33 @@ zero-downtime options:
     --zstd
   ```
 
-  On the first miss, the worker streams from Artifactory, verifies the
-  checksum, populates its local disk cache, and uploads it into NativeLink CAS. Every
-  subsequent worker hits NativeLink CAS directly — Artifactory traffic drops
-  to near zero immediately.
+  Because port `50051` is read-only for `"artifacts"`, pass
+  `--backfill-endpoint` (or set `NATIVELINK_ARTIFACTS_BACKFILL_ENDPOINT`)
+  pointing at the writable listener (`50052`, or a dedicated migration-phase
+  backfill listener). On the first miss, the worker streams from Artifactory,
+  verifies the checksum, populates its local disk cache, and uploads +
+  registers the baseline via the backfill endpoint. Every subsequent worker
+  hits NativeLink CAS on port `50051` directly — Artifactory traffic drops to
+  near zero immediately.
 
 - **Option B — Server-side NativeLink `Fetch` downloader** (for unauthenticated
   or proxy-authenticated Artifactory mirrors): configure `downloader` on the
   `"artifacts"` `fetch` service in `mixed_mode_artifacts_cas.json5` with
-  `require_checksum: true`. NativeLink itself spools, verifies `checksum.sri`,
-  and publishes into `CAS_ARTIFACTS_STORE` centrally.
+  `require_checksum: true`, and pass `--origin-url` to `fetch`:
+
+  ```bash
+  nativelink-artifacts fetch sha256:<64-hex> \
+    --endpoint grpc://nativelink.internal:50051 \
+    --instance-name artifacts \
+    --cache-dir /var/cache/nativelink-artifacts \
+    --origin-url "https://artifactory.internal/artifactory/baselines/<name>.bin" \
+    --zstd
+  ```
+
+  `nativelink-artifacts` automatically attaches the canonical `checksum.sri`
+  qualifier on all `FetchBlob` and `PushBlob` requests so NativeLink's
+  downloader verifies `checksum.sri`, publishes into `CAS_ARTIFACTS_STORE`
+  centrally, and serves subsequent checksum-only lookups from CAS.
 
 #### Phase 3 — Cut over CI publishers and bulk-migrate active baselines
 
@@ -288,8 +314,10 @@ zero-downtime options:
    ```
 
    `migrate` checks `FindMissingBlobs` first (skipping already-migrated blobs),
-   verifies the checksum while streaming in constant memory, uploads to
-   `CAS_ARTIFACTS_STORE`, and records the pin in your manifest.
+   verifies the checksum while streaming in constant memory into a temporary
+   spool that is discarded immediately after upload (pass `--keep-local-cache`
+   to retain locally), uploads to `CAS_ARTIFACTS_STORE` without shortening any
+   existing retention, and records the pin in your manifest.
 
 #### Phase 4 — Remove Artifactory fallback and tune for peak throughput
 

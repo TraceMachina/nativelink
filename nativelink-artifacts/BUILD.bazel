@@ -54,7 +54,10 @@ rust_library(
         "@crates//:tracing",
         "@crates//:uuid",
         "@crates//:zstd",
-    ],
+    ] + select({
+        "@platforms//os:windows": [],
+        "//conditions:default": ["@crates//:libc"],
+    }),
 )
 
 rust_binary(
@@ -88,6 +91,12 @@ rust_test_suite(
     srcs = [
         "tests/artifacts_integration_test.rs",
     ],
+    data = [
+        ":nativelink-artifacts-cli",
+    ],
+    env = {
+        "NATIVELINK_ARTIFACTS_CLI": "$(rootpath :nativelink-artifacts-cli)",
+    },
     proc_macro_deps = [
         "//nativelink-macro",
     ],
@@ -100,6 +109,7 @@ rust_test_suite(
         "//nativelink-store",
         "//nativelink-util",
         "@crates//:axum",
+        "@crates//:bytes",
         "@crates//:pretty_assertions",
         "@crates//:tempfile",
         "@crates//:tokio",

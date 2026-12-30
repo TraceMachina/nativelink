@@ -2,11 +2,9 @@
 #
 # Licensed under the Business Source License, Version 1.1 (the "License");
 # you may not use this file except in compliance with the License.
-# You may request a copy of the License by emailing contact@nativelink.com.
+# You may obtain a copy of the License at
 #
-# Use of this module requires an enterprise license agreement, which can be
-# attained by emailing contact@nativelink.com or signing up for Nativelink
-# Cloud at app.nativelink.com.
+#    See LICENSE file for details
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -32,11 +30,20 @@ def _artifact_proximity_test_impl(ctx):
     extra_flags = []
     if ctx.attr.use_zstd:
         extra_flags.append("--zstd")
+    if ctx.attr.origin_url:
+        extra_flags.extend([
+            "--origin-url",
+            ctx.attr.origin_url,
+        ])
     if ctx.attr.fallback_url:
         extra_flags.extend([
             "--fallback-url",
             ctx.attr.fallback_url,
-            "--backfill-cas",
+        ])
+    if ctx.attr.lease:
+        extra_flags.extend([
+            "--lease",
+            ctx.attr.lease,
         ])
 
     script = """#!/usr/bin/env bash
@@ -51,14 +58,23 @@ MAX_DISTANCE="{max_distance}"
 # Workers should expose a persistent local disk cache directory (e.g. NVMe
 # volume mounted into the worker environment) via NATIVELINK_ARTIFACTS_CACHE_DIR
 # and the co-located NativeLink endpoint via NATIVELINK_ARTIFACTS_ENDPOINT.
+# For Option A backfill during Artifactory migration, also set
+# NATIVELINK_ARTIFACTS_BACKFILL_ENDPOINT to a writable listener (e.g. port 50052).
 CACHE_DIR="${{NATIVELINK_ARTIFACTS_CACHE_DIR:-/var/cache/nativelink-artifacts}}"
 ENDPOINT="${{NATIVELINK_ARTIFACTS_ENDPOINT:-{default_endpoint}}}"
+BACKFILL_ENDPOINT="${{NATIVELINK_ARTIFACTS_BACKFILL_ENDPOINT:-{default_backfill_endpoint}}}"
+
+EXTRA_ARGS=({extra_flags})
+if [[ -n "{fallback_url}" && -n "${{BACKFILL_ENDPOINT}}" ]]; then
+  EXTRA_ARGS+=(--backfill-cas --backfill-endpoint "${{BACKFILL_ENDPOINT}}")
+fi
 
 BASELINE_PATH="$("${{FETCHER}}" fetch "${{CHECKSUM}}" \\
   --endpoint "${{ENDPOINT}}" \\
   --instance-name "${{INSTANCE}}" \\
   --cache-dir "${{CACHE_DIR}}" \\
-  --materialize path {extra_flags})"
+  --materialize path \\
+  "${{EXTRA_ARGS[@]}}")"
 
 exec "${{TEST_BIN}}" \\
   --baseline "${{BASELINE_PATH}}" \\
@@ -71,7 +87,9 @@ exec "${{TEST_BIN}}" \\
         instance = ctx.attr.instance_name,
         max_distance = ctx.attr.max_distance,
         default_endpoint = ctx.attr.default_endpoint,
-        extra_flags = " ".join(extra_flags),
+        default_backfill_endpoint = ctx.attr.default_backfill_endpoint,
+        fallback_url = ctx.attr.fallback_url,
+        extra_flags = " ".join(['"{}"'.format(f) for f in extra_flags]),
     )
 
     ctx.actions.write(
@@ -117,13 +135,25 @@ artifact_proximity_test = rule(
             default = "grpc://127.0.0.1:50051",
             doc = "Fallback NativeLink gRPC endpoint if NATIVELINK_ARTIFACTS_ENDPOINT is unset.",
         ),
+        "default_backfill_endpoint": attr.string(
+            default = "",
+            doc = "Optional writable NativeLink gRPC endpoint for `--backfill-cas` if NATIVELINK_ARTIFACTS_BACKFILL_ENDPOINT is unset.",
+        ),
         "use_zstd": attr.bool(
             default = True,
             doc = "Enable zstd wire compression when streaming from NativeLink CAS.",
         ),
+        "origin_url": attr.string(
+            default = "",
+            doc = "Optional Artifactory HTTP(S) URL forwarded to NativeLink's server-side Fetch downloader (Option B).",
+        ),
         "fallback_url": attr.string(
             default = "",
-            doc = "Optional Artifactory HTTP(S) URL used for read-through migration with automatic CAS backfill.",
+            doc = "Optional Artifactory HTTP(S) URL used for client-side read-through migration (Option A).",
+        ),
+        "lease": attr.string(
+            default = "30m",
+            doc = "Local disk-cache lease duration protecting the cached file from concurrent GC while the test runs.",
         ),
         "_fetcher": attr.label(
             default = Label("//nativelink-artifacts:nativelink-artifacts-cli"),
