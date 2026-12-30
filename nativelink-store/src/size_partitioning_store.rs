@@ -57,6 +57,14 @@ impl StoreDriver for SizePartitioningStore {
         Ok(())
     }
 
+    async fn shutdown(self: Pin<&Self>) -> Result<(), Error> {
+        try_join!(
+            self.upper_store.as_store_driver_pin().shutdown(),
+            self.lower_store.as_store_driver_pin().shutdown(),
+        )?;
+        Ok(())
+    }
+
     async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
         let StoreKey::Digest(digest) = key.borrow() else {
             return Err(make_input_err!(

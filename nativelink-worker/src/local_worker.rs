@@ -2032,6 +2032,7 @@ fn persistent_worker_settings(
         enabled: config.is_none_or(|c| c.enabled),
         pool: PoolConfig {
             max_processes,
+            max_idle_memory_kb: config.map_or(0, |c| c.max_idle_memory.div_ceil(1024)),
             namespaced,
             ..pool
         },
@@ -2073,6 +2074,20 @@ mod tests {
         });
         assert!(refusal.is_none());
         assert_eq!(asked, Some((600, true)));
+    }
+
+    /// 0 is no limit, so a limit under a KiB must not round down to it.
+    #[test]
+    fn max_idle_memory_rounds_up_to_a_kib() {
+        for (max_idle_memory, max_idle_memory_kb) in [(0, 0), (1, 1), (1024, 1), (8 << 30, 8 << 20)]
+        {
+            let config = PersistentWorkersConfig {
+                max_idle_memory,
+                ..Default::default()
+            };
+            let settings = persistent_worker_settings(Some(&config), false, 0);
+            assert_eq!(settings.pool.max_idle_memory_kb, max_idle_memory_kb);
+        }
     }
 
     #[test]

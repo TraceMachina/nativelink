@@ -2,6 +2,7 @@
   writeShellScriptBin,
   skopeo,
   cosign,
+  syft,
   trivy-report,
 }:
 writeShellScriptBin "publish-ghcr" ''
@@ -53,6 +54,20 @@ writeShellScriptBin "publish-ghcr" ''
         exit 1
       fi
       echo "Signing attempt ''${attempt} failed; retrying"
+      sleep 10
+    done
+
+    SBOM_FILE=$(mktemp --suffix=.cdx.json)
+    trap 'rm -f "''${SBOM_FILE}"' EXIT
+    ${syft}/bin/syft scan "registry:''${DIGEST_IMAGE}" -o "cyclonedx-json=''${SBOM_FILE}"
+    for attempt in 1 2 3; do
+      if ${cosign}/bin/cosign attest --yes --type cyclonedx --predicate "''${SBOM_FILE}" "''${DIGEST_IMAGE}"; then
+        break
+      elif [ "''${attempt}" = 3 ]; then
+        echo "SBOM attestation failed after ''${attempt} attempts"
+        exit 1
+      fi
+      echo "SBOM attestation attempt ''${attempt} failed; retrying"
       sleep 10
     done
   else

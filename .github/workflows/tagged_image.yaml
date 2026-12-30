@@ -29,7 +29,7 @@ jobs:
         id: setmatrix
         run: |
           MATRIX_STRINGIFIED=$(jq -c . < .github/images-matrix.json)
-          echo "::set-output name=matrix::$MATRIX_STRINGIFIED"
+          echo "matrix=$MATRIX_STRINGIFIED" >> "$GITHUB_OUTPUT"
 
   publish-image:
     name: Publish ${{ matrix.image }}
