@@ -1388,6 +1388,22 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("{action}")
             .build(),
 
+        contended_skipped: meter
+            .u64_counter("scheduler.matching.contended_skipped")
+            .with_description(
+                "Queued actions skipped in a matching pass while backing off a contended platform-property shape after consecutive assignment races",
+            )
+            .with_unit("{action}")
+            .build(),
+
+        contended_shapes: meter
+            .u64_counter("scheduler.matching.contended_shapes")
+            .with_description(
+                "Platform-property shape transitions into contention backoff during matching passes after consecutive assignment races",
+            )
+            .with_unit("{transition}")
+            .build(),
+
         worker_holds: meter
             .u64_counter("scheduler.worker.holds")
             .with_description(
@@ -1517,6 +1533,10 @@ pub struct SchedulerOtlpMetrics {
     /// Actions a pass parked for want of room and dispatched when room
     /// opened before the pass ended, ahead of the newer actions it was reading.
     pub parked_dispatched: metrics::Counter<u64>,
+    /// Queued actions skipped while backing off a contended property shape.
+    pub contended_skipped: metrics::Counter<u64>,
+    /// Property-shape transitions into contention backoff during matching passes.
+    pub contended_shapes: metrics::Counter<u64>,
     /// Workers held for a queued action that kept finding no room, by what
     /// began or ended the hold.
     pub worker_holds: metrics::Counter<u64>,
@@ -1723,6 +1743,22 @@ pub fn record_worker_affinity(outcome: &'static str) {
 pub fn record_parked_dispatched(count: u64) {
     if count > 0 {
         SCHEDULER_METRICS.parked_dispatched.add(count, &[]);
+    }
+}
+
+/// Records queued actions skipped during a matching pass while backing off a
+/// contended platform-property shape after consecutive assignment races.
+pub fn record_matching_contended_skipped(count: u64) {
+    if count > 0 {
+        SCHEDULER_METRICS.contended_skipped.add(count, &[]);
+    }
+}
+
+/// Records platform-property shape transitions into contention backoff during
+/// a matching pass after consecutive assignment races.
+pub fn record_matching_contended_shapes(count: u64) {
+    if count > 0 {
+        SCHEDULER_METRICS.contended_shapes.add(count, &[]);
     }
 }
 
