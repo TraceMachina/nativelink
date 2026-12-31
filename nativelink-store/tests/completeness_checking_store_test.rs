@@ -16,7 +16,7 @@ use core::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nativelink_config::stores::MemorySpec;
+use nativelink_config::stores::{FastSlowSpec, MemorySpec, StoreDirection, StoreSpec, VerifySpec};
 use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
@@ -26,7 +26,9 @@ use nativelink_proto::build::bazel::remote::execution::v2::{
 };
 use nativelink_store::ac_utils::serialize_and_upload_message;
 use nativelink_store::completeness_checking_store::CompletenessCheckingStore;
+use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_store::memory_store::MemoryStore;
+use nativelink_store::verify_store::VerifyStore;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
@@ -42,11 +44,11 @@ const OUTPUT_FILE: DigestInfo = DigestInfo::new([4u8; 32], 0);
 const STDOUT: DigestInfo = DigestInfo::new([5u8; 32], 0);
 const STDERR: DigestInfo = DigestInfo::new([6u8; 32], 0);
 
-async fn setup() -> Result<(Arc<CompletenessCheckingStore>, Arc<MemoryStore>, DigestInfo), Error> {
-    let backend_store = Store::new(MemoryStore::new(&MemorySpec::default()));
+async fn setup_with_backend(
+    backend_store: Store,
+) -> Result<(Arc<CompletenessCheckingStore>, Arc<MemoryStore>, DigestInfo), Error> {
     let cas_store = MemoryStore::new(&MemorySpec::default());
-    let ac_store =
-        CompletenessCheckingStore::new(backend_store.clone(), Store::new(cas_store.clone()));
+    let ac_store = CompletenessCheckingStore::new(backend_store, Store::new(cas_store.clone()));
 
     cas_store.update_oneshot(ROOT_FILE, "".into()).await?;
     // Note: Explicitly not uploading `ROOT_DIRECTORY`. See: TraceMachina/nativelink#747.
@@ -115,6 +117,47 @@ async fn setup() -> Result<(Arc<CompletenessCheckingStore>, Arc<MemoryStore>, Di
     .await?;
 
     Ok((ac_store, cas_store, action_result_digest))
+}
+
+async fn setup() -> Result<(Arc<CompletenessCheckingStore>, Arc<MemoryStore>, DigestInfo), Error> {
+    setup_with_backend(Store::new(MemoryStore::new(&MemorySpec::default()))).await
+}
+
+fn fast_slow(fast: Store, slow: Store) -> Arc<FastSlowStore> {
+    FastSlowStore::new(
+        &FastSlowSpec {
+            fast: StoreSpec::Memory(MemorySpec::default()),
+            slow: StoreSpec::Memory(MemorySpec::default()),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        fast,
+        slow,
+    )
+}
+
+/// Same fixture as `setup`, but the AC backend is a fast-slow pair so that
+/// `remove_cached` has a cache tier to drop and a durable tier to keep.
+async fn setup_fast_slow_ac() -> Result<
+    (
+        Arc<CompletenessCheckingStore>,
+        Arc<MemoryStore>,
+        Arc<MemoryStore>,
+        DigestInfo,
+    ),
+    Error,
+> {
+    let fast = MemoryStore::new(&MemorySpec::default());
+    let slow = MemoryStore::new(&MemorySpec::default());
+    let backend = Store::new(fast_slow(
+        Store::new(fast.clone()),
+        Store::new(slow.clone()),
+    ));
+    let (ac_store, _cas_store, action_result_digest) = setup_with_backend(backend).await?;
+    Ok((ac_store, fast, slow, action_result_digest))
 }
 
 #[nativelink_test]
@@ -383,5 +426,96 @@ async fn backend_error_on_record_propagates_as_non_not_found() -> Result<(), Err
         "backend fault on has must propagate with its real code"
     );
 
+    Ok(())
+}
+
+#[nativelink_test]
+async fn remove_drops_the_ac_entry_from_the_backend() -> Result<(), Error> {
+    let (ac_store, _cas_store, action_result_digest) = setup().await?;
+    let key = StoreKey::from(action_result_digest);
+    assert!(
+        ac_store.has(key.borrow()).await?.is_some(),
+        "entry should be present before remove"
+    );
+    assert!(
+        Pin::new(ac_store.as_ref()).remove(key.borrow()).await?,
+        "remove should report the backend entry it dropped"
+    );
+    assert!(
+        ac_store.has(key.borrow()).await?.is_none(),
+        "entry should be gone after remove"
+    );
+    assert!(
+        !Pin::new(ac_store.as_ref()).remove(key.borrow()).await?,
+        "a second remove should report nothing left"
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn remove_cached_drops_only_the_fast_tier_copy() -> Result<(), Error> {
+    let (ac_store, fast, slow, action_result_digest) = setup_fast_slow_ac().await?;
+    let key = StoreKey::from(action_result_digest);
+    assert!(fast.has(key.borrow()).await?.is_some());
+    assert!(slow.has(key.borrow()).await?.is_some());
+    assert!(
+        Pin::new(ac_store.as_ref())
+            .remove_cached(key.borrow())
+            .await?,
+        "remove_cached should report the fast-tier copy it dropped"
+    );
+    assert_eq!(fast.has(key.borrow()).await?, None);
+    assert!(
+        slow.has(key.borrow()).await?.is_some(),
+        "the durable copy must survive remove_cached"
+    );
+    // The entry still reads back, healed from the slow tier.
+    ac_store
+        .get_part_unchunked(action_result_digest, 0, None)
+        .await?;
+    Ok(())
+}
+
+#[nativelink_test]
+async fn verify_store_repair_drops_a_corrupt_cached_ac_entry() -> Result<(), Error> {
+    let (ac_store, fast, slow, action_result_digest) = setup_fast_slow_ac().await?;
+    let key = StoreKey::from(action_result_digest);
+    // Corrupt only the fast-tier copy: a truncated ActionResult (empty bytes
+    // decode as a default ActionResult) under the real digest, so the entry
+    // still decodes but fails the size check.
+    fast.update_oneshot(action_result_digest, "".into()).await?;
+    let checked = VerifyStore::new(
+        &VerifySpec {
+            backend: StoreSpec::Memory(MemorySpec::default()),
+            verify_size: true,
+            verify_hash: false,
+        },
+        Store::new(ac_store.clone()),
+    );
+    let err = checked
+        .get_part_unchunked(action_result_digest, 0, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::DataLoss);
+    // Repair must drop the corrupt fast-tier copy through the
+    // completeness-checking layer; the repair read then re-heals the
+    // cache from the durable copy, so the fast tier holds the
+    // full-size entry again instead of the truncated one.
+    let healed = fast
+        .get_part_unchunked(action_result_digest, 0, None)
+        .await?;
+    assert_eq!(
+        healed.len() as u64,
+        action_result_digest.size_bytes(),
+        "the fast tier should hold the healed full-size copy after repair"
+    );
+    assert!(
+        slow.has(key.borrow()).await?.is_some(),
+        "the durable copy must survive repair"
+    );
+    // A later read heals from the durable copy.
+    checked
+        .get_part_unchunked(action_result_digest, 0, None)
+        .await?;
     Ok(())
 }

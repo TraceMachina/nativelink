@@ -400,6 +400,24 @@ impl StoreDriver for CompletenessCheckingStore {
         self.ac_store.get_part(key, writer, offset, length).await
     }
 
+    async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        // The action-cache entry lives in the AC backend; the CAS store only
+        // holds the blobs the entry references, under their own digests.
+        self.ac_store
+            .as_store_driver_pin()
+            .remove(key)
+            .await
+            .err_tip(|| "In CompletenessCheckingStore::remove()")
+    }
+
+    async fn remove_cached(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        self.ac_store
+            .as_store_driver_pin()
+            .remove_cached(key)
+            .await
+            .err_tip(|| "In CompletenessCheckingStore::remove_cached()")
+    }
+
     fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
         self
     }
