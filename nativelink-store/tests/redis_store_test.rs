@@ -2979,6 +2979,11 @@ async fn redis_subscription_strips_key_prefix_from_pmessage() -> Result<(), Erro
     let mut exact_sub = manager.subscribe(TestSubKey("aa_op1".to_string()))?;
     let mut prefix_sub = manager.subscribe(TestSubKey("aa_".to_string()))?;
 
+    // `subscribe()` marks a fresh subscription changed so callers observe the
+    // initial state; consume that before asserting on pub/sub notifications.
+    exact_sub.changed().await?;
+    prefix_sub.changed().await?;
+
     // A non-leading match must not be stripped or wake subscribers.
     tx.send(PushInfo {
         kind: redis::PushKind::PMessage,
