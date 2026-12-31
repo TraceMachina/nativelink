@@ -29,6 +29,7 @@ use nativelink_util::action_messages::{ActionInfo, OperationId, WorkerId};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime, FuncCounterWrapper};
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
+use nativelink_util::version::NATIVELINK_VERSION;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::Sender;
@@ -379,6 +380,7 @@ impl Worker {
                 worker_id: self.id.clone().into(),
                 dispatch_ack: true,
                 memory_property: memory_property.unwrap_or_default().to_string(),
+                nativelink_version: NATIVELINK_VERSION.to_string(),
             }),
         )
         .err_tip(|| format!("Failed to send ConnectionResult to worker : {}", self.id))

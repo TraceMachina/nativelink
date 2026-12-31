@@ -47,6 +47,7 @@ use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::operation_state_manager::{UpdateOperationType, WorkerStateManager};
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::PlatformProperties;
+use nativelink_util::version::NATIVELINK_VERSION;
 use pretty_assertions::assert_eq;
 use tokio::join;
 use tokio::sync::{Notify, mpsc};
@@ -1646,6 +1647,73 @@ async fn a_worker_that_names_itself_is_registered_under_its_name()
 
     let (unnamed, _unnamed_stream, _unnamed_tx) = connect_with_prefix(&server, "pool-").await?;
     assert!(unnamed.0.starts_with("pool-") && unnamed.0.len() > "pool-".len());
+    Ok(())
+}
+
+/// The scheduler tells the worker its version, and warns, without refusing
+/// the worker, when the worker reports a different one.
+#[nativelink_test]
+async fn a_worker_on_another_version_is_warned_about_and_still_registered()
+-> Result<(), Box<dyn core::error::Error>> {
+    let (scheduler, schedulers, config) = plain_scheduler(BASE_WORKER_TIMEOUT_S);
+    let server =
+        WorkerApiServer::new_with_now_fn(&config, &schedulers, Box::new(static_now_fn), [1u8; 6])?;
+    let (tx, rx) = mpsc::channel(1);
+    tx.send(Update::ConnectWorkerRequest(ConnectWorkerRequest {
+        worker_id: "old-worker".to_string(),
+        nativelink_version: "0.0.1-other".to_string(),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    let update_stream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|update| {
+            (
+                Ok(UpdateForScheduler {
+                    update: Some(update),
+                }),
+                rx,
+            )
+        })
+    }));
+    let mut stream = server
+        .inner_connect_worker_for_testing(update_stream)
+        .await?
+        .into_inner();
+    let first = stream
+        .next()
+        .await
+        .err_tip(|| "Expected a first message")?
+        .err_tip(|| "Expected success")?
+        .update;
+    let Some(update_for_worker::Update::ConnectionResult(result)) = first else {
+        return Err(format!("Expected ConnectionResult, got {first:?}").into());
+    };
+    assert_eq!(result.nativelink_version, NATIVELINK_VERSION);
+    let worker_id = WorkerId::from("old-worker".to_string());
+    assert!(scheduler.contains_worker_for_test(&worker_id).await);
+    assert!(logs_contain("version mismatch"));
+    assert!(logs_contain("peer_version=\"0.0.1-other\""));
+    assert!(logs_contain("peer=old-worker"));
+    Ok(())
+}
+
+/// A worker on the scheduler's own version is not warned about.
+#[nativelink_test]
+async fn a_worker_on_the_same_version_is_not_warned_about()
+-> Result<(), Box<dyn core::error::Error>> {
+    let (_scheduler, schedulers, config) = plain_scheduler(BASE_WORKER_TIMEOUT_S);
+    let server =
+        WorkerApiServer::new_with_now_fn(&config, &schedulers, Box::new(static_now_fn), [1u8; 6])?;
+    let (_worker_id, _stream, _tx) = connect_as(
+        &server,
+        ConnectWorkerRequest {
+            nativelink_version: NATIVELINK_VERSION.to_string(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert!(!logs_contain("version mismatch"));
     Ok(())
 }
 

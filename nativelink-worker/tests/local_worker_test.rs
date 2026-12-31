@@ -56,6 +56,7 @@ use nativelink_util::common::{DigestInfo, encode_stream_proto, fs, make_temp_pat
 use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
 use nativelink_util::store_trait::Store;
+use nativelink_util::version::NATIVELINK_VERSION;
 use nativelink_worker::capacity::{free_memory_kb, memory_is_limited};
 use nativelink_worker::local_worker::new_local_worker;
 #[cfg(target_family = "unix")]
@@ -126,6 +127,7 @@ async fn platform_properties_smoke_test() -> Result<(), Error> {
             max_inflight_tasks: 0,
             admits_when_idle: memory_is_limited(),
             worker_id: String::new(),
+            nativelink_version: NATIVELINK_VERSION.to_string(),
         }
     );
 
@@ -147,6 +149,7 @@ async fn reconnect_on_server_disconnect_test() -> Result<(), Error> {
             props,
             ConnectWorkerRequest {
                 admits_when_idle: memory_is_limited(),
+                nativelink_version: NATIVELINK_VERSION.to_string(),
                 ..Default::default()
             }
         );
@@ -166,6 +169,7 @@ async fn reconnect_on_server_disconnect_test() -> Result<(), Error> {
             props,
             ConnectWorkerRequest {
                 admits_when_idle: memory_is_limited(),
+                nativelink_version: NATIVELINK_VERSION.to_string(),
                 ..Default::default()
             }
         );
@@ -189,6 +193,7 @@ async fn kill_all_called_on_disconnect() -> Result<(), Error> {
             props,
             ConnectWorkerRequest {
                 admits_when_idle: memory_is_limited(),
+                nativelink_version: NATIVELINK_VERSION.to_string(),
                 ..Default::default()
             }
         );
@@ -204,6 +209,7 @@ async fn kill_all_called_on_disconnect() -> Result<(), Error> {
                         worker_id: "foobar".to_string(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        nativelink_version: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -244,6 +250,7 @@ async fn reconnects_when_action_stuck_in_transit_on_disconnect() -> Result<(), E
                     worker_id: expected_worker_id.clone(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    nativelink_version: String::new(),
                 })),
             })
             .unwrap(),
@@ -302,6 +309,7 @@ async fn reconnects_when_action_stuck_in_transit_on_disconnect() -> Result<(), E
         props,
         ConnectWorkerRequest {
             admits_when_idle: memory_is_limited(),
+            nativelink_version: NATIVELINK_VERSION.to_string(),
             ..Default::default()
         }
     );
@@ -324,6 +332,7 @@ async fn blake3_digest_function_registered_properly() -> Result<(), Error> {
             props,
             ConnectWorkerRequest {
                 admits_when_idle: memory_is_limited(),
+                nativelink_version: NATIVELINK_VERSION.to_string(),
                 ..Default::default()
             }
         );
@@ -341,6 +350,7 @@ async fn blake3_digest_function_registered_properly() -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        nativelink_version: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -449,6 +459,7 @@ async fn start_action_lifecycle_test(single_use: bool) -> Result<(), Error> {
             ConnectWorkerRequest {
                 max_inflight_tasks: u64::from(single_use),
                 admits_when_idle: memory_is_limited(),
+                nativelink_version: NATIVELINK_VERSION.to_string(),
                 ..Default::default()
             }
         );
@@ -466,6 +477,7 @@ async fn start_action_lifecycle_test(single_use: bool) -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        nativelink_version: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -787,6 +799,7 @@ async fn experimental_precondition_script_fails() -> Result<(), Error> {
             props,
             ConnectWorkerRequest {
                 admits_when_idle: memory_is_limited(),
+                nativelink_version: NATIVELINK_VERSION.to_string(),
                 ..Default::default()
             }
         );
@@ -804,6 +817,7 @@ async fn experimental_precondition_script_fails() -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        nativelink_version: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -884,6 +898,7 @@ async fn kill_action_request_kills_action() -> Result<(), Error> {
             props,
             ConnectWorkerRequest {
                 admits_when_idle: memory_is_limited(),
+                nativelink_version: NATIVELINK_VERSION.to_string(),
                 ..Default::default()
             }
         );
@@ -901,6 +916,7 @@ async fn kill_action_request_kills_action() -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        nativelink_version: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -991,6 +1007,7 @@ async fn cas_not_found_returns_failed_precondition_test() -> Result<(), Error> {
             props,
             ConnectWorkerRequest {
                 admits_when_idle: memory_is_limited(),
+                nativelink_version: NATIVELINK_VERSION.to_string(),
                 ..Default::default()
             }
         );
@@ -1007,6 +1024,7 @@ async fn cas_not_found_returns_failed_precondition_test() -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        nativelink_version: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -1122,6 +1140,7 @@ async fn non_cas_not_found_returns_internal_error_test() -> Result<(), Error> {
             props,
             ConnectWorkerRequest {
                 admits_when_idle: memory_is_limited(),
+                nativelink_version: NATIVELINK_VERSION.to_string(),
                 ..Default::default()
             }
         );
@@ -1138,6 +1157,7 @@ async fn non_cas_not_found_returns_internal_error_test() -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        nativelink_version: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -1237,6 +1257,49 @@ async fn preconditions_met_extra_envs() -> Result<(), Error> {
     Ok(())
 }
 
+/// The worker sends the scheduler its version, and warns when the
+/// scheduler answers with a different one.
+#[nativelink_test]
+async fn warns_when_scheduler_is_on_another_version() -> Result<(), Error> {
+    let mut test_context = setup_local_worker(HashMap::new()).await;
+    let streaming_response = test_context.maybe_streaming_response.take().unwrap();
+
+    let props = test_context
+        .client
+        .expect_connect_worker(Ok(streaming_response))
+        .await;
+    assert_eq!(props.nativelink_version, NATIVELINK_VERSION);
+
+    let tx_stream = test_context.maybe_tx_stream.take().unwrap();
+    tx_stream
+        .send(Frame::data(
+            encode_stream_proto(&UpdateForWorker {
+                update: Some(Update::ConnectionResult(ConnectionResult {
+                    worker_id: "foobar".to_string(),
+                    nativelink_version: "0.0.1-other".to_string(),
+                    ..Default::default()
+                })),
+            })
+            .unwrap(),
+        ))
+        .await
+        .map_err(|e| make_input_err!("Could not send : {:?}", e))?;
+
+    for _ in 0..30 {
+        if logs_contain("version mismatch")
+            && logs_contain("peer_version=\"0.0.1-other\"")
+            && logs_contain("peer=scheduler")
+        {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    Err(make_err!(
+        Code::DeadlineExceeded,
+        "Timed out looking for the version mismatch warning"
+    ))
+}
+
 #[nativelink_test]
 async fn keep_alive_fail_logs() -> Result<(), Error> {
     let local_worker_config = LocalWorkerConfig {
@@ -1260,6 +1323,7 @@ async fn keep_alive_fail_logs() -> Result<(), Error> {
         props,
         ConnectWorkerRequest {
             admits_when_idle: memory_is_limited(),
+            nativelink_version: NATIVELINK_VERSION.to_string(),
             ..Default::default()
         }
     );
@@ -1273,6 +1337,7 @@ async fn keep_alive_fail_logs() -> Result<(), Error> {
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    nativelink_version: String::new(),
                 })),
             })
             .unwrap(),
@@ -1326,6 +1391,7 @@ async fn keepalive_reports_running_peaks() -> Result<(), Error> {
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    nativelink_version: String::new(),
                 })),
             })
             .unwrap(),
@@ -1385,6 +1451,7 @@ async fn connected_worker(
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    nativelink_version: String::new(),
                 })),
             })
             .unwrap(),
@@ -1538,6 +1605,7 @@ async fn a_hung_keepalive_waits_for_the_scheduler_to_close_the_stream() -> Resul
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    nativelink_version: String::new(),
                 })),
             })
             .unwrap(),
@@ -1621,6 +1689,7 @@ async fn a_hung_acknowledgement_does_not_block_the_loop() -> Result<(), Error> {
                     worker_id: worker_id.clone(),
                     dispatch_ack: true,
                     memory_property: String::new(),
+                    nativelink_version: String::new(),
                 })),
             })
             .unwrap(),
@@ -1723,6 +1792,7 @@ async fn a_failed_acknowledgement_leaves_a_single_use_worker_unspent() -> Result
             worker_id: worker_id.clone(),
             dispatch_ack: true,
             memory_property: String::new(),
+            nativelink_version: String::new(),
         })),
     };
     let tx_stream = test_context.maybe_tx_stream.take().unwrap();
@@ -1845,6 +1915,7 @@ async fn disconnect_with_action_in_transit(single_use: bool) -> Result<(), Error
             ConnectWorkerRequest {
                 max_inflight_tasks: u64::from(single_use),
                 admits_when_idle: memory_is_limited(),
+                nativelink_version: NATIVELINK_VERSION.to_string(),
                 ..Default::default()
             }
         );
@@ -1862,6 +1933,7 @@ async fn disconnect_with_action_in_transit(single_use: bool) -> Result<(), Error
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        nativelink_version: String::new(),
                     })),
                 })
                 .unwrap(),
@@ -1936,6 +2008,7 @@ async fn disconnect_with_action_in_transit(single_use: bool) -> Result<(), Error
             props,
             ConnectWorkerRequest {
                 admits_when_idle: memory_is_limited(),
+                nativelink_version: NATIVELINK_VERSION.to_string(),
                 ..Default::default()
             }
         );
@@ -1979,6 +2052,7 @@ async fn a_worker_at_capacity_declines_the_next_dispatch() -> Result<(), Error> 
                     worker_id: worker_id.clone(),
                     dispatch_ack: true,
                     memory_property: String::new(),
+                    nativelink_version: String::new(),
                 })),
             })
             .unwrap(),
@@ -2061,6 +2135,7 @@ async fn connect_memory_worker(config: LocalWorkerConfig) -> Result<TestContext,
                 worker_id: "foobar".to_string(),
                 dispatch_ack: true,
                 memory_property: "memory_kb".to_string(),
+                nativelink_version: String::new(),
             })),
         },
     )
@@ -2231,6 +2306,7 @@ async fn registration_flag_follows_the_scheduler_connection() -> Result<(), Erro
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    nativelink_version: String::new(),
                 })),
             })
             .unwrap(),

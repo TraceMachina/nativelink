@@ -46,6 +46,7 @@ rust_library(
         "src/task.rs",
         "src/telemetry.rs",
         "src/tls_utils.rs",
+        "src/version.rs",
         "src/wire_compression.rs",
     ] + select({
         "@platforms//os:linux": [
@@ -152,6 +153,7 @@ rust_test_suite(
         "tests/store_trait_test.rs",
         "tests/telemetry_test.rs",
         "tests/tls_utils_test.rs",
+        "tests/version_test.rs",
         "tests/wire_compression_test.rs",
     ],
     compile_data = [

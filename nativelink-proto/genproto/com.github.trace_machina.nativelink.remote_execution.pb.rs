@@ -112,6 +112,11 @@ pub struct ConnectWorkerRequest {
     /// / worker) and the scheduler names the worker from `worker_id_prefix`.
     #[prost(string, tag = "5")]
     pub worker_id: ::prost::alloc::string::String,
+    /// / The NativeLink release the worker was built from. The scheduler logs
+    /// / a warning when it differs from its own, since a mismatch is a likely
+    /// / cause of errors after a wire change. Empty from older workers.
+    #[prost(string, tag = "6")]
+    pub nativelink_version: ::prost::alloc::string::String,
 }
 /// / The result of an ExecutionRequest.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -281,6 +286,10 @@ pub struct ConnectionResult {
     /// / declines for load.
     #[prost(string, tag = "3")]
     pub memory_property: ::prost::alloc::string::String,
+    /// / The NativeLink release the scheduler was built from. The worker logs
+    /// / a warning when it differs from its own. Empty from older schedulers.
+    #[prost(string, tag = "4")]
+    pub nativelink_version: ::prost::alloc::string::String,
 }
 /// / The worker took the action it was sent and is about to run it. Until
 /// / this arrives the scheduler has only charged its ledger on the send.

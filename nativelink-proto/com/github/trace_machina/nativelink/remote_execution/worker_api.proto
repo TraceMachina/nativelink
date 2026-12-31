@@ -139,7 +139,12 @@ message ConnectWorkerRequest {
     /// worker) and the scheduler names the worker from `worker_id_prefix`.
     string worker_id = 5;
 
-    reserved 6; // NextId.
+    /// The NativeLink release the worker was built from. The scheduler logs
+    /// a warning when it differs from its own, since a mismatch is a likely
+    /// cause of errors after a wire change. Empty from older workers.
+    string nativelink_version = 6;
+
+    reserved 7; // NextId.
 }
 
 /// The result of an ExecutionRequest.
@@ -353,7 +358,11 @@ message ConnectionResult {
     /// declines for load.
     string memory_property = 3;
 
-    reserved 4; // NextId.
+    /// The NativeLink release the scheduler was built from. The worker logs
+    /// a warning when it differs from its own. Empty from older schedulers.
+    string nativelink_version = 4;
+
+    reserved 5; // NextId.
 }
 
 /// The worker took the action it was sent and is about to run it. Until
