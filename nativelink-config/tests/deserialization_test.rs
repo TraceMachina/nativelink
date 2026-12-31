@@ -1063,3 +1063,41 @@ fn simple_spec_expiring_requirements() {
     let longer = r#"{ expiring_requirements: [{ name: "pool-role", after_s: 315360001 }] }"#;
     assert!(serde_json5::from_str::<SimpleSpec>(longer).is_err());
 }
+
+#[test]
+fn tair_store_and_scheduler_backend_deserialization() {
+    use nativelink_config::schedulers::{ExperimentalSimpleSchedulerBackend, SimpleSpec};
+    use nativelink_config::stores::StoreSpec;
+
+    let store_spec: StoreSpec = serde_json5::from_str(
+        r#"{
+            tair_store: {
+                addresses: ["redis://127.0.0.1:6379/"],
+                key_prefix: "sched/",
+            }
+        }"#,
+    )
+    .expect("tair_store should deserialize");
+    let StoreSpec::TairStore(redis_spec) = store_spec else {
+        panic!("expected StoreSpec::TairStore, got {store_spec:?}");
+    };
+    assert_eq!(redis_spec.addresses, vec!["redis://127.0.0.1:6379/"]);
+    assert_eq!(redis_spec.key_prefix, "sched/");
+
+    let scheduler_spec: SimpleSpec = serde_json5::from_str(
+        r#"{
+            experimental_backend: {
+                tair: {
+                    tair_store: "TAIR_SCHEDULER",
+                }
+            }
+        }"#,
+    )
+    .expect("tair scheduler backend should deserialize");
+    match scheduler_spec.experimental_backend {
+        Some(ExperimentalSimpleSchedulerBackend::Tair(tair)) => {
+            assert_eq!(tair.tair_store, "TAIR_SCHEDULER");
+        }
+        other => panic!("expected Tair backend, got {other:?}"),
+    }
+}

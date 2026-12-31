@@ -45,4 +45,6 @@ pub mod s3_store;
 pub mod shard_store;
 pub mod size_partitioning_store;
 pub mod store_manager;
+pub mod tair_store;
+mod tair_utils;
 pub mod verify_store;

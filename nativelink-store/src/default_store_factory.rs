@@ -47,6 +47,7 @@ use crate::s3_store::S3Store;
 use crate::shard_store::ShardStore;
 use crate::size_partitioning_store::SizePartitioningStore;
 use crate::store_manager::StoreManager;
+use crate::tair_store::TairStore;
 use crate::verify_store::VerifyStore;
 
 type FutureMaybeStore<'a> = Box<dyn Future<Output = Result<Store, Error>> + Send + 'a>;
@@ -91,6 +92,13 @@ pub fn store_factory<'a>(
                     RedisStore::new_cluster(spec.clone()).await?
                 } else {
                     RedisStore::new_standard(spec.clone()).await?
+                }
+            }
+            StoreSpec::TairStore(spec) => {
+                if spec.mode == RedisMode::Cluster {
+                    TairStore::new_cluster(spec.clone()).await?
+                } else {
+                    TairStore::new_standard(spec.clone()).await?
                 }
             }
             StoreSpec::Verify(spec) => VerifyStore::new(

@@ -22,10 +22,12 @@ use nativelink_config::schedulers::{
 use nativelink_config::stores::EvictionPolicy;
 use nativelink_error::{Error, ResultExt, make_input_err};
 use nativelink_proto::com::github::trace_machina::nativelink::events::OriginEvent;
-use nativelink_store::redis_store::{RedisStore, StandardRedisManager};
+use nativelink_store::redis_store::{ClusterRedisManager, RedisStore, StandardRedisManager};
 use nativelink_store::store_manager::StoreManager;
+use nativelink_store::tair_store::TairStore;
 use nativelink_util::instant_wrapper::InstantWrapper;
 use redis::aio::ConnectionManager;
+use redis::cluster_async::ClusterConnection;
 use tokio::sync::{Notify, mpsc};
 use tracing::warn;
 
@@ -329,6 +331,59 @@ async fn simple_scheduler_factory(
                 resource_sketch,
             );
             Ok((Some(action_scheduler), Some(worker_scheduler), None))
+        }
+        ExperimentalSimpleSchedulerBackend::Tair(tair_config) => {
+            if spec.unsatisfiable_action_timeout_s != 0 {
+                return Err(make_input_err!(
+                    "Tair requires unsatisfiable_action_timeout_s=0: fleet capability indexes are not supported"
+                ));
+            }
+            let store = store_manager
+                .get_store(tair_config.tair_store.as_ref())
+                .err_tip(|| format!("'tair_store': '{}' does not exist", tair_config.tair_store))?;
+            let task_change_notify = Arc::new(Notify::new());
+            let any_store = store.into_inner().as_any_arc();
+
+            macro_rules! build_tair_scheduler {
+                ($store:expr) => {{
+                    let awaited_action_db = StoreAwaitedActionDb::new(
+                        $store,
+                        task_change_notify.clone(),
+                        now_fn,
+                        Default::default,
+                        retain_completed_for_s(spec.retain_completed_for_s),
+                        client_action_timeout_s(spec.client_action_timeout_s),
+                        spec.enable_active_action_count_metric,
+                    )
+                    .await
+                    .err_tip(|| "In state_manager_factory::tair_state_manager")?;
+                    let (action_scheduler, worker_scheduler) =
+                        SimpleScheduler::new_with_resource_sketch(
+                            spec,
+                            awaited_action_db,
+                            task_change_notify,
+                            maybe_origin_event_tx.cloned(),
+                            resource_sketch,
+                        );
+                    Ok((Some(action_scheduler), Some(worker_scheduler), None))
+                }};
+            }
+
+            match any_store
+                .downcast::<TairStore<ConnectionManager, StandardRedisManager<ConnectionManager>>>()
+            {
+                Ok(store) => build_tair_scheduler!(store),
+                Err(any_store) => {
+                    let store = any_store
+                        .downcast::<TairStore<ClusterConnection, ClusterRedisManager<ClusterConnection>>>()
+                        .map_err(|_| {
+                            make_input_err!(
+                                "Could not downcast to tair store (Standard or Cluster mode) in StoreAwaitedActionDb::new"
+                            )
+                        })?;
+                    build_tair_scheduler!(store)
+                }
+            }
         }
     }
 }

@@ -633,6 +633,23 @@ pub enum StoreSpec {
     ///
     RedisStore(RedisSpec),
 
+    /// Stores data in Tair-compatible stores with `TairSearch` support.
+    ///
+    /// This store wraps [`StoreSpec::RedisStore`] for blob storage, connection
+    /// management, and versioned hash writes, and uses `TairSearch` (`TFT.*`)
+    /// commands for scheduler indexing and search.
+    ///
+    /// **Example JSON Config:**
+    /// ```json
+    /// "tair_store": {
+    ///   "addresses": [
+    ///     "redis://127.0.0.1:6379/"
+    ///   ]
+    /// }
+    /// ```
+    ///
+    TairStore(RedisSpec),
+
     /// Noop store is a store that sends streams into the void and all data
     /// retrieval will return 404 (`NotFound`). This can be useful for cases
     /// where you may need to partition your data and part of your data needs

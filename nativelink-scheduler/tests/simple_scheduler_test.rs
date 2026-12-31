@@ -6594,3 +6594,32 @@ async fn a_client_that_missed_the_notice_of_its_result_is_answered_at_the_next_c
         .expect("the client was never told of its result")?;
     Ok(())
 }
+
+#[nativelink_test]
+async fn tair_rejects_unsupported_unsatisfiable_failures() {
+    use nativelink_config::schedulers::{
+        ExperimentalSimpleSchedulerBackend, ExperimentalTairSchedulerBackend, SchedulerSpec,
+    };
+    use nativelink_scheduler::default_scheduler_factory::scheduler_factory;
+    use nativelink_store::store_manager::StoreManager;
+
+    let spec = SchedulerSpec::Simple(SimpleSpec {
+        experimental_backend: Some(ExperimentalSimpleSchedulerBackend::Tair(
+            ExperimentalTairSchedulerBackend {
+                tair_store: "TAIR_STATE".into(),
+            },
+        )),
+        unsatisfiable_action_timeout_s: 30,
+        ..Default::default()
+    });
+    let store_manager = Arc::new(StoreManager::new());
+    let err = scheduler_factory(&spec, &store_manager, None, None)
+        .await
+        .err()
+        .expect("Tair backend must reject non-zero unsatisfiable_action_timeout_s");
+    assert_eq!(err.code, Code::InvalidArgument);
+    assert!(
+        err.to_string().contains("unsatisfiable_action_timeout_s=0"),
+        "unexpected error: {err}"
+    );
+}

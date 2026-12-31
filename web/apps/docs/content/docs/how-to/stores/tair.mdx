@@ -1,0 +1,62 @@
+---
+title: Tair (TairSearch)
+description: Use a Tair-compatible Redis deployment with TairSearch indexing as a store and scheduler backend.
+---
+
+<Prerequisites>
+  A Tair (Redis-compatible) instance with the `TairSearch` (`TFT.*`) module enabled.
+</Prerequisites>
+
+`tair_store` wraps [`redis_store`](/how-to/stores/redis) to reuse connection
+management, blob storage, health checks, and versioned hash updates, while
+using `TairSearch` (`TFT.CREATEINDEX`, `TFT.UPDATEDOCFIELD`, and `TFT.MSEARCH`)
+for scheduler indexing and search.
+
+## Configure the store [#configure-the-store]
+
+`tair_store` accepts the same configuration fields as `redis_store`:
+
+```json5
+stores: [
+  {
+    name: "TAIR_SCHEDULER_STORE",
+    tair_store: {
+      addresses: [
+        "redis://127.0.0.1:6379/",
+      ],
+      experimental_pub_sub_channel: "scheduler_events",
+      key_prefix: "sched/",
+    },
+  },
+],
+```
+
+## Configure the scheduler backend [#configure-the-scheduler-backend]
+
+Point a `simple` scheduler at the named `tair_store` through
+`experimental_backend.tair`. Both `standard` and `cluster` modes are supported:
+
+```json5
+schedulers: [
+  {
+    name: "MAIN_SCHEDULER",
+    simple: {
+      experimental_backend: {
+        tair: {
+          tair_store: "TAIR_SCHEDULER_STORE",
+        },
+      },
+      unsatisfiable_action_timeout_s: 0,
+    },
+  },
+],
+```
+
+## Known limitations [#known-limitations]
+
+- `unsatisfiable_action_timeout_s` must be `0` because `tair_store` does not
+  yet index expiring, non-versioned fleet capability records.
+- `TairSearch` commands are executed outside Lua scripts and Redis transactions
+  because `TairSearch` rejects blocking module commands called from Lua.
+- Versioned hash writes default to a 7-day TTL when the caller does not specify
+  an expiry.

@@ -596,9 +596,9 @@ where
     }
 }
 
-struct ClientWithPermit<C: ConnectionLike> {
-    connection_manager: C,
-    uuid: Uuid,
+pub(crate) struct ClientWithPermit<C: ConnectionLike> {
+    pub(crate) connection_manager: C,
+    pub(crate) uuid: Uuid,
 
     // here so it sticks around with the client and doesn't get dropped until that does
     #[allow(dead_code)]
@@ -606,7 +606,10 @@ struct ClientWithPermit<C: ConnectionLike> {
 }
 
 impl<C: ConnectionLike + Clone> ClientWithPermit<C> {
-    async fn reconnect<M: RedisManager<C> + Sync>(&mut self, manager: &M) -> Result<(), Error> {
+    pub(crate) async fn reconnect<M: RedisManager<C> + Sync>(
+        &mut self,
+        manager: &M,
+    ) -> Result<(), Error> {
         (self.connection_manager, self.uuid) = manager.reconnect(self.uuid).await?;
         Ok(())
     }
@@ -772,7 +775,7 @@ where
         Ok(semaphore_permit)
     }
 
-    async fn get_client(&self) -> Result<ClientWithPermit<C>, Error> {
+    pub(crate) async fn get_client(&self) -> Result<ClientWithPermit<C>, Error> {
         let semaphore_permit = self.client_permit().await?;
         let (connection_manager, uuid) = self.connection_manager.get_connection().await?;
         Ok(ClientWithPermit {
@@ -2285,9 +2288,9 @@ pub const LUA_DELETE_IF_NOT_LENGTH_SCRIPT: &str = "if redis.call('STRLEN', KEYS[
 /// The time in milliseconds that a redis cursor can be idle before it is closed.
 const CURSOR_IDLE_MS: u64 = 30_000;
 /// The name of the field in the Redis hash that stores the data.
-const DATA_FIELD_NAME: &str = "data";
+pub(crate) const DATA_FIELD_NAME: &str = "data";
 /// The name of the field in the Redis hash that stores the version.
-const VERSION_FIELD_NAME: &str = "version";
+pub(crate) const VERSION_FIELD_NAME: &str = "version";
 
 #[allow(rustdoc::broken_intra_doc_links)]
 /// Lua script to set a key if the version matches.
@@ -2404,7 +2407,7 @@ where
 }
 
 /// This is the output of the calculations below hardcoded into the executable.
-const FINGERPRINT_CREATE_INDEX_HEX: &str = "3e762c15";
+pub(crate) const FINGERPRINT_CREATE_INDEX_HEX: &str = "3e762c15";
 
 #[cfg(test)]
 mod test {

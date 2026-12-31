@@ -611,6 +611,9 @@ impl SchedulerStoreKeyProvider for OperationIdToAwaitedAction<'_> {
             self.0
         )))
     }
+    fn get_prefix(&self) -> Cow<'_, str> {
+        Cow::Borrowed(OPERATION_ID_TO_AWAITED_ACTION_KEY_PREFIX)
+    }
 }
 impl SchedulerStoreDecodeTo for OperationIdToAwaitedAction<'_> {
     type DecodeOutput = AwaitedAction;
@@ -949,6 +952,9 @@ impl SchedulerStoreKeyProvider for UpdateOperationIdToAwaitedAction {
     type Versioned = TrueValue;
     fn get_key(&self) -> StoreKey<'static> {
         OperationIdToAwaitedAction(Cow::Borrowed(self.0.operation_id())).get_key()
+    }
+    fn get_prefix(&self) -> Cow<'_, str> {
+        Cow::Borrowed(OPERATION_ID_TO_AWAITED_ACTION_KEY_PREFIX)
     }
 }
 impl SchedulerStoreDataProvider for UpdateOperationIdToAwaitedAction {
