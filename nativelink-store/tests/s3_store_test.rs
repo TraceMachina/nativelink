@@ -1607,3 +1607,317 @@ async fn sdk_retries_when_store_retry_is_unset() -> Result<(), Error> {
     assert_eq!(result, Ok(Some(512)));
     Ok(())
 }
+
+async fn wait_for_requests(mock: &StaticReplayClient, count: usize) {
+    for _ in 0..1_000 {
+        if mock.actual_requests().count() >= count {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+fn copy_ok(last_modified_iso: &'static str) -> ReplayEvent {
+    ReplayEvent::new(
+        http::Request::builder().body(SdkBody::empty()).unwrap(),
+        http::Response::builder()
+            .status(StatusCode::OK)
+            .body(SdkBody::from(format!(
+                "<CopyObjectResult><LastModified>{last_modified_iso}</LastModified><ETag>\"new-etag\"</ETag></CopyObjectResult>"
+            )))
+            .unwrap(),
+    )
+}
+
+#[nativelink_test]
+async fn access_refresh_copies_old_object_on_has_and_suppresses_repeat() -> Result<(), Error> {
+    MockClock::advance(Duration::from_secs(100));
+    let mock = StaticReplayClient::new(vec![
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, "512")
+                .header(header::LAST_MODIFIED, "Thu, 01 Jan 1970 00:00:10 GMT")
+                .header("x-amz-meta-custom", "keep")
+                .body(SdkBody::empty())
+                .unwrap(),
+        ),
+        copy_ok("1970-01-01T00:01:40.000Z"),
+        // Second HEAD returns the old timestamp, but the local fresh_until
+        // cache suppresses scheduling a duplicate copy.
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, "512")
+                .header(header::LAST_MODIFIED, "Thu, 01 Jan 1970 00:00:10 GMT")
+                .body(SdkBody::empty())
+                .unwrap(),
+        ),
+    ]);
+    let spec = ExperimentalAwsSpec {
+        bucket: BUCKET_NAME.to_string(),
+        common: CommonObjectSpec {
+            refresh_after_s: 30,
+            refresh_requests_per_second: Some(100),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let s3_client = aws_sdk_s3::Client::from_conf(
+        Builder::new()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::from_static(REGION))
+            .http_client(mock.clone())
+            .build(),
+    );
+    let store = S3Store::new_with_client_and_jitter(
+        &spec,
+        s3_client,
+        Arc::new(move |_delay| Duration::from_secs(0)),
+        MockInstantWrapped::default,
+    )?;
+
+    let key = StoreKey::new_str("cas/blob");
+    assert_eq!(store.has(key.borrow()).await?, Some(512));
+    wait_for_requests(&mock, 2).await;
+
+    let requests: Vec<_> = mock.actual_requests().collect();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method(), "HEAD");
+    assert_eq!(requests[1].method(), "PUT");
+    assert_eq!(
+        requests[1].headers().get("x-amz-copy-source"),
+        Some("/dummy-bucket-name/cas/blob")
+    );
+    assert_eq!(
+        requests[1].headers().get("x-amz-metadata-directive"),
+        Some("REPLACE")
+    );
+    assert_eq!(
+        requests[1].headers().get("x-amz-meta-custom"),
+        Some("keep")
+    );
+
+    assert_eq!(store.has(key).await?, Some(512));
+    tokio::task::yield_now().await;
+    assert_eq!(mock.actual_requests().count(), 3);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn access_refresh_copies_old_object_on_get_and_skips_expired() -> Result<(), Error> {
+    MockClock::advance(Duration::from_secs(100));
+    let mock = StaticReplayClient::new(vec![
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_LENGTH, "4")
+                .header(header::LAST_MODIFIED, "Thu, 01 Jan 1970 00:00:50 GMT")
+                .body(SdkBody::from("data"))
+                .unwrap(),
+        ),
+        copy_ok("1970-01-01T00:01:40.000Z"),
+        // Expired object (last_modified=10, consider_expired_after_s=80, now=100):
+        // get_part still streams bytes, but no refresh copy is scheduled.
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_LENGTH, "4")
+                .header(header::LAST_MODIFIED, "Thu, 01 Jan 1970 00:00:10 GMT")
+                .body(SdkBody::from("aged"))
+                .unwrap(),
+        ),
+    ]);
+    let spec = ExperimentalAwsSpec {
+        bucket: BUCKET_NAME.to_string(),
+        common: CommonObjectSpec {
+            consider_expired_after_s: 80,
+            refresh_after_s: 30,
+            refresh_requests_per_second: Some(100),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let s3_client = aws_sdk_s3::Client::from_conf(
+        Builder::new()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::from_static(REGION))
+            .http_client(mock.clone())
+            .build(),
+    );
+    let store = S3Store::new_with_client_and_jitter(
+        &spec,
+        s3_client,
+        Arc::new(move |_delay| Duration::from_secs(0)),
+        MockInstantWrapped::default,
+    )?;
+
+    assert_eq!(
+        store
+            .get_part_unchunked(StoreKey::new_str("live"), 0, Some(4))
+            .await?,
+        "data"
+    );
+    wait_for_requests(&mock, 2).await;
+    assert_eq!(mock.actual_requests().count(), 2);
+
+    assert_eq!(
+        store
+            .get_part_unchunked(StoreKey::new_str("expired"), 0, Some(4))
+            .await?,
+        "aged"
+    );
+    tokio::task::yield_now().await;
+    assert_eq!(mock.actual_requests().count(), 3);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn access_refresh_412_conflict_verifies_concurrent_refresh_with_head() -> Result<(), Error> {
+    MockClock::advance(Duration::from_secs(100));
+    let mock = StaticReplayClient::new(vec![
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, "16")
+                .header(header::LAST_MODIFIED, "Thu, 01 Jan 1970 00:00:10 GMT")
+                .body(SdkBody::empty())
+                .unwrap(),
+        ),
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::PRECONDITION_FAILED)
+                .body(SdkBody::from(
+                    "<Error><Code>PreconditionFailed</Code></Error>",
+                ))
+                .unwrap(),
+        ),
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, "16")
+                .header(header::LAST_MODIFIED, "Thu, 01 Jan 1970 00:01:35 GMT")
+                .body(SdkBody::empty())
+                .unwrap(),
+        ),
+    ]);
+    let spec = ExperimentalAwsSpec {
+        bucket: BUCKET_NAME.to_string(),
+        common: CommonObjectSpec {
+            refresh_after_s: 30,
+            refresh_requests_per_second: Some(100),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let s3_client = aws_sdk_s3::Client::from_conf(
+        Builder::new()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::from_static(REGION))
+            .http_client(mock.clone())
+            .build(),
+    );
+    let store = S3Store::new_with_client_and_jitter(
+        &spec,
+        s3_client,
+        Arc::new(move |_delay| Duration::from_secs(0)),
+        MockInstantWrapped::default,
+    )?;
+
+    assert_eq!(store.has(StoreKey::new_str("raced")).await?, Some(16));
+    wait_for_requests(&mock, 3).await;
+    let requests: Vec<_> = mock.actual_requests().collect();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].method(), "HEAD");
+    assert_eq!(requests[1].method(), "PUT");
+    assert_eq!(requests[2].method(), "HEAD");
+    Ok(())
+}
+
+#[nativelink_test]
+async fn access_refresh_skips_unsupported_object_preconditions() -> Result<(), Error> {
+    MockClock::advance(Duration::from_secs(100));
+    let mock = StaticReplayClient::new(vec![
+        // Versioned object.
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, "16")
+                .header(header::LAST_MODIFIED, "Thu, 01 Jan 1970 00:00:10 GMT")
+                .header("x-amz-version-id", "v1")
+                .body(SdkBody::empty())
+                .unwrap(),
+        ),
+        // Non-STANDARD storage class.
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, "16")
+                .header(header::LAST_MODIFIED, "Thu, 01 Jan 1970 00:00:10 GMT")
+                .header("x-amz-storage-class", "GLACIER")
+                .body(SdkBody::empty())
+                .unwrap(),
+        ),
+        // KMS-encrypted object.
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, "16")
+                .header(header::LAST_MODIFIED, "Thu, 01 Jan 1970 00:00:10 GMT")
+                .header("x-amz-server-side-encryption", "aws:kms")
+                .body(SdkBody::empty())
+                .unwrap(),
+        ),
+        // Object larger than 5 GiB single-request CopyObject limit.
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, "6000000000")
+                .header(header::LAST_MODIFIED, "Thu, 01 Jan 1970 00:00:10 GMT")
+                .body(SdkBody::empty())
+                .unwrap(),
+        ),
+    ]);
+    let spec = ExperimentalAwsSpec {
+        bucket: BUCKET_NAME.to_string(),
+        common: CommonObjectSpec {
+            refresh_after_s: 30,
+            refresh_requests_per_second: Some(100),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let s3_client = aws_sdk_s3::Client::from_conf(
+        Builder::new()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::from_static(REGION))
+            .http_client(mock.clone())
+            .build(),
+    );
+    let store = S3Store::new_with_client_and_jitter(
+        &spec,
+        s3_client,
+        Arc::new(move |_delay| Duration::from_secs(0)),
+        MockInstantWrapped::default,
+    )?;
+
+    for key in ["versioned", "glacier", "kms", "oversized"] {
+        assert!(store.has(StoreKey::new_str(key)).await?.is_some());
+    }
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(mock.actual_requests().count(), 4);
+    Ok(())
+}

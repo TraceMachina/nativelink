@@ -85,6 +85,12 @@ where
         client: Arc<Client>,
         now_fn: NowFn,
     ) -> Result<Arc<Self>, Error> {
+        if spec.common.has_access_refresh_config() {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "Access-driven Last-Modified refresh is not supported by GcsStore"
+            ));
+        }
         // Chunks must be a multiple of 256kb according to the documentation.
         const CHUNK_MULTIPLE: usize = 256 * 1024;
 

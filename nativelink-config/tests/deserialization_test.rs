@@ -851,7 +851,6 @@ fn oss_provider_accepts_minimal_config_and_rejects_unrelated_options() {
         StoreSpec::ExperimentalCloudObjectStore(ExperimentalCloudObjectSpec::Oss(_))
     ));
     for field in [
-        "consider_expired_after_s",
         "max_retry_buffer_per_request",
         "max_concurrent_uploads",
         "upload_queue_timeout_s",

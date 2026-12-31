@@ -410,6 +410,12 @@ where
             };
             AdaptivePermits::new("azure", max, min, max, grow_after)
         });
+        if spec.common.has_access_refresh_config() {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "Access-driven Last-Modified refresh is not supported by AzureBlobStore"
+            ));
+        }
         let max_concurrent_requests = spec.common.max_concurrent_requests;
         let max_concurrent_reads = spec.common.max_concurrent_reads;
         if max_concurrent_requests > 0

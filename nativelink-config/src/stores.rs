@@ -1082,6 +1082,42 @@ pub struct ExperimentalOssSpec {
         deserialize_with = "convert_optional_numeric_with_shellexpand"
     )]
     pub multipart_max_concurrent_uploads: Option<usize>,
+
+    /// If the number of seconds since the `last_modified` time of the object
+    /// is greater than this value, the object will not be considered
+    /// "existing". Leave sufficient buffer before the bucket lifecycle expiry.
+    ///
+    /// Default: 0. Zero means never consider an object expired.
+    #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
+    pub consider_expired_after_s: u32,
+
+    /// Minimum object age in seconds before access triggers a background
+    /// self-copy to refresh `Last-Modified`.
+    ///
+    /// Use only with a dedicated CAS prefix in an unversioned bucket paired
+    /// with a compatible lifecycle policy.
+    ///
+    /// Default: 0 (disabled).
+    #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
+    pub refresh_after_s: u32,
+
+    /// Object age in seconds at which background renewal moves ahead of
+    /// ordinary refresh jobs. Zero disables the priority threshold.
+    /// Must exceed `refresh_after_s` when set.
+    ///
+    /// Default: 0 (disabled).
+    #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
+    pub refresh_priority_after_s: u32,
+
+    /// Maximum background self-copy jobs started per second for this store.
+    /// Must be positive when set.
+    ///
+    /// Default: 10.
+    #[serde(
+        default,
+        deserialize_with = "convert_optional_numeric_with_shellexpand"
+    )]
+    pub refresh_requests_per_second: Option<u32>,
 }
 
 impl core::fmt::Debug for ExperimentalOssSpec {
@@ -1096,6 +1132,13 @@ impl core::fmt::Debug for ExperimentalOssSpec {
             .field(
                 "multipart_max_concurrent_uploads",
                 &self.multipart_max_concurrent_uploads,
+            )
+            .field("consider_expired_after_s", &self.consider_expired_after_s)
+            .field("refresh_after_s", &self.refresh_after_s)
+            .field("refresh_priority_after_s", &self.refresh_priority_after_s)
+            .field(
+                "refresh_requests_per_second",
+                &self.refresh_requests_per_second,
             )
             .field("credentials", &"<redacted>")
             .finish()
@@ -1577,6 +1620,35 @@ pub struct CommonObjectSpec {
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
     pub consider_expired_after_s: u32,
 
+    /// Minimum object age in seconds before access triggers a background
+    /// self-copy to refresh `Last-Modified`. Supported by S3-backed stores
+    /// (`aws`, `oss`, `r2`, `oci`).
+    ///
+    /// Use only with a dedicated CAS prefix in an unversioned bucket paired
+    /// with a compatible lifecycle policy.
+    ///
+    /// Default: 0 (disabled).
+    #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
+    pub refresh_after_s: u32,
+
+    /// Object age in seconds at which background renewal moves ahead of
+    /// ordinary refresh jobs. Zero disables the priority threshold.
+    /// Must exceed `refresh_after_s` when set.
+    ///
+    /// Default: 0 (disabled).
+    #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
+    pub refresh_priority_after_s: u32,
+
+    /// Maximum background self-copy jobs started per second for this store.
+    /// Must be positive when set.
+    ///
+    /// Default: 10.
+    #[serde(
+        default,
+        deserialize_with = "convert_optional_numeric_with_shellexpand"
+    )]
+    pub refresh_requests_per_second: Option<u32>,
+
     /// The maximum buffer size to retain in case of a retryable error
     /// during upload. Setting this to zero will disable upload buffering;
     /// this means that in the event of a failure during upload, the entire
@@ -1722,6 +1794,9 @@ impl Default for CommonObjectSpec {
             key_prefix: None,
             retry: Retry::default(),
             consider_expired_after_s: 0,
+            refresh_after_s: 0,
+            refresh_priority_after_s: 0,
+            refresh_requests_per_second: None,
             max_retry_buffer_per_request: None,
             multipart_max_concurrent_uploads: None,
             insecure_allow_http: false,
@@ -1734,6 +1809,16 @@ impl Default for CommonObjectSpec {
             min_concurrent_reads: default_min_concurrent_reads(),
             max_concurrent_requests: 0,
         }
+    }
+}
+
+impl CommonObjectSpec {
+    /// Returns whether any access-driven `Last-Modified` refresh option is set.
+    #[must_use]
+    pub const fn has_access_refresh_config(&self) -> bool {
+        self.refresh_after_s != 0
+            || self.refresh_priority_after_s != 0
+            || self.refresh_requests_per_second.is_some()
     }
 }
 

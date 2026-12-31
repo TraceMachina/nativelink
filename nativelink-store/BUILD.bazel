@@ -51,6 +51,7 @@ rust_library(
         "src/redis_utils/index_migration.rs",
         "src/redis_utils/mod.rs",
         "src/ref_store.rs",
+        "src/s3_refresh.rs",
         "src/s3_store.rs",
         "src/shard_store.rs",
         "src/size_partitioning_store.rs",
