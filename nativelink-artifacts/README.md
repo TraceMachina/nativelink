@@ -71,9 +71,12 @@ separation.
   - Attach `permanent`, TTL (`90d`, `180d`, `1y`), or explicit UNIX timestamps
     via Remote Asset `PushBlob` (`expire_at`) and an optional `PinManifest`
     JSON ledger.
-  - `nativelink-artifacts gc --manifest pins.json --keep-last 20 --key-prefix artifacts/`
-    computes the exact expired or rolled-off object-store keys eligible for
-    backend deletion without touching retained baselines.
+  - `nativelink-artifacts gc --manifest pins.json --keep-last 20 --admin-endpoint http://127.0.0.1:50052/admin --gc-dedup --sweep-expired-assets --apply`
+    deletes expired/rolled-off top-level artifacts from `CAS_ARTIFACTS_STORE`,
+    runs chunk-aware mark-and-sweep GC against `dedup` `content_store`, sweeps
+    expired and dangling records from `ASSET_ARTIFACTS_STORE`, and prunes the
+    manifest only after server-side deletions succeed (or omit
+    `--admin-endpoint` to print object-store keys for out-of-band cleanup).
 
 ---
 
@@ -141,26 +144,55 @@ nativelink-artifacts unpin sha256:<64-hex> \
   --remote \
   --endpoint grpc://ci-nativelink.internal:50052
 
-# Plan backend eviction (keep newest 30 non-expired baselines, print S3/GCS keys)
+# Preview server-side cleanup (dry-run by default: deletes nothing)
 nativelink-artifacts gc \
   --manifest ./ci/baseline_pins.json \
   --keep-last 30 \
-  --key-prefix artifacts/ \
+  --admin-endpoint http://127.0.0.1:50052/admin \
+  --store CAS_ARTIFACTS_STORE \
+  --instance-name artifacts \
+  --gc-dedup \
+  --dedup-min-age 1h \
+  --sweep-expired-assets \
+  --json
+
+# Execute server-side deletion, chunk-aware dedup GC, Remote Asset sweep, and
+# manifest pruning in one step
+nativelink-artifacts gc \
+  --manifest ./ci/baseline_pins.json \
+  --keep-last 30 \
+  --admin-endpoint http://127.0.0.1:50052/admin \
+  --store CAS_ARTIFACTS_STORE \
+  --instance-name artifacts \
+  --gc-dedup \
+  --dedup-min-age 1h \
+  --sweep-expired-assets \
+  --apply \
   --json
 ```
 
-Pass `--apply` once your scheduled bucket cleanup job deletes the emitted keys
-from your S3/GCS/Azure `artifacts/` prefix (or after draining expired entries on
-a filesystem store).
+When `--admin-endpoint` is passed with `--apply`, `nativelink-artifacts gc`
+executes server-side eviction against NativeLink's internal `/admin` listener
+in safe order:
 
-> **Note on `dedup` stores and object-store GC:** On a non-`dedup` slow store
-> (`compression` → `fast_slow` → cloud object store), deleting the emitted
-> `{key_prefix}{hash}-{size}` keys directly reclaims the full artifact payload.
-> When `dedup` is enabled on `CAS_ARTIFACTS_STORE`, `{hash}-{size}` addresses
-> the entry in `index_store` while FastCDC chunks live in `content_store` under
-> chunk hashes; deleting top-level keys is safe for all retained baselines
-> sharing chunks, but reclaiming unreferenced chunk bytes requires chunk-aware
-> GC or a separate long-TTL retention policy on the chunk prefix.
+1. `POST /admin/store/{store}/remove` deletes expired/rolled-off top-level
+   digests from `CAS_ARTIFACTS_STORE` (for `dedup` stores, this removes only
+   the `index_store` entries without touching chunks shared by retained
+   baselines).
+2. `POST /admin/store/{store}/gc_dedup` runs fail-closed mark-and-sweep GC
+   across `index_store` and `content_store`, skipping chunks touched by
+   in-flight uploads or younger than `--dedup-min-age` (default `1h` to protect
+   concurrent multi-replica uploads).
+3. `POST /admin/fetch/{instance}/sweep_expired` removes expired Remote Asset
+   records (including `unpin --remote` tombstones) and dangling entries whose
+   CAS blobs were removed.
+4. `PinManifest` is pruned only after the server-side operations succeed,
+   matching exact planned timestamps so a concurrent `push` or `pin` is never
+   dropped.
+
+If you prefer out-of-band object-store cleanup without exposing `/admin`, omit
+`--admin-endpoint` to emit `{key_prefix}{hash}-{size}` keys and pass `--apply`
+once your external bucket cleanup job finishes.
 
 ### 4. Embedding as a Rust library
 

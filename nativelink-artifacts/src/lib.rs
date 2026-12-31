@@ -32,6 +32,7 @@
 //! Regular build churn on `"main"` can never evict pinned test baselines on
 //! `"artifacts"`.
 
+pub mod admin_client;
 pub mod cas_client;
 pub mod digest;
 pub mod disk_cache;
@@ -47,6 +48,11 @@ use nativelink_error::{Code, Error, make_err};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+pub use crate::admin_client::{
+    AdminAssetSweepOptions, AdminAssetSweepReport, AdminClient, AdminClientConfig,
+    AdminDedupGcOptions, AdminDedupGcReport, AdminStoreRemoveEntry, AdminStoreRemoveReport,
+    DEFAULT_DEDUP_GC_MIN_AGE_SECS,
+};
 pub use crate::cas_client::{
     CHECKSUM_SRI_QUALIFIER, CasClient, CasClientConfig, PushOptions, PushResult, ResolvedAsset,
 };

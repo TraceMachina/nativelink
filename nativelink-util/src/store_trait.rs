@@ -562,6 +562,30 @@ pub trait StoreLike: Send + Sync + Sized + Unpin + 'static {
         }
     }
 
+    /// Like [`StoreLike::list`], but also reports each entry's optional age in
+    /// seconds when the underlying backend tracks entry timestamps.
+    #[inline]
+    fn list_with_age<'a, 'b>(
+        &'a self,
+        range: impl RangeBounds<StoreKey<'b>> + Send + 'b,
+        mut handler: impl for<'c> FnMut(&'c StoreKey, Option<u64>) -> bool + Send + Sync + 'a,
+    ) -> impl Future<Output = Result<u64, Error>> + Send + 'a
+    where
+        'b: 'a,
+    {
+        async move {
+            self.as_store_driver_pin()
+                .list_with_age(
+                    (
+                        range.start_bound().map(StoreKey::borrow),
+                        range.end_bound().map(StoreKey::borrow),
+                    ),
+                    &mut handler,
+                )
+                .await
+        }
+    }
+
     /// Sends the data to the store.
     #[inline]
     fn update<'a>(
@@ -741,6 +765,17 @@ pub trait StoreDriver:
             Code::Unimplemented,
             "Store::list() not implemented for this store"
         ))
+    }
+
+    /// See: [`StoreLike::list_with_age`] for details.
+    ///
+    /// Defaults to delegating to [`StoreDriver::list`] with `age_secs = None`.
+    async fn list_with_age(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey, Option<u64>) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        self.list(range, &mut |key| handler(key, None)).await
     }
 
     /// See: [`StoreLike::update`] for details.

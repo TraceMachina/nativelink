@@ -18,22 +18,30 @@
 //                             rejects mutations with PermissionDenied.
 //   - Port 50052 ("ci_admin"): Internal/CI listener where main-branch merge
 //                             jobs push new baselines, run Option A backfill,
-//                             and update explicit retention timestamps via
+//                             update explicit retention timestamps, and run
+//                             server-side GC (`/admin/store/.../remove`,
+//                             `/admin/store/.../gc_dedup`, and
+//                             `/admin/fetch/.../sweep_expired`) via
 //                             `nativelink-artifacts`.
 //
 // In cloud production deployments, replace the filesystem slow tiers below with
 // `experimental_cloud_object_store` pointing at separate prefixes (for example
 // `cas/` with a 14-day bucket lifecycle rule, and `artifacts/` with no
-// automatic lifecycle expiry, pruned explicitly via `nativelink-artifacts gc`).
+// automatic lifecycle expiry, pruned explicitly via `nativelink-artifacts gc
+// --admin-endpoint http://127.0.0.1:50052/admin --gc-dedup
+// --sweep-expired-assets --apply`).
 //
-// Note on `dedup` vs direct object-store key GC:
-// `nativelink-artifacts gc --manifest ... --key-prefix artifacts/` emits
-// top-level `{key_prefix}{hash}-{size}` keys. On a non-`dedup` slow store
-// (`compression` -> `fast_slow` -> `experimental_cloud_object_store`), deleting
-// those keys directly reclaims the full artifact bytes. When `dedup` is enabled,
-// `{hash}-{size}` addresses the manifest in `index_store` while content chunks
-// live under chunk hashes in `content_store`, so reclaiming chunk storage
-// requires chunk-aware GC or a dedicated long-TTL lifecycle rule on chunks.
+// Server-side `dedup` chunk GC and Remote Asset sweep:
+// Passing `--admin-endpoint http://127.0.0.1:50052/admin` to
+// `nativelink-artifacts gc --manifest ... --keep-last N --gc-dedup
+// --sweep-expired-assets --apply`:
+//   1. Removes expired/rolled-off top-level keys from `CAS_ARTIFACTS_STORE`
+//      (its `dedup` `index_store`).
+//   2. Runs race-safe mark-and-sweep GC against `content_store` to reclaim
+//      unreferenced FastCDC chunks older than `--dedup-min-age` (default 1h).
+//   3. Sweeps expired and dangling Remote Asset records from
+//      `ASSET_ARTIFACTS_STORE`.
+//   4. Prunes the manifest only after server-side deletions succeed.
 {
   stores: [
     // =========================================================================
@@ -284,6 +292,11 @@
             remote_cache_compression: true,
           },
         ],
+
+        // Admin REST API on the internal CI port only (never exposed on port
+        // 50051) for direct artifact removal, chunk-aware `dedup` GC, and
+        // expired Remote Asset sweeps.
+        admin: {},
         health: {},
       },
     },

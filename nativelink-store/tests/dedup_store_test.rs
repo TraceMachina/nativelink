@@ -12,17 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use nativelink_config::stores::{DedupSpec, MemorySpec, StoreSpec};
+use core::pin::Pin;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use nativelink_config::stores::{
+    CompressionAlgorithm, CompressionSpec, DedupSpec, FastSlowSpec, FilesystemSpec, Lz4Config,
+    MemorySpec, NoopSpec, RefSpec, StoreDirection, StoreSpec, VerifySpec,
+};
 use nativelink_error::{Code, Error, ResultExt};
 use nativelink_macro::nativelink_test;
+use nativelink_metric::MetricsComponent;
 use nativelink_store::cas_utils::ZERO_BYTE_DIGESTS;
-use nativelink_store::dedup_store::DedupStore;
+use nativelink_store::compression_store::CompressionStore;
+use nativelink_store::dedup_store::{DedupGcOptions, DedupStore, find_dedup_store};
+use nativelink_store::fast_slow_store::FastSlowStore;
+use nativelink_store::filesystem_store::{FileEntryImpl, FilesystemStore};
 use nativelink_store::memory_store::MemoryStore;
+use nativelink_store::noop_store::NoopStore;
+use nativelink_store::ref_store::RefStore;
+use nativelink_store::store_manager::StoreManager;
+use nativelink_store::verify_store::VerifyStore;
+use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
-use nativelink_util::store_trait::{Store, StoreLike};
+use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
+use nativelink_util::store_trait::{Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo};
 use pretty_assertions::assert_eq;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
+use tokio::sync::Notify;
 
 fn make_default_config() -> DedupSpec {
     DedupSpec {
@@ -485,5 +503,442 @@ async fn empty_cas_upload_does_not_publish_dedup_index() -> Result<(), Error> {
     }
     assert_eq!(index.len_for_test(), 0);
     assert_eq!(content.len_for_test(), 0);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn dedup_remove_and_gc_reclaims_only_unreferenced_chunks() -> Result<(), Error> {
+    let index = MemoryStore::new(&MemorySpec::default());
+    let content = MemoryStore::new(&MemorySpec::default());
+    let store = DedupStore::new(
+        &make_default_config(),
+        Store::new(index.clone()),
+        Store::new(content.clone()),
+    )?;
+
+    // Build two artifacts sharing a 256 KiB common prefix and differing in a
+    // 256 KiB unique suffix so FastCDC shares prefix chunks and creates unique
+    // suffix chunks for each artifact.
+    let shared_prefix = make_random_data(256 * 1024);
+    let mut payload_a = shared_prefix.clone();
+    payload_a.extend(make_random_data(256 * 1024).into_iter().map(|b| b ^ 0xAA));
+    let mut payload_b = shared_prefix;
+    payload_b.extend(make_random_data(256 * 1024).into_iter().map(|b| b ^ 0x55));
+
+    let digest_a = DigestInfo::try_new(VALID_HASH1, payload_a.len())?;
+    let digest_b = DigestInfo::try_new(VALID_HASH2, payload_b.len())?;
+
+    store
+        .update_oneshot(digest_a, payload_a.clone().into())
+        .await?;
+    store
+        .update_oneshot(digest_b, payload_b.clone().into())
+        .await?;
+    let chunks_before = content.len_for_test();
+    assert!(chunks_before > 2);
+
+    // Removing `A` removes only its index entry; chunks remain until GC runs
+    // and `B` remains completely readable.
+    assert!(store.as_store_driver_pin().remove(digest_a.into()).await?);
+    assert_eq!(store.has(digest_a).await?, None);
+    assert_eq!(store.has(digest_b).await?, Some(payload_b.len() as u64));
+    assert_eq!(content.len_for_test(), chunks_before);
+
+    // Dry-run GC reports unreferenced chunks without deleting anything.
+    let dry = store
+        .gc_unreferenced_chunks(DedupGcOptions {
+            min_age_secs: 0,
+            dry_run: true,
+            max_deletions: 0,
+        })
+        .await?;
+    assert_eq!(dry.scanned_indexes, 1);
+    assert!(dry.unreferenced_chunks > 0);
+    assert_eq!(dry.deleted_chunks, 0);
+    assert_eq!(dry.deleted_bytes, 0);
+    assert!(dry.dry_run);
+    assert_eq!(content.len_for_test(), chunks_before);
+
+    // Real GC deletes only `A`'s unreferenced chunks and keeps all chunks
+    // needed by `B`.
+    let applied = store
+        .gc_unreferenced_chunks(DedupGcOptions {
+            min_age_secs: 0,
+            dry_run: false,
+            max_deletions: 0,
+        })
+        .await?;
+    assert_eq!(applied.scanned_indexes, 1);
+    assert_eq!(applied.unreferenced_chunks, dry.unreferenced_chunks);
+    assert_eq!(applied.deleted_chunks, dry.unreferenced_chunks);
+    assert!(applied.deleted_bytes > 0);
+    assert_eq!(content.len_for_test(), applied.live_chunks);
+
+    // Artifact `B` still reads back byte-for-byte identically.
+    let fetched_b = store.get_part_unchunked(digest_b, 0, None).await?;
+    assert_eq!(fetched_b.as_ref(), payload_b.as_slice());
+
+    // A second GC pass is a no-op.
+    let second = store
+        .gc_unreferenced_chunks(DedupGcOptions {
+            min_age_secs: 0,
+            dry_run: false,
+            max_deletions: 0,
+        })
+        .await?;
+    assert_eq!(second.unreferenced_chunks, 0);
+    assert_eq!(second.deleted_chunks, 0);
+
+    Ok(())
+}
+
+#[nativelink_test]
+async fn dedup_gc_respects_min_age_grace_period() -> Result<(), Error> {
+    let index = MemoryStore::new(&MemorySpec::default());
+    let content = MemoryStore::new(&MemorySpec::default());
+    let store = DedupStore::new(
+        &make_default_config(),
+        Store::new(index),
+        Store::new(content.clone()),
+    )?;
+
+    let payload = make_random_data(128 * 1024);
+    let digest = DigestInfo::try_new(VALID_HASH1, payload.len())?;
+    store.update_oneshot(digest, payload.into()).await?;
+    let chunk_count = content.len_for_test();
+    assert!(chunk_count > 0);
+
+    assert!(store.as_store_driver_pin().remove(digest.into()).await?);
+
+    // With a 1-hour grace period, freshly written chunks must not be deleted.
+    let report = store
+        .gc_unreferenced_chunks(DedupGcOptions {
+            min_age_secs: 3_600,
+            dry_run: false,
+            max_deletions: 0,
+        })
+        .await?;
+    assert_eq!(report.unreferenced_chunks, chunk_count);
+    assert_eq!(report.skipped_min_age, chunk_count);
+    assert_eq!(report.deleted_chunks, 0);
+    assert_eq!(content.len_for_test(), chunk_count);
+
+    Ok(())
+}
+
+#[derive(Debug, MetricsComponent)]
+struct GatedIndexStore {
+    inner: Store,
+    entered_update: Arc<Notify>,
+    release_update: Arc<Notify>,
+}
+
+#[async_trait]
+impl StoreDriver for GatedIndexStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        digests: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        self.inner.has_with_results(digests, results).await
+    }
+
+    async fn list(
+        self: Pin<&Self>,
+        range: (
+            core::ops::Bound<StoreKey<'_>>,
+            core::ops::Bound<StoreKey<'_>>,
+        ),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        self.inner.as_store_driver_pin().list(range, handler).await
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        self.entered_update.notify_one();
+        self.release_update.notified().await;
+        self.inner.update(key, reader, size_info).await
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.inner.get_part(key, writer, offset, length).await
+    }
+
+    fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+
+    fn register_remove_callback(
+        self: Arc<Self>,
+        callback: nativelink_util::store_trait::RemoveCallback,
+    ) -> Result<(), Error> {
+        self.inner.register_remove_callback(callback)
+    }
+}
+
+default_health_status_indicator!(GatedIndexStore);
+
+#[nativelink_test]
+async fn dedup_gc_protects_in_flight_upload_chunks() -> Result<(), Error> {
+    let raw_index = Store::new(MemoryStore::new(&MemorySpec::default()));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let gated_index = Arc::new(GatedIndexStore {
+        inner: raw_index,
+        entered_update: entered.clone(),
+        release_update: release.clone(),
+    });
+    let content = MemoryStore::new(&MemorySpec::default());
+    let store = DedupStore::new(
+        &make_default_config(),
+        Store::new(gated_index),
+        Store::new(content.clone()),
+    )?;
+
+    let payload = make_random_data(128 * 1024);
+    let digest = DigestInfo::try_new(VALID_HASH1, payload.len())?;
+
+    // Start upload in the background: it uploads all chunks to `content_store`
+    // and then blocks right before committing the index entry to `index_store`.
+    let upload_store = store.clone();
+    let upload_payload = payload.clone();
+    let upload_task = tokio::spawn(async move {
+        upload_store
+            .update_oneshot(digest, upload_payload.into())
+            .await
+    });
+
+    entered.notified().await;
+    let uploaded_chunks = content.len_for_test();
+    assert!(uploaded_chunks > 0);
+
+    // Run GC with `min_age_secs = 0` while the upload is still uncommitted.
+    // Every chunk belonging to the in-flight upload must be protected.
+    let report = store
+        .gc_unreferenced_chunks(DedupGcOptions {
+            min_age_secs: 0,
+            dry_run: false,
+            max_deletions: 0,
+        })
+        .await?;
+    assert_eq!(report.scanned_indexes, 0);
+    assert_eq!(report.unreferenced_chunks, uploaded_chunks);
+    assert_eq!(report.skipped_in_flight, uploaded_chunks);
+    assert_eq!(report.deleted_chunks, 0);
+    assert_eq!(content.len_for_test(), uploaded_chunks);
+
+    // Let the upload finish committing its index and verify the blob is intact.
+    release.notify_one();
+    upload_task.await.unwrap()?;
+    assert_eq!(
+        store.get_part_unchunked(digest, 0, None).await?.as_ref(),
+        payload.as_slice()
+    );
+
+    Ok(())
+}
+
+#[nativelink_test]
+async fn dedup_gc_fails_closed_on_corrupt_index_entry() -> Result<(), Error> {
+    let index = MemoryStore::new(&MemorySpec::default());
+    let content = MemoryStore::new(&MemorySpec::default());
+    let store = DedupStore::new(
+        &make_default_config(),
+        Store::new(index.clone()),
+        Store::new(content.clone()),
+    )?;
+
+    let payload = make_random_data(128 * 1024);
+    let digest_a = DigestInfo::try_new(VALID_HASH1, payload.len())?;
+    let digest_b = DigestInfo::try_new(VALID_HASH2, 16)?;
+    store.update_oneshot(digest_a, payload.into()).await?;
+    let chunks_before = content.len_for_test();
+
+    // Remove `A`, but plant a corrupt index entry under `B`.
+    assert!(store.as_store_driver_pin().remove(digest_a.into()).await?);
+    index
+        .update_oneshot(digest_b, bytes::Bytes::from_static(b"not-valid-wincode"))
+        .await?;
+
+    let err = store
+        .gc_unreferenced_chunks(DedupGcOptions {
+            min_age_secs: 0,
+            dry_run: false,
+            max_deletions: 0,
+        })
+        .await
+        .expect_err("GC must fail closed when any index entry cannot be deserialized");
+    assert_eq!(err.code, Code::DataLoss);
+    assert_eq!(content.len_for_test(), chunks_before);
+
+    Ok(())
+}
+
+#[nativelink_test]
+async fn dedup_gc_works_through_verify_compression_fast_slow_filesystem_pipeline()
+-> Result<(), Error> {
+    let tmp = tempfile::tempdir().unwrap();
+    let make_fs = |name: &str| FilesystemSpec {
+        content_path: tmp
+            .path()
+            .join(format!("{name}-content"))
+            .to_string_lossy()
+            .into_owned(),
+        temp_path: tmp
+            .path()
+            .join(format!("{name}-tmp"))
+            .to_string_lossy()
+            .into_owned(),
+        ..Default::default()
+    };
+
+    let index_fs = Store::new(FilesystemStore::<FileEntryImpl>::new(&make_fs("index")).await?);
+    let fast_fs = Store::new(FilesystemStore::<FileEntryImpl>::new(&make_fs("fast")).await?);
+    let slow_fs = Store::new(FilesystemStore::<FileEntryImpl>::new(&make_fs("slow")).await?);
+    let fast_slow = Store::new(FastSlowStore::new(
+        &FastSlowSpec {
+            fast: StoreSpec::Memory(MemorySpec::default()),
+            slow: StoreSpec::Memory(MemorySpec::default()),
+            fast_direction: StoreDirection::Both,
+            slow_direction: StoreDirection::Both,
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        fast_fs,
+        slow_fs.clone(),
+    ));
+    let compressed = Store::new(CompressionStore::new(
+        &CompressionSpec {
+            compression_algorithm: CompressionAlgorithm::Lz4(Lz4Config::default()),
+            backend: StoreSpec::Memory(MemorySpec::default()),
+        },
+        fast_slow,
+    )?);
+    let dedup = Store::new(DedupStore::new(
+        &make_default_config(),
+        index_fs,
+        compressed,
+    )?);
+    let cas_store = Store::new(VerifyStore::new(
+        &VerifySpec {
+            verify_size: true,
+            verify_hash: false,
+            backend: StoreSpec::Memory(MemorySpec::default()),
+        },
+        dedup,
+    ));
+
+    // Also verify `CAS_ARTIFACTS_READ_ONLY` (`slow_direction: read_only`)
+    // refuses to mutate `CAS_ARTIFACTS_STORE` on `remove`.
+    let manager = Arc::new(StoreManager::new());
+    manager.add_store("CAS_ARTIFACTS_STORE", cas_store.clone())?;
+    let ro_ref = Store::new(RefStore::new(
+        &RefSpec {
+            name: "CAS_ARTIFACTS_STORE".to_owned(),
+        },
+        Arc::downgrade(&manager),
+    ));
+    let ro_store = Store::new(FastSlowStore::new(
+        &FastSlowSpec {
+            fast: StoreSpec::Noop(NoopSpec {}),
+            slow: StoreSpec::RefStore(RefSpec {
+                name: "CAS_ARTIFACTS_STORE".to_owned(),
+            }),
+            fast_direction: StoreDirection::Both,
+            slow_direction: StoreDirection::ReadOnly,
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        Store::new(NoopStore::new()),
+        ro_ref,
+    ));
+    manager.add_store("CAS_ARTIFACTS_READ_ONLY", ro_store.clone())?;
+    manager.run_post_init().await?;
+
+    let payload_a = make_random_data(128 * 1024);
+    let payload_b: Vec<u8> = make_random_data(128 * 1024)
+        .into_iter()
+        .map(|b| b ^ 0xFF)
+        .collect();
+    let digest_a = DigestInfo::try_new(VALID_HASH1, payload_a.len())?;
+    let digest_b = DigestInfo::try_new(VALID_HASH2, payload_b.len())?;
+
+    cas_store.update_oneshot(digest_a, payload_a.into()).await?;
+    cas_store
+        .update_oneshot(digest_b, payload_b.clone().into())
+        .await?;
+
+    // Removing through the read-only view must NOT delete from `CAS_ARTIFACTS_STORE`.
+    assert!(
+        !ro_store
+            .as_store_driver_pin()
+            .remove(digest_a.into())
+            .await?
+    );
+    assert!(cas_store.has(digest_a).await?.is_some());
+
+    // Remove `A` through the writable `CAS_ARTIFACTS_STORE` and run GC through
+    // `find_dedup_store(&cas_store)`.
+    assert!(
+        cas_store
+            .as_store_driver_pin()
+            .remove(digest_a.into())
+            .await?
+    );
+    assert_eq!(cas_store.has(digest_a).await?, None);
+
+    let unwrapped = find_dedup_store(&cas_store)?
+        .expect("find_dedup_store must unwrap VerifyStore -> DedupStore");
+    let report = unwrapped
+        .gc_unreferenced_chunks(DedupGcOptions {
+            min_age_secs: 0,
+            dry_run: false,
+            max_deletions: 0,
+        })
+        .await?;
+    assert_eq!(report.scanned_indexes, 1);
+    assert!(report.deleted_chunks > 0);
+    assert_eq!(
+        cas_store
+            .get_part_unchunked(digest_b, 0, None)
+            .await?
+            .as_ref(),
+        payload_b.as_slice()
+    );
+
+    let mut slow_keys = 0_usize;
+    slow_fs
+        .list(.., |_key| {
+            slow_keys += 1;
+            true
+        })
+        .await?;
+    assert_eq!(slow_keys, report.live_chunks);
+
     Ok(())
 }

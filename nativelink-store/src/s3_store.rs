@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use core::cmp;
+use core::ops::{Bound, RangeBounds};
 use core::pin::Pin;
 use core::time::Duration;
 use std::borrow::Cow;
@@ -47,6 +48,7 @@ use nativelink_util::adaptive_permits::AdaptivePermits;
 use nativelink_util::buf_channel::{
     DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair,
 };
+use nativelink_util::common::DigestInfo;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
 use nativelink_util::instant_wrapper::InstantWrapper;
 use nativelink_util::retry::{Retrier, RetryResult};
@@ -266,6 +268,21 @@ where
         format!("{}{}", self.key_prefix, key.as_str())
     }
 
+    fn parse_s3_key(&self, s3_key: &str) -> Option<StoreKey<'static>> {
+        let relative = s3_key.strip_prefix(&self.key_prefix)?;
+        if relative.is_empty() {
+            return None;
+        }
+        if let Some((hash, size_str)) = relative.rsplit_once('-')
+            && hash.len() == 64
+            && let Ok(size) = size_str.parse::<u64>()
+            && let Ok(digest) = DigestInfo::try_new(hash, size)
+        {
+            return Some(StoreKey::Digest(digest));
+        }
+        Some(StoreKey::Str(Cow::Owned(relative.to_owned())))
+    }
+
     /// A permit for one request when requests are bounded, taken after any
     /// read permit. None is held across a retry's wait, while an upload's
     /// bytes arrive, or into a nested call, so nothing holding one waits for
@@ -348,6 +365,132 @@ where
 {
     async fn post_init(self: Arc<Self>) -> Result<(), Error> {
         Ok(())
+    }
+
+    async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        if is_zero_digest(key.borrow()) {
+            return Ok(false);
+        }
+        let owned_key = key.into_owned();
+        let s3_path = self.make_s3_path(&owned_key);
+        self.retrier
+            .retry(unfold((), move |state| {
+                let s3_path = s3_path.clone();
+                async move {
+                    let result = {
+                        let _request_permit = self.request_permit().await;
+                        self.s3_client
+                            .delete_object()
+                            .bucket(&self.bucket)
+                            .key(s3_path)
+                            .send()
+                            .await
+                    };
+                    match result {
+                        Ok(_) => Some((RetryResult::Ok(()), state)),
+                        Err(sdk_error) => Some((
+                            RetryResult::Retry(
+                                Error::from_std_err(Code::Unavailable, &sdk_error)
+                                    .append("Failed to delete object in S3"),
+                            ),
+                            state,
+                        )),
+                    }
+                }
+            }))
+            .await?;
+
+        let remove_callbacks = self.remove_callbacks.lock().clone();
+        let mut callbacks: FuturesUnordered<_> = remove_callbacks
+            .iter()
+            .map(|callback| callback.callback(owned_key.borrow()))
+            .collect();
+        while callbacks.next().await.is_some() {}
+        Ok(true)
+    }
+
+    async fn list(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        self.list_with_age(range, &mut |key, _age_secs| handler(key))
+            .await
+    }
+
+    async fn list_with_age(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey, Option<u64>) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        let mut continuation_token: Option<String> = None;
+        let mut count = 0_u64;
+        let now_s = (self.now_fn)()
+            .unix_timestamp()
+            .try_into()
+            .unwrap_or(i64::MAX);
+
+        loop {
+            let page_token = continuation_token.clone();
+            let output = self
+                .retrier
+                .retry(unfold((), move |state| {
+                    let page_token = page_token.clone();
+                    async move {
+                        let result = {
+                            let _request_permit = self.request_permit().await;
+                            let mut req = self
+                                .s3_client
+                                .list_objects_v2()
+                                .bucket(&self.bucket)
+                                .prefix(&self.key_prefix);
+                            if let Some(token) = &page_token {
+                                req = req.continuation_token(token);
+                            }
+                            req.send().await
+                        };
+                        match result {
+                            Ok(output) => Some((RetryResult::Ok(output), state)),
+                            Err(sdk_error) => Some((
+                                RetryResult::Retry(
+                                    Error::from_std_err(Code::Unavailable, &sdk_error)
+                                        .append("Failed to list objects in S3"),
+                                ),
+                                state,
+                            )),
+                        }
+                    }
+                }))
+                .await?;
+
+            if let Some(contents) = output.contents {
+                for object in contents {
+                    let Some(raw_key) = object.key.as_deref() else {
+                        continue;
+                    };
+                    let Some(store_key) = self.parse_s3_key(raw_key) else {
+                        continue;
+                    };
+                    if !range.contains(&store_key) {
+                        continue;
+                    }
+                    let age_secs = object
+                        .last_modified
+                        .map(|ts| u64::try_from(now_s.saturating_sub(ts.secs())).unwrap_or(0));
+                    let keep_going = handler(&store_key, age_secs);
+                    count += 1;
+                    if !keep_going {
+                        return Ok(count);
+                    }
+                }
+            }
+
+            match output.next_continuation_token {
+                Some(token) => continuation_token = Some(token),
+                None => break,
+            }
+        }
+        Ok(count)
     }
 
     async fn has_with_results(

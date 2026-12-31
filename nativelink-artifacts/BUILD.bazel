@@ -27,6 +27,7 @@ load(
 rust_library(
     name = "nativelink-artifacts",
     srcs = [
+        "src/admin_client.rs",
         "src/cas_client.rs",
         "src/digest.rs",
         "src/disk_cache.rs",
@@ -111,6 +112,7 @@ rust_test_suite(
         "@crates//:axum",
         "@crates//:bytes",
         "@crates//:pretty_assertions",
+        "@crates//:serde_json",
         "@crates//:tempfile",
         "@crates//:tokio",
         "@crates//:tokio-stream",

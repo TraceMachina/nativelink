@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use core::cmp;
+use core::ops::Bound;
 use core::pin::Pin;
 use std::sync::Arc;
 
@@ -417,6 +418,39 @@ impl StoreDriver for CompressionStore {
 
     async fn shutdown(self: Pin<&Self>) -> Result<(), Error> {
         self.inner_store.as_store_driver_pin().shutdown().await
+    }
+
+    async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        self.inner_store.as_store_driver_pin().remove(key).await
+    }
+
+    async fn remove_cached(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        self.inner_store
+            .as_store_driver_pin()
+            .remove_cached(key)
+            .await
+    }
+
+    async fn list(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        self.inner_store
+            .as_store_driver_pin()
+            .list(range, handler)
+            .await
+    }
+
+    async fn list_with_age(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey, Option<u64>) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        self.inner_store
+            .as_store_driver_pin()
+            .list_with_age(range, handler)
+            .await
     }
 
     async fn has_with_results(

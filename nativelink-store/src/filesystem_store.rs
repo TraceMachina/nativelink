@@ -14,6 +14,7 @@
 
 use core::cmp;
 use core::fmt::{Debug, Display, Formatter};
+use core::ops::Bound;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
@@ -1921,6 +1922,38 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
 
     async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
         Ok(self.evicting_map.remove(&key.into_owned()).await)
+    }
+
+    async fn list(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        let range = (
+            range.0.map(StoreKey::into_owned),
+            range.1.map(StoreKey::into_owned),
+        );
+        let iterations = self.evicting_map.range(range, move |key, _value| {
+            handler(core::borrow::Borrow::borrow(key))
+        });
+        Ok(iterations)
+    }
+
+    async fn list_with_age(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey, Option<u64>) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        let range = (
+            range.0.map(StoreKey::into_owned),
+            range.1.map(StoreKey::into_owned),
+        );
+        let iterations = self
+            .evicting_map
+            .range_with_age(range, move |key, _value, age_secs| {
+                handler(core::borrow::Borrow::borrow(key), Some(age_secs))
+            });
+        Ok(iterations)
     }
 
     async fn has_with_results(

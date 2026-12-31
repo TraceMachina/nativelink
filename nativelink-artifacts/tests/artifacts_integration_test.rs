@@ -30,19 +30,20 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use bytes::Bytes;
 use nativelink_artifacts::{
-    ArtifactClient, ArtifactRef, CasClientConfig, DiskCacheConfig, FetchOptions, FetchSource,
-    HashAlgorithm, MaterializeMode, MigrateOptions, PinManifest, PushOptions, RetentionPolicy,
-    hash_file,
+    AdminAssetSweepOptions, AdminClient, AdminClientConfig, AdminDedupGcOptions, ArtifactClient,
+    ArtifactRef, CasClientConfig, DiskCacheConfig, FetchOptions, FetchSource, HashAlgorithm,
+    MaterializeMode, MigrateOptions, PinManifest, PushOptions, RetentionPolicy, hash_file,
 };
 use nativelink_config::cas_server::{
     ByteStreamConfig, CasStoreConfig, FetchConfig, FetchDownloaderConfig, PushConfig,
     WithInstanceName,
 };
 use nativelink_config::stores::{
-    EvictionPolicy, FastSlowSpec, MemorySpec, NoopSpec, RefSpec, StoreDirection, StoreSpec,
+    CompressionAlgorithm, CompressionSpec, DedupSpec, EvictionPolicy, FastSlowSpec, Lz4Config,
+    MemorySpec, NoopSpec, RefSpec, StoreDirection, StoreSpec, VerifySpec,
 };
 use nativelink_error::{Code, Error};
 use nativelink_macro::nativelink_test;
@@ -51,11 +52,14 @@ use nativelink_service::cas_server::CasServer;
 use nativelink_service::fetch_server::FetchServer;
 use nativelink_service::push_server::PushServer;
 use nativelink_service::wire_compression::RemoteCacheCompressionInstances;
+use nativelink_store::compression_store::CompressionStore;
+use nativelink_store::dedup_store::DedupStore;
 use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_store::memory_store::MemoryStore;
 use nativelink_store::noop_store::NoopStore;
 use nativelink_store::ref_store::RefStore;
 use nativelink_store::store_manager::StoreManager;
+use nativelink_store::verify_store::VerifyStore;
 use nativelink_util::store_trait::Store;
 use pretty_assertions::assert_eq;
 use tokio::net::TcpListener;
@@ -1854,6 +1858,492 @@ async fn fetch_pin_local_and_backfill_survive_tight_auto_evict_budget() -> Resul
         tokio::fs::read(&from_cas.materialized_path).await.unwrap(),
         payload
     );
+
+    Ok(())
+}
+
+struct DedupAdminTestServer {
+    grpc_endpoint: String,
+    admin_endpoint: String,
+    content_slow: Arc<MemoryStore>,
+    asset_store: Arc<MemoryStore>,
+    _grpc_handle: nativelink_util::task::JoinHandleDropGuard<()>,
+    _admin_handle: nativelink_util::task::JoinHandleDropGuard<()>,
+}
+
+async fn start_dedup_with_admin_server() -> Result<DedupAdminTestServer, Error> {
+    let store_manager = Arc::new(StoreManager::new());
+
+    let index_mem = MemoryStore::new(&MemorySpec::default());
+    let fast_mem = MemoryStore::new(&MemorySpec::default());
+    let slow_mem = MemoryStore::new(&MemorySpec::default());
+    let fast_slow = Store::new(FastSlowStore::new(
+        &FastSlowSpec {
+            fast: StoreSpec::Memory(MemorySpec::default()),
+            slow: StoreSpec::Memory(MemorySpec::default()),
+            fast_direction: StoreDirection::Both,
+            slow_direction: StoreDirection::Both,
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        Store::new(fast_mem),
+        Store::new(slow_mem.clone()),
+    ));
+    let compressed = Store::new(CompressionStore::new(
+        &CompressionSpec {
+            compression_algorithm: CompressionAlgorithm::Lz4(Lz4Config::default()),
+            backend: StoreSpec::Memory(MemorySpec::default()),
+        },
+        fast_slow,
+    )?);
+    let dedup = Store::new(DedupStore::new(
+        &DedupSpec {
+            index_store: StoreSpec::Memory(MemorySpec::default()),
+            content_store: StoreSpec::Memory(MemorySpec::default()),
+            min_size: 4 * 1024,
+            normal_size: 8 * 1024,
+            max_size: 16 * 1024,
+            max_concurrent_fetch_per_get: 4,
+        },
+        Store::new(index_mem),
+        compressed,
+    )?);
+    let cas_artifacts = Store::new(VerifyStore::new(
+        &VerifySpec {
+            verify_size: true,
+            verify_hash: true,
+            backend: StoreSpec::Memory(MemorySpec::default()),
+        },
+        dedup,
+    ));
+    let asset_mem = MemoryStore::new(&MemorySpec::default());
+    let asset_artifacts = Store::new(asset_mem.clone());
+
+    store_manager.add_store("CAS_ARTIFACTS_STORE", cas_artifacts.clone())?;
+    store_manager.add_store("ASSET_ARTIFACTS_STORE", asset_artifacts.clone())?;
+
+    let compression =
+        RemoteCacheCompressionInstances::from_enabled_instance_names(["artifacts".to_owned()]);
+    let cas_server = CasServer::new(
+        &[WithInstanceName::new(
+            "artifacts".to_owned(),
+            CasStoreConfig {
+                cas_store: "CAS_ARTIFACTS_STORE".to_owned(),
+                experimental_chunking: None,
+            },
+        )],
+        &store_manager,
+        &compression,
+    )?;
+    let bytestream_server = ByteStreamServer::new(
+        &[WithInstanceName::new(
+            "artifacts".to_owned(),
+            ByteStreamConfig {
+                cas_store: "CAS_ARTIFACTS_STORE".to_owned(),
+                max_bytes_per_stream: 64 * 1024,
+                persist_stream_on_disconnect_timeout_s: 0,
+                recover_unknown_uuid_resumes: false,
+            },
+        )],
+        &store_manager,
+        &compression,
+    )?;
+    let fetch_server = FetchServer::new(
+        &[WithInstanceName::new(
+            "artifacts".to_owned(),
+            FetchConfig {
+                fetch_store: "ASSET_ARTIFACTS_STORE".to_owned(),
+                downloader: None,
+            },
+        )],
+        &store_manager,
+    )?;
+    let push_server = PushServer::new(
+        &[WithInstanceName::new(
+            "artifacts".to_owned(),
+            PushConfig {
+                push_store: "ASSET_ARTIFACTS_STORE".to_owned(),
+                read_only: false,
+            },
+        )],
+        &store_manager,
+    )?;
+
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr: SocketAddr = grpc_listener.local_addr().unwrap();
+    let grpc_handle = nativelink_util::spawn!("dedup_grpc_server", async move {
+        drop(
+            Server::builder()
+                .add_service(cas_server.into_service())
+                .add_service(bytestream_server.into_service())
+                .add_service(fetch_server.into_service())
+                .add_service(push_server.into_service())
+                .serve_with_incoming(TcpListenerStream::new(grpc_listener))
+                .await,
+        );
+    });
+
+    let map_err = |err: Error| {
+        let status = match err.code {
+            Code::InvalidArgument => StatusCode::BAD_REQUEST,
+            Code::NotFound => StatusCode::NOT_FOUND,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (status, format!("Error: {err:?}"))
+    };
+
+    let sm_remove = store_manager.clone();
+    let sm_dedup = store_manager.clone();
+    let sm_sweep = store_manager.clone();
+    let app = Router::new()
+        .route(
+            "/admin/store/{store_name}/remove",
+            post(
+                move |axum::extract::Path(store_name): axum::extract::Path<String>,
+                      body: String| {
+                    let sm = sm_remove.clone();
+                    async move {
+                        let Some(store) = sm.get_store(&store_name) else {
+                            return Err((
+                                StatusCode::NOT_FOUND,
+                                format!("No store named '{store_name}'"),
+                            ));
+                        };
+                        nativelink_service::admin::remove_store_digests_json(
+                            &store_name,
+                            &store,
+                            &body,
+                        )
+                        .await
+                        .map(|json| ([(header::CONTENT_TYPE, "application/json")], json))
+                        .map_err(map_err)
+                    }
+                },
+            ),
+        )
+        .route(
+            "/admin/store/{store_name}/gc_dedup",
+            post(
+                move |axum::extract::Path(store_name): axum::extract::Path<String>,
+                      body: String| {
+                    let sm = sm_dedup.clone();
+                    async move {
+                        let Some(store) = sm.get_store(&store_name) else {
+                            return Err((
+                                StatusCode::NOT_FOUND,
+                                format!("No store named '{store_name}'"),
+                            ));
+                        };
+                        nativelink_service::admin::gc_store_dedup_json(&store_name, &store, &body)
+                            .await
+                            .map(|json| ([(header::CONTENT_TYPE, "application/json")], json))
+                            .map_err(map_err)
+                    }
+                },
+            ),
+        )
+        .route(
+            "/admin/fetch/{instance_name}/sweep_expired",
+            post(
+                move |axum::extract::Path(instance_name): axum::extract::Path<String>,
+                      body: String| {
+                    let sm = sm_sweep.clone();
+                    let assets = asset_artifacts.clone();
+                    let cas = cas_artifacts.clone();
+                    async move {
+                        if instance_name != "artifacts" {
+                            return Err((
+                                StatusCode::NOT_FOUND,
+                                format!("No fetch instance named '{instance_name}'"),
+                            ));
+                        }
+                        nativelink_service::admin::sweep_expired_remote_assets_json(
+                            &sm,
+                            &assets,
+                            Some(&cas),
+                            &body,
+                        )
+                        .await
+                        .map(|json| ([(header::CONTENT_TYPE, "application/json")], json))
+                        .map_err(map_err)
+                    }
+                },
+            ),
+        );
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr: SocketAddr = admin_listener.local_addr().unwrap();
+    let admin_handle = nativelink_util::spawn!("dedup_admin_server", async move {
+        drop(axum::serve(admin_listener, app).await);
+    });
+
+    Ok(DedupAdminTestServer {
+        grpc_endpoint: format!("http://{grpc_addr}"),
+        admin_endpoint: format!("http://{admin_addr}/admin"),
+        content_slow: slow_mem,
+        asset_store: asset_mem,
+        _grpc_handle: grpc_handle,
+        _admin_handle: admin_handle,
+    })
+}
+
+#[nativelink_test]
+async fn cli_gc_executes_server_remove_dedup_gc_and_asset_sweep() -> Result<(), Error> {
+    let server = start_dedup_with_admin_server().await?;
+    let tmp = tempfile::tempdir().unwrap();
+    let cli = cli_binary_path();
+    let manifest_path = tmp.path().join("pins.json");
+
+    // Generate two 64 KiB pseudo-random artifacts sharing a 32 KiB prefix so
+    // FastCDC shares prefix chunks and creates distinct suffix chunks.
+    let mut prefix = vec![0_u8; 32 * 1024];
+    for (idx, byte) in prefix.iter_mut().enumerate() {
+        *byte = u8::try_from((idx.wrapping_mul(31).wrapping_add(17)) & 0xFF).unwrap();
+    }
+    let mut payload_a = prefix.clone();
+    payload_a.extend((0..32 * 1024).map(|i| u8::try_from((i * 7 + 3) & 0xFF).unwrap()));
+    let mut payload_b = prefix;
+    payload_b.extend((0..32 * 1024).map(|i| u8::try_from((i * 13 + 91) & 0xFF).unwrap()));
+
+    let file_a = tmp.path().join("baseline_a.bin");
+    let file_b = tmp.path().join("baseline_b.bin");
+    tokio::fs::write(&file_a, &payload_a).await.unwrap();
+    tokio::fs::write(&file_b, &payload_b).await.unwrap();
+
+    // Push both baselines via CLI into the dedup-backed server + manifest.
+    let push_a = run_cli(
+        &cli,
+        &[
+            "push",
+            file_a.to_str().unwrap(),
+            "--endpoint",
+            &server.grpc_endpoint,
+            "--instance-name",
+            "artifacts",
+            "--retention",
+            "permanent",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(
+        push_a.status.success(),
+        "push_a failed: {}",
+        String::from_utf8_lossy(&push_a.stderr)
+    );
+    let ref_a: ArtifactRef = String::from_utf8(push_a.stdout).unwrap().trim().parse()?;
+
+    let push_b = run_cli(
+        &cli,
+        &[
+            "push",
+            file_b.to_str().unwrap(),
+            "--endpoint",
+            &server.grpc_endpoint,
+            "--instance-name",
+            "artifacts",
+            "--retention",
+            "permanent",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(
+        push_b.status.success(),
+        "push_b failed: {}",
+        String::from_utf8_lossy(&push_b.stderr)
+    );
+    let ref_b: ArtifactRef = String::from_utf8(push_b.stdout).unwrap().trim().parse()?;
+
+    let chunks_before = server.content_slow.len_for_test();
+    assert!(chunks_before > 2);
+    assert_eq!(server.asset_store.len_for_test(), 2);
+
+    // Unpin `A` (marks expired in manifest AND expires Remote Asset on server).
+    let unpin_a = run_cli(
+        &cli,
+        &[
+            "unpin",
+            &format!("sha256:{}", ref_a.hash),
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--remote",
+            "--endpoint",
+            &server.grpc_endpoint,
+            "--instance-name",
+            "artifacts",
+        ],
+    )
+    .await;
+    assert!(
+        unpin_a.status.success(),
+        "unpin_a failed: {}",
+        String::from_utf8_lossy(&unpin_a.stderr)
+    );
+
+    // 1. Dry-run GC previews server removal, dedup GC, and asset sweep without
+    //    mutating CAS, chunks, Remote Asset store, or PinManifest.
+    let dry_out = run_cli(
+        &cli,
+        &[
+            "--json",
+            "gc",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--admin-endpoint",
+            &server.admin_endpoint,
+            "--store",
+            "CAS_ARTIFACTS_STORE",
+            "--instance-name",
+            "artifacts",
+            "--gc-dedup",
+            "--dedup-min-age",
+            "0s",
+            "--sweep-expired-assets",
+        ],
+    )
+    .await;
+    assert!(
+        dry_out.status.success(),
+        "dry gc failed: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["manifest_applied"], false);
+    assert_eq!(dry_json["server_remove"]["dry_run"], true);
+    assert_eq!(dry_json["server_remove"]["removed"], 1);
+    assert_eq!(dry_json["server_asset_sweep"]["dry_run"], true);
+    assert_eq!(dry_json["server_asset_sweep"]["expired_records"], 1);
+    assert_eq!(dry_json["server_asset_sweep"]["deleted_records"], 0);
+    assert_eq!(server.content_slow.len_for_test(), chunks_before);
+    assert_eq!(server.asset_store.len_for_test(), 2);
+
+    // 2. Failure atomicity: pointing `--store` at a non-existent store fails
+    //    WITHOUT pruning `PinManifest`.
+    let bad_apply = run_cli(
+        &cli,
+        &[
+            "gc",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--admin-endpoint",
+            &server.admin_endpoint,
+            "--store",
+            "NO_SUCH_STORE",
+            "--apply",
+        ],
+    )
+    .await;
+    assert!(!bad_apply.status.success());
+    let manifest_after_err = PinManifest::load_or_default(&manifest_path)?;
+    assert_eq!(manifest_after_err.entries.len(), 2);
+
+    // 3. Real `--apply` removes `A` from CAS_ARTIFACTS_STORE, reclaims `A`'s
+    //    unreferenced FastCDC chunks, sweeps `A`'s expired Remote Asset record,
+    //    and prunes `A` from PinManifest while keeping `B` fully intact.
+    let apply_out = run_cli(
+        &cli,
+        &[
+            "--json",
+            "gc",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--admin-endpoint",
+            &server.admin_endpoint,
+            "--store",
+            "CAS_ARTIFACTS_STORE",
+            "--instance-name",
+            "artifacts",
+            "--gc-dedup",
+            "--dedup-min-age",
+            "0s",
+            "--sweep-expired-assets",
+            "--apply",
+        ],
+    )
+    .await;
+    assert!(
+        apply_out.status.success(),
+        "apply gc failed: {}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let apply_json: serde_json::Value = serde_json::from_slice(&apply_out.stdout).unwrap();
+    assert_eq!(apply_json["manifest_applied"], true);
+    assert_eq!(apply_json["server_remove"]["removed"], 1);
+    assert!(
+        apply_json["server_dedup_gc"]["deleted_chunks"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(apply_json["server_asset_sweep"]["expired_records"], 1);
+    assert_eq!(apply_json["server_asset_sweep"]["deleted_records"], 1);
+
+    let live_chunks = usize::try_from(
+        apply_json["server_dedup_gc"]["live_chunks"]
+            .as_u64()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(server.content_slow.len_for_test(), live_chunks);
+    assert!(live_chunks < chunks_before);
+    assert_eq!(server.asset_store.len_for_test(), 1);
+
+    let manifest_after = PinManifest::load_or_default(&manifest_path)?;
+    assert_eq!(manifest_after.entries.len(), 1);
+    assert!(
+        manifest_after
+            .entries
+            .contains_key(&PinManifest::entry_key(&ref_b))
+    );
+
+    // Verify `A` is completely gone while `B` still downloads byte-for-byte.
+    let client = ArtifactClient::connect(
+        CasClientConfig::new(&server.grpc_endpoint, "artifacts"),
+        DiskCacheConfig::new(tmp.path().join("verify-cache"), 0),
+    )
+    .await?;
+    assert!(!client.cas().blob_exists(&ref_a).await?);
+    assert!(client.cas().blob_exists(&ref_b).await?);
+    let fetched_b = client.fetch(&ref_b, &FetchOptions::default()).await?;
+    assert_eq!(
+        tokio::fs::read(&fetched_b.materialized_path).await.unwrap(),
+        payload_b
+    );
+
+    // Direct `AdminClient` call confirms a follow-up sweep is cleanly empty.
+    let admin = AdminClient::new(&AdminClientConfig::new(&server.admin_endpoint))?;
+    let dedup_second = admin
+        .gc_dedup(
+            "CAS_ARTIFACTS_STORE",
+            AdminDedupGcOptions {
+                min_age_secs: 0,
+                dry_run: false,
+                max_deletions: 0,
+            },
+        )
+        .await?;
+    assert_eq!(dedup_second.unreferenced_chunks, 0);
+    assert_eq!(dedup_second.deleted_chunks, 0);
+
+    let asset_second = admin
+        .sweep_expired_assets(
+            "artifacts",
+            &AdminAssetSweepOptions {
+                dry_run: false,
+                remove_dangling_blobs: true,
+                cas_store: Some("CAS_ARTIFACTS_STORE".to_owned()),
+                max_deletions: 0,
+            },
+        )
+        .await?;
+    assert_eq!(asset_second.scanned_records, 1);
+    assert_eq!(asset_second.expired_records, 0);
+    assert_eq!(asset_second.dangling_records, 0);
+    assert_eq!(asset_second.deleted_records, 0);
 
     Ok(())
 }

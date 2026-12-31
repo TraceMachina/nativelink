@@ -542,6 +542,29 @@ impl PinManifest {
             self.entries.remove(&Self::entry_key(&record.artifact));
         }
     }
+
+    /// Removes entries in `plan.evictable` only if the current manifest entry
+    /// still has the same `pinned_at_unix_secs` and `expires_at_unix_secs` as
+    /// when `plan` was computed.
+    ///
+    /// Use this when network GC calls run between planning and persisting the
+    /// manifest so a concurrent `push` or `pin` that refreshed or extended a
+    /// baseline is not silently dropped. Returns the number of entries removed.
+    pub fn apply_eviction_plan_matching(&mut self, plan: &EvictionPlan) -> usize {
+        let mut removed = 0_usize;
+        for record in &plan.evictable {
+            let key = Self::entry_key(&record.artifact);
+            let still_matches = self.entries.get(&key).is_some_and(|current| {
+                current.pinned_at_unix_secs == record.pinned_at_unix_secs
+                    && current.expires_at_unix_secs == record.expires_at_unix_secs
+            });
+            if still_matches {
+                self.entries.remove(&key);
+                removed += 1;
+            }
+        }
+        removed
+    }
 }
 
 #[cfg(test)]

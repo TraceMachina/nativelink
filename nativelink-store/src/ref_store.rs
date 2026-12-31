@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use core::cell::UnsafeCell;
+use core::ops::Bound;
 use core::pin::Pin;
 use std::sync::{Arc, Weak};
 
@@ -77,6 +78,11 @@ impl RefStore {
             self.name
         ))
     }
+
+    /// Returns the resolved target store referenced by this `RefStore`.
+    pub fn underlying_store(&self) -> Result<&Store, Error> {
+        self.get_store()
+    }
 }
 
 #[async_trait]
@@ -120,6 +126,28 @@ impl StoreDriver for RefStore {
         self.get_store()?
             .as_store_driver_pin()
             .remove_cached(key)
+            .await
+    }
+
+    async fn list(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        self.get_store()?
+            .as_store_driver_pin()
+            .list(range, handler)
+            .await
+    }
+
+    async fn list_with_age(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey, Option<u64>) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        self.get_store()?
+            .as_store_driver_pin()
+            .list_with_age(range, handler)
             .await
     }
 

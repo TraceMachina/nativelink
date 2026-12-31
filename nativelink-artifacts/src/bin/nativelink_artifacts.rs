@@ -25,15 +25,18 @@ use std::time::SystemTime;
 
 use clap::{Args, Parser, Subcommand};
 use nativelink_artifacts::{
-    ArtifactClient, ArtifactRef, CasClient, CasClientConfig, DiskCache, DiskCacheConfig,
-    FetchOptions, HashAlgorithm, MaterializeMode, MigrateOptions, PinManifest, PushOptions,
-    RetentionPolicy, default_cache_dir, hash_file, parse_duration_spec,
+    AdminAssetSweepOptions, AdminAssetSweepReport, AdminClient, AdminClientConfig,
+    AdminDedupGcOptions, AdminDedupGcReport, AdminStoreRemoveReport, ArtifactClient, ArtifactRef,
+    CasClient, CasClientConfig, DiskCache, DiskCacheConfig, FetchOptions, HashAlgorithm,
+    MaterializeMode, MigrateOptions, PinManifest, PushOptions, RetentionPolicy, default_cache_dir,
+    hash_file, parse_duration_spec,
 };
 use nativelink_error::{Error, make_input_err};
 use serde::Serialize;
 
 const DEFAULT_ENDPOINT: &str = "grpc://127.0.0.1:50051";
 const DEFAULT_INSTANCE_NAME: &str = "artifacts";
+const DEFAULT_ARTIFACTS_STORE_NAME: &str = "CAS_ARTIFACTS_STORE";
 
 /// Default local TTL lease applied by `fetch` when returning a `path` or
 /// `symlink` pointing into the worker disk cache so concurrent GC does not
@@ -282,7 +285,7 @@ enum Command {
     },
 
     #[command(
-        about = "Run pin-aware GC on the worker local disk cache and/or plan backend eviction from a PinManifest"
+        about = "Run pin-aware GC on the worker local disk cache, plan/execute backend eviction from a PinManifest, and sweep server-side dedup chunks and expired Remote Assets"
     )]
     Gc {
         /// Optional worker-local disk cache directory to garbage-collect.
@@ -304,7 +307,50 @@ enum Command {
         /// evictable object keys.
         #[arg(long, default_value = "artifacts/")]
         key_prefix: String,
-        /// Persist the pruned manifest back to disk (otherwise dry-run for the
+        /// Optional `NativeLink` admin REST endpoint (env:
+        /// `NATIVELINK_ARTIFACTS_ADMIN_ENDPOINT`, e.g.
+        /// `http://127.0.0.1:50052/admin`) used to execute server-side store
+        /// deletion, `dedup` chunk GC, and Remote Asset expiration sweeps.
+        #[arg(long)]
+        admin_endpoint: Option<String>,
+        /// Optional API key sent in `x-nativelink-api-key` for admin requests
+        /// (env: `NATIVELINK_API_KEY`).
+        #[arg(long)]
+        admin_api_key: Option<String>,
+        /// Extra HTTP headers for `--admin-endpoint` (`Name: Value`),
+        /// repeatable.
+        #[arg(long = "admin-header")]
+        admin_headers: Vec<String>,
+        /// Named store on the `NativeLink` server to delete evictable manifest
+        /// digests from and run `--gc-dedup` against.
+        #[arg(long, default_value = DEFAULT_ARTIFACTS_STORE_NAME)]
+        store: String,
+        /// REAPI `instance_name` used for `--sweep-expired-assets` (env:
+        /// `NATIVELINK_ARTIFACTS_INSTANCE`, default: `artifacts`).
+        #[arg(long)]
+        instance_name: Option<String>,
+        /// Run chunk-aware mark-and-sweep GC on `--store`'s `DedupStore` via
+        /// `--admin-endpoint`.
+        #[arg(long)]
+        gc_dedup: bool,
+        /// Minimum chunk age grace period for `--gc-dedup` (e.g. `1h`, `15m`,
+        /// or `0s` for single-replica sweeps).
+        #[arg(long, default_value = "1h")]
+        dedup_min_age: String,
+        /// Sweep expired (and by default dangling) Remote Asset records for
+        /// `--instance-name` via `--admin-endpoint`.
+        #[arg(long)]
+        sweep_expired_assets: bool,
+        /// Skip checking for dangling Remote Asset blobs during
+        /// `--sweep-expired-assets` (only sweep records past `expire_at`).
+        #[arg(long)]
+        no_remove_dangling_assets: bool,
+        /// Optional cap on deletions per server-side `--gc-dedup` or
+        /// `--sweep-expired-assets` pass (`0` = unlimited).
+        #[arg(long, default_value_t = 0)]
+        max_deletions: usize,
+        /// Execute deletions against `--admin-endpoint` and persist the pruned
+        /// manifest back to disk (otherwise dry-run for both server GC and the
         /// manifest).
         #[arg(long)]
         apply: bool,
@@ -509,12 +555,44 @@ fn write_json<T: Serialize>(val: &T) -> Result<(), Error> {
     write_stdout(&encoded)
 }
 
+fn build_admin_config(
+    admin_endpoint: Option<String>,
+    admin_api_key: Option<String>,
+    admin_headers: &[String],
+) -> Result<Option<AdminClientConfig>, Error> {
+    let endpoint = admin_endpoint
+        .or_else(|| std::env::var("NATIVELINK_ARTIFACTS_ADMIN_ENDPOINT").ok())
+        .filter(|s| !s.trim().is_empty());
+    let Some(endpoint) = endpoint else {
+        return Ok(None);
+    };
+    let mut cfg = AdminClientConfig::new(endpoint);
+    if let Some(api_key) = admin_api_key
+        .or_else(|| std::env::var("NATIVELINK_API_KEY").ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        cfg.headers
+            .insert("x-nativelink-api-key".to_owned(), api_key);
+    }
+    for raw in admin_headers {
+        let (k, v) = parse_kv(raw, ':')?;
+        cfg.headers.insert(k, v);
+    }
+    Ok(Some(cfg))
+}
+
 #[derive(Serialize)]
 struct GcOutput {
     local_cache: Option<nativelink_artifacts::CacheGcReport>,
     manifest_retained_count: Option<usize>,
     manifest_evictable_keys: Vec<String>,
     manifest_applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_remove: Option<AdminStoreRemoveReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_dedup_gc: Option<AdminDedupGcReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_asset_sweep: Option<AdminAssetSweepReport>,
 }
 
 async fn run(cli: Cli) -> Result<(), Error> {
@@ -775,8 +853,34 @@ async fn run(cli: Cli) -> Result<(), Error> {
             manifest,
             keep_last,
             key_prefix,
+            admin_endpoint,
+            admin_api_key,
+            admin_headers,
+            store,
+            instance_name,
+            gc_dedup,
+            dedup_min_age,
+            sweep_expired_assets,
+            no_remove_dangling_assets,
+            max_deletions,
             apply,
         } => {
+            let admin_cfg = build_admin_config(admin_endpoint, admin_api_key, &admin_headers)?;
+            if (gc_dedup || sweep_expired_assets) && admin_cfg.is_none() {
+                return Err(make_input_err!(
+                    "--gc-dedup and --sweep-expired-assets require --admin-endpoint (or NATIVELINK_ARTIFACTS_ADMIN_ENDPOINT)"
+                ));
+            }
+            let dedup_min_age_secs = if gc_dedup {
+                parse_duration_spec(&dedup_min_age)?.as_secs()
+            } else {
+                0
+            };
+            let admin_client = admin_cfg.as_ref().map(AdminClient::new).transpose()?;
+            let resolved_instance = instance_name
+                .or_else(|| std::env::var("NATIVELINK_ARTIFACTS_INSTANCE").ok())
+                .unwrap_or_else(|| DEFAULT_INSTANCE_NAME.to_owned());
+
             let now = SystemTime::now();
             let local_cache = if let Some(dir) = cache_dir {
                 let cache = DiskCache::new(DiskCacheConfig::new(dir, max_cache_bytes))?;
@@ -785,33 +889,110 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 None
             };
 
-            let (manifest_retained_count, manifest_evictable_keys, manifest_applied) =
-                if let Some(manifest_path) = manifest {
-                    let (retained_count, evictable_keys, applied) =
-                        PinManifest::update_locked(&manifest_path, |m| {
-                            let plan = m.plan_eviction(now, keep_last);
-                            let retained_count = plan.retained.len();
-                            let evictable_keys = plan
-                                .evictable
-                                .iter()
-                                .map(|rec| rec.object_store_key(&key_prefix))
-                                .collect();
-                            let should_apply = apply && !plan.evictable.is_empty();
-                            if should_apply {
-                                m.apply_eviction_plan(&plan);
-                            }
-                            Ok((should_apply, (retained_count, evictable_keys, should_apply)))
-                        })?;
-                    (Some(retained_count), evictable_keys, applied)
-                } else {
-                    (None, Vec::new(), false)
-                };
+            let manifest_plan = if let Some(manifest_path) = &manifest {
+                let loaded = PinManifest::load_or_default(manifest_path)?;
+                let plan = loaded.plan_eviction(now, keep_last);
+                if admin_client.is_some()
+                    && let Some(missing) = plan
+                        .evictable
+                        .iter()
+                        .find(|rec| rec.artifact.size_bytes.is_none())
+                {
+                    return Err(make_input_err!(
+                        "Manifest entry '{}' is missing size_bytes and cannot be removed via --admin-endpoint",
+                        missing.artifact
+                    ));
+                }
+                Some(plan)
+            } else {
+                None
+            };
+
+            let manifest_retained_count = manifest_plan.as_ref().map(|plan| plan.retained.len());
+            let manifest_evictable_keys: Vec<String> = manifest_plan
+                .as_ref()
+                .map(|plan| {
+                    plan.evictable
+                        .iter()
+                        .map(|rec| rec.object_store_key(&key_prefix))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut server_remove = None;
+            let mut server_dedup_gc = None;
+            let mut server_asset_sweep = None;
+
+            if let Some(admin) = &admin_client {
+                let dry_run = !apply;
+                if let Some(plan) = &manifest_plan
+                    && !plan.evictable.is_empty()
+                {
+                    let artifacts: Vec<ArtifactRef> = plan
+                        .evictable
+                        .iter()
+                        .map(|rec| rec.artifact.clone())
+                        .collect();
+                    server_remove = Some(
+                        admin
+                            .remove_store_digests(&store, &artifacts, dry_run)
+                            .await?,
+                    );
+                }
+                if gc_dedup {
+                    server_dedup_gc = Some(
+                        admin
+                            .gc_dedup(
+                                &store,
+                                AdminDedupGcOptions {
+                                    min_age_secs: dedup_min_age_secs,
+                                    dry_run,
+                                    max_deletions,
+                                },
+                            )
+                            .await?,
+                    );
+                }
+                if sweep_expired_assets {
+                    server_asset_sweep = Some(
+                        admin
+                            .sweep_expired_assets(
+                                &resolved_instance,
+                                &AdminAssetSweepOptions {
+                                    dry_run,
+                                    remove_dangling_blobs: !no_remove_dangling_assets,
+                                    cas_store: Some(store.clone()),
+                                    max_deletions,
+                                },
+                            )
+                            .await?,
+                    );
+                }
+            }
+
+            // Only prune the manifest AFTER any server-side deletions succeed,
+            // matching exact planned timestamps so concurrent re-pins are kept.
+            let manifest_applied = if apply
+                && let Some(manifest_path) = &manifest
+                && let Some(plan) = &manifest_plan
+                && !plan.evictable.is_empty()
+            {
+                PinManifest::update_locked(manifest_path, |m| {
+                    let removed = m.apply_eviction_plan_matching(plan);
+                    Ok((removed > 0, removed > 0))
+                })?
+            } else {
+                false
+            };
 
             let out = GcOutput {
                 local_cache,
                 manifest_retained_count,
                 manifest_evictable_keys,
                 manifest_applied,
+                server_remove,
+                server_dedup_gc,
+                server_asset_sweep,
             };
             if cli.json {
                 write_json(&out)?;
@@ -828,6 +1009,37 @@ async fn run(cli: Cli) -> Result<(), Error> {
                         local.protected_leases,
                         local.orphaned_tmp_files,
                         local.orphaned_tmp_bytes
+                    ))?;
+                }
+                if let Some(rem) = &out.server_remove {
+                    write_stdout(&format!(
+                        "server_remove store={} requested={} removed={} not_found={} dry_run={}",
+                        rem.store, rem.requested, rem.removed, rem.not_found, rem.dry_run
+                    ))?;
+                }
+                if let Some(dedup) = &out.server_dedup_gc {
+                    write_stdout(&format!(
+                        "server_dedup_gc scanned_indexes={} live_chunks={} candidate_chunks={} unreferenced_chunks={} deleted_chunks={} deleted_bytes={} skipped_in_flight={} skipped_min_age={} dry_run={}",
+                        dedup.scanned_indexes,
+                        dedup.live_chunks,
+                        dedup.candidate_chunks,
+                        dedup.unreferenced_chunks,
+                        dedup.deleted_chunks,
+                        dedup.deleted_bytes,
+                        dedup.skipped_in_flight,
+                        dedup.skipped_min_age,
+                        dedup.dry_run
+                    ))?;
+                }
+                if let Some(sweep) = &out.server_asset_sweep {
+                    write_stdout(&format!(
+                        "server_asset_sweep scanned_records={} expired_records={} dangling_records={} deleted_records={} decode_errors={} dry_run={}",
+                        sweep.scanned_records,
+                        sweep.expired_records,
+                        sweep.dangling_records,
+                        sweep.deleted_records,
+                        sweep.decode_errors,
+                        sweep.dry_run
                     ))?;
                 }
             }
