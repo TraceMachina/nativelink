@@ -1,6 +1,6 @@
 ---
 title: Open source and Enterprise
-description: What the open-source distribution actually contains, which three modules are licensed differently, why nothing in the binary enforces that, and what the paid tiers are for.
+description: What the open-source distribution actually contains, which four modules are licensed differently, why nothing in the binary enforces that, and what the paid tiers are for.
 ---
 
 {/* archetype: reference. See /web/apps/docs/templates/reference.mdx */}
@@ -27,14 +27,16 @@ The whole of NativeLink is in the public repository. No separate
 feature flag that divides them. What differs between the free and paid product
 is the *licence you hold*, not the *code you run*.
 
-Three modules inside that one codebase carry a different licence from the rest.
-All three are compiled into every binary, two of them are active by default,
-and nothing checks whether you are entitled to any of them.
+Four modules inside that codebase carry a different licence from the rest.
+Three of them (`metrics`, `persistent workers`, and `worker affinity`) are
+compiled into every `nativelink` server binary, two of those are active by
+default, the fourth (`nativelink-artifacts`) is a standalone workspace crate
+and CLI, and nothing checks whether you are entitled to any of them.
 
 | Question | Answer |
 | --- | --- |
 | What licence covers most of the code? | `FSL-1.1-Apache-2.0`, the Functional Source License, converting to Apache 2.0 two years after each version ships |
-| What covers the rest? | Business Source License 1.1, on three modules: metrics, persistent workers and worker affinity |
+| What covers the rest? | Business Source License 1.1, on four modules: metrics, persistent workers, worker affinity, and `nativelink-artifacts` |
 | Does the binary enforce the split? | No. No licence key, no check, no gate, no feature flag |
 | Is the free build limited in size, workers, or team? | No |
 | Does it contact Trace Machina? | No |
@@ -70,14 +72,16 @@ service is what the licence is written to prevent.
 
 ## The Business Source Licensed modules [#the-business-source-licensed-modules]
 
-Seven files in the tree carry a Business Source License 1.1 header instead of
-the repository licence. They form three modules:
+Four modules in the tree carry a Business Source License 1.1 header instead of
+the repository licence (seven files in the core server crates plus the
+standalone `nativelink-artifacts` crate):
 
 | Module | Files | What it is |
 | --- | --- | --- |
 | Metrics | `nativelink-util/src/metrics.rs` | Every OpenTelemetry instrument NativeLink declares: the cache counters and histograms, the execution stage and result metrics, and the attribute sets attached to them |
 | Persistent workers | `nativelink-worker/src/persistent_worker/{mod,pool,live_worker,exec_root,protocol}.rs` | Bazel's persistent-worker protocol: keeping a compiler process warm across actions instead of starting one per action |
 | Worker affinity | `nativelink-scheduler/src/worker_affinity.rs`, `nativelink-scheduler/tests/worker_affinity_test.rs` | Scheduling an action with large inputs back onto the few workers that already hold them, instead of downloading the inputs again elsewhere |
+| Artifacts | `nativelink-artifacts/` (entire crate, CLI, tests, and Bazel examples) | Standalone library and CLI for large checksum-addressed artifacts with worker-local disk caching, explicit retention, and HTTP/Artifactory migration on top of NativeLink CAS |
 
 Their headers say the same thing, verbatim:
 
@@ -101,12 +105,14 @@ shared, production or commercial setting depends on a separate agreement.
 <Callout type="warn" title="No licence check exists anywhere in the codebase">
   No licence key field exists in the configuration schema. No startup
   validation reads one. No runtime gate wraps any of the modules. Searching
-  the whole tree for enforcement turns up exactly seven hits: the seven header
-  comments listed above, and nothing else. All three modules are compiled
-  unconditionally; metrics and persistent workers run by default, and worker
-  affinity runs as soon as it is configured. **You can be out of compliance
-  without ever seeing an error, a warning, or a log line.** The boundary here
-  is legal, not technical, and the software will not help you find it.
+  the whole tree for enforcement turns up only the Business Source License
+  header comments in the four modules listed above, and nothing else. The
+  three server modules are compiled unconditionally into `nativelink` (metrics
+  and persistent workers run by default, and worker affinity runs as soon as
+  it is configured), and `nativelink-artifacts` builds and runs without a
+  licence check as well. **You can be out of compliance without ever seeing an
+  error, a warning, or a log line.** The boundary here is legal, not
+  technical, and the software will not help you find it.
 </Callout>
 
 This is not an oversight to route around. It is the reason this page exists:
@@ -208,6 +214,17 @@ slow fetch fades. Smaller actions are matched exactly as without the block. The 
 counter, labelled by `outcome` (`warm`, `filled`, `deferred`, `fell_back`),
 shows what it is doing.
 
+### Artifacts is a standalone crate and CLI [#artifacts-is-a-standalone-crate-and-cli]
+
+Unlike the three modules above, `nativelink-artifacts` is not linked into the
+`nativelink` server binary. It is a standalone workspace crate and CLI binary
+(`nativelink-artifacts/`) that layers a worker-local disk cache, streaming
+REAPI transfers, explicit retention manifests, and optional HTTP/Artifactory
+migration on top of NativeLink's REAPI v2 CAS and Remote Asset services.
+Running the server without building or invoking `nativelink-artifacts` never
+touches this module; building or deploying `nativelink-artifacts` in a shared,
+production, or commercial setting requires a Business Source License agreement.
+
 ## What the open-source build does not limit [#what-the-open-source-build-does-not-limit]
 
 Nothing in the code artificially constrains scale. Specifically, there is no
@@ -235,7 +252,7 @@ The honest answer, from inside this repository, is that the paid tier is not
 a different codebase, so this documentation cannot enumerate its feature list
 by reading the source. What can be said accurately:
 
-It carries the licence for the three Business Source modules in shared,
+It carries the licence for the four Business Source modules in shared,
 production and commercial settings, which for most teams running metrics-driven
 operations is the substantive difference, since as shown above there is no way
 to run without touching that module.
@@ -281,10 +298,11 @@ status to print.
   <Accordion title="Can I run NativeLink commercially for free?" id="can-i-run-nativelink-commercially-for-free">
     Running it as your own build infrastructure is internal use, which the
     Functional Source License permits regardless of whether your company is
-    commercial. The separate question is the three Business Source modules:
+    commercial. The separate question is the four Business Source modules:
     metrics in a shared or production setting needs a licence, and metrics
     cannot be switched off. Worker affinity needs one as soon as you
-    configure it. Read the
+    configure it, and `nativelink-artifacts` needs one if you adopt that
+    crate or CLI. Read the
     [licence page](https://nativelink.com/license) against your actual
     situation rather than inferring from this summary.
   </Accordion>
@@ -312,9 +330,9 @@ status to print.
   <Accordion title="Is there a feature I can only get by paying?" id="is-there-a-feature-i-can-only-get-by-paying">
     Not in the binary. Every code path in the open-source distribution runs in
     the open-source distribution; that is the point of the section above about
-    enforcement. What you buy is the entitlement to three of those paths in
-    settings the Business Source License restricts, plus the managed service
-    and support that sit outside the repository entirely.
+    enforcement. What you buy is the entitlement to the four Business Source
+    modules in settings the Business Source License restricts, plus the managed
+    service and support that sit outside the repository entirely.
   </Accordion>
 </Accordions>
 
