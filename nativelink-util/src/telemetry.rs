@@ -532,6 +532,93 @@ impl<S> OtlpMiddleware<S> {
     }
 }
 
+/// Wraps a response body so `rpc.server.duration` records the true `grpc-status`
+/// from HTTP/2 trailers (when present) and full streaming duration.
+#[derive(Debug)]
+pub struct RpcMetricsBody<B> {
+    inner: B,
+    route: String,
+    started: std::time::Instant,
+    status: i32,
+    recorded: bool,
+}
+
+impl<B> RpcMetricsBody<B> {
+    const fn new(
+        inner: B,
+        route: String,
+        started: std::time::Instant,
+        initial_status: i32,
+    ) -> Self {
+        Self {
+            inner,
+            route,
+            started,
+            status: initial_status,
+            recorded: false,
+        }
+    }
+
+    fn record_once(&mut self) {
+        if !self.recorded {
+            self.recorded = true;
+            record_rpc_served(
+                &self.route,
+                self.status,
+                self.started.elapsed().as_secs_f64(),
+            );
+        }
+    }
+}
+
+impl<B> Drop for RpcMetricsBody<B> {
+    fn drop(&mut self) {
+        self.record_once();
+    }
+}
+
+impl<B> hyper::body::Body for RpcMetricsBody<B>
+where
+    B: hyper::body::Body + Unpin,
+{
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match core::pin::Pin::new(&mut this.inner).poll_frame(cx) {
+            core::task::Poll::Pending => core::task::Poll::Pending,
+            core::task::Poll::Ready(Some(Ok(frame))) => {
+                if let Some(trailers) = frame.trailers_ref()
+                    && let Some(trailer_status) = parse_grpc_status(trailers)
+                {
+                    this.status = trailer_status;
+                }
+                core::task::Poll::Ready(Some(Ok(frame)))
+            }
+            core::task::Poll::Ready(Some(Err(err))) => {
+                this.record_once();
+                core::task::Poll::Ready(Some(Err(err)))
+            }
+            core::task::Poll::Ready(None) => {
+                this.record_once();
+                core::task::Poll::Ready(None)
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 impl<S, ReqBody, ResBody> tower::Service<hyper::http::Request<ReqBody>> for OtlpMiddleware<S>
 where
     S: tower::Service<hyper::http::Request<ReqBody>, Response = Response<ResBody>>
@@ -540,9 +627,9 @@ where
         + 'static,
     S::Future: Send + 'static,
     ReqBody: core::fmt::Debug + Send + 'static,
-    ResBody: From<String> + Send + 'static + Default,
+    ResBody: hyper::body::Body + From<String> + Send + Unpin + 'static + Default,
 {
-    type Response = S::Response;
+    type Response = Response<RpcMetricsBody<ResBody>>;
     type Error = S::Error;
     type Future = futures::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
@@ -583,10 +670,13 @@ where
             .map(|value| value.as_str().to_string())
             .unwrap_or_default();
 
+        let route = req.uri().path().to_string();
+        let started = std::time::Instant::now();
+
         if identity.is_empty() {
             if self.identity_required {
                 return Box::pin(async move {
-                    Ok(tonic::Status::failed_precondition(
+                    let resp = tonic::Status::failed_precondition(
                         r"
 
 NativeLink instance configured to require this OpenTelemetry Baggage header:
@@ -595,7 +685,9 @@ NativeLink instance configured to require this OpenTelemetry Baggage header:
 
 ",
                     )
-                    .into_http())
+                    .into_http();
+                    let initial_status = grpc_status_of(resp.headers());
+                    Ok(resp.map(|body| RpcMetricsBody::new(body, route, started, initial_status)))
                 });
             }
         } else {
@@ -624,35 +716,27 @@ NativeLink instance configured to require this OpenTelemetry Baggage header:
 
         let cx = cx.with_value(client_headers);
         // Rate, errors and latency for every gRPC service, taken here because
-        // this layer already wraps all of them.
-        let route = req.uri().path().to_string();
-        let started = std::time::Instant::now();
+        // this layer already wraps all of them. Wrapping the response body lets
+        // us capture `grpc-status` from HTTP/2 trailers on streaming RPCs too.
         Box::pin(async move {
-            let result = inner.call(req).with_context(cx).await;
-            if let Ok(response) = &result {
-                record_rpc_served(
-                    &route,
-                    grpc_status_of(response.headers()),
-                    started.elapsed().as_secs_f64(),
-                );
-            }
-            result
+            let response = inner.call(req).with_context(cx).await?;
+            let initial_status = grpc_status_of(response.headers());
+            Ok(response.map(|body| RpcMetricsBody::new(body, route, started, initial_status)))
         })
     }
 }
 
-/// Reads the gRPC status from a response.
-///
-/// Tonic puts `grpc-status` in the headers when it fails before streaming and
-/// in the trailers otherwise. Trailers are not available here without
-/// consuming the body, so a call that got far enough to stream is reported as
-/// OK. Transport-level failures never reach this point at all.
-fn grpc_status_of(headers: &hyper::http::HeaderMap) -> i32 {
+/// Extracts `grpc-status` from a header or trailer map if present and valid.
+fn parse_grpc_status(headers: &hyper::http::HeaderMap) -> Option<i32> {
     headers
         .get("grpc-status")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<i32>().ok())
-        .unwrap_or(0)
+}
+
+/// Reads the gRPC status from response headers, defaulting to `0` (`OK`).
+fn grpc_status_of(headers: &hyper::http::HeaderMap) -> i32 {
+    parse_grpc_status(headers).unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Copy)]

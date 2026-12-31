@@ -109,16 +109,18 @@ pub enum WireFormat {
 }
 
 impl WireFormat {
-    /// Parse the execution-requirement value. Bazel accepts only "proto" and
-    /// "json"; anything else is an error.
+    /// Parse the execution-requirement value, in any case. Bazel accepts
+    /// only "proto" and "json"; anything else is an error.
     pub fn parse(s: &str) -> Result<Self, Error> {
-        match s {
-            "proto" => Ok(Self::Proto),
-            "json" => Ok(Self::Json),
-            other => Err(make_err!(
+        if s.eq_ignore_ascii_case("proto") {
+            Ok(Self::Proto)
+        } else if s.eq_ignore_ascii_case("json") {
+            Ok(Self::Json)
+        } else {
+            Err(make_err!(
                 Code::InvalidArgument,
-                "Unsupported requires-worker-protocol value: {other:?}; expected 'proto' or 'json'"
-            )),
+                "Unsupported persistent worker protocol: {s:?}; expected 'proto' or 'json'"
+            ))
         }
     }
 }
@@ -244,6 +246,8 @@ mod tests {
     fn parse_wire_format() {
         assert_eq!(WireFormat::parse("proto").unwrap(), WireFormat::Proto);
         assert_eq!(WireFormat::parse("json").unwrap(), WireFormat::Json);
+        assert_eq!(WireFormat::parse("JSON").unwrap(), WireFormat::Json);
+        assert_eq!(WireFormat::parse("Proto").unwrap(), WireFormat::Proto);
         assert!(WireFormat::parse("xml").is_err());
     }
 

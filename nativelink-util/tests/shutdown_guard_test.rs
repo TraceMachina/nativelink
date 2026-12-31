@@ -63,3 +63,57 @@ async fn a_guard_received_over_a_broadcast_holds_the_wait() {
         .await
         .expect("wait_for should return once the listener drops its guard");
 }
+
+/// Shutdown tiers must wake strictly in order:
+/// `LeastImportant -> P2 -> P1 -> P0`.
+#[nativelink_test]
+async fn priority_tiers_drain_strictly_in_order() {
+    let mut p0_guard = ShutdownGuard::default();
+    let mut p1_guard = p0_guard.clone();
+    let mut p2_guard = p0_guard.clone();
+    let least_guard = p0_guard.clone();
+
+    let p2_task = tokio::spawn(async move {
+        p2_guard.wait_for(Priority::P2).await;
+        p2_guard
+    });
+    let p1_task = tokio::spawn(async move {
+        p1_guard.wait_for(Priority::P1).await;
+        p1_guard
+    });
+    let p0_task = tokio::spawn(async move {
+        p0_guard.wait_for(Priority::P0).await;
+    });
+
+    // Give tasks a chance to promote their guards.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!p2_task.is_finished(), "P2 must wait for LeastImportant");
+    assert!(!p1_task.is_finished(), "P1 must wait for P2");
+    assert!(!p0_task.is_finished(), "P0 must wait for P1");
+
+    // Dropping LeastImportant wakes P2 only (P1 and P0 remain blocked while P2 holds its guard).
+    drop(least_guard);
+    let p2_held = tokio::time::timeout(Duration::from_secs(1), p2_task)
+        .await
+        .expect("P2 should wake once LeastImportant drops")
+        .expect("p2 task join");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!p1_task.is_finished(), "P1 must wait while P2 holds guard");
+    assert!(!p0_task.is_finished(), "P0 must wait while P2 holds guard");
+
+    // Dropping P2 wakes P1 only (P0 remains blocked while P1 holds its guard).
+    drop(p2_held);
+    let p1_held = tokio::time::timeout(Duration::from_secs(1), p1_task)
+        .await
+        .expect("P1 should wake once P2 drops")
+        .expect("p1 task join");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!p0_task.is_finished(), "P0 must wait while P1 holds guard");
+
+    // Dropping P1 wakes P0.
+    drop(p1_held);
+    tokio::time::timeout(Duration::from_secs(1), p0_task)
+        .await
+        .expect("P0 should wake once P1 drops")
+        .expect("p0 task join");
+}

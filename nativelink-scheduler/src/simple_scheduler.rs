@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -21,7 +22,7 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{Future, FutureExt, StreamExt, future};
-use nativelink_config::schedulers::SimpleSpec;
+use nativelink_config::schedulers::{ExpiringRequirement, SimpleSpec};
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::{MetricsComponent, RootMetricsComponent};
 use nativelink_proto::com::github::trace_machina::nativelink::events::{
@@ -240,7 +241,8 @@ pub struct SimpleScheduler {
     /// workers it failed on were free here, may be offered to one of them:
     /// `AVOID_FALLBACK_AFTER` after its requeue; or, under worker affinity,
     /// when the earliest action waiting for a worker that holds its inputs
-    /// may go to any worker. The matching task wakes for it, so that
+    /// may go to any worker; or when an expiring requirement of an action
+    /// left queued lapses. The matching task wakes for it, so that
     /// fallback does not wait on some other event.
     avoid_fallback_due: Mutex<Option<SystemTime>>,
 
@@ -251,6 +253,9 @@ pub struct SimpleScheduler {
     /// typed set. Cleared when full rather than evicted, like
     /// `static_verdicts`.
     typed_properties: Mutex<HashMap<u64, PlatformProperties>>,
+
+    /// Property requirements a queued action drops once it has waited.
+    expiring_requirements: Vec<ExpiringRequirement>,
 
     /// The number of unsatisfiable actions still queued at the end of the last
     /// matching pass, used to size the next pass's per-pass fail cap so a large
@@ -313,6 +318,42 @@ fn typed_properties_for(
     }
     cache.insert(key, typed.clone());
     Ok(typed)
+}
+
+/// The raw properties a pass matches an action on: a pair an expiring
+/// requirement names is left out once the action has `waited` that long.
+/// Also how long until the next pair still in force lapses.
+fn properties_in_force<'a>(
+    raw: &'a HashMap<String, String>,
+    expiring: &[ExpiringRequirement],
+    waited: Duration,
+) -> (Cow<'a, HashMap<String, String>>, Option<Duration>) {
+    let mut in_force = Cow::Borrowed(raw);
+    let mut lapses_in: Option<Duration> = None;
+    for requirement in expiring {
+        let Some(value) = raw.get(&requirement.name) else {
+            continue;
+        };
+        if requirement.value.as_ref().is_some_and(|only| only != value) {
+            continue;
+        }
+        let left = Duration::from_secs(requirement.after_s).saturating_sub(waited);
+        if left.is_zero() {
+            in_force.to_mut().remove(&requirement.name);
+        } else {
+            lapses_in = Some(lapses_in.map_or(left, |sooner| sooner.min(left)));
+        }
+    }
+    (in_force, lapses_in)
+}
+
+/// When to wake for a requirement that lapses `left` after `now`: the next
+/// whole second, so that the lapses of a burst queued over a minute cost a
+/// pass a second rather than one each.
+fn lapse_wake(now: SystemTime, left: Duration) -> Option<SystemTime> {
+    let due = now.checked_add(left)?.duration_since(UNIX_EPOCH).ok()?;
+    let secs = due.as_secs() + u64::from(due.subsec_nanos() > 0);
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
 impl SimpleScheduler {
@@ -387,6 +428,28 @@ impl SimpleScheduler {
             .filter_operations_tracked(filter)
             .await
             .err_tip(|| "In SimpleScheduler::get_queued_operations getting filter result")
+    }
+
+    /// An action's properties with every expiring pair left out, and why no
+    /// worker could run it so, if none could.
+    async fn lapsed_verdict(
+        &self,
+        raw: &HashMap<String, String>,
+        now: SystemTime,
+    ) -> Option<(PlatformProperties, Arc<UnsatisfiableReason>)> {
+        let (lapsed, _) = properties_in_force(raw, &self.expiring_requirements, Duration::MAX);
+        // A subset of pairs the pass has already typed, so this cannot fail.
+        let typed = typed_properties_for(
+            &self.typed_properties,
+            &self.platform_property_manager,
+            &lapsed,
+        )
+        .ok()?;
+        let reason = self
+            .worker_scheduler
+            .unsatisfiable_reason(&typed, now)
+            .await?;
+        Some((typed, reason))
     }
 
     pub async fn do_try_match_for_test(&self) -> Result<(), Error> {
@@ -476,7 +539,7 @@ impl SimpleScheduler {
 
     /// How long until a pass should run without being told to: for an
     /// unsatisfiable or a no-worker shape, or for an action whose avoidance
-    /// fallback comes due, whichever comes first.
+    /// fallback or expiring requirement comes due, whichever comes first.
     fn next_wake(&self, now: SystemTime) -> Option<Duration> {
         let unsatisfiable = self.unsatisfiable_tracker.lock().next_deadline(now);
         let no_worker = self
@@ -622,6 +685,9 @@ impl SimpleScheduler {
             queued_since: SystemTime,
             /// The action's worker affinity key, when affinity is on.
             affinity_key: Option<SketchKey>,
+            /// How long until an expiring requirement still in force for
+            /// it lapses.
+            requirement_lapses_in: Option<Duration>,
         }
 
         /// Reads what matching needs of a listed action. `None` when the
@@ -634,6 +700,8 @@ impl SimpleScheduler {
             action_state_result: Box<dyn ActionStateResult>,
             platform_property_manager: &PlatformPropertyManager,
             typed_properties: &Mutex<HashMap<u64, PlatformProperties>>,
+            expiring_requirements: &[ExpiringRequirement],
+            now: SystemTime,
             worker_affinity: bool,
         ) -> Result<Option<Loaded>, Error> {
             let (action_info, maybe_origin_metadata) =
@@ -663,12 +731,17 @@ impl SimpleScheduler {
                     }
                 };
 
-            let platform_properties = typed_properties_for(
-                typed_properties,
-                platform_property_manager,
+            let (in_force, requirement_lapses_in) = properties_in_force(
                 &action_info.platform_properties,
-            )
-            .err_tip(|| "Failed to make platform properties in SimpleScheduler::do_try_match")?;
+                expiring_requirements,
+                now.duration_since(action_info.insert_timestamp)
+                    .unwrap_or_default(),
+            );
+            let platform_properties =
+                typed_properties_for(typed_properties, platform_property_manager, &in_force)
+                    .err_tip(
+                        || "Failed to make platform properties in SimpleScheduler::do_try_match",
+                    )?;
 
             // One read of the record for what the pass needs of it.
             let facts = action_state_result
@@ -691,6 +764,7 @@ impl SimpleScheduler {
                 avoid_nodes: facts.avoid_node_names,
                 queued_since,
                 affinity_key,
+                requirement_lapses_in,
             }))
         }
 
@@ -1099,6 +1173,9 @@ impl SimpleScheduler {
         // it, requeues included: the pass already reads every queued action,
         // so the ages cost nothing more from the store.
         let mut queued_ages = AgeBuckets::default();
+        // How long until the first expiring requirement keeping an action
+        // queued lapses.
+        let mut requirement_lapses_in: Option<Duration> = None;
         loop {
             let action_state_result = tokio::select! {
                 biased;
@@ -1117,6 +1194,8 @@ impl SimpleScheduler {
                     action_state_result,
                     self.platform_property_manager.as_ref(),
                     &self.typed_properties,
+                    &self.expiring_requirements,
+                    unsatisfiable_pass.now,
                     worker_affinity,
                 ))
                 .await;
@@ -1189,6 +1268,14 @@ impl SimpleScheduler {
                 );
             };
 
+            if !matches!(
+                outcome,
+                MatchOutcome::Matched(_) | MatchOutcome::NoWorkersConnected
+            ) && let Some(left) = loaded.requirement_lapses_in
+            {
+                requirement_lapses_in =
+                    Some(requirement_lapses_in.map_or(left, |sooner| sooner.min(left)));
+            }
             match outcome {
                 MatchOutcome::Matched(worker_id) => {
                     let reservation = reservation.expect("a matched worker is reserved");
@@ -1239,14 +1326,35 @@ impl SimpleScheduler {
                     }
                 }
                 MatchOutcome::Unsatisfiable(reason) => {
+                    // An expiring requirement never fails an action by
+                    // itself: while one holds, judge the form it lapses to.
+                    let lapsed = if loaded.requirement_lapses_in.is_some() {
+                        let (lapsed, completed) = dispatches
+                            .while_waiting(self.lapsed_verdict(
+                                &loaded.action_info.inner.platform_properties,
+                                unsatisfiable_pass.now,
+                            ))
+                            .await;
+                        result = result.merge(completed);
+                        let Some(lapsed) = lapsed else {
+                            continue;
+                        };
+                        Some(lapsed)
+                    } else {
+                        None
+                    };
+                    let (platform_properties, reason) = lapsed.as_ref().map_or(
+                        (&loaded.action_info.platform_properties, &reason),
+                        |(properties, reason)| (properties, reason),
+                    );
                     let (failed, completed) = dispatches
                         .while_waiting(handle_unsatisfiable(
                             loaded.action_state_result.as_ref(),
                             matching_engine_state_manager,
                             workers,
-                            &loaded.action_info.platform_properties,
+                            platform_properties,
                             loaded.action_info.inner.insert_timestamp,
-                            &reason,
+                            reason,
                             &unsatisfiable_pass,
                         ))
                         .await;
@@ -1279,14 +1387,16 @@ impl SimpleScheduler {
         // AVOID_FALLBACK_AFTER (RFC-0017). Nothing else need happen by
         // then, so the pass arranges the wake-up for the earliest one.
         // An action left waiting for a worker that holds its inputs (worker
-        // affinity) may go to any worker once its wait is over; the same
-        // wake-up serves it.
+        // affinity) may go to any worker once its wait is over, and so may
+        // an action whose expiring requirement lapses; the same wake-up
+        // serves both.
         *self.avoid_fallback_due.lock() = parked
             .queue
             .iter()
             .filter(|(_, loaded)| !loaded.avoid.is_empty() || !loaded.avoid_nodes.is_empty())
             .filter_map(|(_, loaded)| loaded.queued_since.checked_add(AVOID_FALLBACK_AFTER))
             .chain(parked.affinity_due)
+            .chain(requirement_lapses_in.and_then(|left| lapse_wake(unsatisfiable_pass.now, left)))
             .min();
         // If the listing read the whole queue without dropping rows or
         // erroring, any held action the pass did not meet is gone and its hold
@@ -1960,6 +2070,7 @@ impl SimpleScheduler {
                 task_fleet_exchange_spawn,
                 worker_match_logging_interval,
                 typed_properties: Mutex::new(HashMap::new()),
+                expiring_requirements: spec.expiring_requirements.clone(),
                 unsatisfiable_tracker: Mutex::new(UnsatisfiableTracker::new(
                     unsatisfiable_action_timeout,
                 )),

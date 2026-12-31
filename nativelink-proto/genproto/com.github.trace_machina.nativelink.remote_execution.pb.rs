@@ -234,6 +234,11 @@ pub struct ActionResourceUsage {
     /// / that does.
     #[prost(uint64, tag = "16")]
     pub peak_gpu_memory_kb: u64,
+    /// / The action ran in a persistent worker process that served others
+    /// / before it: `peak_memory_kb` is that whole process, not what this
+    /// / action added to it.
+    #[prost(bool, tag = "17")]
+    pub pooled: bool,
 }
 /// / One attempt at an action ended without the result it was run for.
 /// / Published as an origin event whose parent is the attempt's
@@ -556,8 +561,8 @@ pub enum AttemptEndReason {
     WorkerLost = 1,
     /// / The scheduler's executing sweep timed it out: past `Action.timeout`
     /// / plus the grace a live worker has to report, or no update from the
-    /// / worker for too long. A command past its timeout on a live worker
-    /// / comes back as a result and is not an ended attempt.
+    /// / worker for too long. A command past its timeout on a live worker is
+    /// / `COMMAND_TIMEOUT`.
     Timeout = 2,
     /// / Killed for memory and requeued with a larger reservation.
     OutOfMemory = 3,
@@ -576,6 +581,9 @@ pub enum AttemptEndReason {
     /// / The worker finished it but the scheduler could not store the result,
     /// / so the executing sweep requeued it.
     LostResult = 9,
+    /// / The command ran past its own timeout on a live worker, which killed
+    /// / it and returned the result: the command's doing, not the platform's.
+    CommandTimeout = 10,
 }
 impl AttemptEndReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -594,6 +602,7 @@ impl AttemptEndReason {
             Self::WorkerError => "WORKER_ERROR",
             Self::InputFetchTimeout => "INPUT_FETCH_TIMEOUT",
             Self::LostResult => "LOST_RESULT",
+            Self::CommandTimeout => "COMMAND_TIMEOUT",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -609,6 +618,7 @@ impl AttemptEndReason {
             "WORKER_ERROR" => Some(Self::WorkerError),
             "INPUT_FETCH_TIMEOUT" => Some(Self::InputFetchTimeout),
             "LOST_RESULT" => Some(Self::LostResult),
+            "COMMAND_TIMEOUT" => Some(Self::CommandTimeout),
             _ => None,
         }
     }

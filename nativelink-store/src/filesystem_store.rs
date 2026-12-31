@@ -1897,6 +1897,28 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
         Ok(())
     }
 
+    async fn shutdown(self: Pin<&Self>) -> Result<(), Error> {
+        const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+        while self
+            .shared_context
+            .active_drop_spawns
+            .load(Ordering::Acquire)
+            > 0
+        {
+            if tokio::time::Instant::now() >= deadline {
+                warn!(
+                    remaining = self.shared_context.active_drop_spawns.load(Ordering::Acquire),
+                    content_path = %self.shared_context.content_path,
+                    "Timed out waiting for background filesystem store deletions to drain on shutdown"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    }
+
     async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
         Ok(self.evicting_map.remove(&key.into_owned()).await)
     }
@@ -2047,6 +2069,9 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             // Empty CAS blobs are implicit; ordinary empty values still need a file.
             return Ok((0, None));
         }
+        self.flush_durably(&file)
+            .await
+            .err_tip(|| "Failed to sync in filesystem store update_with_whole_file")?;
         let generation = self.get_and_update_generation()?;
         let entry = Fe::create(
             file_size,

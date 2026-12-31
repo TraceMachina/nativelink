@@ -82,6 +82,7 @@ rust_test_suite(
         "tests/escalation_test.rs",
         "tests/execution_active_count_test.rs",
         "tests/execution_completed_count_cardinality_test.rs",
+        "tests/expiring_requirements_test.rs",
         "tests/fleet_capabilities_test.rs",
         "tests/held_result_test.rs",
         "tests/historical_resource_scheduler_test.rs",

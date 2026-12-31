@@ -24,12 +24,11 @@ use bytes::Bytes;
 use nativelink_config::cas_server::{CapabilitiesConfig, InstanceName, WithInstanceName};
 use nativelink_error::{Code, Error, make_err, make_input_err};
 use nativelink_proto::build::bazel::remote::execution::v2::compressor;
-use nativelink_util::spawn_blocking;
 // The codecs are shared with client-side GrpcStore transfers; re-export so
 // existing service callers keep their import paths.
 pub use nativelink_util::wire_compression::{
-    ZSTD_COMPRESSION_LEVEL, compress, decompress, stream_decode_compressed_upload,
-    stream_encode_compressed_download,
+    ZSTD_COMPRESSION_LEVEL, compress, decompress, decompress_async,
+    stream_decode_compressed_upload, stream_encode_compressed_download, try_compress_async,
 };
 use tracing::warn;
 
@@ -108,6 +107,23 @@ pub fn compress_for_batch_read(data: Bytes) -> (Bytes, compressor::Value) {
     }
 }
 
+/// Compresses a `BatchReadBlobs` entry on the blocking pool when an encoder
+/// slot is immediately available. If all encoders are currently held (for
+/// example by slow streaming downloads), falls back immediately to identity
+/// without stalling or consuming a blocking-pool thread.
+pub async fn compress_for_batch_read_async(data: Bytes) -> (Bytes, compressor::Value) {
+    match try_compress_async(data.clone(), compressor::Value::Zstd).await {
+        Ok(Some(compressed)) if compressed.len() < data.len() => {
+            (compressed, compressor::Value::Zstd)
+        }
+        Ok(Some(_) | None) => (data, compressor::Value::Identity),
+        Err(err) => {
+            warn!("Wire compression failed, falling back to identity: {}", err);
+            (data, compressor::Value::Identity)
+        }
+    }
+}
+
 fn validate_identity_batch_update(data: Bytes, expected_size: usize) -> Result<Bytes, Error> {
     if data.len() != expected_size {
         return Err(make_err!(
@@ -137,11 +153,7 @@ pub async fn decompress_batch_update(
                     "Remote cache compression is not supported by this instance"
                 ));
             }
-            spawn_blocking!("cas_decode_compressed_upload", move || {
-                decompress(&data, compressor::Value::Zstd, expected_size)
-            })
-            .await
-            .map_err(|e| make_err!(Code::Internal, "Decompression task failed: {}", e))?
+            decompress_async(data, compressor::Value::Zstd, expected_size).await
         }
         other => Err(make_input_err!("Unsupported wire compressor: {:?}", other)),
     }

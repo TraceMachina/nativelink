@@ -377,3 +377,29 @@ async fn chunking_instances_advertise_their_chunking_function()
     );
     Ok(())
 }
+
+#[nativelink_test]
+async fn advertises_reapi_v2_12_api_version() -> Result<(), Box<dyn core::error::Error>> {
+    let configs = [capabilities_config(COMPRESSION_INSTANCE, true, false)];
+    let remote_cache_compression_instances =
+        RemoteCacheCompressionInstances::from_capabilities_configs(&configs);
+    let server = CapabilitiesServer::new(
+        &configs,
+        &HashMap::new(),
+        &remote_cache_compression_instances,
+        &[],
+        &HashMap::new(),
+    )
+    .await?;
+
+    let response = get_capabilities(&server, COMPRESSION_INSTANCE).await?;
+    let low = response
+        .low_api_version
+        .expect("low_api_version must be set");
+    let high = response
+        .high_api_version
+        .expect("high_api_version must be set");
+    assert_eq!((low.major, low.minor, low.patch), (2, 0, 0));
+    assert_eq!((high.major, high.minor, high.patch), (2, 12, 0));
+    Ok(())
+}

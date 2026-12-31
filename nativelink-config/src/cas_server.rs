@@ -1506,7 +1506,9 @@ pub struct ResourceEnforcementConfig {
     /// ends the action instead, as a memory kill, so the scheduler requeues
     /// it with a larger reservation. The kill lands on the action furthest
     /// over its reservation, or the largest when none is over, and never
-    /// on one that reserves the whole worker. It does not check that the
+    /// on one that reserves the whole worker. Idle persistent workers are
+    /// ended first, and an action only if the pressure then lasts
+    /// `memory_pressure_kill_after_s` again. It does not check that the
     /// actions caused the pressure: pressure from the worker itself (page
     /// cache from the filesystem store, a large upload) still kills an
     /// action. Needs `memory: soft`, which supplies the per-action samples
@@ -1743,12 +1745,37 @@ pub struct PersistentWorkersConfig {
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub shutdown_grace_ms: u64,
 
-    /// Seconds an action waits for a worker process to come back when its
-    /// key is at `max_workers_per_key` with none idle, before it runs
-    /// one-shot instead. 0 takes the default.
+    /// Seconds an action waits for a worker process before it runs one-shot
+    /// instead: for one to come back when its key is at
+    /// `max_workers_per_key` with none idle, or for the key's first request
+    /// to be answered, since only one process starts for a key until then.
+    /// Lower it if first requests take long. An action with its own timeout
+    /// waits at most 5 seconds, so that the worker reports a timeout before
+    /// the scheduler gives up on the action. 0 takes the default.
     /// Default: 30
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub acquire_timeout_s: u64,
+
+    /// Most worker processes kept across every key, idle and busy, counting
+    /// one being shut down until it has exited. An action that needs a new
+    /// process when the pool is full first ends the least recently used idle
+    /// process of any key; with none idle it waits as at
+    /// `max_workers_per_key`. 0 takes the default; with `max_inflight_tasks`
+    /// 0 (no limit) there is none, and no bound across keys.
+    /// Default: `max_inflight_tasks + max_workers_per_key`
+    #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
+    pub max_processes: usize,
+
+    /// Most memory the idle worker processes may hold together, each by its
+    /// memory at the end of its last request. A busy process, or one an
+    /// admitted action is about to use, belongs to that action, which
+    /// reserves its memory, and is not counted. Checked when a process is
+    /// returned: above it, idle processes are ended, least recently used
+    /// first. A size such as `"8GiB"`, or a byte count. 0: no limit; idle
+    /// processes are still ended for an action that needs their memory.
+    /// Default: 0
+    #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
+    pub max_idle_memory: u64,
 }
 
 /// The same as an absent block: the pool on, every size at its default.
@@ -1761,6 +1788,8 @@ impl Default for PersistentWorkersConfig {
             max_requests_per_worker: 0,
             shutdown_grace_ms: 0,
             acquire_timeout_s: 0,
+            max_processes: 0,
+            max_idle_memory: 0,
         }
     }
 }

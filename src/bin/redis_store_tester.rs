@@ -364,6 +364,9 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
                 connection_timeout_ms: 1000,
                 max_client_permits,
                 mode: redis_mode,
+                // Every write announces its key, so in cluster mode a key's
+                // SET meets a notice routed by the channel's slot.
+                experimental_pub_sub_channel: Some("store-tester".to_string()),
                 ..Default::default()
             };
             match spec.mode {

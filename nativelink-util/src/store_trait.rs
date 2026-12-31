@@ -659,6 +659,13 @@ pub trait StoreLike: Send + Sync + Sized + Unpin + 'static {
     ) -> impl Future<Output = HealthStatus> + Send {
         self.as_store_driver_pin().check_health(namespace)
     }
+
+    /// Gracefully drains background work (e.g., pending deletions or flushes)
+    /// during process shutdown after inbound RPC listeners have stopped.
+    #[inline]
+    fn shutdown(&self) -> impl Future<Output = Result<(), Error>> + Send {
+        self.as_store_driver_pin().shutdown()
+    }
 }
 
 pub type RemoveCallback = Arc<dyn RemoveItemCallback>;
@@ -670,6 +677,12 @@ pub trait StoreDriver:
     // Do "all the stores are setup" init e.g. if we need access to the store manager
     // for ref stores
     async fn post_init(self: Arc<Self>) -> Result<(), Error>;
+
+    /// Drains any pending background store tasks (such as asynchronous file
+    /// deletions) during graceful process shutdown.
+    async fn shutdown(self: Pin<&Self>) -> Result<(), Error> {
+        Ok(())
+    }
 
     /// Drops a disposable copy of `key`, so the next read can repopulate it
     /// from another tier. Returns whether anything was dropped. The default

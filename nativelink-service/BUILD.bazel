@@ -52,6 +52,7 @@ rust_library(
         "@crates//:sha2",
         "@crates//:tempfile",
         "@crates//:tokio",
+        "@crates//:tokio-stream",
         "@crates//:tokio-util",
         "@crates//:tonic",
         "@crates//:tower",
