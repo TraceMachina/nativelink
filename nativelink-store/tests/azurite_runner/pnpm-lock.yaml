@@ -1087,15 +1087,11 @@ packages:
   multistream@4.1.0:
     resolution: {integrity: sha512-J1XDiAmmNpRCBfIWJv+n0ymC4ABcf/Pl+5YvC5B/D2f/2+8PtHvCNxMPKiQcZyi922Hq69J2YOpb1pTywfifyw==}
 
-  mysql2@3.24.6:
-    resolution: {integrity: sha512-enu73KhbAua2L3dIxjc6qg6ZJ7H3pt1BImZASWNWY5xSsmJ1ZuUPULTDGXgmJbI61vb+nJAG19IZclIq19UidQ==}
+  mysql2@3.27.0:
+    resolution: {integrity: sha512-KpQtTHxL5zxnAgkxeTGxqD7IJozLIXleWLXw814ic07jY/+1N6r2CFjdvzdwGmN8hmKRbkFzWSPigEhpubliLw==}
     engines: {node: '>= 8.0'}
     peerDependencies:
       '@types/node': '>= 8'
-
-  named-placeholders@1.1.6:
-    resolution: {integrity: sha512-Tz09sEL2EEuv5fFowm419c1+a/jSMiBjI9gHxVLrVdbUkkNUUfjsVYs9pVZu5oCon/kmRh9TfLEObFtkVxmY0w==}
-    engines: {node: '>=8.0.0'}
 
   native-duplexpair@1.0.0:
     resolution: {integrity: sha512-E7QQoM+3jvNtlmyfqRZ0/U75VFgCls+fSkbml2MpgWkWyz3ox8Y58gNhfuziuQYGNNQAbFZJQck55LHCnCK6CA==}
@@ -1317,8 +1313,8 @@ packages:
     resolution: {integrity: sha512-6x6dK6zJdpTzF4sQeNYxwtvBzf6Eg4GtlesS94HOvTudUeyK2WXAaIfmDgsyslYrRBeFIlsi54AYsFGUuhmvrQ==}
     engines: {node: '>= 0.4'}
 
-  sql-escaper@1.5.2:
-    resolution: {integrity: sha512-6CKD38c31SENivxOADeMNLdukOnUxUcflKtzVWzace7Riv1v7cAEym5Cx9Q7gYZ3ezIJI7ZpqecQq8cqNeSSFg==}
+  sql-escaper@1.10.5:
+    resolution: {integrity: sha512-DotNgN3M23/3vqZnryYwphKRx5gzKLgc/9jVQ73ZaD3JkgTvqLJh2dc+pXH//EbLbvORU9ibedWFbKUN389EFg==}
     engines: {bun: '>=1.0.0', deno: '>=2.0.0', node: '>=12.0.0'}
 
   stack-trace@0.0.10:
@@ -2320,8 +2316,8 @@ snapshots:
       lokijs: 1.5.12
       morgan: 1.12.1(supports-color@5.5.0)
       multistream: 4.1.0
-      mysql2: 3.24.6(@types/node@26.6.5)
-      sequelize: 6.37.8(mysql2@3.24.6(@types/node@26.6.5))(supports-color@5.5.0)(tedious@20.4.4(supports-color@5.5.0))
+      mysql2: 3.27.0(@types/node@26.6.5)
+      sequelize: 6.37.8(mysql2@3.27.0(@types/node@26.6.5))(supports-color@5.5.0)(tedious@20.4.4(supports-color@5.5.0))
       stoppable: 1.1.0
       tedious: 20.4.4(supports-color@5.5.0)
       tslib: 2.8.1
@@ -2835,7 +2831,7 @@ snapshots:
       once: 1.4.0
       readable-stream: 3.6.2
 
-  mysql2@3.24.6(@types/node@26.6.5):
+  mysql2@3.27.0(@types/node@26.6.5):
     dependencies:
       '@types/node': 26.6.5
       aws-ssl-profiles: 1.1.2
@@ -2843,12 +2839,7 @@ snapshots:
       iconv-lite: 0.7.3
       long: 5.3.2
       lru.min: 1.1.5
-      named-placeholders: 1.1.6
-      sql-escaper: 1.5.2
-
-  named-placeholders@1.1.6:
-    dependencies:
-      lru.min: 1.1.5
+      sql-escaper: 1.10.5
 
   native-duplexpair@1.0.0: {}
 
@@ -3019,7 +3010,7 @@ snapshots:
 
   sequelize-pool@7.1.0: {}
 
-  sequelize@6.37.8(mysql2@3.24.6(@types/node@26.6.5))(supports-color@5.5.0)(tedious@20.4.4(supports-color@5.5.0)):
+  sequelize@6.37.8(mysql2@3.27.0(@types/node@26.6.5))(supports-color@5.5.0)(tedious@20.4.4(supports-color@5.5.0)):
     dependencies:
       '@types/debug': 4.1.13
       '@types/validator': 13.15.10
@@ -3038,7 +3029,7 @@ snapshots:
       validator: 13.15.35
       wkx: 0.5.0
     optionalDependencies:
-      mysql2: 3.24.6(@types/node@26.6.5)
+      mysql2: 3.27.0(@types/node@26.6.5)
       tedious: 20.4.4(supports-color@5.5.0)
     transitivePeerDependencies:
       - supports-color
@@ -3082,7 +3073,7 @@ snapshots:
       side-channel-map: 1.0.1
       side-channel-weakmap: 1.0.2
 
-  sql-escaper@1.5.2: {}
+  sql-escaper@1.10.5: {}
 
   stack-trace@0.0.10: {}
 
