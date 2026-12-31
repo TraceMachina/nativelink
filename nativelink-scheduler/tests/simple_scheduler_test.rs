@@ -6613,7 +6613,7 @@ async fn tair_rejects_unsupported_unsatisfiable_failures() {
         ..Default::default()
     });
     let store_manager = Arc::new(StoreManager::new());
-    let err = scheduler_factory(&spec, &store_manager, None, None)
+    let err = scheduler_factory(&spec, &store_manager, None)
         .await
         .err()
         .expect("Tair backend must reject non-zero unsatisfiable_action_timeout_s");

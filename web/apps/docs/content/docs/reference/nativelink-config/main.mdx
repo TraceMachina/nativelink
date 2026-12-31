@@ -1825,6 +1825,15 @@ The scale a CPU property is advertised on.
 | --- | --- | --- | --- | --- |
 | `tair_store` | string | Yes | — | A reference to the Tair store to use for the scheduler. Note: This MUST resolve to a `TairStore`. |
 
+**Example JSON5 config:**
+```json5
+"experimental_backend": {
+  "tair": {
+    "tair_store": "TAIR_SCHEDULER_STORE"
+  }
+}
+```
+
 ## PlatformPropertyAddition
 
 | Field | Type | Required | Default | Description |
