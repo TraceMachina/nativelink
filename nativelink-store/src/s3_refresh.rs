@@ -214,11 +214,7 @@ impl AccessRefresh {
             queue.remember_fresh(key, modified.saturating_add(self.after_s));
             return;
         }
-        if queue
-            .fresh_until
-            .get(key)
-            .is_some_and(|until| now < *until)
-        {
+        if queue.fresh_until.get(key).is_some_and(|until| now < *until) {
             return;
         }
         let prioritized = self.priority_after_s != 0 && age >= self.priority_after_s;
@@ -538,11 +534,7 @@ mod tests {
         };
         let refresh = AccessRefresh::from_config(&config)?.expect("refresh is enabled");
         for index in 0..MAX_PENDING {
-            refresh.schedule(
-                &index.to_string(),
-                index as u64 + 20,
-                meta(index as u64),
-            );
+            refresh.schedule(&index.to_string(), index as u64 + 20, meta(index as u64));
         }
         refresh.schedule("1", 50, meta(1));
         refresh.schedule("old-overflow", 50, meta(2));
