@@ -594,3 +594,68 @@ async fn a_peer_reads_the_lease_its_replica_renews_until_it_lapses() -> Result<(
     .map_err(|_| make_err!(Code::DeadlineExceeded, "the peer never saw the lease lapse"))?;
     Ok(())
 }
+
+#[nativelink_test]
+async fn empty_cold_start_tick_does_not_delay_first_worker_lease() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let timeout = Duration::from_mins(5);
+    let leases = FakeLeases::holding(&[]);
+    let registry = registry_with(leases.clone());
+
+    // Cold-start tick before the local worker finishes registering must not
+    // record `last_renewal` and suppress the first lease write for `timeout / 3`.
+    registry
+        .renew_leases("sched-a", timeout, at(Duration::ZERO))
+        .await;
+    assert!(leases.renewals().is_empty());
+
+    let w1 = worker("cold-start-worker");
+    let registered_at = at(Duration::from_secs(2));
+    registry.register_worker(&w1, registered_at).await;
+    registry
+        .renew_leases("sched-a", timeout, registered_at)
+        .await;
+    leases.until_renewed(1).await;
+
+    assert_eq!(leases.renewals(), vec![vec![w1.clone()]]);
+    assert_eq!(leases.renewed.lock().get(&w1).copied(), Some(registered_at));
+    Ok(())
+}
+
+#[nativelink_test]
+async fn newly_registered_worker_gets_lease_mid_interval_without_delaying_existing_schedule()
+-> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let timeout = Duration::from_mins(5);
+    let leases = FakeLeases::holding(&[]);
+    let registry = registry_with(leases.clone());
+
+    let w1 = worker("existing-worker");
+    let w2 = worker("late-joining-worker");
+    registry.register_worker(&w1, at(Duration::ZERO)).await;
+    registry
+        .renew_leases("sched-a", timeout, at(Duration::ZERO))
+        .await;
+    leases.until_renewed(1).await;
+    assert_eq!(leases.renewals(), vec![vec![w1.clone()]]);
+
+    // Mid-interval registration at t=50s (< timeout/3 = 100s) publishes w2's
+    // initial lease immediately without touching w1 or shifting the t=100s cadence.
+    let join_at = at(Duration::from_secs(50));
+    registry.register_worker(&w2, join_at).await;
+    registry.renew_leases("sched-a", timeout, join_at).await;
+    leases.until_renewed(2).await;
+    assert_eq!(leases.renewals()[1], vec![w2.clone()]);
+    assert_eq!(leases.renewed.lock().get(&w2).copied(), Some(join_at));
+
+    // Original t=100s full periodic renewal still fires on schedule for both workers.
+    let next_full = at(Duration::from_secs(100));
+    registry.renew_leases("sched-a", timeout, next_full).await;
+    leases.until_renewed(3).await;
+    let mut third_batch = leases.renewals()[2].clone();
+    third_batch.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut expected = vec![w1, w2];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(third_batch, expected);
+    Ok(())
+}

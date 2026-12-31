@@ -14,7 +14,7 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
@@ -96,6 +96,9 @@ struct LeaseRead {
 struct LeaseState {
     last_renewal: Option<SystemTime>,
     renewing: bool,
+    /// Local workers registered since their lease was last written; renewed on
+    /// the next tick without waiting for the periodic `timeout / 3` cadence.
+    pending_initial_leases: HashSet<WorkerId>,
     /// Recent reads of peers' worker leases.
     reads: HashMap<WorkerId, LeaseRead>,
 }
@@ -142,10 +145,27 @@ impl WorkerRegistry {
     /// back: a message that waited to be processed carries the time it
     /// started waiting, and the worker has been heard from since.
     pub async fn update_worker_heartbeat(&self, worker_id: &WorkerId, now: SystemTime) {
-        let mut workers = self.workers.write().await;
-        let last_seen = workers.entry(worker_id.clone()).or_insert(now);
-        if *last_seen < now {
-            *last_seen = now;
+        let is_new = {
+            let mut workers = self.workers.write().await;
+            let mut inserted = false;
+            workers
+                .entry(worker_id.clone())
+                .and_modify(|last_seen| {
+                    if *last_seen < now {
+                        *last_seen = now;
+                    }
+                })
+                .or_insert_with(|| {
+                    inserted = true;
+                    now
+                });
+            inserted
+        };
+        if is_new {
+            self.lease_state
+                .lock()
+                .pending_initial_leases
+                .insert(worker_id.clone());
         }
         trace!(?worker_id, now = %Timestamp::try_from(now).unwrap(), "FLOW: Worker heartbeat updated in registry");
     }
@@ -164,14 +184,26 @@ impl WorkerRegistry {
     }
 
     pub async fn register_worker(&self, worker_id: &WorkerId, now: SystemTime) {
-        let mut workers = self.workers.write().await;
-        workers.insert(worker_id.clone(), now);
+        {
+            let mut workers = self.workers.write().await;
+            workers.insert(worker_id.clone(), now);
+        }
+        self.lease_state
+            .lock()
+            .pending_initial_leases
+            .insert(worker_id.clone());
         debug!(?worker_id, "FLOW: Worker registered in registry");
     }
 
     pub async fn remove_worker(&self, worker_id: &WorkerId) {
-        let mut workers = self.workers.write().await;
-        workers.remove(worker_id);
+        {
+            let mut workers = self.workers.write().await;
+            workers.remove(worker_id);
+        }
+        self.lease_state
+            .lock()
+            .pending_initial_leases
+            .remove(worker_id);
         debug!(?worker_id, "FLOW: Worker removed from registry");
     }
 
@@ -298,26 +330,30 @@ impl WorkerRegistry {
 
     /// Renews, for `timeout`, the lease of every worker connected here and
     /// heard from within `timeout`. Called every second; renews every third
-    /// of `timeout`, so a live worker's lease does not lapse. The writes run
-    /// in the background, so a slow store does not hold up the caller, and
-    /// one renewal finishes before the next starts.
+    /// of `timeout` (and immediately on the next tick for newly registered
+    /// workers), so a live worker's lease does not lapse. The writes run in
+    /// the background, so a slow store does not hold up the caller, and one
+    /// renewal finishes before the next starts.
     pub async fn renew_leases(&self, scheduler_id: &str, timeout: Duration, now: SystemTime) {
         let Some(leases) = self.leases.get().cloned() else {
             return;
         };
-        {
-            let mut state = self.lease_state.lock();
-            if state.renewing
-                || state.last_renewal.is_some_and(|last| {
-                    now.duration_since(last)
-                        .is_ok_and(|since| since < timeout / 3)
-                })
-            {
+        let renewal_interval = timeout / 3;
+        let full_due = {
+            let state = self.lease_state.lock();
+            if state.renewing {
                 return;
             }
-            state.last_renewal = Some(now);
-        }
-        let alive: Vec<WorkerId> = self
+            let full_due = !state.last_renewal.is_some_and(|last| {
+                now.duration_since(last)
+                    .is_ok_and(|since| since < renewal_interval)
+            });
+            if !full_due && state.pending_initial_leases.is_empty() {
+                return;
+            }
+            full_due
+        };
+        let alive_map: HashSet<WorkerId> = self
             .workers
             .read()
             .await
@@ -329,25 +365,57 @@ impl WorkerRegistry {
             })
             .map(|(worker_id, _)| worker_id.clone())
             .collect();
-        if alive.is_empty() {
-            return;
-        }
-        self.lease_state.lock().renewing = true;
+        let (batch, is_full_renewal) = {
+            let mut state = self.lease_state.lock();
+            state
+                .pending_initial_leases
+                .retain(|id| alive_map.contains(id));
+            if alive_map.is_empty() || state.renewing {
+                return;
+            }
+            let full_now = full_due
+                && !state.last_renewal.is_some_and(|last| {
+                    now.duration_since(last)
+                        .is_ok_and(|since| since < renewal_interval)
+                });
+            let batch: Vec<WorkerId> = if full_now {
+                alive_map.into_iter().collect()
+            } else {
+                state.pending_initial_leases.iter().cloned().collect()
+            };
+            if batch.is_empty() {
+                return;
+            }
+            if full_now {
+                state.last_renewal = Some(now);
+            }
+            state.renewing = true;
+            (batch, full_now)
+        };
         let lease_state = self.lease_state.clone();
         let scheduler_id = scheduler_id.to_string();
         let task = spawn!("worker_lease_renewal", async move {
-            let result = leases.renew(&scheduler_id, &alive, now, timeout).await;
+            let result = leases.renew(&scheduler_id, &batch, now, timeout).await;
             let mut state = lease_state.lock();
             state.renewing = false;
-            if let Err(err) = result {
-                warn!(
-                    ?err,
-                    workers = alive.len(),
-                    "Could not renew worker leases; peers cannot tell whether these workers are alive"
-                );
-                // Tried again on the next call rather than a third of the
-                // timeout later.
-                state.last_renewal = None;
+            match result {
+                Ok(()) => {
+                    for id in &batch {
+                        state.pending_initial_leases.remove(id);
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        ?err,
+                        workers = batch.len(),
+                        "Could not renew worker leases; peers cannot tell whether these workers are alive"
+                    );
+                    if is_full_renewal {
+                        // Tried again on the next call rather than a third of the
+                        // timeout later.
+                        state.last_renewal = None;
+                    }
+                }
             }
         });
         *self.renewal_task.lock() = Some(task);
