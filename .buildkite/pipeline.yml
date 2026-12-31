@@ -109,11 +109,13 @@ steps:
     command: .buildkite/vale.sh
     soft_fail: true
     timeout_in_minutes: 10
+    retry: *retry
 
   - label: ":books: Docs lint"
     key: docs-lint
     command: .buildkite/docs-lint.sh
     timeout_in_minutes: 30
+    retry: *retry
     if_changed:
       - web/apps/docs/**
       - .buildkite/docs-lint.sh
@@ -123,6 +125,7 @@ steps:
     if: build.branch != "main" && build.branch !~ /^gh-readonly-queue\//
     command: .buildkite/web.sh
     timeout_in_minutes: 45
+    retry: *retry
     if_changed:
       - web/**
       - "**.md"
@@ -139,6 +142,7 @@ steps:
       nix shell --no-write-lock-file --inputs-from . nixpkgs#nodejs_22 --command
       node web/apps/docs/scripts/check-release-refs.mjs
     timeout_in_minutes: 10
+    retry: *retry
     if_changed:
       - README.md
       - web/apps/docs/content/**
