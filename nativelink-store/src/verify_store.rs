@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::ops::Bound;
 use core::pin::Pin;
 use std::sync::Arc;
 
@@ -58,6 +59,12 @@ impl VerifyStore {
             size_verification_failures: CounterWithTime::default(),
             hash_verification_failures: CounterWithTime::default(),
         })
+    }
+
+    /// Returns the wrapped store beneath this verification layer.
+    #[must_use]
+    pub const fn underlying_store(&self) -> &Store {
+        &self.inner_store
     }
 
     async fn inner_check_update<D: DigestHasher>(
@@ -379,6 +386,28 @@ impl StoreDriver for VerifyStore {
         self.inner_store
             .as_store_driver_pin()
             .remove_cached(key)
+            .await
+    }
+
+    async fn list(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        self.inner_store
+            .as_store_driver_pin()
+            .list(range, handler)
+            .await
+    }
+
+    async fn list_with_age(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey, Option<u64>) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        self.inner_store
+            .as_store_driver_pin()
+            .list_with_age(range, handler)
             .await
     }
 

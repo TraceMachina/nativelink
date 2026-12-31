@@ -145,6 +145,23 @@ impl StoreDriver for MemoryStore {
         Ok(iterations)
     }
 
+    async fn list_with_age(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey, Option<u64>) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        let range = (
+            range.0.map(StoreKey::into_owned),
+            range.1.map(StoreKey::into_owned),
+        );
+        let iterations = self
+            .evicting_map
+            .range_with_age(range, move |key, _value, age_secs| {
+                handler(key.borrow(), Some(age_secs))
+            });
+        Ok(iterations)
+    }
+
     async fn update(
         self: Pin<&Self>,
         key: StoreKey<'_>,

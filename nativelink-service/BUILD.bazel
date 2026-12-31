@@ -11,6 +11,7 @@ rust_library(
     name = "nativelink-service",
     srcs = [
         "src/ac_server.rs",
+        "src/admin.rs",
         "src/bep_server.rs",
         "src/bytestream_server.rs",
         "src/capabilities_server.rs",
@@ -48,6 +49,8 @@ rust_library(
         "@crates//:rand",
         "@crates//:reqwest",
         "@crates//:rustls",
+        "@crates//:serde",
+        "@crates//:serde_json",
         "@crates//:serde_json5",
         "@crates//:sha2",
         "@crates//:tempfile",
@@ -70,6 +73,7 @@ rust_test_suite(
     timeout = "moderate",
     srcs = [
         "tests/ac_server_test.rs",
+        "tests/admin_gc_test.rs",
         "tests/bep_server_test.rs",
         "tests/bytestream_server_test.rs",
         "tests/capabilities_server_test.rs",

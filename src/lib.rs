@@ -143,6 +143,17 @@ const fn json_response(
     )
 }
 
+fn admin_error_response(err: Error) -> (StatusCode, String) {
+    let status = match err.code {
+        Code::InvalidArgument => StatusCode::BAD_REQUEST,
+        Code::NotFound => StatusCode::NOT_FOUND,
+        Code::PermissionDenied => StatusCode::FORBIDDEN,
+        Code::Unimplemented => StatusCode::NOT_IMPLEMENTED,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, format!("Error: {err:?}"))
+}
+
 macro_rules! service_setup {
     ($service: expr, $http_config: ident) => {{
         let mut service = $service;
@@ -439,6 +450,29 @@ async fn construct_server(
         .cloned()
         .collect();
 
+    // Collect Remote Asset fetch configs across all server blocks so an admin
+    // API mounted on a dedicated internal listener can still sweep expired
+    // Remote Asset records for instances served on another listener.
+    let all_fetch_stores: HashMap<String, (String, Option<String>)> = server_cfgs
+        .iter()
+        .filter_map(|server_cfg| server_cfg.services.as_ref())
+        .filter_map(|services| services.fetch.as_deref())
+        .flatten()
+        .map(|entry| {
+            (
+                entry.instance_name.clone(),
+                (
+                    entry.config.fetch_store.clone(),
+                    entry
+                        .config
+                        .downloader
+                        .as_ref()
+                        .map(|downloader| downloader.cas_store.clone()),
+                ),
+            )
+        })
+        .collect();
+
     for server_cfg in server_cfgs {
         let services = server_cfg
             .services
@@ -497,8 +531,9 @@ async fn construct_server(
             .add_optional_service(
                 services
                     .fetch
+                    .as_deref()
                     .map_or(Ok(None), |cfg| {
-                        FetchServer::new(&cfg, &store_manager)
+                        FetchServer::new(cfg, &store_manager)
                             .map(|v| Some(service_setup!(v.into_service(), http_config)))
                     })
                     .err_tip(|| "Could not create Fetch service")?,
@@ -592,6 +627,39 @@ async fn construct_server(
             let listing_worker_schedulers = worker_schedulers.clone();
             let listing_action_schedulers = Arc::new(action_schedulers.clone());
             let listing_resource_sketches = Arc::new(resource_sketches.clone());
+            let remove_store_manager = store_manager.clone();
+            let dedup_store_manager = store_manager.clone();
+            let sweep_store_manager = store_manager.clone();
+
+            let mut server_fetch_stores = all_fetch_stores.clone();
+            if let Some(fetch_cfgs) = services.fetch.as_deref() {
+                for entry in fetch_cfgs {
+                    server_fetch_stores.insert(
+                        entry.instance_name.clone(),
+                        (
+                            entry.config.fetch_store.clone(),
+                            entry
+                                .config
+                                .downloader
+                                .as_ref()
+                                .map(|downloader| downloader.cas_store.clone()),
+                        ),
+                    );
+                }
+            }
+            let admin_fetch_stores = Arc::new(server_fetch_stores);
+
+            let mut server_cas_stores: HashMap<String, String> = all_cas_configs
+                .iter()
+                .map(|entry| (entry.instance_name.clone(), entry.config.cas_store.clone()))
+                .collect();
+            if let Some(cas_cfgs) = services.cas.as_deref() {
+                for entry in cas_cfgs {
+                    server_cas_stores
+                        .insert(entry.instance_name.clone(), entry.config.cas_store.clone());
+                }
+            }
+            let admin_cas_stores = Arc::new(server_cas_stores);
             // Read-only views for the provisioner and operators: what the
             // scheduler has connected and what it has queued, with the
             // reservations the queued actions carry.
@@ -663,6 +731,101 @@ async fn construct_server(
                             )
                             .map(json_response)
                             .map_err(|e| (StatusCode::BAD_REQUEST, format!("Error: {e:?}")))
+                        },
+                    ),
+                )
+                .route(
+                    "/store/{store_name}/remove",
+                    axum::routing::post(
+                        move |params: axum::extract::Path<String>, body: String| {
+                            let store_manager = remove_store_manager.clone();
+                            async move {
+                                let store_name = params.0;
+                                let Some(store) = store_manager.get_store(&store_name) else {
+                                    return Err((
+                                        StatusCode::NOT_FOUND,
+                                        format!("No store named '{store_name}'"),
+                                    ));
+                                };
+                                nativelink_service::admin::remove_store_digests_json(
+                                    &store_name,
+                                    &store,
+                                    &body,
+                                )
+                                .await
+                                .map(json_response)
+                                .map_err(admin_error_response)
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/store/{store_name}/gc_dedup",
+                    axum::routing::post(
+                        move |params: axum::extract::Path<String>, body: String| {
+                            let store_manager = dedup_store_manager.clone();
+                            async move {
+                                let store_name = params.0;
+                                let Some(store) = store_manager.get_store(&store_name) else {
+                                    return Err((
+                                        StatusCode::NOT_FOUND,
+                                        format!("No store named '{store_name}'"),
+                                    ));
+                                };
+                                nativelink_service::admin::gc_store_dedup_json(
+                                    &store_name,
+                                    &store,
+                                    &body,
+                                )
+                                .await
+                                .map(json_response)
+                                .map_err(admin_error_response)
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/fetch/{instance_name}/sweep_expired",
+                    axum::routing::post(
+                        move |params: axum::extract::Path<String>, body: String| {
+                            let store_manager = sweep_store_manager.clone();
+                            let fetch_stores = admin_fetch_stores.clone();
+                            let cas_stores = admin_cas_stores.clone();
+                            async move {
+                                let instance_name = params.0;
+                                let Some((fetch_store_name, downloader_cas_name)) =
+                                    fetch_stores.get(&instance_name)
+                                else {
+                                    return Err((
+                                        StatusCode::NOT_FOUND,
+                                        format!(
+                                            "No fetch instance named '{instance_name}'"
+                                        ),
+                                    ));
+                                };
+                                let Some(asset_store) = store_manager.get_store(fetch_store_name)
+                                else {
+                                    return Err((
+                                        StatusCode::NOT_FOUND,
+                                        format!(
+                                            "Configured fetch_store '{fetch_store_name}' not found"
+                                        ),
+                                    ));
+                                };
+                                let default_cas_store = cas_stores
+                                    .get(&instance_name)
+                                    .or(downloader_cas_name.as_ref())
+                                    .and_then(|name| store_manager.get_store(name));
+                                nativelink_service::admin::sweep_expired_remote_assets_json(
+                                    &store_manager,
+                                    &asset_store,
+                                    default_cas_store.as_ref(),
+                                    &body,
+                                )
+                                .await
+                                .map(json_response)
+                                .map_err(admin_error_response)
+                            }
                         },
                     ),
                 );
@@ -2311,5 +2474,129 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[nativelink_test]
+    async fn admin_store_gc_and_asset_sweep_endpoints_work_end_to_end() -> Result<(), Error> {
+        let config = CasConfig::try_from_json5_str(
+            r#"{
+                stores: [
+                    {
+                        name: "CAS_ARTIFACTS_STORE",
+                        verify: {
+                            verify_size: true,
+                            verify_hash: false,
+                            backend: {
+                                dedup: {
+                                    min_size: 4096,
+                                    normal_size: 8192,
+                                    max_size: 16384,
+                                    index_store: { memory: {} },
+                                    content_store: { memory: {} },
+                                },
+                            },
+                        },
+                    },
+                    {
+                        name: "ASSET_ARTIFACTS_STORE",
+                        memory: {},
+                    },
+                ],
+                servers: [
+                    {
+                        listener: { http: { socket_address: "127.0.0.1:0" } },
+                        services: {
+                            cas: [{ instance_name: "artifacts", cas_store: "CAS_ARTIFACTS_STORE" }],
+                            bytestream: [{ instance_name: "artifacts", cas_store: "CAS_ARTIFACTS_STORE" }],
+                            fetch: [{ instance_name: "artifacts", fetch_store: "ASSET_ARTIFACTS_STORE" }],
+                            push: [{ instance_name: "artifacts", push_store: "ASSET_ARTIFACTS_STORE" }],
+                            admin: {},
+                        },
+                    },
+                ],
+            }"#,
+        )?;
+
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let server = build_server(config, shutdown_tx, scheduler_shutdown_tx).await?;
+        let port = server.bound_addresses[0].port();
+        let _running = spawn!("admin_gc_test_server", try_join_all(server.root_futures));
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}/admin");
+
+        // Unknown store returns 404.
+        let resp = client
+            .post(format!("{base}/store/DOES_NOT_EXIST/gc_dedup"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // Non-dedup store returns 400.
+        let resp = client
+            .post(format!("{base}/store/ASSET_ARTIFACTS_STORE/gc_dedup"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Empty-body dedup GC succeeds on `CAS_ARTIFACTS_STORE`.
+        let resp = client
+            .post(format!("{base}/store/CAS_ARTIFACTS_STORE/gc_dedup"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let text = resp.text().await.unwrap();
+        assert!(text.contains("\"scanned_indexes\":0"), "body: {text}");
+
+        // Store remove validates digests and returns JSON report.
+        let bad = client
+            .post(format!("{base}/store/CAS_ARTIFACTS_STORE/remove"))
+            .body(r#"{"digests":[{"hash":"bad","size_bytes":1}]}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let remove_resp = client
+            .post(format!("{base}/store/CAS_ARTIFACTS_STORE/remove"))
+            .body(r#"{"digests":[{"hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size_bytes":10}]}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(remove_resp.status(), reqwest::StatusCode::OK);
+        let remove_text = remove_resp.text().await.unwrap();
+        assert!(
+            remove_text.contains("\"not_found\":1"),
+            "body: {remove_text}"
+        );
+
+        // Unknown fetch instance returns 404; configured `artifacts` returns 200.
+        let missing_fetch = client
+            .post(format!("{base}/fetch/missing/sweep_expired"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_fetch.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let sweep_resp = client
+            .post(format!("{base}/fetch/artifacts/sweep_expired"))
+            .body(r#"{"remove_dangling_blobs":true}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sweep_resp.status(), reqwest::StatusCode::OK);
+        let sweep_text = sweep_resp.text().await.unwrap();
+        assert!(
+            sweep_text.contains("\"scanned_records\":0"),
+            "body: {sweep_text}"
+        );
+
+        Ok(())
     }
 }

@@ -14,11 +14,11 @@
 
 use core::borrow::BorrowMut;
 use core::cmp::{max, min};
-use core::ops::Range;
+use core::ops::{Bound, Range};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::sync::{Arc, Weak};
 
@@ -1244,15 +1244,24 @@ impl StoreDriver for FastSlowStore {
         Ok(())
     }
 
-    /// Both tiers drop their copy: the fast one is the cache this store
-    /// keeps, the slow one may be a cache of its own.
+    /// Both writable tiers drop their copy: the fast one is the cache this
+    /// store keeps, the slow one is only mutated when `slow_direction` allows
+    /// writes (so `read_only` / `get` views never delete from their backing
+    /// slow store).
     async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
         let fast = self
             .fast_store
             .as_store_driver_pin()
             .remove(key.borrow())
             .await?;
-        let slow = self.slow_store.as_store_driver_pin().remove(key).await?;
+        let slow = if matches!(
+            self.slow_direction,
+            StoreDirection::ReadOnly | StoreDirection::Get
+        ) {
+            false
+        } else {
+            self.slow_store.as_store_driver_pin().remove(key).await?
+        };
         Ok(fast || slow)
     }
 
@@ -1269,6 +1278,93 @@ impl StoreDriver for FastSlowStore {
             .remove_cached(key)
             .await?;
         Ok(fast || slow)
+    }
+
+    async fn list(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        self.list_with_age(range, &mut |key, _age_secs| handler(key))
+            .await
+    }
+
+    async fn list_with_age(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey, Option<u64>) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        let slow_is_noop = self
+            .slow_store
+            .inner_store::<StoreKey<'_>>(None)
+            .optimized_for(StoreOptimizations::NoopDownloads);
+        let fast_is_noop = self
+            .fast_store
+            .inner_store::<StoreKey<'_>>(None)
+            .optimized_for(StoreOptimizations::NoopDownloads);
+
+        if slow_is_noop {
+            return self
+                .fast_store
+                .as_store_driver_pin()
+                .list_with_age(range, handler)
+                .await;
+        }
+        if fast_is_noop {
+            return self
+                .slow_store
+                .as_store_driver_pin()
+                .list_with_age(range, handler)
+                .await;
+        }
+
+        let mut merged: BTreeMap<StoreKey<'static>, Option<u64>> = BTreeMap::new();
+        let slow_range = (
+            range.0.as_ref().map(StoreKey::borrow),
+            range.1.as_ref().map(StoreKey::borrow),
+        );
+        self.slow_store
+            .as_store_driver_pin()
+            .list_with_age(slow_range, &mut |key, age_secs| {
+                merged.insert(key.borrow().into_owned(), age_secs);
+                true
+            })
+            .await?;
+
+        let fast_result = self
+            .fast_store
+            .as_store_driver_pin()
+            .list_with_age(range, &mut |key, age_secs| {
+                let owned = key.borrow().into_owned();
+                merged
+                    .entry(owned)
+                    .and_modify(|existing| {
+                        *existing = match (*existing, age_secs) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
+                    })
+                    .or_insert(age_secs);
+                true
+            })
+            .await;
+        if let Err(err) = fast_result
+            && err.code != Code::Unimplemented
+        {
+            return Err(err);
+        }
+
+        let mut count = 0_u64;
+        for (key, age_secs) in &merged {
+            let keep_going = handler(key, *age_secs);
+            count += 1;
+            if !keep_going {
+                break;
+            }
+        }
+        Ok(count)
     }
 
     async fn has_with_results(

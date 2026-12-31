@@ -501,6 +501,19 @@ where
         F: FnMut(&K, &T) -> bool + Send,
         K: Ord,
     {
+        self.range_with_age(prefix_range, move |key, value, _age_secs| {
+            handler(key, value)
+        })
+    }
+
+    /// Like [`Self::range`], but also passes each entry's age in seconds
+    /// relative to the map's clock (`elapsed_seconds - seconds_since_anchor`,
+    /// clamped at `0`).
+    pub fn range_with_age<F>(&self, prefix_range: impl RangeBounds<Q> + Send, mut handler: F) -> u64
+    where
+        F: FnMut(&K, &T, u64) -> bool + Send,
+        K: Ord,
+    {
         let mut state = self.state.lock();
         let btree = if let Some(ref btree) = state.btree {
             btree
@@ -508,10 +521,13 @@ where
             Self::rebuild_btree_index(&mut state);
             state.btree.as_ref().unwrap()
         };
+        let elapsed_seconds = i64::from(self.elapsed_seconds());
         let mut continue_count = 0;
         for key in btree.range(prefix_range) {
-            let value = &state.lru.peek(key.borrow()).unwrap().data;
-            let should_continue = handler(key, value);
+            let item = state.lru.peek(key.borrow()).unwrap();
+            let age_secs =
+                u64::try_from(elapsed_seconds - i64::from(item.seconds_since_anchor)).unwrap_or(0);
+            let should_continue = handler(key, &item.data, age_secs);
             if !should_continue {
                 break;
             }

@@ -1607,3 +1607,148 @@ async fn sdk_retries_when_store_retry_is_unset() -> Result<(), Error> {
     assert_eq!(result, Ok(Some(512)));
     Ok(())
 }
+
+#[nativelink_test]
+async fn s3_remove_deletes_object_and_skips_zero_digest() -> Result<(), Error> {
+    let mock = StaticReplayClient::new(vec![ReplayEvent::new(
+        http::Request::builder().body(SdkBody::empty()).unwrap(),
+        http::Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(SdkBody::empty())
+            .unwrap(),
+    )]);
+    let spec = ExperimentalAwsSpec {
+        common: CommonObjectSpec {
+            key_prefix: Some("artifacts/".to_owned()),
+            ..Default::default()
+        },
+        ..compatible_endpoint_spec(true)
+    };
+    let store = store_with(&spec, mock.clone()).await?;
+
+    // Zero digest is a no-op and makes zero network requests.
+    let zero = DigestInfo::try_new(
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        0,
+    )?;
+    assert!(!store.as_store_driver_pin().remove(zero.into()).await?);
+    assert_eq!(mock.actual_requests().count(), 0);
+
+    // Non-empty digest issues DELETE against `{key_prefix}{hash}-{size}`.
+    let digest = DigestInfo::try_new(VALID_HASH1, 512)?;
+    assert!(store.as_store_driver_pin().remove(digest.into()).await?);
+    let reqs: Vec<_> = mock.actual_requests().collect();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method(), "DELETE");
+    assert!(
+        reqs[0]
+            .uri()
+            .contains(&format!("artifacts/{VALID_HASH1}-512")),
+        "unexpected URI: {}",
+        reqs[0].uri()
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn s3_list_with_age_paginates_and_parses_digest_keys() -> Result<(), Error> {
+    let hash2 = "fedcba9876543210000000000000000000020000000000000fedcba987654321";
+    let page1_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>{BUCKET_NAME}</Name>
+  <Prefix>artifacts/</Prefix>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>page-2-token</NextContinuationToken>
+  <Contents>
+    <Key>artifacts/{VALID_HASH1}-512</Key>
+    <LastModified>1970-01-01T00:00:10Z</LastModified>
+    <Size>512</Size>
+  </Contents>
+</ListBucketResult>"#
+    );
+    let page2_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>{BUCKET_NAME}</Name>
+  <Prefix>artifacts/</Prefix>
+  <IsTruncated>false</IsTruncated>
+  <Contents>
+    <Key>artifacts/{hash2}-1024</Key>
+    <LastModified>1970-01-01T00:01:30Z</LastModified>
+    <Size>1024</Size>
+  </Contents>
+  <Contents>
+    <Key>artifacts/non-digest-key</Key>
+    <LastModified>1970-01-01T00:01:40Z</LastModified>
+    <Size>10</Size>
+  </Contents>
+</ListBucketResult>"#
+    );
+
+    let mock = StaticReplayClient::new(vec![
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/xml")
+                .body(SdkBody::from(page1_xml))
+                .unwrap(),
+        ),
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/xml")
+                .body(SdkBody::from(page2_xml))
+                .unwrap(),
+        ),
+    ]);
+
+    MockClock::set_time(Duration::from_mins(2));
+    let test_config = Builder::new()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::from_static(REGION))
+        .http_client(mock.clone())
+        .build();
+    let s3_client = aws_sdk_s3::Client::from_conf(test_config);
+    let store = S3Store::new_with_client_and_jitter(
+        &ExperimentalAwsSpec {
+            bucket: BUCKET_NAME.to_string(),
+            common: CommonObjectSpec {
+                key_prefix: Some("artifacts/".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        s3_client,
+        Arc::new(|_delay| Duration::from_secs(0)),
+        MockInstantWrapped::default,
+    )?;
+
+    let mut entries = Vec::new();
+    let listed = store
+        .list_with_age(.., |key, age| {
+            entries.push((key.borrow().into_owned(), age));
+            true
+        })
+        .await?;
+
+    assert_eq!(listed, 3);
+    assert_eq!(mock.actual_requests().count(), 2);
+    assert_eq!(
+        entries,
+        vec![
+            (
+                StoreKey::Digest(DigestInfo::try_new(VALID_HASH1, 512)?),
+                Some(110)
+            ),
+            (
+                StoreKey::Digest(DigestInfo::try_new(hash2, 1024)?),
+                Some(30)
+            ),
+            (StoreKey::from("non-digest-key".to_owned()), Some(20)),
+        ]
+    );
+    Ok(())
+}

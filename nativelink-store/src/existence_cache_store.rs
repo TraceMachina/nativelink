@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::ops::Bound;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
@@ -154,6 +155,14 @@ pub struct ExistenceCacheStore<I: InstantWrapper> {
 impl ExistenceCacheStore<SystemTime> {
     pub fn new(spec: &ExistenceCacheSpec, inner_store: Store) -> Arc<Self> {
         Self::new_with_time(spec, inner_store, SystemTime::now())
+    }
+}
+
+impl<I: InstantWrapper> ExistenceCacheStore<I> {
+    /// Returns the wrapped store beneath this existence cache.
+    #[must_use]
+    pub const fn underlying_store(&self) -> &Store {
+        &self.inner_store
     }
 }
 
@@ -512,6 +521,28 @@ impl<I: InstantWrapper> StoreDriver for ExistenceCacheStore<I> {
             self.existence_cache.remove(&digest).await;
         }
         result
+    }
+
+    async fn list(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        self.inner_store
+            .as_store_driver_pin()
+            .list(range, handler)
+            .await
+    }
+
+    async fn list_with_age(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey, Option<u64>) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        self.inner_store
+            .as_store_driver_pin()
+            .list_with_age(range, handler)
+            .await
     }
 
     async fn get_part(

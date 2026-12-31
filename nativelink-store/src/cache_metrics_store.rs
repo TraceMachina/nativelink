@@ -59,6 +59,12 @@ impl CacheMetricsStore {
         })
     }
 
+    /// Returns the wrapped backend store.
+    #[must_use]
+    pub const fn underlying_store(&self) -> &Store {
+        &self.backend
+    }
+
     fn duration_ms(start: Instant) -> f64 {
         start.elapsed().as_secs_f64() * 1000.0
     }
@@ -187,6 +193,17 @@ impl StoreDriver for CacheMetricsStore {
         handler: &mut (dyn for<'a> FnMut(&'a StoreKey) -> bool + Send + Sync + '_),
     ) -> Result<u64, Error> {
         self.backend.list(range, handler).await
+    }
+
+    async fn list_with_age(
+        self: Pin<&Self>,
+        range: (Bound<StoreKey<'_>>, Bound<StoreKey<'_>>),
+        handler: &mut (dyn for<'a> FnMut(&'a StoreKey, Option<u64>) -> bool + Send + Sync + '_),
+    ) -> Result<u64, Error> {
+        self.backend
+            .as_store_driver_pin()
+            .list_with_age(range, handler)
+            .await
     }
 
     async fn update(
