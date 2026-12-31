@@ -97,7 +97,7 @@ which kills an action nobody is listening to.
 | --- | --- |
 | Supported API versions | 2.0.0 to 2.3.0 |
 | Digest functions | `SHA256`, `BLAKE3` |
-| `max_batch_total_size_bytes` | 65536 (64 KiB) |
+| `max_batch_total_size_bytes` | 65536 (64 KiB) by default; set per instance with `max_batch_total_size_bytes` in the instance's `capabilities` entry |
 | `max_cas_blob_size_bytes` | 0 (no limit advertised) |
 | `symlink_absolute_path_strategy` | `DISALLOWED` |
 | `update_enabled` (action cache) | `true` |
@@ -116,11 +116,13 @@ scheduler, execution is advertised as enabled; there is no way to advertise
 `remote_execution`) omits `execution_capabilities` altogether, which is the
 correct signal for a cache-only deployment.
 
-**The 64 KiB batch limit is advisory and small** relative to what some
-clients assume. The CAS handlers do not enforce it themselves; the hard stop
-is the listener's `max_decoding_message_size` (4 MiB unless configured), and
-a batch request above that is rejected at the gRPC layer. Clients that honour
-the advertised limit send anything larger through ByteStream.
+**The batch limit is advisory and small by default** relative to what some
+clients assume. It is 64 KiB unless the instance's `capabilities` entry sets
+`max_batch_total_size_bytes` (a plain number or a size string such as `"3mb"`).
+The CAS handlers do not enforce it themselves; the hard stop is the listener's
+`max_decoding_message_size` (4 MiB unless configured), and a batch request
+above that is rejected at the gRPC layer. Clients that honour the advertised
+limit send anything larger through ByteStream.
 
 ## Wire-level details worth knowing [#wire-level-details-worth-knowing]
 
