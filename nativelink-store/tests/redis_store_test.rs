@@ -2968,7 +2968,7 @@ async fn redis_subscription_resubscribe_after_drop_creates_fresh_publisher() -> 
 }
 
 #[nativelink_test]
-async fn redis_subscription_strips_key_prefix_from_pmessage() -> Result<(), Error> {
+async fn redis_subscription_matches_prefixed_pmessage() -> Result<(), Error> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let manager = RedisSubscriptionManager::new(
         rx,
@@ -2984,21 +2984,24 @@ async fn redis_subscription_strips_key_prefix_from_pmessage() -> Result<(), Erro
     exact_sub.changed().await?;
     prefix_sub.changed().await?;
 
-    // A non-leading match must not be stripped or wake subscribers.
-    tx.send(PushInfo {
-        kind: redis::PushKind::PMessage,
-        data: vec![
-            Value::BulkString(b"sched".to_vec()),
-            Value::BulkString(b"sched".to_vec()),
-            Value::BulkString(b"other/tenant/aa_op1".to_vec()),
-        ],
-    })
-    .expect("subscriber channel open");
+    // Unprefixed and differently-prefixed payloads on the same channel must not
+    // wake subscribers registered under `tenant/`.
+    for unrelated in [b"aa_op1".as_slice(), b"other/tenant/aa_op1".as_slice()] {
+        tx.send(PushInfo {
+            kind: redis::PushKind::PMessage,
+            data: vec![
+                Value::BulkString(b"sched".to_vec()),
+                Value::BulkString(b"sched".to_vec()),
+                Value::BulkString(unrelated.to_vec()),
+            ],
+        })
+        .expect("subscriber channel open");
+    }
     assert!(
         timeout(Duration::from_millis(50), exact_sub.changed())
             .await
             .is_err(),
-        "non-leading prefix payload should not notify subscriber",
+        "unrelated prefix payload should not notify subscriber",
     );
 
     // An encoded key with leading `key_prefix` wakes both exact and prefix subscribers.

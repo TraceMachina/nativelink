@@ -2585,6 +2585,7 @@ impl RedisSubscriptionPublisher {
 #[derive(Debug, Clone)]
 pub struct RedisSubscriptionManager {
     subscribed_keys: Arc<RwLock<StringPatriciaMap<RedisSubscriptionPublisher>>>,
+    key_prefix: String,
     tx_for_test: UnboundedSender<String>,
     _subscription_spawn: Arc<Mutex<JoinHandleDropGuard<()>>>,
 }
@@ -2599,8 +2600,10 @@ impl RedisSubscriptionManager {
         let subscribed_keys_weak = Arc::downgrade(&subscribed_keys);
         let (tx_for_test, mut rx_for_test) = unbounded_channel();
         let mut local_subscriber_channel = UnboundedReceiverStream::new(subscriber_channel);
+        let spawn_key_prefix = key_prefix.clone();
         Self {
             subscribed_keys,
+            key_prefix,
             tx_for_test,
             _subscription_spawn: Arc::new(Mutex::new(spawn!(
                 "redis_subscribe_spawn",
@@ -2670,7 +2673,7 @@ impl RedisSubscriptionManager {
                                                 continue;
                                             };
 
-                                            let store_key = match decode_key(&key_prefix, Cow::from(internal_key)) {
+                                            let store_key = match decode_key(&spawn_key_prefix, Cow::from(internal_key)) {
                                                 Ok(k) => k.into_owned(),
                                                 Err(err) => {
                                                     error!(%err, internal_key, "Bad redis key");
@@ -2685,13 +2688,7 @@ impl RedisSubscriptionManager {
                                             while callbacks.next().await.is_some() {}
                                             continue
                                         }
-                                        // Publishers send the encoded Redis key (`key_prefix` + raw key),
-                                        // whereas subscriptions register the unprefixed scheduler key.
-                                        if let Some(stripped) = value.strip_prefix(&key_prefix) {
-                                            stripped.to_owned()
-                                        } else {
-                                            value
-                                        }
+                                        value
                                     } else {
                                         error!("Error receiving message in RedisSubscriptionManager from subscriber_channel");
                                         break;
@@ -2734,7 +2731,12 @@ impl RedisSubscriptionManager {
 
 impl SubscriptionManagerNotify for RedisSubscriptionManager {
     fn notify_for_test(&self, value: String) {
-        self.tx_for_test.send(value).unwrap();
+        let encoded = if self.key_prefix.is_empty() {
+            value
+        } else {
+            format!("{}{}", self.key_prefix, value)
+        };
+        self.tx_for_test.send(encoded).unwrap();
     }
 }
 
@@ -2748,13 +2750,21 @@ impl SchedulerSubscriptionManager for RedisSubscriptionManager {
         let weak_subscribed_keys = Arc::downgrade(&self.subscribed_keys);
         let mut subscribed_keys = self.subscribed_keys.write();
         let key = key.get_key();
-        let key_str = key.as_str();
-        let mut subscription = if let Some(publisher) = subscribed_keys.get(&key_str) {
+        let key_body = key.as_str();
+        // Publishers send the encoded Redis key (`key_prefix` + raw key), so
+        // register the prefixed key directly to match on the hot path without
+        // per-message allocation and to isolate tenants sharing a channel.
+        let key_str: Cow<'_, str> = if self.key_prefix.is_empty() {
+            key_body
+        } else {
+            Cow::Owned(format!("{}{}", self.key_prefix, key_body))
+        };
+        let mut subscription = if let Some(publisher) = subscribed_keys.get(key_str.as_ref()) {
             publisher.subscribe(weak_subscribed_keys)
         } else {
             let (publisher, subscription) =
                 RedisSubscriptionPublisher::new(key_str.to_string(), weak_subscribed_keys);
-            subscribed_keys.insert(key_str, publisher);
+            subscribed_keys.insert(key_str.as_ref(), publisher);
             subscription
         };
         subscription
