@@ -658,6 +658,25 @@ log messages complaining about it, as well as errors like [https://github.com/Tr
 
 **Type:** [RedisSpec](#redisspec)
 
+### `tair_store`
+
+Stores data in Tair-compatible stores with `TairSearch` support.
+
+This store wraps `redis_store` for blob storage, connection management, and
+versioned hash writes, and uses `TairSearch` (`TFT.*`) commands for scheduler
+indexing and search.
+
+**Example JSON5 config:**
+```json5
+"tair_store": {
+  "addresses": [
+    "redis://127.0.0.1:6379/"
+  ]
+}
+```
+
+**Type:** [RedisSpec](#redisspec)
+
 ### `noop`
 
 Noop store is a store that sends streams into the void and all data
@@ -1505,6 +1524,7 @@ One of:
 
 - `"memory"` — Use an in-memory store for the scheduler.
 - `redis`: [ExperimentalRedisSchedulerBackend](#experimentalredisschedulerbackend) — Use a Redis store for the scheduler.
+- `tair`: [ExperimentalTairSchedulerBackend](#experimentaltairschedulerbackend) — Use a Tair store with `TairSearch` for the scheduler.
 
 ## SchedulerSpec
 
@@ -1798,6 +1818,21 @@ The scale a CPU property is advertised on.
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `redis_store` | string | Yes | — | A reference to the Redis store to use for the scheduler. Note: This MUST resolve to a `RedisSpec`. |
+
+## ExperimentalTairSchedulerBackend
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `tair_store` | string | Yes | — | A reference to the Tair store to use for the scheduler. Note: This MUST resolve to a `TairStore`. |
+
+**Example JSON5 config:**
+```json5
+"experimental_backend": {
+  "tair": {
+    "tair_store": "TAIR_SCHEDULER_STORE"
+  }
+}
+```
 
 ## PlatformPropertyAddition
 

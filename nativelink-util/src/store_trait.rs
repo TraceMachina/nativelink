@@ -1158,6 +1158,13 @@ pub trait SchedulerStoreKeyProvider {
 
     /// Returns the key for the data.
     fn get_key(&self) -> StoreKey<'static>;
+
+    /// Returns the logical key prefix for this record family, aligned with
+    /// [`SchedulerIndexProvider::KEY_PREFIX`] so backends that key secondary
+    /// indexes by prefix (such as `TairStore`) can locate the index on writes.
+    fn get_prefix(&self) -> Cow<'_, str> {
+        Cow::from("")
+    }
 }
 
 /// Provides data to be stored in the scheduler store.

@@ -5,6 +5,7 @@
     "gcs",
     "azure",
     "redis",
+    "tair",
     "mongo",
     "oci-object-storage",
     "oss",

@@ -264,7 +264,9 @@ pub struct SimpleSpec {
     /// key no worker declares, or a `minimum` larger than any worker's
     /// total. An action that is only waiting for a busy worker is never
     /// failed by this setting, and neither is any action while no workers
-    /// are connected at all.
+    /// are connected at all. The `tair` scheduler backend currently requires
+    /// 0 because it does not index expiring, non-versioned fleet capability
+    /// records.
     ///
     /// The action fails with `FAILED_PRECONDITION` and a message naming the
     /// properties that could not be satisfied. Bazel does not retry this,
@@ -503,6 +505,8 @@ pub enum ExperimentalSimpleSchedulerBackend {
     Memory,
     /// Use a redis store for the scheduler.
     Redis(ExperimentalRedisSchedulerBackend),
+    /// Use a Tair store with `TairSearch` for the scheduler.
+    Tair(ExperimentalTairSchedulerBackend),
 }
 
 #[derive(Deserialize, Serialize, Debug, Default)]
@@ -512,6 +516,15 @@ pub struct ExperimentalRedisSchedulerBackend {
     /// A reference to the redis store to use for the scheduler.
     /// Note: This MUST resolve to a `RedisSpec`.
     pub redis_store: StoreRefName,
+}
+
+#[derive(Deserialize, Serialize, Debug, Default)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct ExperimentalTairSchedulerBackend {
+    /// A reference to the Tair store to use for the scheduler.
+    /// Note: This MUST resolve to a `TairStore`.
+    pub tair_store: StoreRefName,
 }
 
 /// A scheduler that forwards requests to an upstream scheduler. This

@@ -349,10 +349,18 @@
     },
     {
       name: "22",
-      "noop": {}
+      "tair_store": {
+       "addresses": [
+         "redis://127.0.0.1:6379/"
+       ]
+     }
     },
     {
       name: "23",
+      "noop": {}
+    },
+    {
+      name: "24",
       "experimental_mongo": {
          "connection_string": "mongodb://localhost:27017",
          "database": "nativelink",
@@ -365,7 +373,7 @@
      }
     },
     {
-      name: "24",
+      name: "25",
       "external": {
        "provider": "multi_cloud",
        "config": {}
