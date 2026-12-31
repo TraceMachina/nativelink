@@ -25,7 +25,7 @@ use crate::redis_store::DEFAULT_MAX_COUNT_PER_CURSOR;
 use crate::tair_utils::search;
 
 /// Run a `TairSearch` query.
-pub async fn run_tft_search<K, C>(
+pub(crate) async fn run_tft_search<K, C>(
     client: C,
     index_name: String,
     index_value: String,

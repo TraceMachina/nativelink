@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub mod document;
-pub mod index;
-pub mod search;
+pub(crate) mod document;
+pub(crate) mod index;
+pub(crate) mod search;
 
-pub use document::update_tairsearch_document_with_version;
-pub use index::{create_index, run_tft_search};
+pub(crate) use document::update_tairsearch_document_with_version;
+pub(crate) use index::{create_index, run_tft_search};

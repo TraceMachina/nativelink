@@ -23,7 +23,7 @@ use crate::redis_store::{DATA_FIELD_NAME, VERSION_FIELD_NAME};
 /// Maps the exact `ERR index [<index_name>] not exists` wire error to
 /// [`Code::NotFound`] so the caller can lazily create the index and retry once
 /// without masking unrelated errors (such as `NOPERM`).
-pub async fn update_tairsearch_document_with_version<C, S>(
+pub(crate) async fn update_tairsearch_document_with_version<C, S>(
     con: &mut C,
     index_name: String,
     document_key: String,

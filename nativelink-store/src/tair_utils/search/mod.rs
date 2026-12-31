@@ -15,4 +15,4 @@
 mod functions;
 mod types;
 
-pub use functions::tft_search;
+pub(crate) use functions::tft_search;

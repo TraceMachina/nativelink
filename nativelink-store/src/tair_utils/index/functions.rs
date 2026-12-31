@@ -62,7 +62,7 @@ fn get_tft_create_index_args_from_indexes(
 }
 
 /// Ensure that a `TairSearch` index exists, creating it if necessary.
-pub async fn create_index<C>(
+pub(crate) async fn create_index<C>(
     con: &mut C,
     index_name: String,
     indexes: Vec<(&'static str, Bytes)>,

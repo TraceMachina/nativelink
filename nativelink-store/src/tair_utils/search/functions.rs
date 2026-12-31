@@ -67,7 +67,7 @@ where
 
 /// Calls `TFT.MSEARCH` in Tair, returning a stream of `_source` JSON objects
 /// until the `keys_cursor` is exhausted.
-pub async fn tft_search<C, Q>(
+pub(crate) async fn tft_search<C, Q>(
     client: C,
     index: String,
     query: Q,

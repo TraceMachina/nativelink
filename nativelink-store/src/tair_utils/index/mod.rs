@@ -15,5 +15,5 @@
 mod functions;
 mod search;
 
-pub use functions::create_index;
-pub use search::run_tft_search;
+pub(crate) use functions::create_index;
+pub(crate) use search::run_tft_search;

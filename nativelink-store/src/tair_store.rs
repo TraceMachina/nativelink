@@ -54,7 +54,7 @@ macro_rules! get_index_name {
 }
 
 /// Default TTL applied to versioned Tair hash writes when the caller does not
-/// specify one, bounding retention for records whose TairSearch documents do
+/// specify one, bounding retention for records whose `TairSearch` documents do
 /// not expire automatically with the underlying hash.
 const DEFAULT_TAIR_VERSIONED_TTL: Duration = Duration::from_hours(24 * 7);
 

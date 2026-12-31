@@ -14,4 +14,4 @@
 
 mod functions;
 
-pub use functions::update_tairsearch_document_with_version;
+pub(crate) use functions::update_tairsearch_document_with_version;
