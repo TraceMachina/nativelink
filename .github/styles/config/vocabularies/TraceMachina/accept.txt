@@ -518,3 +518,4 @@ Tcl
 Tair
 TairSearch
 tair_store
+Lua

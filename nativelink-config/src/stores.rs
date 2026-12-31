@@ -748,6 +748,7 @@ impl StoreSpec {
             | Self::Filesystem(_)
             | Self::RefStore(_)
             | Self::RedisStore(_)
+            | Self::TairStore(_)
             | Self::Noop(_)
             | Self::ExperimentalMongo(_)
             | Self::External(_) => {}
@@ -790,6 +791,7 @@ impl StoreSpec {
             | Self::Filesystem(_)
             | Self::RefStore(_)
             | Self::RedisStore(_)
+            | Self::TairStore(_)
             | Self::Noop(_)
             | Self::ExperimentalMongo(_)
             | Self::External(_) => {}

@@ -3250,6 +3250,7 @@ fn collect_ref_store_names<'a>(spec: &'a StoreSpec, out: &mut Vec<&'a StoreRefNa
         | StoreSpec::Filesystem(_)
         | StoreSpec::Grpc(_)
         | StoreSpec::RedisStore(_)
+        | StoreSpec::TairStore(_)
         | StoreSpec::Noop(_)
         | StoreSpec::ExperimentalMongo(_)
         | StoreSpec::External(_) => {}
@@ -3296,6 +3297,12 @@ impl<'a> ReferenceChecker<'a> {
                     self.store(
                         &format!("{path}.simple.experimental_backend.redis.redis_store"),
                         &redis.redis_store,
+                    );
+                }
+                Some(ExperimentalSimpleSchedulerBackend::Tair(tair)) => {
+                    self.store(
+                        &format!("{path}.simple.experimental_backend.tair.tair_store"),
+                        &tair.tair_store,
                     );
                 }
                 Some(ExperimentalSimpleSchedulerBackend::Memory) | None => {}
