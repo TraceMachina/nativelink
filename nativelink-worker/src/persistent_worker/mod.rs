@@ -33,6 +33,6 @@ pub use exec_root::{EXEC_ROOTS_DIR, ExecRoot};
 pub use live_worker::LiveWorker;
 pub use pool::{
     DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_REQUESTS_PER_WORKER, DEFAULT_MAX_WORKERS_PER_KEY, Lease,
-    PersistentWorkerPool, PoolConfig, WorkerKey, is_flagfile_arg,
+    OwnTool, PersistentWorkerPool, PoolConfig, WorkerKey, is_flagfile_arg,
 };
 pub use protocol::{Input, WireFormat, WorkRequest, WorkResponse};

@@ -21,6 +21,7 @@
 
 use core::time::Duration;
 use core::{fmt, mem};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -92,6 +93,8 @@ pub struct WorkerKey {
     /// started with exactly this environment, the way a one-shot action is,
     /// so two actions that differ in it do not share a process.
     pub env: Vec<(String, String)>,
+    /// Name of instance group this action belongs to.
+    pub instance_name: String,
     /// The `persistentWorkerKey` platform property: Bazel's hash of the
     /// tool's files (by content), its startup arguments and its environment.
     /// The path and arguments above do not change when the tool behind them
@@ -102,7 +105,7 @@ pub struct WorkerKey {
 
 /// The key is logged on every spawn and completion and quoted in errors the
 /// client sees, so the environment shows as its variable names only: an
-/// action's environment can carry a token.
+/// action's environment can carry a token. The instance group name is also logged.
 impl fmt::Debug for WorkerKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WorkerKey")
@@ -113,6 +116,7 @@ impl fmt::Debug for WorkerKey {
                 "env",
                 &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
             )
+            .field("instance_name", &self.instance_name)
             .field("tool_key", &self.tool_key)
             .finish()
     }
@@ -168,6 +172,7 @@ impl WorkerKey {
             startup_args,
             wire_format,
             env: Vec::new(),
+            instance_name: String::new(),
             tool_key: tool_key.to_string(),
         })
     }
@@ -179,6 +184,23 @@ impl WorkerKey {
         self.env = env;
         self
     }
+
+    /// The Action `instance_name` the worker process is started with, part of the key.
+    #[must_use]
+    pub fn with_instance_name(mut self, instance_name: String) -> Self {
+        self.instance_name = instance_name;
+        self
+    }
+}
+
+/// The tool an action runs and the instance it belongs to: what tells, before
+/// the action has a [`WorkerKey`], which idle processes it could run in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnTool<'a> {
+    /// The action's `persistentWorkerKey`. See [`WorkerKey::tool_key`].
+    pub tool_key: &'a str,
+    /// Only compared when the pool isolates workers by instance name.
+    pub instance_name: &'a str,
 }
 
 /// Configuration knobs for a `PersistentWorkerPool`. Defaults are sensible for
@@ -209,6 +231,10 @@ pub struct PoolConfig {
     /// `/tmp`: the process outlives any one action, so neither can apply
     /// to it.
     pub namespaced: bool,
+    /// If false, the Action `instance_name` will not be included in `WorkerKey`s
+    /// and Actions having separate `instance_name`s may share the same worker (legacy behavior).
+    /// If true, worker processes will be separated according to Action `instance_name`.
+    pub isolate_by_instance_name: bool,
 }
 
 impl Default for PoolConfig {
@@ -222,6 +248,7 @@ impl Default for PoolConfig {
             shutdown_grace: Duration::from_secs(5),
             acquire_timeout: DEFAULT_ACQUIRE_TIMEOUT,
             namespaced: false,
+            isolate_by_instance_name: false,
         }
     }
 }
@@ -451,13 +478,16 @@ impl PoolState {
         )
     }
 
-    /// An action of `tool_key` got a process other than one promised, so one
-    /// promise made for the tool, if there is any, is over.
-    fn end_promise(&mut self, tool_key: &str) {
+    /// An action of `key` got a process other than one promised, so one
+    /// promise made for its tool and instance, if there is any, is over.
+    /// `key` is as the pool stores it, see `PersistentWorkerPool::pool_key`.
+    fn end_promise(&mut self, key: &WorkerKey) {
         if let Some(worker) = self
             .keys
             .iter_mut()
-            .filter(|(key, _)| key.tool_key == tool_key)
+            .filter(|(other, _)| {
+                other.tool_key == key.tool_key && other.instance_name == key.instance_name
+            })
             .flat_map(|(_, entry)| &mut entry.idle)
             .find(|worker| worker.is_promised())
         {
@@ -662,13 +692,25 @@ impl Default for PersistentWorkerPool {
 }
 
 impl PersistentWorkerPool {
+    /// `key` as the pool stores it: without its instance name unless workers
+    /// are isolated by it. Every public method taking a key goes through
+    /// this, so a verdict on a tool is found again by the next instance.
+    fn pool_key<'a>(&self, key: &'a WorkerKey) -> Cow<'a, WorkerKey> {
+        if self.inner.config.isolate_by_instance_name || key.instance_name.is_empty() {
+            Cow::Borrowed(key)
+        } else {
+            Cow::Owned(key.clone().with_instance_name(String::new()))
+        }
+    }
+
     /// Remember that `key`'s tool is not a persistent worker, unless one
     /// of its processes has answered a request. Actions waiting for the
     /// verdict run one-shot. Returns whether the key was marked.
     pub fn mark_non_worker(&self, key: &WorkerKey) -> bool {
+        let key = self.pool_key(key);
         {
             let mut state = self.inner.state.lock();
-            if state.proven.contains(key) {
+            if state.proven.contains(key.as_ref()) {
                 return false;
             }
             if state.non_workers.len() >= MAX_REMEMBERED_KEYS {
@@ -676,7 +718,7 @@ impl PersistentWorkerPool {
             }
             state
                 .non_workers
-                .insert(key.clone(), std::time::Instant::now());
+                .insert(key.into_owned(), std::time::Instant::now());
         }
         self.inner.returned.notify_waiters();
         true
@@ -684,7 +726,7 @@ impl PersistentWorkerPool {
 
     /// Whether `key`'s tool failed to start as a persistent worker before.
     pub fn is_known_non_worker(&self, key: &WorkerKey) -> bool {
-        known_non_worker(&mut self.inner.state.lock(), key)
+        known_non_worker(&mut self.inner.state.lock(), &self.pool_key(key))
     }
 
     pub fn new(config: PoolConfig) -> Self {
@@ -718,6 +760,7 @@ impl PersistentWorkerPool {
         root_action_directory: &Path,
         action_directory: &Path,
     ) -> Result<Lease, Error> {
+        let key = self.pool_key(&key).into_owned();
         let (mut lease, spawned) = self
             .acquire_process(key, root_action_directory, action_directory)
             .await?;
@@ -791,7 +834,7 @@ impl PersistentWorkerPool {
                     if worker.is_promised() {
                         worker.set_promised(false);
                     } else {
-                        state.end_promise(&key.tool_key);
+                        state.end_promise(&key);
                     }
                     let lease = Lease {
                         inner: Some(LeaseInner {
@@ -823,7 +866,7 @@ impl PersistentWorkerPool {
                         let entry = state.keys.entry(key.clone()).or_insert_with(KeyState::new);
                         entry.total_count += 1;
                         entry.probing = probe;
-                        state.end_promise(&key.tool_key);
+                        state.end_promise(&key);
                         break (probe, victim);
                     }
                 }
@@ -892,6 +935,7 @@ impl PersistentWorkerPool {
                 key.wire_format,
                 exec_root.path(),
                 &key.env,
+                &key.instance_name,
                 self.inner.config.namespaced,
             )?;
             worker.attach_exec_root(exec_root);
@@ -944,8 +988,9 @@ impl PersistentWorkerPool {
     }
 
     /// Finds `want_kb` for an action in the memory [`Self::idle_memory_kb`]
-    /// reports. An idle process of `own_tool_key`, the action's own tool, is
-    /// what the action will run in: it is kept, promised to the action, and
+    /// reports. An idle process of `own_tool`, the action's own tool, is
+    /// what the action will run in, unless workers are isolated by instance
+    /// name and it is another instance's: it is kept, promised to the action, and
     /// its memory counts. For the rest, idle processes are ended, other
     /// tools' first, least recently used first; each keeps its place until
     /// it has exited. When all of it would not cover `want_kb` nothing is
@@ -956,10 +1001,16 @@ impl PersistentWorkerPool {
     pub fn reclaim(
         &self,
         want_kb: u64,
-        own_tool_key: Option<&str>,
+        own_tool: Option<OwnTool<'_>>,
         admitted: bool,
     ) -> (usize, u64) {
-        let is_own = |key: &WorkerKey| own_tool_key == Some(key.tool_key.as_str());
+        let isolated = self.inner.config.isolate_by_instance_name;
+        let is_own = |key: &WorkerKey| {
+            own_tool.is_some_and(|own| {
+                own.tool_key == key.tool_key
+                    && (!isolated || own.instance_name == key.instance_name)
+            })
+        };
         let mut found_kb = 0;
         let (dead, victims): (_, Vec<_>) = {
             let mut state = self.inner.state.lock();
@@ -1134,6 +1185,8 @@ mod tests {
 
     use super::*;
 
+    const INSTANCE_NAME: &str = "instance_name";
+
     #[cfg(unix)]
     fn shell_script(working_dir: &Path, body: &str) -> PathBuf {
         let path = working_dir.join("worker.sh");
@@ -1169,7 +1222,25 @@ mod tests {
             wire_format: WireFormat::Json,
             env: path_env(),
             tool_key: String::new(),
+            instance_name: INSTANCE_NAME.to_string(),
         }
+    }
+
+    #[test]
+    fn worker_key_distinguishes_different_instance_names() {
+        let instance_name_a: &str = "instance name a";
+        let instance_name_b: &str = "instance name b";
+        let a = key(&["javac", "@a"], WireFormat::Proto, "k")
+            .unwrap()
+            .with_instance_name(instance_name_a.to_string());
+        let b = key(&["javac", "@a"], WireFormat::Proto, "k")
+            .unwrap()
+            .with_instance_name(instance_name_b.to_string());
+        let c = key(&["javac", "@a"], WireFormat::Proto, "k")
+            .unwrap()
+            .with_instance_name(instance_name_a.to_string()); // A copy of a
+        assert_ne!(a, b);
+        assert_eq!(a, c);
     }
 
     fn key(argv: &[&str], wire_format: WireFormat, tool_key: &str) -> Result<WorkerKey, Error> {
@@ -1354,6 +1425,130 @@ mod tests {
         .unwrap();
         assert!(released.elapsed() >= Duration::from_secs(1));
         next.release(false).await;
+    }
+
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn pool_shares_workers_for_different_instance_names_when_isolation_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), "exec sleep 60\n");
+        let key = shell_worker_key(&script);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            isolate_by_instance_name: false,
+            max_workers_per_key: 1,
+            ..Default::default()
+        });
+        let mut lease_1 = pool
+            .acquire(
+                key.clone().with_instance_name("instance_a".to_string()),
+                dir.path(),
+                &action_dir(dir.path()),
+            )
+            .await
+            .unwrap();
+        let pid_1 = &lease_1.worker().pid().expect("live worker has a PID");
+        lease_1.release(true).await;
+        assert_eq!(pool.live_workers(), 1);
+
+        // Different instance_name used but isolate_by_instance_name is false
+        // So the same worker should be reused
+        let mut lease_2 = pool
+            .acquire(
+                key.clone().with_instance_name("instance_b".to_string()),
+                dir.path(),
+                &action_dir(dir.path()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pool.live_workers(),
+            1,
+            "Worker should have been reused across different instance_names but live_workers() != 1"
+        );
+        let pid_2 = &lease_2.worker().pid().expect("live worker has a PID");
+        lease_2.release(true).await;
+
+        assert_eq!(
+            pid_1, pid_2,
+            "Worker should have been reused across different instance_names but worker PIDs differ"
+        );
+    }
+
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn pool_uses_different_workers_for_different_instance_names_when_isolation_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), "exec sleep 60\n");
+        let key = shell_worker_key(&script);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            isolate_by_instance_name: true,
+            max_workers_per_key: 1,
+            ..Default::default()
+        });
+
+        // Fresh worker added to the pool with a task
+        let mut lease_1 = pool
+            .acquire(
+                key.clone().with_instance_name("instance_a".to_string()),
+                dir.path(),
+                &action_dir(dir.path()),
+            )
+            .await
+            .unwrap();
+        let pid_1 = &lease_1.worker().pid().expect("live worker has a PID");
+        lease_1.release(true).await;
+        assert_eq!(pool.live_workers(), 1);
+
+        // Different instance_name used and isolate_by_instance_name is true
+        // so a fresh worker should be used
+        let mut lease_2 = pool
+            .acquire(
+                key.clone().with_instance_name("instance_b".to_string()),
+                dir.path(),
+                &action_dir(dir.path()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pool.live_workers(),
+            2,
+            "Separate workers should be used for different instance_names but live_workers() != 2"
+        );
+        let pid_2 = &lease_2.worker().pid().expect("live worker has a PID");
+        lease_2.release(true).await;
+
+        assert_ne!(
+            pid_1, pid_2,
+            "Separate workers should be used for different instance_names but worker PIDs are the same"
+        );
+    }
+
+    /// A verdict that a tool is not a worker is shared by instances exactly
+    /// when its processes are.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn non_worker_verdict_follows_instance_name_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), "exec sleep 60\n");
+        for isolate_by_instance_name in [false, true] {
+            let pool = PersistentWorkerPool::new(PoolConfig {
+                isolate_by_instance_name,
+                shutdown_grace: Duration::from_millis(100),
+                ..Default::default()
+            });
+            let instance =
+                |name: &str| shell_worker_key(&script).with_instance_name(name.to_string());
+            assert!(pool.mark_non_worker(&instance("instance_a")));
+            assert!(pool.is_known_non_worker(&instance("instance_a")));
+            assert_eq!(
+                pool.is_known_non_worker(&instance("instance_b")),
+                !isolate_by_instance_name
+            );
+            let refused = pool
+                .acquire(instance("instance_a"), dir.path(), &action_dir(dir.path()))
+                .await;
+            assert_eq!(refused.err().unwrap().code, Code::FailedPrecondition);
+        }
     }
 
     #[nativelink_test]
@@ -1629,6 +1824,21 @@ mod tests {
         WorkerKey {
             tool_key: tool_key.to_string(),
             ..shell_worker_key(script)
+        }
+    }
+
+    /// What an action of `tool_key` tells `reclaim`, in the instance `tool`
+    /// gives its keys.
+    #[cfg(unix)]
+    const fn own(tool_key: &str) -> OwnTool<'_> {
+        own_in(tool_key, INSTANCE_NAME)
+    }
+
+    #[cfg(unix)]
+    const fn own_in<'a>(tool_key: &'a str, instance_name: &'a str) -> OwnTool<'a> {
+        OwnTool {
+            tool_key,
+            instance_name,
         }
     }
 
@@ -1971,7 +2181,7 @@ mod tests {
             "160 KiB cannot cover 200"
         );
         assert!(!gone(pids[0]) && !gone(pids[1]));
-        assert_eq!(pool.reclaim(50, Some("another tool"), false), (1, 100));
+        assert_eq!(pool.reclaim(50, Some(own("another tool")), false), (1, 100));
         assert!(exited(pids[0]).await);
         assert!(!gone(pids[1]));
     }
@@ -1996,13 +2206,13 @@ mod tests {
             pids.push(pid);
         }
         assert_eq!(
-            pool.reclaim(170, Some("a"), false),
+            pool.reclaim(170, Some(own("a")), false),
             (0, 0),
             "160 KiB in all"
         );
-        assert_eq!(pool.reclaim(80, Some("a"), false), (0, 100));
+        assert_eq!(pool.reclaim(80, Some(own("a")), false), (0, 100));
         assert_eq!(
-            pool.reclaim(80, Some("a"), false),
+            pool.reclaim(80, Some(own("a")), false),
             (0, 0),
             "the first action has it, and `b` is short"
         );
@@ -2011,7 +2221,7 @@ mod tests {
         let (lease, pid) = answered(&pool, tool(&script, "a"), dir.path()).await;
         assert_eq!(pid, pids[0]);
         lease.release(true).await;
-        assert_eq!(pool.reclaim(130, Some("a"), false), (1, 160));
+        assert_eq!(pool.reclaim(130, Some(own("a")), false), (1, 160));
         assert!(exited(pids[1]).await);
         assert!(!gone(pids[0]));
     }
@@ -2039,11 +2249,11 @@ mod tests {
             lease.release(true).await;
         }
         assert_eq!(pool.idle_memory_kb(), 300);
-        assert_eq!(pool.reclaim(301, Some("a"), false), (0, 0));
-        assert_eq!(pool.reclaim(150, Some("a"), false), (1, 200));
+        assert_eq!(pool.reclaim(301, Some(own("a")), false), (0, 0));
+        assert_eq!(pool.reclaim(150, Some(own("a")), false), (1, 200));
         assert_eq!(pool.idle_memory_kb(), 100, "one ended, one promised");
-        assert_eq!(pool.reclaim(101, Some("b"), false), (0, 0));
-        assert_eq!(pool.reclaim(100, Some("b"), false), (1, 100));
+        assert_eq!(pool.reclaim(101, Some(own("b")), false), (0, 0));
+        assert_eq!(pool.reclaim(100, Some(own("b")), false), (1, 100));
         assert_eq!(pool.idle_memory_kb(), 0);
         assert_eq!(pool.end_idle(), 1, "pressure ends a promised one too");
     }
@@ -2067,9 +2277,9 @@ mod tests {
             lease.release(true).await;
             pids.push(pid);
         }
-        assert_eq!(pool.reclaim(50, Some("a"), false), (0, 100));
-        assert_eq!(pool.reclaim(1000, Some("b"), false), (0, 0));
-        assert_eq!(pool.reclaim(1000, Some("b"), true), (2, 300));
+        assert_eq!(pool.reclaim(50, Some(own("a")), false), (0, 100));
+        assert_eq!(pool.reclaim(1000, Some(own("b")), false), (0, 0));
+        assert_eq!(pool.reclaim(1000, Some(own("b")), true), (2, 300));
         assert!(exited(pids[0]).await && exited(pids[2]).await);
         assert!(!gone(pids[1]), "the action runs in its own tool's process");
     }
@@ -2089,20 +2299,87 @@ mod tests {
         idle.record_memory(100);
         idle.release(true).await;
 
-        assert_eq!(pool.reclaim(50, Some("a"), false), (0, 100));
+        assert_eq!(pool.reclaim(50, Some(own("a")), false), (0, 100));
         assert_eq!(pool.idle_memory_kb(), 0);
         busy.release(true).await;
         let (lease, pid) = answered(&pool, tool(&script, "a"), dir.path()).await;
         assert_eq!(pid, busy_pid);
         assert_eq!(pool.idle_memory_kb(), 100, "released since");
 
-        assert_eq!(pool.reclaim(50, Some("a"), false), (0, 100));
+        assert_eq!(pool.reclaim(50, Some(own("a")), false), (0, 100));
         assert_eq!(pool.idle_memory_kb(), 0);
         let other_env = tool(&script, "a").with_env(vec![("A".to_string(), "1".to_string())]);
         let (new, _) = answered(&pool, other_env, dir.path()).await;
         assert_eq!(pool.idle_memory_kb(), 100, "newly started");
         lease.release(false).await;
         new.release(false).await;
+    }
+
+    /// Another instance's idle process of the same tool is the action's own
+    /// only when instances share processes. When they do not, the action
+    /// cannot run in it, so it is ended for its memory like any other.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn reclaim_follows_instance_name_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        for isolate_by_instance_name in [false, true] {
+            let pool = PersistentWorkerPool::new(PoolConfig {
+                isolate_by_instance_name,
+                shutdown_grace: Duration::from_millis(100),
+                ..PoolConfig::default()
+            });
+            let key = tool(&script, "a").with_instance_name("instance_a".to_string());
+            let (mut lease, pid) = answered(&pool, key, dir.path()).await;
+            lease.record_memory(100);
+            lease.release(true).await;
+
+            let found = pool.reclaim(50, Some(own_in("a", "instance_b")), false);
+            if isolate_by_instance_name {
+                assert_eq!(found, (1, 100), "ended, not promised");
+                assert!(exited(pid).await);
+            } else {
+                assert_eq!(found, (0, 100), "kept and promised");
+                assert_eq!(pool.idle_memory_kb(), 0);
+                assert!(!gone(pid));
+            }
+        }
+    }
+
+    /// Isolated by instance name, an action still keeps its own instance's
+    /// process, and another instance's action starting one of the same tool
+    /// leaves that promise alone.
+    #[nativelink_test]
+    #[cfg(unix)]
+    async fn a_promise_outlasts_another_instances_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = shell_script(dir.path(), ANSWERS);
+        let pool = PersistentWorkerPool::new(PoolConfig {
+            isolate_by_instance_name: true,
+            shutdown_grace: Duration::from_millis(100),
+            ..PoolConfig::default()
+        });
+        let key = |instance: &str| tool(&script, "a").with_instance_name(instance.to_string());
+        let (mut lease, a_pid) = answered(&pool, key("instance_a"), dir.path()).await;
+        lease.record_memory(100);
+        lease.release(true).await;
+        assert_eq!(
+            pool.reclaim(50, Some(own_in("a", "instance_a")), false),
+            (0, 100)
+        );
+        assert_eq!(pool.idle_memory_kb(), 0);
+
+        // Once newly started, and once taken idle: each way a process is had.
+        for _ in 0..2 {
+            let (lease, b_pid) = answered(&pool, key("instance_b"), dir.path()).await;
+            assert_ne!(a_pid, b_pid);
+            assert_eq!(pool.idle_memory_kb(), 0, "still promised to instance_a");
+            lease.release(true).await;
+        }
+
+        let (lease, pid) = answered(&pool, key("instance_a"), dir.path()).await;
+        assert_eq!(pid, a_pid);
+        lease.release(false).await;
     }
 
     /// An idle process that had already died gives nothing back, so ending
@@ -2172,7 +2449,7 @@ mod tests {
             lease.release(true).await;
             pids.push(pid);
             if tool_key == "a" {
-                assert_eq!(pool.reclaim(50, Some("a"), false), (0, 80));
+                assert_eq!(pool.reclaim(50, Some(own("a")), false), (0, 80));
             }
         }
         assert!(exited(pids[1]).await, "`b` and `c` are over the limit");
