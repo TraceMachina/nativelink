@@ -778,3 +778,70 @@ async fn answered(mock: &StaticReplayClient, n: usize) {
         tokio::task::yield_now().await;
     }
 }
+
+#[nativelink_test]
+async fn oss_forwards_consider_expired_after_s_and_access_refresh() -> Result<(), Error> {
+    use mock_instant::thread_local::MockClock;
+
+    let configured = ExperimentalOssSpec {
+        consider_expired_after_s: 80,
+        refresh_after_s: 30,
+        refresh_priority_after_s: 60,
+        refresh_requests_per_second: Some(100),
+        ..spec()
+    };
+    let aws = OssStore::build_aws_spec(&configured)?;
+    assert_eq!(aws.common.consider_expired_after_s, 80);
+    assert_eq!(aws.common.refresh_after_s, 30);
+    assert_eq!(aws.common.refresh_priority_after_s, 60);
+    assert_eq!(aws.common.refresh_requests_per_second, Some(100));
+
+    MockClock::advance(core::time::Duration::from_secs(100));
+    let mock = StaticReplayClient::new(vec![
+        // Expired object (age 90 >= 80): reported as miss, no copy scheduled.
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-length", "12")
+                .header("last-modified", "Thu, 01 Jan 1970 00:00:10 GMT")
+                .body(SdkBody::empty())
+                .unwrap(),
+        ),
+        // Live aged object (age 50 >= 30, < 80): reported as hit and triggers CopyObject.
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-length", "12")
+                .header("last-modified", "Thu, 01 Jan 1970 00:00:50 GMT")
+                .body(SdkBody::empty())
+                .unwrap(),
+        ),
+        ReplayEvent::new(
+            http::Request::builder().body(SdkBody::empty()).unwrap(),
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .body(SdkBody::from(
+                    "<CopyObjectResult><LastModified>1970-01-01T00:01:40.000Z</LastModified></CopyObjectResult>",
+                ))
+                .unwrap(),
+        ),
+    ]);
+    let store = OssStore::new_with_http_client(&configured, mock.clone(), NOW)?;
+
+    assert_eq!(store.has(StoreKey::new_str("expired")).await?, None);
+    assert_eq!(store.has(StoreKey::new_str("warm")).await?, Some(12));
+    answered(&mock, 3).await;
+
+    let requests: Vec<_> = mock.actual_requests().collect();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].method(), "HEAD");
+    assert_eq!(requests[1].method(), "HEAD");
+    assert_eq!(requests[2].method(), "PUT");
+    assert_eq!(
+        requests[2].headers().get("x-amz-copy-source"),
+        Some("/test-bucket/cas/warm")
+    );
+    Ok(())
+}

@@ -218,6 +218,9 @@ These are the ones worth setting deliberately:
 | `key_prefix` | none | Namespacing inside one bucket |
 | `retry` | see below | How hard to try before surfacing an error |
 | `consider_expired_after_s` | `0` (never) | How old an object may be and still count as present |
+| `refresh_after_s` | `0` (disabled) | Minimum age before access schedules a background self-copy (`aws`, `oss`, `r2`, `oci`) |
+| `refresh_priority_after_s` | `0` (disabled) | Age at which background refreshes jump ahead of ordinary refresh jobs |
+| `refresh_requests_per_second` | `10` | Maximum background self-copy starts per second per store |
 | `max_retry_buffer_per_request` | 5 MB (20 MB for `ontap`) | How much of a single-request upload is buffered so it can be retried |
 | `multipart_max_concurrent_uploads` | 10 | Concurrent `UploadPart` requests within one multipart upload |
 | `insecure_allow_http` | `false` | Permit plain HTTP; local testing only (`aws`, `r2`) |
@@ -244,6 +247,13 @@ lifecycle rule whose window is longer by a comfortable margin (a few days):
 the rule deletes the object, and this setting stops NativeLink handing out a
 digest that is about to disappear. Clients that get a `NotFound`
 re-upload.
+
+To keep frequently accessed CAS objects from aging out under a bucket lifecycle
+rule, set `refresh_after_s` (and optionally `refresh_priority_after_s` and
+`refresh_requests_per_second`) on an S3-compatible bucket without versioning (`aws`,
+`oss`, `r2`, or `oci`). Accessed objects older than `refresh_after_s` are
+queued for a bounded, rate-limited background `CopyObject` self-copy that
+refreshes `Last-Modified` off the request path.
 
 <SourceLink file="nativelink-config/src/stores.rs" symbol="CommonObjectSpec" />
 

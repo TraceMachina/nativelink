@@ -188,6 +188,12 @@ where
         jitter_fn: Arc<dyn (Fn(Duration) -> Duration) + Send + Sync>,
         now_fn: NowFn,
     ) -> Result<Arc<Self>, Error> {
+        if spec.common.has_access_refresh_config() {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "Access-driven Last-Modified refresh is not supported by OntapS3Store"
+            ));
+        }
         Ok(Arc::new(Self {
             s3_client: Arc::new(s3_client),
             now_fn,

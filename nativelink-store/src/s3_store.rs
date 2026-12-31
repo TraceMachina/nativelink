@@ -53,6 +53,7 @@ use nativelink_util::retry::{Retrier, RetryResult};
 use nativelink_util::store_trait::{
     RemoveCallback, StoreDriver, StoreKey, StoreOptimizations, UploadSizeInfo,
 };
+use nativelink_util::task::JoinHandleDropGuard;
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::sleep;
@@ -60,6 +61,11 @@ use tracing::{error, info, warn};
 
 use crate::cas_utils::is_zero_digest;
 use crate::common_s3_utils::{BodyWrapper, TlsClient};
+
+#[path = "s3_refresh.rs"]
+mod refresh;
+
+use refresh::AccessRefresh;
 
 // S3 object cannot be larger than this number. See:
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html
@@ -112,6 +118,9 @@ pub struct S3Store<NowFn> {
     /// Bounds every request in flight, of any kind; `None` leaves them
     /// unbounded. See `CommonObjectSpec::max_concurrent_requests`.
     request_permits: Option<Arc<Semaphore>>,
+
+    access_refresh: Option<Arc<AccessRefresh>>,
+    _access_refresh_task: Option<JoinHandleDropGuard<()>>,
 
     remove_callbacks: Mutex<Vec<RemoveCallback>>,
 }
@@ -220,45 +229,53 @@ where
                 max_concurrent_requests - 1
             ));
         }
-        Ok(Arc::new(Self {
-            s3_client: Arc::new(s3_client),
-            now_fn,
-            bucket: spec.bucket.clone(),
-            key_prefix: spec
-                .common
-                .key_prefix
+        let access_refresh = AccessRefresh::from_config(&spec.common)?;
+        Ok(Arc::new_cyclic(|weak| {
+            let access_refresh_task = access_refresh
                 .as_ref()
-                .unwrap_or(&String::new())
-                .clone(),
-            retrier: Retrier::new(
-                Arc::new(|duration| Box::pin(sleep(duration))),
-                jitter_fn,
-                spec.common.retry.clone(),
-            )
-            .with_client("s3"),
-            consider_expired_after_s: i64::from(spec.common.consider_expired_after_s),
-            max_retry_buffer_per_request: spec
-                .common
-                .max_retry_buffer_per_request
-                .unwrap_or(DEFAULT_MAX_RETRY_BUFFER_PER_REQUEST),
-            multipart_max_concurrent_uploads: spec
-                .common
-                .multipart_max_concurrent_uploads
-                .unwrap_or(DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS),
-            // Fixed: this store does not tell throttles apart yet, so
-            // `adaptive_read_concurrency` does not move it.
-            read_permits: (max_concurrent_reads > 0).then(|| {
-                AdaptivePermits::new(
-                    "s3",
-                    max_concurrent_reads,
-                    max_concurrent_reads,
-                    max_concurrent_reads,
-                    0,
+                .map(|refresh| Self::start_access_refresh(Arc::clone(refresh), weak.clone()));
+            Self {
+                s3_client: Arc::new(s3_client),
+                now_fn,
+                bucket: spec.bucket.clone(),
+                key_prefix: spec
+                    .common
+                    .key_prefix
+                    .as_ref()
+                    .unwrap_or(&String::new())
+                    .clone(),
+                retrier: Retrier::new(
+                    Arc::new(|duration| Box::pin(sleep(duration))),
+                    jitter_fn,
+                    spec.common.retry.clone(),
                 )
-            }),
-            request_permits: (max_concurrent_requests > 0)
-                .then(|| Arc::new(Semaphore::new(max_concurrent_requests))),
-            remove_callbacks: Mutex::new(Vec::new()),
+                .with_client("s3"),
+                consider_expired_after_s: i64::from(spec.common.consider_expired_after_s),
+                max_retry_buffer_per_request: spec
+                    .common
+                    .max_retry_buffer_per_request
+                    .unwrap_or(DEFAULT_MAX_RETRY_BUFFER_PER_REQUEST),
+                multipart_max_concurrent_uploads: spec
+                    .common
+                    .multipart_max_concurrent_uploads
+                    .unwrap_or(DEFAULT_MULTIPART_MAX_CONCURRENT_UPLOADS),
+                // Fixed: this store does not tell throttles apart yet, so
+                // `adaptive_read_concurrency` does not move it.
+                read_permits: (max_concurrent_reads > 0).then(|| {
+                    AdaptivePermits::new(
+                        "s3",
+                        max_concurrent_reads,
+                        max_concurrent_reads,
+                        max_concurrent_reads,
+                        0,
+                    )
+                }),
+                request_permits: (max_concurrent_requests > 0)
+                    .then(|| Arc::new(Semaphore::new(max_concurrent_requests))),
+                access_refresh,
+                _access_refresh_task: access_refresh_task,
+                remove_callbacks: Mutex::new(Vec::new()),
+            }
         }))
     }
 
@@ -280,12 +297,13 @@ where
             .retry(unfold((), move |state| {
                 let local_digest = digest_clone.clone();
                 async move {
+                    let s3_path = self.make_s3_path(&local_digest);
                     let result = {
                         let _request_permit = self.request_permit().await;
                         self.s3_client
                             .head_object()
                             .bucket(&self.bucket)
-                            .key(self.make_s3_path(&local_digest))
+                            .key(&s3_path)
                             .send()
                             .await
                     };
@@ -313,6 +331,7 @@ where
                                 return Some((RetryResult::Ok(None), state));
                             };
                             if length >= 0 {
+                                self.refresh_from_head(&s3_path, &head_object_output);
                                 return Some((RetryResult::Ok(Some(length as u64)), state));
                             }
                             Some((
@@ -734,7 +753,10 @@ where
                 let _permits = result.is_ok().then_some((read_permit, request_permit));
 
                 let mut s3_in_stream = match result {
-                    Ok(head_object_output) => head_object_output.body,
+                    Ok(get_object_output) => {
+                        self.refresh_from_get(s3_path, &get_object_output);
+                        get_object_output.body
+                    }
                     Err(sdk_error) => match sdk_error.into_service_error() {
                         GetObjectError::NoSuchKey(e) => {
                             return Some((

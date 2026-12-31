@@ -190,6 +190,10 @@ impl OssStore {
             common: CommonObjectSpec {
                 key_prefix: spec.key_prefix.clone(),
                 retry: spec.retry.clone(),
+                consider_expired_after_s: spec.consider_expired_after_s,
+                refresh_after_s: spec.refresh_after_s,
+                refresh_priority_after_s: spec.refresh_priority_after_s,
+                refresh_requests_per_second: spec.refresh_requests_per_second,
                 multipart_max_concurrent_uploads: Some(concurrency),
                 ..Default::default()
             },
