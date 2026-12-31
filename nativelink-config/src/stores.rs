@@ -1094,7 +1094,7 @@ pub struct ExperimentalOssSpec {
     /// Minimum object age in seconds before access triggers a background
     /// self-copy to refresh `Last-Modified`.
     ///
-    /// Use only with a dedicated CAS prefix in an unversioned bucket paired
+    /// Use only with a dedicated CAS prefix in a bucket without versioning paired
     /// with a compatible lifecycle policy.
     ///
     /// Default: 0 (disabled).
@@ -1624,7 +1624,7 @@ pub struct CommonObjectSpec {
     /// self-copy to refresh `Last-Modified`. Supported by S3-backed stores
     /// (`aws`, `oss`, `r2`, `oci`).
     ///
-    /// Use only with a dedicated CAS prefix in an unversioned bucket paired
+    /// Use only with a dedicated CAS prefix in a bucket without versioning paired
     /// with a compatible lifecycle policy.
     ///
     /// Default: 0 (disabled).

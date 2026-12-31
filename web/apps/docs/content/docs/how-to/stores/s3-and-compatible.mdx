@@ -250,7 +250,7 @@ re-upload.
 
 To keep frequently accessed CAS objects from aging out under a bucket lifecycle
 rule, set `refresh_after_s` (and optionally `refresh_priority_after_s` and
-`refresh_requests_per_second`) on an unversioned S3-compatible bucket (`aws`,
+`refresh_requests_per_second`) on an S3-compatible bucket without versioning (`aws`,
 `oss`, `r2`, or `oci`). Accessed objects older than `refresh_after_s` are
 queued for a bounded, rate-limited background `CopyObject` self-copy that
 refreshes `Last-Modified` off the request path.

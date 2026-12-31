@@ -1695,10 +1695,7 @@ async fn access_refresh_copies_old_object_on_has_and_suppresses_repeat() -> Resu
         requests[1].headers().get("x-amz-metadata-directive"),
         Some("REPLACE")
     );
-    assert_eq!(
-        requests[1].headers().get("x-amz-meta-custom"),
-        Some("keep")
-    );
+    assert_eq!(requests[1].headers().get("x-amz-meta-custom"), Some("keep"));
 
     assert_eq!(store.has(key).await?, Some(512));
     tokio::task::yield_now().await;

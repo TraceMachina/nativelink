@@ -145,7 +145,7 @@ or upload admission queue.
 
 Set `consider_expired_after_s` to treat objects older than that threshold as
 missing, leaving a buffer before your bucket lifecycle rule deletes them.
-For a dedicated CAS prefix in an unversioned bucket, optionally set
+For a dedicated CAS prefix in a bucket without versioning, optionally set
 `refresh_after_s` to schedule background `CopyObject` self-copies that refresh
 `Last-Modified` on accessed objects without blocking cache reads or existence
 checks. Use `refresh_priority_after_s` to prioritize older objects ahead of
