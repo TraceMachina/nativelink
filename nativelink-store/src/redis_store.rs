@@ -2685,7 +2685,13 @@ impl RedisSubscriptionManager {
                                             while callbacks.next().await.is_some() {}
                                             continue
                                         }
-                                        value
+                                        // Publishers send the encoded Redis key (`key_prefix` + raw key),
+                                        // whereas subscriptions register the unprefixed scheduler key.
+                                        if let Some(stripped) = value.strip_prefix(&key_prefix) {
+                                            stripped.to_owned()
+                                        } else {
+                                            value
+                                        }
                                     } else {
                                         error!("Error receiving message in RedisSubscriptionManager from subscriber_channel");
                                         break;
