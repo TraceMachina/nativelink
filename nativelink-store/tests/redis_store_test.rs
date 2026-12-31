@@ -2967,6 +2967,66 @@ async fn redis_subscription_resubscribe_after_drop_creates_fresh_publisher() -> 
     Ok(())
 }
 
+#[nativelink_test]
+async fn redis_subscription_matches_prefixed_pmessage() -> Result<(), Error> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let manager = RedisSubscriptionManager::new(
+        rx,
+        Arc::new(async_lock::Mutex::new(vec![])),
+        "tenant/".to_string(),
+    );
+
+    let mut exact_sub = manager.subscribe(TestSubKey("aa_op1".to_string()))?;
+    let mut prefix_sub = manager.subscribe(TestSubKey("aa_".to_string()))?;
+
+    // `subscribe()` marks a fresh subscription changed so callers observe the
+    // initial state; consume that before asserting on pub/sub notifications.
+    exact_sub.changed().await?;
+    prefix_sub.changed().await?;
+
+    // Unprefixed and differently-prefixed payloads on the same channel must not
+    // wake subscribers registered under `tenant/`.
+    for unrelated in [b"aa_op1".as_slice(), b"other/tenant/aa_op1".as_slice()] {
+        tx.send(PushInfo {
+            kind: redis::PushKind::PMessage,
+            data: vec![
+                Value::BulkString(b"sched".to_vec()),
+                Value::BulkString(b"sched".to_vec()),
+                Value::BulkString(unrelated.to_vec()),
+            ],
+        })
+        .expect("subscriber channel open");
+    }
+    assert!(
+        timeout(Duration::from_millis(50), exact_sub.changed())
+            .await
+            .is_err(),
+        "unrelated prefix payload should not notify subscriber",
+    );
+
+    // An encoded key with leading `key_prefix` wakes both exact and prefix subscribers.
+    tx.send(PushInfo {
+        kind: redis::PushKind::PMessage,
+        data: vec![
+            Value::BulkString(b"sched".to_vec()),
+            Value::BulkString(b"sched".to_vec()),
+            Value::BulkString(b"tenant/aa_op1".to_vec()),
+        ],
+    })
+    .expect("subscriber channel open");
+    timeout(Duration::from_secs(2), exact_sub.changed())
+        .await
+        .expect("exact subscriber did not wake for prefixed key")?;
+    timeout(Duration::from_secs(2), prefix_sub.changed())
+        .await
+        .expect("prefix subscriber did not wake for prefixed key")?;
+
+    drop(exact_sub);
+    drop(prefix_sub);
+    drop(manager);
+    Ok(())
+}
+
 #[derive(Debug)]
 struct LoggingRemoveCallback {}
 
