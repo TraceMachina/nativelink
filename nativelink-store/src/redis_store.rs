@@ -17,6 +17,7 @@ use core::fmt::Debug;
 use core::marker::PhantomData;
 use core::ops::{Bound, RangeBounds};
 use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -52,8 +53,8 @@ use redis::cluster::ClusterClient;
 use redis::cluster_async::ClusterConnection;
 use redis::sentinel::{SentinelClient, SentinelNodeConnectionInfo, SentinelServerType};
 use redis::{
-    AsyncCommands, AsyncIter, Client, IntoConnectionInfo, PushInfo, RedisError, ScanOptions,
-    Script, SetExpiry, SetOptions, Value, pipe,
+    AsyncCommands, AsyncIter, Client, IntoConnectionInfo, PushInfo, RedisError, RedisResult,
+    ScanOptions, Script, SetExpiry, SetOptions, Value, pipe,
 };
 use serde::Deserialize;
 use serde::de::IntoDeserializer;
@@ -112,6 +113,28 @@ const DEFAULT_CONNECTION_TIMEOUT_MS: u64 = 3000;
 /// The default command timeout in milliseconds if not specified.
 /// Note: If this changes it should be updated in the config documentation.
 const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 10_000;
+
+/// How long `update_oneshot` may take, its retries included: what the staged
+/// write took to fail against a master that never answers, its first command
+/// and the same command again after a reconnect.
+const fn write_deadline(command_timeout: Duration) -> Duration {
+    command_timeout.saturating_mul(2)
+}
+
+/// The longest pause between two attempts of a write.
+const MAX_WRITE_RETRY_PAUSE: Duration = Duration::from_secs(2);
+
+/// The pause after a write's `attempt`: 0.2 s, doubling, at most
+/// [`MAX_WRITE_RETRY_PAUSE`]. A write retries until its deadline, so a Redis
+/// that restarts within it is reached by the next attempt.
+fn retry_pause(attempt: u32) -> Duration {
+    let doubled = DEFAULT_RETRY_DELAY * 2f32.powi(i32::try_from(attempt).unwrap_or(i32::MAX));
+    Duration::from_secs_f32(doubled.min(MAX_WRITE_RETRY_PAUSE.as_secs_f32()))
+}
+
+/// After a failed re-resolve of the master, how long callers get its error
+/// instead of starting another attempt.
+const RERESOLVE_RETRY_AFTER: Duration = Duration::from_secs(1);
 
 /// The default `check_health` PING ceiling in milliseconds if not specified.
 /// Note: If this changes it should be updated in the config documentation.
@@ -240,7 +263,9 @@ where
 }
 
 type RedisConnectFuture<C> = dyn Future<Output = Result<C, Error>> + Send;
-type RedisConnectFn<C> = dyn Fn() -> Pin<Box<RedisConnectFuture<C>>> + Send + Sync;
+/// Connects, and sets the flag it is given once that connection loses its
+/// server, if the connection is one that should then be resolved again.
+type RedisConnectFn<C> = dyn Fn(Arc<AtomicBool>) -> Pin<Box<RedisConnectFuture<C>>> + Send + Sync;
 
 pub struct StandardRedisManager<C>
 where
@@ -254,9 +279,10 @@ where
     /// data only if the version number matches the existing version number.
     update_if_version_matches_script: Script,
 
-    /// The client pool connecting to the backing Redis instance(s) and a Uuid
-    /// for this connection in order to avoid multiple reconnection attempts.
-    connection_manager: tokio::sync::RwLock<(C, Uuid)>,
+    /// The client pool connecting to the backing Redis instance(s), a Uuid
+    /// for this connection in order to avoid multiple reconnection attempts,
+    /// and whether this connection has lost its server since.
+    connection_manager: tokio::sync::RwLock<(C, Uuid, Arc<AtomicBool>)>,
 
     /// Serializes reconnect attempts so a Sentinel master failover triggers a
     /// single re-resolution instead of a thundering herd. Kept separate from
@@ -265,6 +291,11 @@ where
     /// keep using the existing handle and are never frozen behind a slow
     /// reconnect. See [`Self::reconnect`].
     reconnect_lock: tokio::sync::Mutex<()>,
+
+    /// The last failed reconnect: the connection it was replacing, when it
+    /// failed, and its error. The failed connection keeps its Uuid, so the
+    /// first caller after [`RERESOLVE_RETRY_AFTER`] tries again.
+    last_failed_reconnect: Mutex<Option<(Uuid, Instant, Error)>>,
 
     /// A list of subscription that should be performed on reconnect.
     subscriptions: Mutex<HashSet<String>>,
@@ -289,6 +320,17 @@ impl<C> StandardRedisManager<C>
 where
     C: ConnectionLike + Clone + Send + Sync,
 {
+    /// The error of a reconnect of `uuid` that failed within
+    /// [`RERESOLVE_RETRY_AFTER`].
+    fn recent_reconnect_failure(&self, uuid: Uuid) -> Option<Error> {
+        let last = self.last_failed_reconnect.lock();
+        let (failed_uuid, failed_at, err) = last.as_ref()?;
+        (*failed_uuid == uuid && failed_at.elapsed() < RERESOLVE_RETRY_AFTER).then(|| {
+            err.clone()
+                .append("Reconnecting to Redis failed under a second ago")
+        })
+    }
+
     async fn configure(&self, connection_manager: &mut C) -> Result<(), Error> {
         self.update_if_version_matches_script
             .load_async(connection_manager)
@@ -297,13 +339,19 @@ where
     }
 
     async fn new(connect_func: Box<RedisConnectFn<C>>) -> Result<Self, Error> {
-        let connection_manager = connect_func().await?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let connection_manager = connect_func(lost.clone()).await?;
         let update_if_version_matches_script = Script::new(LUA_VERSION_SET_SCRIPT);
         let connection = Self {
             connect_func,
             update_if_version_matches_script,
-            connection_manager: tokio::sync::RwLock::new((connection_manager, Uuid::new_v4())),
+            connection_manager: tokio::sync::RwLock::new((
+                connection_manager,
+                Uuid::new_v4(),
+                lost,
+            )),
             reconnect_lock: tokio::sync::Mutex::new(()),
+            last_failed_reconnect: Mutex::new(None),
             subscriptions: Mutex::new(HashSet::new()),
         };
         {
@@ -316,7 +364,14 @@ where
 
 impl RedisManager<ConnectionManager> for StandardRedisManager<ConnectionManager> {
     async fn get_connection(&self) -> Result<(ConnectionManager, Uuid), Error> {
-        Ok(self.connection_manager.read().await.clone())
+        let (connection_manager, uuid, lost) = self.connection_manager.read().await.clone();
+        // redis-rs reopens a dropped connection to the address it was given,
+        // which after a failover or a pod replacement may be a replica or an
+        // empty new node. Ask the sentinels again rather than read from it.
+        if lost.load(Ordering::Acquire) {
+            return self.reconnect(uuid).await;
+        }
+        Ok((connection_manager, uuid))
     }
 
     async fn reconnect(&self, uuid: Uuid) -> Result<(ConnectionManager, Uuid), Error> {
@@ -325,7 +380,7 @@ impl RedisManager<ConnectionManager> for StandardRedisManager<ConnectionManager>
         {
             let guard = self.connection_manager.read().await;
             if guard.1 != uuid {
-                return Ok(guard.clone());
+                return Ok((guard.0.clone(), guard.1));
             }
         }
         // Serialize reconnect attempts on a dedicated lock so a failover storm
@@ -334,51 +389,70 @@ impl RedisManager<ConnectionManager> for StandardRedisManager<ConnectionManager>
         // the `get_connection` readers that every Redis op needs — they keep
         // using the old (now-failing) handle and fail fast on their own
         // command timeout instead of all freezing behind one reconnect.
+        //
+        // A failed attempt is shared the same way: callers that waited on it,
+        // or arrive shortly after, get its error instead of each making their
+        // own attempt in turn while every sentinel is down.
+        if let Some(err) = self.recent_reconnect_failure(uuid) {
+            return Err(err);
+        }
         let _reconnect_guard = self.reconnect_lock.lock().await;
         // Re-check: a reconnect may have completed while we waited for the lock.
         {
             let guard = self.connection_manager.read().await;
             if guard.1 != uuid {
-                return Ok(guard.clone());
+                return Ok((guard.0.clone(), guard.1));
             }
+        }
+        if let Some(err) = self.recent_reconnect_failure(uuid) {
+            return Err(err);
         }
         record_connection_reconnect("redis");
-        let mut connection_manager = (self.connect_func)().await?;
-        let new_uuid = Uuid::new_v4();
-        self.configure(&mut connection_manager).await?;
-        let subscriptions = {
-            let guard = self.subscriptions.lock();
-            guard.iter().map(Clone::clone).collect::<Vec<_>>()
-        };
-        for subscription in &subscriptions {
-            connection_manager.psubscribe(subscription).await?;
-        }
-        let mut replayed = subscriptions.into_iter().collect::<HashSet<_>>();
-        // Publish the new handle under a brief exclusive lock. Before
-        // publishing, replay any patterns registered since the snapshot above:
-        // `psubscribe` records its pattern in `self.subscriptions` *before* it
-        // fetches a connection, so a pattern missing from this final delta was
-        // inserted while we hold the write lock, and its `get_connection` will
-        // block here and observe the new handle — it subscribes on the live
-        // connection itself. Either way there is no window where a pattern is
-        // recorded as active but subscribed only on the old connection.
-        {
-            let mut guard = self.connection_manager.write().await;
-            let missing = {
-                let subs = self.subscriptions.lock();
-                subs.iter()
-                    .filter(|s| !replayed.contains(*s))
-                    .cloned()
-                    .collect::<Vec<_>>()
+        let result = async {
+            let lost = Arc::new(AtomicBool::new(false));
+            let mut connection_manager = (self.connect_func)(lost.clone()).await?;
+            let new_uuid = Uuid::new_v4();
+            self.configure(&mut connection_manager).await?;
+            let subscriptions = {
+                let guard = self.subscriptions.lock();
+                guard.iter().map(Clone::clone).collect::<Vec<_>>()
             };
-            for subscription in missing {
-                connection_manager.psubscribe(&subscription).await?;
-                replayed.insert(subscription);
+            for subscription in &subscriptions {
+                connection_manager.psubscribe(subscription).await?;
             }
-            *guard = (connection_manager.clone(), new_uuid);
+            let mut replayed = subscriptions.into_iter().collect::<HashSet<_>>();
+            // Publish the new handle under a brief exclusive lock. Before
+            // publishing, replay any patterns registered since the snapshot
+            // above: `psubscribe` records its pattern in `self.subscriptions`
+            // *before* it fetches a connection, so a pattern missing from this
+            // final delta was inserted while we hold the write lock, and its
+            // `get_connection` will block here, observe the new handle, and
+            // subscribe on the live connection itself. Either way there is no
+            // window where a pattern is recorded as active but subscribed only
+            // on the old connection.
+            {
+                let mut guard = self.connection_manager.write().await;
+                let missing = {
+                    let subs = self.subscriptions.lock();
+                    subs.iter()
+                        .filter(|s| !replayed.contains(*s))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                for subscription in missing {
+                    connection_manager.psubscribe(&subscription).await?;
+                    replayed.insert(subscription);
+                }
+                *guard = (connection_manager.clone(), new_uuid, lost);
+            }
+            info!(old = %uuid, new = %new_uuid, "StandardRedisManager re-resolved the Redis master");
+            Ok::<_, Error>((connection_manager, new_uuid))
         }
-        info!(old = %uuid, new = %new_uuid, "StandardRedisManager re-resolved the Redis master");
-        Ok((connection_manager, new_uuid))
+        .await;
+        if let Err(err) = &result {
+            *self.last_failed_reconnect.lock() = Some((uuid, Instant::now(), err.clone()));
+        }
+        result
     }
 
     fn update_script(&self, key: &str) -> redis::ScriptInvocation<'_> {
@@ -491,6 +565,9 @@ where
     /// forever, which is the default and what every store other than a BEP
     /// store wants.
     key_ttl: Option<Duration>,
+
+    /// See [`write_deadline`].
+    write_deadline: Duration,
 
     /// Have we done a subscribe for messages for `remove_callback` subscribes?
     has_remove_callback_subscribe: OnceCell<()>,
@@ -635,9 +712,17 @@ where
             index_migration_gate: AsyncMutex::new(()),
             health_check_timeout,
             key_ttl,
+            write_deadline: write_deadline(Duration::from_millis(DEFAULT_COMMAND_TIMEOUT_MS)),
             has_remove_callback_subscribe: OnceCell::const_new(),
             remove_callbacks,
         })
+    }
+
+    /// Bounds a write by the store's command timeout instead of the default.
+    #[must_use]
+    pub const fn with_command_timeout(mut self, command_timeout: Duration) -> Self {
+        self.write_deadline = write_deadline(command_timeout);
+        self
     }
 
     /// Turns on [`RedisSpec::migrate_temporary_indexes`].
@@ -676,7 +761,7 @@ where
         }
     }
 
-    async fn get_client(&self) -> Result<ClientWithPermit<C>, Error> {
+    async fn client_permit(&self) -> Result<OwnedSemaphorePermit, Error> {
         let local_client_permits = self.client_permits.clone();
         let remaining = local_client_permits.available_permits();
         // Zero here means every client is busy and this call is about to wait,
@@ -684,6 +769,11 @@ where
         record_connection_acquired("redis", Some(remaining), remaining == 0);
         let semaphore_permit = local_client_permits.acquire_owned().await?;
         trace!(remaining, "Got a client permit");
+        Ok(semaphore_permit)
+    }
+
+    async fn get_client(&self) -> Result<ClientWithPermit<C>, Error> {
+        let semaphore_permit = self.client_permit().await?;
         let (connection_manager, uuid) = self.connection_manager.get_connection().await?;
         Ok(ClientWithPermit {
             connection_manager,
@@ -839,6 +929,7 @@ impl RedisStore<ClusterConnection, ClusterRedisManager<ClusterConnection>> {
         )
         .await
         .map(|store| {
+            let store = store.with_command_timeout(command_timeout);
             if migrate_temporary_indexes {
                 store.with_temporary_index_migration()
             } else {
@@ -853,9 +944,12 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
     async fn connect(
         spec: RedisSpec,
         tx: UnboundedSender<PushInfo>,
+        lost: Arc<AtomicBool>,
     ) -> Result<ConnectionManager, Error> {
         let connection_timeout = Duration::from_millis(spec.connection_timeout_ms);
         let command_timeout = Duration::from_millis(spec.command_timeout_ms);
+        // Only a sentinel's answer can go stale: a standard address is the server.
+        let resolved = matches!(spec.mode, RedisMode::Sentinel);
 
         let addr = &spec.addresses[0];
         let local_addr = addr.clone();
@@ -930,7 +1024,12 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
                 .set_number_of_retries(spec.retry.max_retries)
                 .set_connection_timeout(Some(connection_timeout))
                 .set_response_timeout(Some(command_timeout))
-                .set_push_sender(tx)
+                .set_push_sender(move |info: PushInfo| {
+                    if resolved && info.kind == redis::PushKind::Disconnection {
+                        lost.store(true, Ordering::Release);
+                    }
+                    tx.send(info)
+                })
         };
 
         let mut connection_manager =
@@ -958,6 +1057,7 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
 
         let (tx, subscriber_channel) = unbounded_channel();
         let migrate_temporary_indexes = spec.migrate_temporary_indexes;
+        let command_timeout = Duration::from_millis(spec.command_timeout_ms);
 
         Self::new_from_builder_and_parts(
             spec.experimental_pub_sub_channel.clone(),
@@ -971,13 +1071,14 @@ impl RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>> {
             Duration::from_millis(spec.health_check_timeout_ms),
             (spec.key_ttl_s > 0).then(|| Duration::from_secs(spec.key_ttl_s)),
             subscriber_channel,
-            StandardRedisManager::new(Box::new(move || {
-                Box::pin(Self::connect(spec.clone(), tx.clone()))
+            StandardRedisManager::new(Box::new(move |lost| {
+                Box::pin(Self::connect(spec.clone(), tx.clone(), lost))
             }))
             .await?,
         )
         .await
         .map(|store| {
+            let store = store.with_command_timeout(command_timeout);
             if migrate_temporary_indexes {
                 store.with_temporary_index_migration()
             } else {
@@ -1594,6 +1695,137 @@ where
                 Err(Error::new(Code::Internal, format!("Errors: {errors:?}")))
             };
         }
+    }
+
+    /// A value already in memory is one `SET` and its change notice, in one
+    /// round trip. The temp key in [`Self::update`] keeps a streamed upload
+    /// from being seen half written; a single `SET` is never seen half written
+    /// either, and the five round trips of the streamed path cap a build-event
+    /// stream's acks.
+    ///
+    /// The `SET` carries the store's TTL or none, and drops any TTL the key
+    /// had, as the rename of the streamed path does. Sending it again after a
+    /// failover is safe; the notice may then go out twice, and readers key on
+    /// the name, not on the count. Transient errors, a refused reconnect
+    /// among them, are retried until the write deadline, so a master that
+    /// never answers fails a write no later than it failed one before and a
+    /// Redis that restarts within the deadline takes it.
+    async fn update_oneshot(self: Pin<&Self>, key: StoreKey<'_>, data: Bytes) -> Result<(), Error> {
+        if data.is_empty() && is_zero_digest(key.borrow()) {
+            return Ok(());
+        }
+        let final_key = self.encode_key(&key);
+        let write = |notice: Option<&str>| {
+            let mut write = pipe();
+            write.cmd("SET").arg(final_key.as_ref()).arg(data.as_ref());
+            if let Some(key_ttl) = self.key_ttl {
+                write.arg("EX").arg(ttl_seconds(key_ttl));
+            }
+            if let Some(channel) = notice {
+                write.publish(channel, final_key.as_ref());
+            }
+            // Each reply on its own: a refused notice must not fail a SET
+            // that landed.
+            write.ignore_errors();
+            write
+        };
+        // Waiting for a permit is waiting behind other writes, not on Redis,
+        // so it is outside the deadline, as on the streamed path.
+        let semaphore_permit = self.client_permit().await?;
+        let mut attempt: u32 = 1;
+        // Why the last attempt failed, for when the deadline ends the next.
+        let mut last: Option<Error> = None;
+        let written = timeout(self.write_deadline, async {
+            let (connection_manager, uuid) = loop {
+                match self.connection_manager.get_connection().await {
+                    Ok(connection) => break connection,
+                    Err(err) => last = Some(err),
+                }
+                sleep(retry_pause(attempt)).await;
+                attempt += 1;
+            };
+            let mut client = ClientWithPermit {
+                connection_manager,
+                uuid,
+                semaphore_permit,
+            };
+            let mut notice = self.pub_sub_channel.as_deref();
+            let mut pipeline = write(notice);
+            loop {
+                let err = match pipeline
+                    .query_async::<Vec<RedisResult<()>>>(&mut client.connection_manager)
+                    .await
+                {
+                    Ok(replies) => {
+                        let mut replies = replies.into_iter();
+                        match replies.next() {
+                            Some(Ok(())) => return Ok((client, replies.next())),
+                            Some(Err(err)) => err,
+                            None => {
+                                return Err(make_err!(
+                                    Code::Internal,
+                                    "No reply to the SET of {final_key} in RedisStore::update_oneshot"
+                                ));
+                            }
+                        }
+                    }
+                    // A cluster client routes PUBLISH by its channel as if it
+                    // were a key, and refuses a pipeline whose commands map
+                    // to two slots before sending it. The notice then follows
+                    // the SET on its own.
+                    Err(err)
+                        if notice.is_some()
+                            && err.kind()
+                                == redis::ErrorKind::Server(redis::ServerErrorKind::CrossSlot) =>
+                    {
+                        notice = None;
+                        pipeline = write(None);
+                        continue;
+                    }
+                    Err(err) => err,
+                };
+                if !is_retryable_redis_error(&err) {
+                    return Err(Error::from(err).append(format!(
+                        "While writing {final_key} in RedisStore::update_oneshot"
+                    )));
+                }
+                last = Some(Error::from(err));
+                // A Redis that is restarting refuses the reconnect too; the
+                // next attempt tries again.
+                if let Err(err) = client.reconnect(&self.connection_manager).await {
+                    last = Some(err);
+                }
+                sleep(retry_pause(attempt)).await;
+                attempt += 1;
+            }
+        })
+        .await;
+        let (mut client, published) = match written {
+            Ok(written) => written?,
+            Err(_elapsed) => {
+                let err = last
+                    .unwrap_or_else(|| make_err!(Code::DeadlineExceeded, "Redis did not answer"));
+                let deadline = self.write_deadline;
+                return Err(err.append(format!(
+                    "While writing {final_key} in RedisStore::update_oneshot: \
+                     no answer within {deadline:?} over {attempt} attempts"
+                )));
+            }
+        };
+        match (published, self.pub_sub_channel.as_deref()) {
+            (Some(Err(err)), _) => warn_publish_failed(&final_key, &err),
+            (None, Some(channel)) => {
+                if let Err(err) = client
+                    .connection_manager
+                    .publish::<_, _, ()>(channel, final_key.as_ref())
+                    .await
+                {
+                    warn_publish_failed(&final_key, &err);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     async fn update(
@@ -3654,7 +3886,7 @@ mod psubscribe_reconnect_race_tests {
     }
 
     /// Parses one RESP command (array of bulk strings) from the client.
-    async fn parse_command(stream: &mut TcpStream) -> Option<Vec<String>> {
+    pub(super) async fn parse_command(stream: &mut TcpStream) -> Option<Vec<String>> {
         let header = read_line(stream).await?;
         if !header.starts_with('*') {
             return Some(vec![header]);
@@ -3781,7 +4013,7 @@ mod psubscribe_reconnect_race_tests {
             // Keep the push receiver alive for the whole test.
             let (push_tx, _push_rx) = tokio::sync::mpsc::unbounded_channel();
             let url = format!("redis://127.0.0.1:{port}/?protocol=resp3");
-            let connect_func = Box::new(move || {
+            let connect_func = Box::new(move |_lost| {
                 let url = url.clone();
                 let push_tx = push_tx.clone();
                 Box::pin(async move {
@@ -3845,6 +4077,385 @@ mod psubscribe_reconnect_race_tests {
                  subscribed to {conn1_patterns:?}; keyspace notifications for \
                  \"pat\" are silently lost until the next reconnect",
             );
+        });
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "deterministic in-test RESP servers need a hand-built runtime and raw spawns"
+)]
+mod sentinel_reresolve_tests {
+    use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+    use core::time::Duration;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use bytes::Bytes;
+    use nativelink_config::stores::{RedisMode, RedisSpec};
+    use nativelink_util::store_trait::StoreLike;
+    use redis::AsyncCommands;
+    use redis::aio::ConnectionManager;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{Notify, watch};
+
+    use super::psubscribe_reconnect_race_tests::parse_command;
+    use super::{RERESOLVE_RETRY_AFTER, RedisManager, RedisStore};
+
+    /// A fake node: the sentinel names the node on `master_port`; a data node
+    /// answers GET with its own name.
+    struct Node {
+        name: &'static str,
+        master_port: Arc<AtomicU16>,
+        script_hash: String,
+        accepted: AtomicUsize,
+        accepted_notify: Notify,
+        drop_all: watch::Sender<u32>,
+        /// Reads commands but never answers, like a sentinel that is down.
+        silent: AtomicBool,
+        /// Refuses SET with READONLY, as a master a failover demoted does.
+        demoted: AtomicBool,
+        /// Applies SET and PUBLISH, then closes the connection before any
+        /// reply, as a failover that cuts the replies off does.
+        drops_replies: AtomicBool,
+        /// Every SET and PUBLISH this node received, refused ones included.
+        writes: parking_lot::Mutex<Vec<String>>,
+    }
+
+    fn bulk(s: &str) -> String {
+        format!("${}\r\n{s}\r\n", s.len())
+    }
+
+    async fn serve(mut stream: TcpStream, node: Arc<Node>) {
+        let mut dropped = node.drop_all.subscribe();
+        loop {
+            let cmd = tokio::select! {
+                cmd = parse_command(&mut stream) => cmd,
+                _ = dropped.changed() => return,
+            };
+            let Some(cmd) = cmd else { return };
+            if node.silent.load(Ordering::Acquire) {
+                continue;
+            }
+            let name = cmd.first().map(|c| c.to_ascii_uppercase());
+            if matches!(name.as_deref(), Some("SET" | "PUBLISH")) {
+                node.writes.lock().push(cmd.join(" "));
+                if node.drops_replies.load(Ordering::Acquire) {
+                    if name.as_deref() == Some("PUBLISH") {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            let reply = match name.as_deref() {
+                Some("SET") if node.demoted.load(Ordering::Acquire) => {
+                    "-READONLY You can't write against a read only replica.\r\n".to_string()
+                }
+                Some("PUBLISH") => ":1\r\n".to_string(),
+                Some("PSUBSCRIBE") => format!(
+                    ">3\r\n{}{}:1\r\n",
+                    bulk("psubscribe"),
+                    bulk(cmd.get(1).map_or("", String::as_str))
+                ),
+                Some("HELLO") => "%3\r\n$6\r\nserver\r\n$5\r\nredis\r\n$7\r\nversion\r\n$5\r\n7.4.0\r\n$5\r\nproto\r\n:3\r\n".to_string(),
+                Some("SENTINEL") => format!(
+                    "*1\r\n%4\r\n{}{}{}{}{}:{}\r\n{}{}",
+                    bulk("name"),
+                    bulk("master"),
+                    bulk("ip"),
+                    bulk("127.0.0.1"),
+                    bulk("port"),
+                    node.master_port.load(Ordering::Acquire),
+                    bulk("flags"),
+                    bulk("master"),
+                ),
+                Some("ROLE") => "*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n".to_string(),
+                Some("SCRIPT") => bulk(&node.script_hash),
+                Some("GET") => bulk(node.name),
+                _ => "+OK\r\n".to_string(),
+            };
+            if stream.write_all(reply.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn start(name: &'static str, master_port: Arc<AtomicU16>) -> (Arc<Node>, u16) {
+        let node = Arc::new(Node {
+            name,
+            master_port,
+            script_hash: redis::Script::new(super::LUA_VERSION_SET_SCRIPT)
+                .get_hash()
+                .to_string(),
+            accepted: AtomicUsize::new(0),
+            accepted_notify: Notify::new(),
+            drop_all: watch::channel(0).0,
+            silent: AtomicBool::new(false),
+            demoted: AtomicBool::new(false),
+            drops_replies: AtomicBool::new(false),
+            writes: parking_lot::Mutex::new(Vec::new()),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepting = node.clone();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                accepting.accepted.fetch_add(1, Ordering::AcqRel);
+                accepting.accepted_notify.notify_one();
+                tokio::spawn(serve(stream, accepting.clone()));
+            }
+        });
+        (node, port)
+    }
+
+    /// The master's connection drops, the sentinels now name another node,
+    /// and the old address answers again, as when the old master's pod is
+    /// replaced after a failover. redis-rs reopens its connection to the old
+    /// address on its own; the store must ask the sentinels instead of reading
+    /// from whatever answers there.
+    #[test]
+    fn reresolves_the_master_after_its_connection_drops() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let master_port = Arc::new(AtomicU16::new(0));
+            let (old, old_port) = start("old", master_port.clone()).await;
+            let (_new, new_port) = start("new", master_port.clone()).await;
+            let (_sentinel, sentinel_port) = start("sentinel", master_port.clone()).await;
+            master_port.store(old_port, Ordering::Release);
+
+            let store = RedisStore::new_standard(RedisSpec {
+                addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
+                mode: RedisMode::Sentinel,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let get = || async {
+                let (mut connection, _) = store.connection_manager.get_connection().await.unwrap();
+                connection.get::<_, String>("key").await.unwrap()
+            };
+            assert_eq!(get().await, "old");
+
+            master_port.store(new_port, Ordering::Release);
+            let before = old.accepted.load(Ordering::Acquire);
+            old.drop_all.send_modify(|generation| *generation += 1);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while old.accepted.load(Ordering::Acquire) <= before {
+                    old.accepted_notify.notified().await;
+                }
+            })
+            .await
+            .expect("redis-rs never reopened its connection to the old address");
+
+            assert_eq!(
+                get().await,
+                "new",
+                "the store read from the old master's address after its connection dropped, \
+                 instead of asking the sentinels for the master again"
+            );
+        });
+    }
+
+    /// While no sentinel answers, callers that need the master at the same
+    /// time share one failed attempt instead of each waiting for their own in
+    /// turn. Once a sentinel answers again, the first caller after the backoff
+    /// finds the new master.
+    #[test]
+    fn callers_share_a_failed_reresolve_and_recover_after_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let master_port = Arc::new(AtomicU16::new(0));
+            let (old, old_port) = start("old", master_port.clone()).await;
+            let (_new, new_port) = start("new", master_port.clone()).await;
+            let (sentinel, sentinel_port) = start("sentinel", master_port.clone()).await;
+            master_port.store(old_port, Ordering::Release);
+
+            let store = RedisStore::new_standard(RedisSpec {
+                addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
+                mode: RedisMode::Sentinel,
+                connection_timeout_ms: 300,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+            sentinel.silent.store(true, Ordering::Release);
+            master_port.store(new_port, Ordering::Release);
+            let before = old.accepted.load(Ordering::Acquire);
+            old.drop_all.send_modify(|generation| *generation += 1);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while old.accepted.load(Ordering::Acquire) <= before {
+                    old.accepted_notify.notified().await;
+                }
+            })
+            .await
+            .expect("redis-rs never reopened its connection to the old address");
+
+            let attempts = sentinel.accepted.load(Ordering::Acquire);
+            let started = Instant::now();
+            let waits = futures::future::join_all((0..10).map(|_| async {
+                let result = store.connection_manager.get_connection().await;
+                (result.is_err(), started.elapsed())
+            }))
+            .await;
+            for (failed, waited) in waits {
+                assert!(
+                    failed,
+                    "a caller got a connection with no sentinel answering"
+                );
+                assert!(
+                    waited < Duration::from_secs(1),
+                    "a caller waited {waited:?} behind other callers' attempts"
+                );
+            }
+            assert!(store.connection_manager.get_connection().await.is_err());
+            assert_eq!(
+                sentinel.accepted.load(Ordering::Acquire) - attempts,
+                1,
+                "callers made their own attempts instead of sharing one"
+            );
+
+            sentinel.silent.store(false, Ordering::Release);
+            tokio::time::sleep(RERESOLVE_RETRY_AFTER).await;
+            let (mut connection, _) = store.connection_manager.get_connection().await.unwrap();
+            assert_eq!(connection.get::<_, String>("key").await.unwrap(), "new");
+        });
+    }
+
+    /// A store on `old` through the sentinel, announcing its writes on `BEP`.
+    async fn store_with_a_channel(
+        sentinel_port: u16,
+    ) -> Arc<RedisStore<ConnectionManager, super::StandardRedisManager<ConnectionManager>>> {
+        RedisStore::new_standard(RedisSpec {
+            addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
+            mode: RedisMode::Sentinel,
+            experimental_pub_sub_channel: Some("BEP".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    fn writes(node: &Node) -> Vec<String> {
+        node.writes.lock().clone()
+    }
+
+    /// The sentinels name a new master and the old one, now a replica,
+    /// refuses the SET. The write lands on the new master with its notice.
+    /// The replica still ran the PUBLISH that rode with the refused SET: a
+    /// notice of a write that did not land there, which readers answer with
+    /// a read that finds nothing.
+    #[test]
+    fn a_oneshot_write_lands_on_the_new_master_after_a_failover() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let master_port = Arc::new(AtomicU16::new(0));
+            let (old, old_port) = start("old", master_port.clone()).await;
+            let (new, new_port) = start("new", master_port.clone()).await;
+            let (_sentinel, sentinel_port) = start("sentinel", master_port.clone()).await;
+            master_port.store(old_port, Ordering::Release);
+            let store = store_with_a_channel(sentinel_port).await;
+
+            store
+                .update_oneshot("k1", Bytes::from_static(b"one"))
+                .await
+                .unwrap();
+            assert_eq!(writes(&old), ["SET k1 one", "PUBLISH BEP k1"]);
+
+            master_port.store(new_port, Ordering::Release);
+            old.demoted.store(true, Ordering::Release);
+            store
+                .update_oneshot("k2", Bytes::from_static(b"two"))
+                .await
+                .unwrap();
+            assert_eq!(
+                writes(&old),
+                [
+                    "SET k1 one",
+                    "PUBLISH BEP k1",
+                    "SET k2 two",
+                    "PUBLISH BEP k2"
+                ]
+            );
+            assert_eq!(writes(&new), ["SET k2 two", "PUBLISH BEP k2"]);
+        });
+    }
+
+    /// The old master stops answering without closing its connections, and
+    /// the sentinels name a new one. The first attempt waits out the command
+    /// timeout; the second, after a re-resolve, lands on the new master inside
+    /// the write deadline, as the staged write's retry did.
+    #[test]
+    fn a_oneshot_write_survives_a_master_that_stops_answering() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let master_port = Arc::new(AtomicU16::new(0));
+            let (old, old_port) = start("old", master_port.clone()).await;
+            let (new, new_port) = start("new", master_port.clone()).await;
+            let (_sentinel, sentinel_port) = start("sentinel", master_port.clone()).await;
+            master_port.store(old_port, Ordering::Release);
+            let store = RedisStore::new_standard(RedisSpec {
+                addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
+                mode: RedisMode::Sentinel,
+                experimental_pub_sub_channel: Some("BEP".to_string()),
+                command_timeout_ms: 500,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+            master_port.store(new_port, Ordering::Release);
+            old.silent.store(true, Ordering::Release);
+            store
+                .update_oneshot("k1", Bytes::from_static(b"one"))
+                .await
+                .unwrap();
+            assert!(writes(&old).is_empty(), "{:?}", writes(&old));
+            assert_eq!(writes(&new), ["SET k1 one", "PUBLISH BEP k1"]);
+        });
+    }
+
+    /// The old master applies the SET and the PUBLISH and goes before its
+    /// replies reach the store. The store sends both again to the master the
+    /// sentinels name now: the value is the same bytes, and the notice goes
+    /// out twice.
+    #[test]
+    fn a_oneshot_write_whose_replies_were_lost_is_sent_again() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let master_port = Arc::new(AtomicU16::new(0));
+            let (old, old_port) = start("old", master_port.clone()).await;
+            let (new, new_port) = start("new", master_port.clone()).await;
+            let (_sentinel, sentinel_port) = start("sentinel", master_port.clone()).await;
+            master_port.store(old_port, Ordering::Release);
+            let store = store_with_a_channel(sentinel_port).await;
+
+            master_port.store(new_port, Ordering::Release);
+            old.drops_replies.store(true, Ordering::Release);
+            store
+                .update_oneshot("k1", Bytes::from_static(b"one"))
+                .await
+                .unwrap();
+            assert_eq!(writes(&old), ["SET k1 one", "PUBLISH BEP k1"]);
+            assert_eq!(writes(&new), ["SET k1 one", "PUBLISH BEP k1"]);
         });
     }
 }

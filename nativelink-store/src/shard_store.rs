@@ -156,6 +156,15 @@ impl StoreDriver for ShardStore {
         Ok(())
     }
 
+    async fn shutdown(self: Pin<&Self>) -> Result<(), Error> {
+        let futures = self
+            .weights_and_stores
+            .iter()
+            .map(|store_and_weight| store_and_weight.store.as_store_driver_pin().shutdown());
+        try_join_all(futures).await?;
+        Ok(())
+    }
+
     async fn has_with_results(
         self: Pin<&Self>,
         keys: &[StoreKey<'_>],

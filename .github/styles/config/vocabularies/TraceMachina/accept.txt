@@ -466,6 +466,7 @@ chmod
 bursty
 bool
 argfile
+[Ff]lagfiles?
 XORed
 Undrain
 Trivy

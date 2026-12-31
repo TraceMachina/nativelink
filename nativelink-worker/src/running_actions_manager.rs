@@ -76,6 +76,7 @@ use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
 use nativelink_util::store_trait::{Store, StoreDriver, StoreLike, UploadSizeInfo, blob_presence};
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn, spawn_blocking};
+use opentelemetry::context::{Context, FutureExt as _};
 use parking_lot::Mutex;
 use prost::Message;
 use relative_path::RelativePath;
@@ -93,8 +94,8 @@ use uuid::Uuid;
 use crate::buck2_file_capture::Buck2FileCapture;
 use crate::input_mounts::InputMounts;
 use crate::persistent_worker::{
-    Input as PersistentWorkerInput, PersistentWorkerPool, PoolConfig, WireFormat, WorkRequest,
-    WorkerKey,
+    EXEC_ROOTS_DIR, Input as PersistentWorkerInput, PersistentWorkerPool, PoolConfig, WireFormat,
+    WorkRequest, WorkerKey, is_flagfile_arg,
 };
 use crate::process_table::{
     EXACT_MEMORY_READ_WALKS_PAGES, ProcessTableCache, live_process_table, process_exists,
@@ -108,6 +109,15 @@ const EXIT_CODE_FOR_SIGNAL: i32 = 9;
 
 const SUPPORTS_WORKERS_PROPERTY: &str = "supports-workers";
 const REQUIRES_WORKER_PROTOCOL_PROPERTY: &str = "requires-worker-protocol";
+/// The wire format as Bazel 10 sends it; read before the older key.
+const PERSISTENT_WORKER_PROTOCOL_PROPERTY: &str = "persistentWorkerProtocol";
+/// What Bazel (`--experimental_remote_mark_tool_inputs`) puts on the
+/// platform of a spawn that supports workers, and only on such a spawn: a
+/// hash of the tool's files, startup arguments and environment.
+pub(crate) const PERSISTENT_WORKER_KEY_PROPERTY: &str = "persistentWorkerKey";
+/// How deep `@flagfile` lines may name further flagfiles; Bazel has no
+/// limit, but a file that names itself must not hang the worker.
+const MAX_FLAGFILE_DEPTH: usize = 16;
 
 /// Default strategy for uploading historical results.
 /// Note: If this value changes the config documentation
@@ -166,9 +176,50 @@ fn tag_missing_input(err: Error) -> Error {
 /// left behind is read to the end.
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Longest an action with its own timeout waits for a persistent worker
+/// before it runs one-shot. The scheduler counts that timeout from the
+/// assignment and ends the attempt, to run it again, `worker_timeout_s` (10 s
+/// by default) past it, so a longer wait would keep the worker from
+/// reporting the timeout first.
+const TIMED_ACTION_ACQUIRE_BOUND: Duration = Duration::from_secs(5);
+
+/// Whether a signal is one a process dies of by its own fault: a crash, an
+/// abort or a write to a closed pipe.
+const fn is_own_fault_signal(signal: i32) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        matches!(
+            signal,
+            libc::SIGILL
+                | libc::SIGTRAP
+                | libc::SIGABRT
+                | libc::SIGBUS
+                | libc::SIGFPE
+                | libc::SIGSEGV
+                | libc::SIGPIPE
+                | libc::SIGSYS
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = signal;
+        false
+    }
+}
+
+/// The exit code for a process a signal ended: a shell's 128 + signal for a
+/// fault of the action's own, a fixed code for a kill.
+pub const fn signal_exit_code(kill_reason: Option<KillReason>, signal: Option<i32>) -> i32 {
+    match (kill_reason, signal) {
+        (None, Some(signal)) if is_own_fault_signal(signal) => 128 + signal,
+        _ => EXIT_CODE_FOR_SIGNAL,
+    }
+}
+
 /// Classifies how an action ended. A kill the worker sent names itself; a
-/// SIGKILL nobody here sent, with the last memory sample within 10% of the
-/// limit, is the kernel's OOM killer; any other signal is external.
+/// fault of the action's own is the action ending itself; a SIGKILL nobody
+/// here sent, with the last memory sample within 10% of the limit, is the
+/// kernel's OOM killer; any other signal is external.
 pub fn classify_outcome(
     kill_reason: Option<KillReason>,
     signal: Option<i32>,
@@ -180,6 +231,7 @@ pub fn classify_outcome(
         (Some(KillReason::Disk), _) => (ResourceOutcome::KilledDisk, true),
         (Some(KillReason::Timeout), _) => (ResourceOutcome::KilledTimeout, false),
         (None, None) => (ResourceOutcome::Completed, false),
+        (None, Some(signal)) if is_own_fault_signal(signal) => (ResourceOutcome::Completed, false),
         (None, Some(SIGKILL_NUMBER)) => {
             let near_limit = memory_limit_kb.is_some_and(|limit_kb| {
                 limit_kb > 0 && last_memory_kb.saturating_mul(10) >= limit_kb.saturating_mul(9)
@@ -350,6 +402,67 @@ pub struct PressureCandidate<T> {
     /// Its memory reservation, 0 when it has none.
     pub reserved_kb: u64,
     pub kill_requested: bool,
+}
+
+/// What the pressure monitor does once pressure has lasted its window.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PressureResponse<T> {
+    /// This many idle persistent workers were ended instead.
+    EndedIdle(usize),
+    Kill(T),
+    Nothing,
+}
+
+/// The pressure monitor's judgement from one sample to the next. Once
+/// pressure has lasted the window, idle persistent workers go first: their
+/// memory is no action's, and ending them may be enough. They take a moment
+/// to exit and the reading is an average, so it gets one more window to
+/// fall. If it has not, an action is picked (see [`pick_pressure_victim`])
+/// whatever is idle by then, so warm processes coming back cannot put the
+/// kill off again.
+#[derive(Debug, Clone, Copy)]
+pub struct PressureResponder {
+    window: PressureWindow,
+    /// This spell of pressure has ended the idle processes once.
+    ended_idle: bool,
+}
+
+impl PressureResponder {
+    pub const fn new(threshold_percent: u64, after: Duration) -> Self {
+        Self {
+            window: PressureWindow::new(threshold_percent, after),
+            ended_idle: false,
+        }
+    }
+
+    /// The response to one sample; `None` while pressure has not lasted
+    /// the window.
+    pub fn observe<T>(
+        &mut self,
+        reading: f64,
+        now: Instant,
+        pool: &PersistentWorkerPool,
+        candidates: impl IntoIterator<Item = PressureCandidate<T>>,
+        whole_worker_kb: Option<u64>,
+    ) -> Option<PressureResponse<T>> {
+        if reading < self.window.threshold_percent {
+            self.ended_idle = false;
+        }
+        if !self.window.observe(reading, now) {
+            return None;
+        }
+        if !core::mem::take(&mut self.ended_idle) {
+            let ended = pool.end_idle();
+            if ended > 0 {
+                self.ended_idle = true;
+                return Some(PressureResponse::EndedIdle(ended));
+            }
+        }
+        Some(
+            pick_pressure_victim(candidates, whole_worker_kb)
+                .map_or(PressureResponse::Nothing, PressureResponse::Kill),
+        )
+    }
 }
 
 /// Picks the action a memory pressure kill lands on, among those with a
@@ -607,7 +720,7 @@ fn start_disk_sample(
 /// that gives an action its grace, and for the stragglers left once the
 /// action's own process has exited. Returns whether any process got it.
 #[cfg(target_family = "unix")]
-fn signal_process_group(pgid: u32, signal: i32) -> bool {
+pub(crate) fn signal_process_group(pgid: u32, signal: i32) -> bool {
     let Ok(pgid) = i32::try_from(pgid) else {
         return false;
     };
@@ -783,8 +896,9 @@ async fn sample_action_resource_usage(
             }
         };
         tokio::select! {
+            // A dropped sender means the action's task is gone.
             changed = stop_rx.changed() => {
-                if changed.is_ok() && *stop_rx.borrow() {
+                if changed.is_err() || *stop_rx.borrow() {
                     break;
                 }
             }
@@ -961,22 +1075,26 @@ fn sample_process_group(
 /// [`ExactMemoryGate`].
 const EXACT_MEMORY_MAX_AGE: Duration = Duration::from_secs(2);
 
-/// How far, in percent, the members' RSS may move from where it was when
-/// the exact memory figure was read before the sampler reads it again; see
+/// How far, in percent, the members' RSS (their footprint on macOS) may
+/// move from where it was when the exact memory figure was read before the
+/// sampler reads it again; see
 /// [`ExactMemoryGate`].
 const EXACT_MEMORY_MAX_DRIFT_PERCENT: u64 = 10;
 
 /// Decides which samples read the exact memory figure. On Linux that is
 /// `Pss` from `smaps_rollup`, a walk of the page tables that costs several
 /// milliseconds per resident GiB, four times a second for every running
-/// action. The members' RSS is a counter read that `Pss` never exceeds, so
-/// a sample reuses the last exact figure, capped at the RSS, only while:
-/// - the RSS is under 90% of the limit a kill is judged against, so no
-///   ceiling kill and no near-limit OOM classification (see
-///   [`classify_outcome`]) can follow from the figure;
-/// - the RSS is within [`EXACT_MEMORY_MAX_DRIFT_PERCENT`] of where it was
-///   at the last exact read, so an action is read again as it grows, and
-///   one that ends before the next refresh still reports its peak;
+/// action; on macOS a walk of the memory regions. The members' RSS is a
+/// counter read that `Pss` never exceeds, and their footprint one the macOS
+/// figure never falls below, so a sample reuses the last exact figure, held
+/// on the side of the counter it was read on, only while:
+/// - the figure and the counter are under 90% of the limit a kill is
+///   judged against, so no ceiling kill and no near-limit OOM
+///   classification (see [`classify_outcome`]) can follow from the figure;
+/// - the counter is within [`EXACT_MEMORY_MAX_DRIFT_PERCENT`] of where it
+///   was at the last exact read, so an action is read again as it grows,
+///   one that ends before the next refresh still reports its peak, and a
+///   block that leaves the footprint as it moves is found at once;
 /// - that read is under [`EXACT_MEMORY_MAX_AGE`] old. `Pss` can rise while
 ///   the RSS stays flat, when another process sharing the pages exits, so
 ///   this age alone bounds how far the peak and the figure the pressure
@@ -1007,13 +1125,20 @@ impl ExactMemoryGate {
     /// last exact one serves; `None` when the sample must read it.
     pub fn reuse(&self, bound_kb: u64, now: Instant) -> Option<u64> {
         let last = self.last?;
-        let under_ceiling = self
-            .oom_limit_kb
-            .is_none_or(|limit_kb| bound_kb.saturating_mul(10) < limit_kb.saturating_mul(9));
+        // Above the counter on macOS, under it on Linux unless the RSS
+        // lagged, which then only errs high.
+        let memory_kb = if last.exact_kb > last.bound_kb {
+            last.exact_kb.max(bound_kb)
+        } else {
+            last.exact_kb.min(bound_kb)
+        };
+        let under_ceiling = self.oom_limit_kb.is_none_or(|limit_kb| {
+            memory_kb.max(bound_kb).saturating_mul(10) < limit_kb.saturating_mul(9)
+        });
         let fresh = now.saturating_duration_since(last.read_at) < EXACT_MEMORY_MAX_AGE;
         let steady = bound_kb.abs_diff(last.bound_kb).saturating_mul(100)
             <= last.bound_kb.saturating_mul(EXACT_MEMORY_MAX_DRIFT_PERCENT);
-        (under_ceiling && fresh && steady).then(|| last.exact_kb.min(bound_kb))
+        (under_ceiling && fresh && steady).then_some(memory_kb)
     }
 
     pub const fn record(&mut self, bound_kb: u64, exact_kb: u64, now: Instant) {
@@ -1134,22 +1259,62 @@ struct SideChannelReport {
     peak_gpu_memory_kb: u64,
 }
 
+/// The persistent-worker request an action makes, read from its platform.
+#[derive(Debug)]
+struct PersistentWorkerRequest {
+    wire_format: WireFormat,
+    /// The action's `persistentWorkerKey`, part of the pooling key.
+    tool_key: String,
+}
+
+/// Whether an action runs on a persistent worker, and how.
+///
+/// Only an action carrying `persistentWorkerKey` does. Bazel adds that key
+/// to a spawn's platform only when the spawn's own execution requirements
+/// say it supports workers, so it is what tells a worker action from any
+/// other: `supports-workers=1` is commonly set on a whole execution platform,
+/// where it reaches genrules, tests and every other action that does not
+/// speak the worker protocol. `supports-workers` stated as anything but `1`
+/// still opts an action out.
 fn action_supports_persistent_workers(
     action_info: &ActionInfo,
-) -> Option<Result<WireFormat, Error>> {
-    if action_info
-        .platform_properties
+) -> Option<Result<PersistentWorkerRequest, Error>> {
+    let properties = &action_info.platform_properties;
+    if properties
         .get(SUPPORTS_WORKERS_PROPERTY)
-        .is_none_or(|value| value != "1")
+        .is_some_and(|value| value != "1")
     {
         return None;
     }
+    let tool_key = properties
+        .get(PERSISTENT_WORKER_KEY_PROPERTY)
+        .filter(|value| !value.is_empty())?;
 
-    let protocol = action_info
-        .platform_properties
-        .get(REQUIRES_WORKER_PROTOCOL_PROPERTY)
+    let protocol = properties
+        .get(PERSISTENT_WORKER_PROTOCOL_PROPERTY)
+        .or_else(|| properties.get(REQUIRES_WORKER_PROTOCOL_PROPERTY))
         .map_or("proto", String::as_str);
-    Some(WireFormat::parse(protocol))
+    Some(
+        WireFormat::parse(protocol).map(|wire_format| PersistentWorkerRequest {
+            wire_format,
+            tool_key: tool_key.clone(),
+        }),
+    )
+}
+
+/// The paths a command declares as outputs, relative to its directory:
+/// `output_paths`, or the older files and directories when it has none.
+fn command_output_paths(command: &ProtoCommand) -> Vec<String> {
+    if command.output_paths.is_empty() {
+        command
+            .output_files
+            .iter()
+            .chain(&command.output_directories)
+            .cloned()
+            .collect()
+    } else {
+        command.output_paths.clone()
+    }
 }
 
 fn os_args_to_strings(args: &[&OsStr]) -> Result<Vec<String>, Error> {
@@ -1165,12 +1330,58 @@ fn os_args_to_strings(args: &[&OsStr]) -> Result<Vec<String>, Error> {
         .collect()
 }
 
-fn persistent_worker_request_arguments(argv: &[String]) -> Vec<String> {
-    argv.iter()
+/// The `WorkRequest` arguments of a worker command: its flagfiles, each
+/// `@file` replaced by the file's lines, recursively, as Bazel's
+/// `WorkerSpawnRunner::expandArgument` does locally. Tools written as Bazel
+/// workers expect the expanded arguments and cannot resolve the flagfile
+/// themselves: the path is relative to the action's directory, not the
+/// process's. `--flagfile=` arguments, `@@` escapes and external repository
+/// labels pass through as they are, as in Bazel.
+async fn persistent_worker_request_arguments(
+    argv: &[String],
+    action_directory: &Path,
+) -> Result<Vec<String>, Error> {
+    fn expands(arg: &str) -> bool {
+        // `@repo//pkg:target` is a label, not a file (Bazel's
+        // `isExternalRepositoryLabel`).
+        arg.starts_with('@') && !arg.starts_with("@@") && !arg.contains("//") && arg.len() > 1
+    }
+    let mut arguments = Vec::new();
+    // Depth-first, in order: (argument, depth).
+    let mut pending: Vec<(String, usize)> = argv
+        .iter()
         .skip(1)
-        .skip_while(|arg| !arg.starts_with('@'))
-        .cloned()
-        .collect()
+        .filter(|arg| is_flagfile_arg(arg))
+        .rev()
+        .map(|arg| (arg.clone(), 0))
+        .collect();
+    while let Some((arg, depth)) = pending.pop() {
+        if !expands(&arg) {
+            arguments.push(arg);
+            continue;
+        }
+        if depth >= MAX_FLAGFILE_DEPTH {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "Persistent worker flagfiles nest deeper than {MAX_FLAGFILE_DEPTH} at {arg}"
+            ));
+        }
+        let path = action_directory.join(&arg[1..]);
+        let contents = fs::read(&path)
+            .await
+            .err_tip(|| format!("Reading persistent worker flagfile {}", path.display()))?;
+        let contents = String::from_utf8(contents).map_err(|err| {
+            make_err!(
+                Code::InvalidArgument,
+                "Persistent worker flagfile {} is not UTF-8: {err}",
+                path.display()
+            )
+        })?;
+        for line in contents.lines().rev() {
+            pending.push((line.to_string(), depth + 1));
+        }
+    }
+    Ok(arguments)
 }
 /// Maximum number of file-materialization (hardlink) or subdirectory
 /// recursion futures polled concurrently per directory level. Higher values
@@ -3661,19 +3872,17 @@ impl RunningActionImpl {
         if mount_paths.is_empty() {
             return None;
         }
-        let command = if action_supports_persistent_workers(&self.action_info).is_none() {
-            match self.fetch_command().await {
-                Ok(command) => Some(command),
-                Err(error) => {
-                    warn!(
-                        ?error,
-                        "Reading the Command to choose input mounts failed; using ordinary input setup"
-                    );
-                    None
-                }
+        // A pooled process reads its inputs from its own exec root, so an
+        // action that will run on one gets no mounts.
+        let command = match self.fetch_command().await {
+            Ok(command) => Some(command).filter(|command| !self.runs_pooled(command)),
+            Err(error) => {
+                warn!(
+                    ?error,
+                    "Reading the Command to choose input mounts failed; using ordinary input setup"
+                );
+                None
             }
-        } else {
-            None
         };
         let mut input_mounts = match (&command, &manager.directory_cache) {
             (Some(command), Some(cache)) => InputMounts::for_command(
@@ -4024,6 +4233,120 @@ impl RunningActionImpl {
             (self.running_actions_manager.callbacks.now_fn)();
     }
 
+    /// The persistent worker request this action makes, when the pool is on.
+    fn persistent_worker_request(&self) -> Option<Result<PersistentWorkerRequest, Error>> {
+        if self
+            .running_actions_manager
+            .execution_configuration
+            .persistent_workers
+            .enabled
+        {
+            action_supports_persistent_workers(&self.action_info)
+        } else {
+            None
+        }
+    }
+
+    /// The timeout the action asked for, or the worker's maximum.
+    fn requested_timeout(&self) -> Duration {
+        if self.action_info.timeout.is_zero() {
+            self.running_actions_manager.max_action_timeout
+        } else {
+            self.action_info.timeout
+        }
+    }
+
+    /// The pool key `command` runs under, or why it cannot share a process.
+    fn persistent_worker_key(
+        &self,
+        command: &ProtoCommand,
+        worker_request: &PersistentWorkerRequest,
+        requested_timeout: Duration,
+    ) -> Result<WorkerKey, Error> {
+        // The process's working directory is its exec root for its whole
+        // life; Bazel never sets one, and an action that does cannot share
+        // a process with others.
+        if !command.working_directory.is_empty() {
+            return Err(make_err!(
+                Code::InvalidArgument,
+                "A persistent worker action cannot set a working directory ({})",
+                command.working_directory
+            ));
+        }
+        let argv: Vec<String> = self
+            .running_actions_manager
+            .execution_configuration
+            .entrypoint
+            .iter()
+            .chain(&command.arguments)
+            .cloned()
+            .collect();
+        let key =
+            WorkerKey::from_argv(&argv, worker_request.wire_format, &worker_request.tool_key)?;
+        // What a one-shot action gets, but for the sources that belong to
+        // one action: a process that serves many cannot carry a timeout, a
+        // side channel file or an action directory.
+        let env = self.action_environment(command, requested_timeout, None);
+        Ok(key.with_env(env.into_iter().collect()))
+    }
+
+    /// Whether `command` will run on a pooled process, as far as can be told
+    /// before it runs: a cap or a failed start can still send it one-shot.
+    fn runs_pooled(&self, command: &ProtoCommand) -> bool {
+        let Some(Ok(worker_request)) = self.persistent_worker_request() else {
+            return false;
+        };
+        self.persistent_worker_key(command, &worker_request, self.requested_timeout())
+            .is_ok_and(|key| {
+                !self
+                    .running_actions_manager
+                    .persistent_worker_pool
+                    .is_known_non_worker(&key)
+            })
+    }
+
+    /// What a pooled action reports: the process's usage while it served
+    /// the request, against no limit of its own.
+    fn pooled_resource_usage(
+        &self,
+        sampled_usage: &SampledResourceUsage,
+        wall_time: Duration,
+        outcome: ResourceOutcome,
+    ) -> ActionResourceUsage {
+        let (memory_property, disk_property) = self
+            .running_actions_manager
+            .execution_configuration
+            .resource_enforcement
+            .as_ref()
+            .map_or((None, None), |e| {
+                (
+                    e.memory.as_ref().map(|m| m.property_name.as_str()),
+                    e.disk_property_name.as_deref(),
+                )
+            });
+        let fetched_input = self.state.lock().input_bytes;
+        ActionResourceUsage {
+            peak_memory_kb: sampled_usage.peak_memory_kb,
+            cpu_time_ms: sampled_usage.cpu_time_ms,
+            sampled: sampled_usage.peak_memory_kb > 0 || sampled_usage.cpu_time_ms > 0,
+            operation_id: String::new(),
+            worker_id: String::new(),
+            wall_time_ms: u64::try_from(wall_time.as_millis()).unwrap_or(u64::MAX),
+            peak_disk_kb: 0,
+            outcome: outcome.into(),
+            enforced: false,
+            reserved: reservation_of(
+                &self.action_info.platform_properties,
+                memory_property,
+                disk_property,
+            ),
+            input_bytes: fetched_input.0,
+            input_cached_bytes: fetched_input.1,
+            pooled: true,
+            ..Default::default()
+        }
+    }
+
     async fn inner_execute(self: Arc<Self>) -> Result<Arc<Self>, Error> {
         let (command_proto, mut kill_channel_rx) = {
             let mut state = self.state.lock();
@@ -4074,214 +4397,357 @@ impl RunningActionImpl {
         let program = self
             .canonicalise_path(args[0], &command_proto.working_directory)
             .err_tip(|| format!("Canonicalisation failure. Command={args:#?}"))?;
-        let requested_timeout = if self.action_info.timeout.is_zero() {
-            self.running_actions_manager.max_action_timeout
-        } else {
-            self.action_info.timeout
-        };
-        if self
-            .running_actions_manager
-            .execution_configuration
-            .persistent_workers
-            .enabled
-            && let Some(wire_format_result) = action_supports_persistent_workers(&self.action_info)
-        {
-            match wire_format_result {
-                Ok(wire_format) => {
+        let requested_timeout = self.requested_timeout();
+        // The action's own timeout, for its one-shot run. Less only the time
+        // a persistent worker spent on this very action's request.
+        let mut one_shot_timeout = self.timeout;
+        if let Some(worker_request) = self.persistent_worker_request() {
+            // The key and the request, or why this action runs one-shot.
+            let prepared = match worker_request.and_then(|worker_request| {
+                self.persistent_worker_key(&command_proto, &worker_request, requested_timeout)
+            }) {
+                Ok(key) => {
                     let command_argv = os_args_to_strings(&args)?;
-                    // What a one-shot action gets, but for the sources that
-                    // belong to one action: a process that serves many
-                    // cannot carry a timeout, a side channel file or an
-                    // action directory.
-                    let env = self.action_environment(&command_proto, requested_timeout, None);
-                    let key = WorkerKey::from_argv(&command_argv, wire_format)?
-                        .with_env(env.into_iter().collect());
-                    let request = WorkRequest {
-                        arguments: persistent_worker_request_arguments(&command_argv),
-                        inputs: Vec::<PersistentWorkerInput>::new(),
-                        request_id: 0,
-                        cancel: false,
-                        verbosity: 0,
-                        sandbox_dir: command_directory.clone(),
-                    };
-                    let worker_cwd =
-                        PathBuf::from(&self.running_actions_manager.root_action_directory);
-
-                    // The wait for a process is bounded by the action's own
-                    // timeout as well as the pool's, and raced against the
-                    // kill: a cancelled action must not hold a slot, and a
-                    // short action cannot wait longer than it may run.
-                    let acquire_started = Instant::now();
-                    let acquire_bound = self
-                        .running_actions_manager
-                        .persistent_worker_pool
-                        .acquire_timeout()
-                        .min(self.timeout);
-                    let acquired = {
-                        let acquire_fut = self
+                    Box::pin(persistent_worker_request_arguments(
+                        &command_argv,
+                        Path::new(&command_directory),
+                    ))
+                    .await
+                    .map(|arguments| (key, arguments))
+                }
+                Err(err) => Err(err),
+            };
+            // Left early (`break 'persistent`) when the action runs one-shot
+            // after all.
+            'persistent: {
+                match prepared {
+                    Ok((key, arguments)) => {
+                        if self
                             .running_actions_manager
                             .persistent_worker_pool
-                            .acquire(key.clone(), &program, &worker_cwd);
-                        tokio::pin!(acquire_fut);
-                        tokio::select! {
-                            result = &mut acquire_fut => Some(result),
-                            _ = &mut kill_channel_rx => None,
-                            () = tokio::time::sleep(acquire_bound) => Some(Err(make_err!(
-                                Code::DeadlineExceeded,
-                                "No persistent worker came back within the action's remaining time ({acquire_bound:?})"
-                            ))),
+                            .is_known_non_worker(&key)
+                        {
+                            self.metrics().persistent_worker_fallbacks.inc();
+                            debug!(
+                                ?key,
+                                "Running one-shot; this tool did not start as a persistent worker before"
+                            );
+                            break 'persistent;
                         }
-                    };
-                    let Some(acquired) = acquired else {
-                        let command = args.join(OsStr::new(" ")).to_string_lossy().into_owned();
-                        self.record_persistent_worker_kill(command_proto, &command);
-                        return Ok(self);
-                    };
-                    match acquired {
-                        Ok(mut lease) => {
-                            self.metrics().persistent_worker_dispatches.inc();
-                            let timer = self.metrics().child_process.begin_timer();
-                            let execution_started = Instant::now();
-                            // What the pooled process and its children use
-                            // while they serve this request. The process is
-                            // shared, so nothing here is enforced against
-                            // the action's reservation; it is measured so
-                            // the sizing loop learns what the tool needs.
-                            // CPU is what the process spent from here on;
-                            // peak memory is the whole process, which holds
-                            // what earlier requests left in it.
-                            let sampler = lease.worker().pid().map(|pgid| {
-                                start_action_resource_usage_sampler(
-                                    pgid,
-                                    Ceilings {
-                                        memory_limit_kb: None,
-                                        disk_limit_kb: None,
-                                        over_limit_tx: None,
-                                        // A detached watch: the process
-                                        // outlives this action and serves
-                                        // others, so it is never a pressure
-                                        // kill's victim.
-                                        watch: Arc::new(ActionMemoryWatch::default()),
-                                        pod_near_limit: None,
-                                    },
-                                    // Its outcome is classified against no limit.
-                                    None,
-                                    None,
-                                    self.running_actions_manager.process_table.clone(),
-                                )
-                            });
-                            let dispatch_result = {
-                                let remaining =
-                                    self.timeout.saturating_sub(acquire_started.elapsed());
-                                let dispatch_fut =
-                                    lease.worker().dispatch_with_timeout(&request, remaining);
-                                tokio::pin!(dispatch_fut);
-                                tokio::select! {
-                                    result = &mut dispatch_fut => Some(result),
-                                    _ = &mut kill_channel_rx => None,
-                                }
-                            };
-                            let sampled_usage = match sampler {
-                                Some(sampler) => finish_action_resource_usage_sampler(sampler)
-                                    .await
-                                    .unwrap_or_default(),
-                                None => SampledResourceUsage::default(),
-                            };
-                            let response = match dispatch_result {
-                                Some(Ok(response)) => {
-                                    lease.release(true).await;
-                                    response
-                                }
-                                Some(Err(err)) => {
-                                    lease.release(false).await;
-                                    return Err(err).err_tip(|| {
-                                        format!("Dispatching action to persistent worker {key:?}")
-                                    });
-                                }
-                                None => {
-                                    drop(timer);
-                                    lease.release(false).await;
-                                    let command =
-                                        args.join(OsStr::new(" ")).to_string_lossy().into_owned();
-                                    self.record_persistent_worker_kill(command_proto, &command);
-                                    return Ok(self);
-                                }
-                            };
-                            timer.measure();
+                        let request = WorkRequest {
+                            arguments,
+                            inputs: Vec::<PersistentWorkerInput>::new(),
+                            request_id: 0,
+                            cancel: false,
+                            verbosity: 0,
+                            sandbox_dir: command_directory.clone(),
+                        };
+                        let root_action_directory =
+                            PathBuf::from(&self.running_actions_manager.root_action_directory);
+                        let action_directory = PathBuf::from(&self.work_directory);
 
-                            if response.exit_code == 0 {
-                                self.metrics().child_process_success_error_code.inc();
-                            } else {
-                                self.metrics().child_process_failure_error_code.inc();
+                        // Getting a process is the worker's time, bounded by
+                        // the pool (its acquire timeout for the waits, a
+                        // startup bound for a spawn and its staging), not by
+                        // the action's timeout, which measures only its
+                        // request. Raced against the kill: a cancelled action
+                        // must not hold a slot.
+                        let acquire_bound = if self.action_info.timeout.is_zero() {
+                            Duration::MAX
+                        } else {
+                            TIMED_ACTION_ACQUIRE_BOUND
+                        };
+                        let acquired = {
+                            // Boxed, as is everything awaited on this
+                            // path: inline, these futures would grow every
+                            // action's future, persistent or not.
+                            let mut acquire_fut = Box::pin(
+                                self.running_actions_manager.persistent_worker_pool.acquire(
+                                    key.clone(),
+                                    &root_action_directory,
+                                    &action_directory,
+                                ),
+                            );
+                            tokio::select! {
+                                result = &mut acquire_fut => Some(result),
+                                _ = &mut kill_channel_rx => None,
+                                () = tokio::time::sleep(acquire_bound) => Some(Err(make_err!(
+                                    Code::ResourceExhausted,
+                                    "No persistent worker was ready within {acquire_bound:?} for an action with its own timeout"
+                                ))),
                             }
-                            info!(?args, ?key, "Persistent worker command complete");
-                            let (memory_property, disk_property) = self
-                                .running_actions_manager
-                                .execution_configuration
-                                .resource_enforcement
-                                .as_ref()
-                                .map_or((None, None), |e| {
-                                    (
-                                        e.memory.as_ref().map(|m| m.property_name.as_str()),
-                                        e.disk_property_name.as_deref(),
+                        };
+                        let Some(acquired) = acquired else {
+                            let command = args.join(OsStr::new(" ")).to_string_lossy().into_owned();
+                            self.record_persistent_worker_kill(command_proto, &command);
+                            return Ok(self);
+                        };
+                        match acquired {
+                            Ok(mut lease) => {
+                                self.metrics().persistent_worker_dispatches.inc();
+                                if lease.is_probe() {
+                                    let properties = &self.action_info.platform_properties;
+                                    if let (Some(used), Some(older)) = (
+                                        properties.get(PERSISTENT_WORKER_PROTOCOL_PROPERTY),
+                                        properties.get(REQUIRES_WORKER_PROTOCOL_PROPERTY),
+                                    ) && !used.eq_ignore_ascii_case(older)
+                                    {
+                                        warn!(
+                                            ?key,
+                                            %used,
+                                            %older,
+                                            "persistentWorkerProtocol and requires-worker-protocol disagree; using persistentWorkerProtocol"
+                                        );
+                                    }
+                                }
+                                let timer = self.metrics().child_process.begin_timer();
+                                let execution_started = Instant::now();
+                                // What the pooled process and its children use
+                                // while they serve this request. The process is
+                                // shared, so nothing here is enforced against
+                                // the action's reservation; it is measured so
+                                // the sizing loop learns what the tool needs.
+                                // CPU is what the process spent from here on;
+                                // peak memory is the whole process, which holds
+                                // what earlier requests left in it.
+                                let sampler = lease.worker().pid().map(|pgid| {
+                                    start_action_resource_usage_sampler(
+                                        pgid,
+                                        Ceilings {
+                                            memory_limit_kb: None,
+                                            disk_limit_kb: None,
+                                            over_limit_tx: None,
+                                            // A detached watch: the process
+                                            // outlives this action and serves
+                                            // others, so it is never a pressure
+                                            // kill's victim.
+                                            watch: Arc::new(ActionMemoryWatch::default()),
+                                            pod_near_limit: None,
+                                        },
+                                        // Its outcome is classified against no limit.
+                                        None,
+                                        None,
+                                        self.running_actions_manager.process_table.clone(),
                                     )
                                 });
-                            let (outcome, enforced) =
-                                classify_outcome(None, None, sampled_usage.last_memory_kb, None);
-                            let fetched_input = self.state.lock().input_bytes;
-                            let resource_usage = Some(ActionResourceUsage {
-                                peak_memory_kb: sampled_usage.peak_memory_kb,
-                                cpu_time_ms: sampled_usage.cpu_time_ms,
-                                sampled: sampled_usage.peak_memory_kb > 0
-                                    || sampled_usage.cpu_time_ms > 0,
-                                operation_id: String::new(),
-                                worker_id: String::new(),
-                                wall_time_ms: u64::try_from(
-                                    execution_started.elapsed().as_millis(),
-                                )
-                                .unwrap_or(u64::MAX),
-                                peak_disk_kb: 0,
-                                outcome: outcome.into(),
-                                enforced,
-                                reserved: reservation_of(
-                                    &self.action_info.platform_properties,
-                                    memory_property,
-                                    disk_property,
-                                ),
-                                input_bytes: fetched_input.0,
-                                input_cached_bytes: fetched_input.1,
-                                ..Default::default()
-                            });
-                            {
-                                let mut state = self.state.lock();
-                                state.command_proto = Some(command_proto);
-                                state.execution_result = Some(RunningActionImplExecutionResult {
-                                    stdout: Bytes::new().into(),
-                                    stderr: Bytes::from(response.output).into(),
-                                    exit_code: response.exit_code,
-                                    resource_usage,
-                                });
-                                state.execution_metadata.execution_completed_timestamp =
-                                    (self.running_actions_manager.callbacks.now_fn)();
+                                let dispatch_result = {
+                                    let mut dispatch_fut =
+                                        Box::pin(lease.dispatch(&request, self.timeout));
+                                    tokio::select! {
+                                        result = &mut dispatch_fut => Some(result),
+                                        _ = &mut kill_channel_rx => None,
+                                    }
+                                };
+                                let sampled_usage = match sampler {
+                                    Some(sampler) => finish_action_resource_usage_sampler(sampler)
+                                        .await
+                                        .unwrap_or_default(),
+                                    None => SampledResourceUsage::default(),
+                                };
+                                let response = match dispatch_result {
+                                    Some(Ok(response)) => {
+                                        // What the tool wrote under its exec
+                                        // root goes where the results are
+                                        // uploaded from.
+                                        let collected = match lease.worker().exec_root() {
+                                            Some(exec_root) => {
+                                                Box::pin(exec_root.collect_outputs(
+                                                    &action_directory,
+                                                    &command_output_paths(&command_proto),
+                                                ))
+                                                .await
+                                            }
+                                            None => Ok(()),
+                                        };
+                                        if let Err(err) = collected {
+                                            lease.release(false).await;
+                                            return Err(err);
+                                        }
+                                        lease.record_memory(sampled_usage.last_memory_kb);
+                                        lease.release(true).await;
+                                        response
+                                    }
+                                    // A process that failed before its first
+                                    // response. It ran in its own exec root,
+                                    // so it touched nothing of the action's,
+                                    // and the action runs one-shot. One that
+                                    // exited on its own or answered garbage is
+                                    // not a persistent worker (a tool marked
+                                    // worker-capable because the execution
+                                    // platform says so for every action), and
+                                    // later actions for it run one-shot too,
+                                    // unless another of its processes has
+                                    // answered.
+                                    // One ended by a signal crashed (the OOM
+                                    // killer) and is not judged. One that ran
+                                    // out of time is handled below.
+                                    Some(Err(err))
+                                        if lease.worker().request_count() == 0
+                                            && err.code != Code::DeadlineExceeded =>
+                                    {
+                                        drop(timer);
+                                        // Its exec root removed under it is
+                                        // no verdict on the tool either.
+                                        let exec_root_gone = lease
+                                            .worker()
+                                            .exec_root()
+                                            .is_some_and(|root| !root.path().is_dir());
+                                        let crashed = exec_root_gone
+                                            || Box::pin(
+                                                lease
+                                                    .worker()
+                                                    .ended_by_signal(Duration::from_millis(200)),
+                                            )
+                                            .await;
+                                        if crashed {
+                                            warn!(
+                                                ?key,
+                                                ?err,
+                                                "Persistent worker was killed before its first response; running this action one-shot"
+                                            );
+                                        } else if self
+                                            .running_actions_manager
+                                            .persistent_worker_pool
+                                            .mark_non_worker(&key)
+                                        {
+                                            warn!(
+                                                ?key,
+                                                ?err,
+                                                "Not a persistent worker: the process failed before its first response. Running this action, and later ones for this tool, one-shot"
+                                            );
+                                        } else {
+                                            warn!(
+                                                ?key,
+                                                ?err,
+                                                "A persistent worker process failed before its first response; another process of this tool has answered, so only this action runs one-shot"
+                                            );
+                                        }
+                                        lease.release(false).await;
+                                        self.metrics().persistent_worker_fallbacks.inc();
+                                        // That request was the action's own.
+                                        one_shot_timeout = self
+                                            .timeout
+                                            .saturating_sub(execution_started.elapsed());
+                                        break 'persistent;
+                                    }
+                                    // Out of time, on any request: the
+                                    // action's own timeout, reported as a
+                                    // one-shot action's is. The process was
+                                    // killed, which says nothing about the
+                                    // tool: a cold JavaBuilder looks the same
+                                    // as a program sitting on stdin.
+                                    Some(Err(err)) if err.code == Code::DeadlineExceeded => {
+                                        drop(timer);
+                                        lease.release(false).await;
+                                        self.running_actions_manager.metrics.task_timeouts.inc();
+                                        let command = args
+                                            .join(OsStr::new(" "))
+                                            .to_string_lossy()
+                                            .into_owned();
+                                        info!(
+                                            seconds = self.timeout.as_secs_f32(),
+                                            %command,
+                                            ?key,
+                                            "Persistent worker command timed out"
+                                        );
+                                        let resource_usage = self.pooled_resource_usage(
+                                            &sampled_usage,
+                                            execution_started.elapsed(),
+                                            ResourceOutcome::KilledTimeout,
+                                        );
+                                        {
+                                            let mut state = self.state.lock();
+                                            state.error = Error::merge_option(
+                                                state.error.take(),
+                                                Some(Error::new(
+                                                    Code::DeadlineExceeded,
+                                                    format!(
+                                                        "Command '{command}' timed out after {} seconds",
+                                                        self.timeout.as_secs_f32()
+                                                    ),
+                                                )),
+                                            );
+                                            state.command_proto = Some(command_proto);
+                                            state.execution_result =
+                                                Some(RunningActionImplExecutionResult {
+                                                    stdout: Bytes::new().into(),
+                                                    stderr: Bytes::new().into(),
+                                                    exit_code: EXIT_CODE_FOR_SIGNAL,
+                                                    resource_usage: Some(resource_usage),
+                                                });
+                                            state
+                                                .execution_metadata
+                                                .execution_completed_timestamp =
+                                                (self.running_actions_manager.callbacks.now_fn)();
+                                        }
+                                        return Ok(self);
+                                    }
+                                    // A later request whose process died or
+                                    // answered garbage: this attempt fails.
+                                    Some(Err(err)) => {
+                                        lease.release(false).await;
+                                        return Err(err).err_tip(|| {
+                                            format!(
+                                                "Dispatching action to persistent worker {key:?}"
+                                            )
+                                        });
+                                    }
+                                    None => {
+                                        drop(timer);
+                                        lease.release(false).await;
+                                        let command = args
+                                            .join(OsStr::new(" "))
+                                            .to_string_lossy()
+                                            .into_owned();
+                                        self.record_persistent_worker_kill(command_proto, &command);
+                                        return Ok(self);
+                                    }
+                                };
+                                timer.measure();
+
+                                if response.exit_code == 0 {
+                                    self.metrics().child_process_success_error_code.inc();
+                                } else {
+                                    self.metrics().child_process_failure_error_code.inc();
+                                }
+                                info!(?args, ?key, "Persistent worker command complete");
+                                let resource_usage = Some(self.pooled_resource_usage(
+                                    &sampled_usage,
+                                    execution_started.elapsed(),
+                                    ResourceOutcome::Completed,
+                                ));
+                                {
+                                    let mut state = self.state.lock();
+                                    state.command_proto = Some(command_proto);
+                                    state.execution_result =
+                                        Some(RunningActionImplExecutionResult {
+                                            stdout: Bytes::new().into(),
+                                            stderr: Bytes::from(response.output).into(),
+                                            exit_code: response.exit_code,
+                                            resource_usage,
+                                        });
+                                    state.execution_metadata.execution_completed_timestamp =
+                                        (self.running_actions_manager.callbacks.now_fn)();
+                                }
+                                return Ok(self);
                             }
-                            return Ok(self);
-                        }
-                        Err(err) => {
-                            self.metrics().persistent_worker_fallbacks.inc();
-                            info!(
-                                ?err,
-                                ?key,
-                                "Falling back to one-shot execution; persistent worker unavailable"
-                            );
+                            Err(err) => {
+                                self.metrics().persistent_worker_fallbacks.inc();
+                                info!(
+                                    ?err,
+                                    ?key,
+                                    "Falling back to one-shot execution; persistent worker unavailable"
+                                );
+                            }
                         }
                     }
-                }
-                Err(err) => {
-                    self.metrics().persistent_worker_fallbacks.inc();
-                    info!(
-                        ?err,
-                        "Falling back to one-shot execution; unsupported persistent worker protocol"
-                    );
+                    Err(err) => {
+                        self.metrics().persistent_worker_fallbacks.inc();
+                        info!(
+                            ?err,
+                            "Falling back to one-shot execution; not a persistent worker request this worker can serve"
+                        );
+                    }
                 }
             }
         }
@@ -4573,7 +5039,8 @@ impl RunningActionImpl {
         let execution_started = std::time::Instant::now();
 
         let timer = self.metrics().child_process.begin_timer();
-        let mut sleep_fut = (self.running_actions_manager.callbacks.sleep_fn)(self.timeout).fuse();
+        let mut sleep_fut =
+            (self.running_actions_manager.callbacks.sleep_fn)(one_shot_timeout).fuse();
         loop {
             tokio::select! {
                 () = &mut sleep_fut => {
@@ -4801,7 +5268,7 @@ impl RunningActionImpl {
 
                     let exit_code = exit_status.code().map_or_else(|| {
                         self.metrics().child_process_failure_error_code.inc();
-                        if kill_reason.is_none() {
+                        if kill_reason.is_none() && outcome != ResourceOutcome::Completed {
                             // No exit code and no kill of ours: a signal from
                             // outside. SIGKILL near the memory limit is the
                             // kernel's OOM killer.
@@ -4813,7 +5280,7 @@ impl RunningActionImpl {
                                 "Runner subprocess terminated by a signal nobody here sent"
                             );
                         }
-                        EXIT_CODE_FOR_SIGNAL
+                        signal_exit_code(kill_reason, signal)
                     }, |exit_code| {
                         if exit_code == 0 {
                             self.metrics().child_process_success_error_code.inc();
@@ -5490,7 +5957,7 @@ impl RunningAction for RunningActionImpl {
             .wrap(Self::inner_execute(self))
             .await;
         if let Err(ref e) = res {
-            warn!(?e, "Error during prepare_action");
+            warn!(?e, "Error during execute");
         }
         res
     }
@@ -5645,6 +6112,30 @@ pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
     /// (RFC-0018). Empty where nothing samples.
     fn memory_peaks(&self) -> Vec<(String, u64)> {
         Vec::new()
+    }
+
+    /// Memory held by idle persistent worker processes, by their last
+    /// sample, in KiB: no action is using it, and ending them gives it back.
+    fn idle_memory_kb(&self) -> u64 {
+        0
+    }
+
+    /// Finds `want_kb` for an action in the memory [`Self::idle_memory_kb`]
+    /// reports: the process of its own tool, `own_tool_key`, that it will
+    /// run in, and for the rest by ending others. Returns how much, 0 when
+    /// they cannot cover it, unless the action is `admitted` anyway and
+    /// takes what there is.
+    fn reclaim_idle_memory(&self, want_kb: u64, own_tool_key: Option<&str>, admitted: bool) -> u64 {
+        let _ = (want_kb, own_tool_key, admitted);
+        0
+    }
+
+    /// Ends the persistent worker processes as the worker shuts down: the
+    /// idle ones when it starts draining, and everything, with their exec
+    /// roots, when `exiting`.
+    fn shutdown_persistent_workers(&self, exiting: bool) -> impl Future<Output = ()> + Send {
+        let _ = exiting;
+        core::future::ready(())
     }
 }
 
@@ -6300,6 +6791,13 @@ impl RunningActionsManagerImpl {
             .get_arc()
             .err_tip(|| "FilesystemStore's internal Arc was lost")?;
         let (action_done_tx, _) = watch::channel(());
+        // Exec roots a previous process left: none of their workers runs.
+        let stale_exec_roots = Path::new(&args.root_action_directory).join(EXEC_ROOTS_DIR);
+        if let Err(err) = std::fs::remove_dir_all(&stale_exec_roots)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(path = %stale_exec_roots.display(), ?err, "Could not remove stale persistent worker exec roots");
+        }
         let persistent_worker_pool =
             PersistentWorkerPool::new(args.execution_configuration.persistent_workers.pool);
         let persistent_worker_sweeper = persistent_worker_pool.spawn_sweeper();
@@ -6579,12 +7077,13 @@ impl RunningActionsManagerImpl {
             )
             .err_tip(|| "Could not create ActionInfo in create_and_add_action()")?;
             // With enforcement on, the scheduler's view of the properties
-            // replaces the client's: a hint or cold-start reservation the
+            // is laid over the client's: a hint or cold-start reservation the
             // scheduler placed this action by only exists there, and what
             // is enforced (and exported to the environment) has to be the
-            // number the ledger charged. Off, the worker keeps reading the
-            // client's copy as it always did, so an upgrade changes no
-            // action's environment on its own.
+            // number the ledger charged. A property only the client sent,
+            // `persistentWorkerKey` among them, is kept. Off, the worker
+            // keeps reading the client's copy as it always did, so an
+            // upgrade changes no action's environment on its own.
             if self.execution_configuration.resource_enforcement.is_some()
                 && let Some(platform) = start_execute.platform
             {
@@ -6626,6 +7125,10 @@ impl RunningActionsManagerImpl {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
+            // The persistent worker pool's exec roots, not an action's.
+            if name == EXEC_ROOTS_DIR {
+                continue;
+            }
             // A running action's directory is not the sweep's to touch, and
             // its cleanup waits on the mark, so the mark is taken only for
             // an unowned directory and given back at once if the directory
@@ -6803,8 +7306,10 @@ impl RunningActionsManagerImpl {
 
 /// Reads the worker cgroup's `memory.pressure` every few seconds and, once
 /// its `full avg10` has stayed at or above the policy's percent for the
-/// policy's duration, asks the running action with the largest last sample
-/// to end (see [`PressureWindow`] and [`pick_pressure_victim`]). The kill
+/// policy's duration, ends the idle persistent workers, or when there are
+/// none, or the pressure lasts that long again, asks the running action
+/// with the largest last sample to end (see
+/// [`PressureResponder`]). The kill
 /// reaches the scheduler as a memory kill, so the action comes back with a
 /// larger reservation instead of thrashing this worker until it is evicted.
 /// On a kernel without PSI it reads `memory.events` instead, and a sample
@@ -6848,7 +7353,7 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
             );
         }
     }
-    let mut window = PressureWindow::new(policy.full_avg10_percent, policy.after);
+    let mut responder = PressureResponder::new(policy.full_avg10_percent, policy.after);
     loop {
         tokio::time::sleep(MEMORY_PRESSURE_SAMPLE_INTERVAL).await;
         let Some(manager) = manager.upgrade() else {
@@ -6875,9 +7380,6 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
                 (if at_limit { 100.0 } else { 0.0 }, pinned_percent)
             }
         };
-        if !window.observe(reading, Instant::now()) {
-            continue;
-        }
         let running: Vec<Arc<RunningActionImpl>> = manager
             .running_actions
             .lock()
@@ -6885,7 +7387,10 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
             .filter_map(Weak::upgrade)
             .collect();
         let without_psi = matches!(source, PressureSource::Events { .. });
-        let Some(victim) = pick_pressure_victim(
+        let Some(response) = responder.observe(
+            reading,
+            Instant::now(),
+            &manager.persistent_worker_pool,
             running.iter().map(|action| PressureCandidate {
                 item: action,
                 last_kb: action.memory_watch.last_memory_kb(),
@@ -6896,13 +7401,28 @@ async fn memory_pressure_monitor(manager: Weak<RunningActionsManagerImpl>, polic
                 .largest_reservation_kb
                 .or(manager.pod_memory_limit_kb),
         ) else {
-            warn!(
-                percent,
-                without_psi,
-                running = running.len(),
-                "Worker under sustained memory pressure with no sampled action to kill"
-            );
             continue;
+        };
+        let victim = match response {
+            PressureResponse::Kill(victim) => victim,
+            PressureResponse::EndedIdle(ended) => {
+                warn!(
+                    ended,
+                    percent,
+                    without_psi,
+                    "Worker under sustained memory pressure; ended its idle persistent workers before any action"
+                );
+                continue;
+            }
+            PressureResponse::Nothing => {
+                warn!(
+                    percent,
+                    without_psi,
+                    running = running.len(),
+                    "Worker under sustained memory pressure with no sampled action to kill"
+                );
+                continue;
+            }
         };
         warn!(
             operation_id = ?victim.operation_id,
@@ -7090,14 +7610,15 @@ impl RunningActionsManager for RunningActionsManagerImpl {
         hasher: DigestHasherFunc,
         do_not_cache: bool,
     ) -> Result<(), Error> {
+        // Stores name the digest function from context, and the caller's
+        // context may not carry this action's.
         self.metrics
             .cache_action_result
-            .wrap(self.upload_action_results.cache_action_result(
-                action_info,
-                action_result,
-                hasher,
-                do_not_cache,
-            ))
+            .wrap(
+                self.upload_action_results
+                    .cache_action_result(action_info, action_result, hasher, do_not_cache)
+                    .with_context(Context::current_with_value(hasher)),
+            )
             .await
     }
 
@@ -7152,6 +7673,26 @@ impl RunningActionsManager for RunningActionsManagerImpl {
     #[inline]
     fn metrics(&self) -> &Arc<Metrics> {
         &self.metrics
+    }
+
+    fn idle_memory_kb(&self) -> u64 {
+        self.persistent_worker_pool.idle_memory_kb()
+    }
+
+    fn reclaim_idle_memory(&self, want_kb: u64, own_tool_key: Option<&str>, admitted: bool) -> u64 {
+        self.persistent_worker_pool
+            .reclaim(want_kb, own_tool_key, admitted)
+            .1
+    }
+
+    async fn shutdown_persistent_workers(&self, exiting: bool) {
+        if exiting {
+            self.persistent_worker_pool
+                .finish_shutdown(Path::new(&self.root_action_directory))
+                .await;
+        } else {
+            self.persistent_worker_pool.shutdown().await;
+        }
     }
 
     fn memory_peaks(&self) -> Vec<(String, u64)> {
@@ -7573,5 +8114,177 @@ mod tests {
         // The final walk sees the file, so only the cadence kept it unseen.
         assert!(usage.is_some_and(|usage| usage.peak_disk_kb >= 64));
         Ok(())
+    }
+
+    /// A sampler whose action's task was aborted mid-request has its stop
+    /// sender dropped with it, and must end rather than sample in a loop
+    /// for as long as the pooled process lives.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn sampler_ends_when_its_action_is_gone() {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let sampling = background_spawn!(
+            "sampler_test",
+            sample_action_resource_usage(
+                child.id(),
+                stop_rx,
+                Ceilings {
+                    memory_limit_kb: None,
+                    disk_limit_kb: None,
+                    over_limit_tx: None,
+                    watch: Arc::new(ActionMemoryWatch::default()),
+                    pod_near_limit: None,
+                },
+                None,
+                None,
+                Arc::new(ProcessTableCache::new(RESOURCE_USAGE_SAMPLE_INTERVAL)),
+            )
+        );
+        drop(stop_tx);
+        let ended = tokio::time::timeout(Duration::from_secs(5), sampling).await;
+        drop(child.kill());
+        drop(child.wait());
+        assert!(ended.is_ok(), "the sampler outlived its action");
+    }
+
+    /// A pool with an idle process of a worker that answers every request.
+    #[cfg(target_family = "unix")]
+    struct IdleWorkers {
+        dir: tempfile::TempDir,
+        pool: PersistentWorkerPool,
+        key: WorkerKey,
+    }
+
+    #[cfg(target_family = "unix")]
+    impl IdleWorkers {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("worker.sh");
+            std::fs::write(
+                &script,
+                "while IFS= read -r line; do echo '{\"exitCode\":0}'; done\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(dir.path().join("action")).unwrap();
+            let key = WorkerKey {
+                executable: PathBuf::from("/bin/sh"),
+                startup_args: vec![script.display().to_string()],
+                wire_format: WireFormat::Json,
+                env: vec![("PATH".to_string(), env::var("PATH").unwrap_or_default())],
+                tool_key: "tool".to_string(),
+            };
+            let pool = PersistentWorkerPool::new(PoolConfig {
+                shutdown_grace: Duration::from_millis(100),
+                ..PoolConfig::default()
+            });
+            Self { dir, pool, key }
+        }
+
+        /// One more idle process, as a finished pooled action leaves.
+        async fn add(&self) {
+            let mut lease = self
+                .pool
+                .acquire(
+                    self.key.clone(),
+                    self.dir.path(),
+                    &self.dir.path().join("action"),
+                )
+                .await
+                .unwrap();
+            lease
+                .dispatch(&WorkRequest::default(), Duration::from_secs(5))
+                .await
+                .unwrap();
+            lease.release(true).await;
+        }
+    }
+
+    #[cfg(target_family = "unix")]
+    fn large_action() -> [PressureCandidate<&'static str>; 1] {
+        [PressureCandidate {
+            item: "action",
+            last_kb: 8 * 1024 * 1024,
+            reserved_kb: 1024,
+            kill_requested: false,
+        }]
+    }
+
+    /// Under sustained pressure the monitor ends idle persistent workers
+    /// before it kills any action, and kills one only when none is idle.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn pressure_ends_idle_before_actions() {
+        let idle = IdleWorkers::new();
+        idle.add().await;
+        let mut responder = PressureResponder::new(50, Duration::ZERO);
+        let now = Instant::now();
+        assert_eq!(
+            responder.observe(80.0, now, &idle.pool, large_action(), None),
+            Some(PressureResponse::EndedIdle(1))
+        );
+        assert_eq!(
+            responder.observe(80.0, now, &idle.pool, large_action(), None),
+            Some(PressureResponse::Kill("action"))
+        );
+    }
+
+    /// The reading is an average over ten seconds, so it stays high for a
+    /// few samples after ending the idle workers has worked: no action is
+    /// killed while it falls.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn pressure_that_ending_idle_workers_relieves_kills_nothing() {
+        let idle = IdleWorkers::new();
+        idle.add().await;
+        let mut responder = PressureResponder::new(20, Duration::from_secs(30));
+        let start = Instant::now();
+        let mut reading = 90.0;
+        let mut ended_at = None;
+        for sample in 0..40u32 {
+            let now = start + Duration::from_secs(2) * sample;
+            match responder.observe(reading, now, &idle.pool, large_action(), None) {
+                Some(PressureResponse::EndedIdle(1)) => ended_at = Some(sample),
+                None => {}
+                other => panic!("sample {sample}, reading {reading}: {other:?}"),
+            }
+            if ended_at.is_some() {
+                reading *= (-0.2_f64).exp();
+            }
+        }
+        assert_eq!(ended_at, Some(15));
+    }
+
+    /// Idle workers that come back between samples, as pooled actions
+    /// finish, cannot put the kill off: pressure that lasts a second window
+    /// after they were ended kills the action.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn pressure_kill_is_not_put_off_by_returning_idle_workers() {
+        const SAMPLE: Duration = Duration::from_secs(2);
+        const WINDOW: Duration = Duration::from_secs(10);
+        let idle = IdleWorkers::new();
+        let mut responder = PressureResponder::new(50, WINDOW);
+        let start = Instant::now();
+        let mut killed_at = None;
+        for sample in 0..20u32 {
+            idle.add().await;
+            let now = start + SAMPLE * sample;
+            if let Some(PressureResponse::Kill(_)) =
+                responder.observe(80.0, now, &idle.pool, large_action(), None)
+            {
+                killed_at = Some(now - start);
+                break;
+            }
+        }
+        assert!(
+            killed_at.is_some_and(|at| at <= (WINDOW + SAMPLE) * 2),
+            "killed at {killed_at:?}"
+        );
     }
 }

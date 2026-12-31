@@ -187,3 +187,9 @@ genrule(
     outs = ["chunking_test_artifact.txt"],
     cmd = "seq 1 1000000 > \"$@\"",
 )
+
+platform(
+    name = "windows_msvc",
+    constraint_values = ["@llvm//constraints/windows/abi:msvc"],
+    parents = ["@platforms//host"],
+)

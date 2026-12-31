@@ -22,8 +22,8 @@ mod utils {
 
 use futures::{StreamExt, join};
 use nativelink_config::schedulers::{
-    PlatformPropertyAddition, PlatformPropertyReplacement, PropertyModification,
-    PropertyModifierSpec, SchedulerSpec, SimpleSpec,
+    PlatformPropertyAddition, PlatformPropertyConditionalAddition, PlatformPropertyReplacement,
+    PropertyModification, PropertyModifierSpec, SchedulerSpec, SimpleSpec,
 };
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
@@ -532,5 +532,110 @@ async fn property_modifier_default_keeps_the_clients_value() -> Result<(), Error
         HashMap::from([("pool".to_string(), "gpu".to_string())]),
         properties_after(vec![default_pool()], &[("pool", "gpu")]).await
     );
+    Ok(())
+}
+
+fn pool_role_stamp() -> Vec<PropertyModification> {
+    vec![
+        PropertyModification::AddWhenPresent(PlatformPropertyConditionalAddition {
+            when_present: "persistentWorkerKey".to_string(),
+            name: "pool-role".to_string(),
+            value: "persistent-workers".to_string(),
+        }),
+        PropertyModification::Default(PlatformPropertyAddition {
+            name: "pool-role".to_string(),
+            value: "general".to_string(),
+        }),
+    ]
+}
+
+fn props(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+        .collect()
+}
+
+#[nativelink_test]
+async fn stamp_follows_key() -> Result<(), Error> {
+    assert_eq!(
+        props(&[("OSFamily", "Linux"), ("pool-role", "general")]),
+        properties_after(pool_role_stamp(), &[("OSFamily", "Linux")]).await
+    );
+    assert_eq!(
+        props(&[
+            ("OSFamily", "Linux"),
+            ("persistentWorkerKey", "abc123"),
+            ("pool-role", "persistent-workers"),
+        ]),
+        properties_after(
+            pool_role_stamp(),
+            &[("OSFamily", "Linux"), ("persistentWorkerKey", "abc123")]
+        )
+        .await
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn stamp_ignores_empty_key() -> Result<(), Error> {
+    assert_eq!(
+        props(&[("persistentWorkerKey", ""), ("pool-role", "general")]),
+        properties_after(pool_role_stamp(), &[("persistentWorkerKey", "")]).await
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn stamp_overwrites_client_value() -> Result<(), Error> {
+    assert_eq!(
+        props(&[
+            ("persistentWorkerKey", "abc123"),
+            ("pool-role", "persistent-workers")
+        ]),
+        properties_after(
+            pool_role_stamp(),
+            &[("persistentWorkerKey", "abc123"), ("pool-role", "general")]
+        )
+        .await
+    );
+    assert_eq!(
+        props(&[("pool-role", "mine")]),
+        properties_after(pool_role_stamp(), &[("pool-role", "mine")]).await
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn stamp_is_independent_of_the_pool_pin() -> Result<(), Error> {
+    let mut modifications = pool_role_stamp();
+    modifications.push(default_pool());
+    assert_eq!(
+        props(&[
+            ("persistentWorkerKey", "abc123"),
+            ("pool", "gpu"),
+            ("pool-role", "persistent-workers"),
+        ]),
+        properties_after(
+            modifications,
+            &[("persistentWorkerKey", "abc123"), ("pool", "gpu")]
+        )
+        .await
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn add_when_present_reports_its_condition_as_known() -> Result<(), Error> {
+    let context = make_modifier_scheduler(pool_role_stamp());
+    let (_, known_props) = join!(
+        context
+            .mock_scheduler
+            .expect_get_known_properties(Ok(Vec::new())),
+        context
+            .modifier_scheduler
+            .get_known_properties(INSTANCE_NAME),
+    );
+    assert_eq!(Ok(vec!["persistentWorkerKey".to_string()]), known_props);
     Ok(())
 }

@@ -206,8 +206,253 @@ pub(crate) const fn set_file_mode_readonly_sync(_path: &Path, _executable: bool)
     Ok(())
 }
 
-/// Stock recursive removal on Windows.
+/// Removes `path` recursively on Windows without mutating `FILE_ATTRIBUTE_READONLY`
+/// on shared hardlinked inodes, and retrying transient pending child deletions
+/// (`STATUS_DELETE_PENDING` / `ERROR_DIR_NOT_EMPTY` / `ERROR_ACCESS_DENIED`).
+///
+/// Uses `SetFileInformationByHandle(FileDispositionInfoEx)` with
+/// `FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE`
+/// on NTFS/ReFS (falling back to clearing read-only + standard deletion only on
+/// filesystems that do not support `FileDispositionInfoEx`).
 pub(crate) fn remove_dir_all(path: &Path) -> Result<(), Error> {
-    std::fs::remove_dir_all(path)?;
-    Ok(())
+    use std::ffi::OsStr;
+    use std::io::ErrorKind;
+    use std::os::windows::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_DISPOSITION_INFO_EX: u32 = 21;
+    const FILE_DISPOSITION_DELETE: u32 = 0x0000_0001;
+    const FILE_DISPOSITION_POSIX_SEMANTICS: u32 = 0x0000_0002;
+    const FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0010;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PATH_NOT_FOUND: i32 = 3;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    const ERROR_DIR_NOT_EMPTY: i32 = 145;
+    const ERROR_DELETE_PENDING: i32 = 303;
+
+    const MAX_PENDING_DELETE_WAIT: Duration = Duration::from_secs(5);
+
+    #[repr(C)]
+    struct FileDispositionInfoEx {
+        flags: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const core::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+        fn SetFileInformationByHandle(
+            h_file: isize,
+            file_information_class: u32,
+            lp_file_information: *const core::ffi::c_void,
+            dw_buffer_size: u32,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    struct HandleGuard(isize);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && self.0 != 0 {
+                // SAFETY: Handle was returned by CreateFileW and owned exclusively.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn is_not_found(err: &io::Error) -> bool {
+        err.kind() == ErrorKind::NotFound
+            || matches!(
+                err.raw_os_error(),
+                Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+            )
+    }
+
+    fn is_pending_or_retryable(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(
+                ERROR_DIR_NOT_EMPTY
+                    | ERROR_DELETE_PENDING
+                    | ERROR_ACCESS_DENIED
+                    | ERROR_SHARING_VIOLATION
+            )
+        )
+    }
+
+    fn is_unsupported_disposition_ex(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER)
+        )
+    }
+
+    fn posix_delete_entry(target: &Path, is_dir: bool) -> io::Result<()> {
+        let wide: Vec<u16> = OsStr::new(target)
+            .encode_wide()
+            .chain(core::iter::once(0))
+            .collect();
+        let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+        if is_dir {
+            flags |= FILE_FLAG_BACKUP_SEMANTICS;
+        }
+        // SAFETY: `wide` is NUL-terminated UTF-16 and lives across the call.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                DELETE_ACCESS,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                core::ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                0,
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = HandleGuard(raw);
+        let info = FileDispositionInfoEx {
+            flags: FILE_DISPOSITION_DELETE
+                | FILE_DISPOSITION_POSIX_SEMANTICS
+                | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
+        };
+        let deadline = Instant::now() + MAX_PENDING_DELETE_WAIT;
+        let mut backoff = Duration::from_millis(1);
+        loop {
+            // SAFETY: `handle.0` is a valid handle and `info` matches FileDispositionInfoEx.
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    handle.0,
+                    FILE_DISPOSITION_INFO_EX,
+                    (&raw const info).cast(),
+                    u32::try_from(core::mem::size_of::<FileDispositionInfoEx>()).unwrap_or(4),
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if is_not_found(&err) {
+                return Ok(());
+            }
+            if is_dir && is_pending_or_retryable(&err) && Instant::now() < deadline {
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_millis(100));
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    fn delete_one(target: &Path, is_dir: bool) -> Result<(), Error> {
+        let deadline = Instant::now() + MAX_PENDING_DELETE_WAIT;
+        let mut backoff = Duration::from_millis(1);
+        loop {
+            match posix_delete_entry(target, is_dir) {
+                Ok(()) => return Ok(()),
+                Err(err) if is_not_found(&err) => return Ok(()),
+                Err(err) if is_unsupported_disposition_ex(&err) => {
+                    // Fallback for filesystems that do not implement FileDispositionInfoEx.
+                    let remove_res = if is_dir {
+                        std::fs::remove_dir(target)
+                    } else {
+                        std::fs::remove_file(target).or_else(|e| {
+                            if e.kind() == ErrorKind::PermissionDenied {
+                                if let Ok(meta) = std::fs::symlink_metadata(target) {
+                                    let mut perms = meta.permissions();
+                                    perms.set_readonly(false);
+                                    let _ = std::fs::set_permissions(target, perms);
+                                }
+                                std::fs::remove_file(target)
+                            } else {
+                                Err(e)
+                            }
+                        })
+                    };
+                    match remove_res {
+                        Ok(()) => return Ok(()),
+                        Err(e) if is_not_found(&e) => return Ok(()),
+                        Err(e) if is_pending_or_retryable(&e) && Instant::now() < deadline => {
+                            std::thread::sleep(backoff);
+                            backoff = (backoff * 2).min(Duration::from_millis(100));
+                        }
+                        Err(e) => {
+                            return Err(e)
+                                .err_tip(|| format!("Removing {} on Windows", target.display()));
+                        }
+                    }
+                }
+                Err(err) if is_pending_or_retryable(&err) && Instant::now() < deadline => {
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_millis(100));
+                }
+                Err(err) => {
+                    return Err(err)
+                        .err_tip(|| format!("Removing {} on Windows", target.display()));
+                }
+            }
+        }
+    }
+
+    fn remove_recursive(target: &Path) -> Result<(), Error> {
+        let meta = match std::fs::symlink_metadata(target) {
+            Ok(meta) => meta,
+            Err(err) if is_not_found(&err) => return Ok(()),
+            Err(err) => {
+                return Err(err)
+                    .err_tip(|| format!("Reading metadata for {} on Windows", target.display()));
+            }
+        };
+        // Never traverse through symlinks/junctions/reparse points.
+        let is_real_dir = meta.is_dir() && !meta.is_symlink();
+        if is_real_dir {
+            match std::fs::read_dir(target) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = match entry {
+                            Ok(entry) => entry,
+                            Err(err) if is_not_found(&err) => continue,
+                            Err(err) => {
+                                return Err(err).err_tip(|| {
+                                    format!("Iterating {} on Windows", target.display())
+                                });
+                            }
+                        };
+                        remove_recursive(&entry.path())?;
+                    }
+                }
+                Err(err) if is_not_found(&err) => return Ok(()),
+                Err(err) => {
+                    return Err(err)
+                        .err_tip(|| format!("Reading directory {} on Windows", target.display()));
+                }
+            }
+        }
+        delete_one(target, meta.is_dir())
+    }
+
+    remove_recursive(path)
 }

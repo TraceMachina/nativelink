@@ -181,7 +181,7 @@
             #                    Extend this to more nix systems.
             # See: https://github.com/bazelbuild/bazel/issues/19714#issuecomment-1745604978
             ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-              "--action_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1"
+              "--repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1"
 
               # The C++ toolchain running on the execution platform.
               "--extra_toolchains=@local-remote-execution//generated-cc/config:cc-toolchain"

@@ -93,7 +93,7 @@ configuration it looks like this:
 # WARNING: No environment set. LRE will not work locally.
 
 # Bazel-side configuration for LRE.
-build --action_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
+build --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
 build --define=EXECUTOR=remote
 build --extra_execution_platforms=@local-remote-execution//generated-cc/config:platform
 build --extra_toolchains=@local-remote-execution//generated-cc/config:cc-toolchain
@@ -136,7 +136,7 @@ Exit and re-enter the flake. The `lre.bazelrc` should look now like this:
 # BAZEL_LINKOPTS=-L/nix/store/z56vdnayhj4v4s7g4rsg9b1jkpdblk91-libcxx-18.1.3/lib:-L/nix/store/1jvrjkymv56pbva6hfsbdavf8h44dn1g-libunwind-18.1.3/lib:-lc++:-Wl,-rpath,/nix/store/z56vdnayhj4v4s7g4rsg9b1jkpdblk91-libcxx-18.1.3/lib,-rpath,/nix/store/1jvrjkymv56pbva6hfsbdavf8h44dn1g-libunwind-18.1.3/lib,-rpath,/nix/store/35pq4hr29c3sl79lgfwgsvd9nwzyp4am-glibc-2.39-5/lib
 
 # Bazel-side configuration for LRE.
-build:lre --action_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
+build:lre --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
 build:lre --define=EXECUTOR=remote
 build:lre --extra_execution_platforms=@local-remote-execution//generated-cc/config:platform
 build:lre --extra_toolchains=@local-remote-execution//generated-cc/config:cc-toolchain

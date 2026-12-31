@@ -26,7 +26,8 @@ NativeLink implements the server side of the
 [REAPI blob split/splice extension](https://github.com/bazelbuild/remote-apis/pull/282):
 `SpliceBlob` re-assembles chunked uploads (verifying the digest before
 committing anything), and `SplitBlob` serves chunk layouts for downloads,
-chunking blobs on demand with FastCDC 2020 when they were uploaded whole, which
+chunking blobs on demand with FastCDC 2020 or RepMaxCDC when they were uploaded
+whole, which
 is what makes chunked downloads work for outputs produced by remote execution
 workers.
 
@@ -111,6 +112,64 @@ bazel build //... \
   --remote_cache=grpc://your-nativelink:50051 \
   --experimental_remote_cache_chunking
 ```
+
+### Choosing a chunking function [#choosing-a-chunking-function]
+
+Each instance advertises one chunking function, FastCDC 2020 by default.
+RepMaxCDC, the REAPI's other standard chunking function, is the alternative:
+its chunks always fall in `[min, 2 * min)`, so chunk sizes are much more
+uniform than FastCDC's. Clients need Bazel 9.3.0+ or 8.9.0+ to use it. With the default
+`--experimental_remote_cache_chunking_function=auto`, Bazel picks up whichever
+function the instance advertises, so no extra flag is needed:
+
+```json5
+experimental_chunking: {
+  index_store: "CHUNK_INDEX_STORE",
+  chunking_function: "rep_max_cdc",
+  // Optional; the REAPI-recommended default. Must be between 64 bytes
+  // and 8 MiB. Chunks average about 1.34 times this value.
+  min_chunk_size_bytes: 262144,
+  // Optional; defaults to 8 * min_chunk_size_bytes. Zero produces
+  // fixed-size chunks.
+  horizon_size_bytes: 2097152,
+},
+```
+
+`avg_chunk_size_bytes` applies only to FastCDC, and `min_chunk_size_bytes` and
+`horizon_size_bytes` apply only to RepMaxCDC; setting an option of the other
+function is rejected at startup. Changing the function or its parameters
+on a running cache means new chunks no longer match old ones until the old
+chunks age out.
+
+### Comparing on your own data [#comparing-on-your-own-data]
+
+Because a switch invalidates existing chunks, measure on your own artifacts
+first. `cdc-bench`, in the NativeLink repository, runs both functions over the
+same files and reports chunk sizes, the share of the bytes the CAS keeps after
+deduplication, and in-memory chunking throughput. Use `--baseline` to see
+how many bytes an incremental build adds to a cache that already has the
+previous build's outputs:
+
+```sh
+cargo run --release -p nativelink-util --bin cdc-bench -- \
+  --target-avg 256K,512K --baseline builds/v1 builds/v2
+```
+
+`stored` is the share of the entire corpus kept after deduplication. With
+`--baseline`, `new bytes` counts only bytes the rebuilt outputs add, and
+`rebuilt %` shows that number as a share of the rebuilt outputs. The report
+also shows how many new bytes a whole-blob cache would need.
+
+By default, the RepMaxCDC minimum is three quarters of the corresponding
+FastCDC target, with a floor of 1 KiB. Actual chunk counts depend on the files.
+For a fair comparison, use `--rep-min` to tune RepMaxCDC until both algorithms
+produce similar counts. Run without paths for a synthetic corpus of small
+random edits. The benchmark doesn't time hashing, network requests, or CAS I/O.
+
+The defaults start at different sizes: FastCDC targets 512 KiB, while
+RepMaxCDC starts with a 256 KiB minimum. To compare them at a larger size,
+384 KiB is a starting point for the RepMaxCDC minimum. Check the actual counts
+before choosing a setting.
 
 ## When it helps, and when it doesn't [#when-it-helps-and-when-it-doesnt]
 
@@ -197,8 +256,9 @@ Bazel 9.1.1 / 8.7.0.
 
 <Accordion title="Nothing gets chunked" id="nothing-gets-chunked">
 
-Clients do not chunk blobs below the maximum chunk size, 4x
-`avg_chunk_size_bytes`. At the 512 KiB default that's everything under 2 MiB.
+Clients do not chunk blobs below the maximum chunk size: 4x
+`avg_chunk_size_bytes` for FastCDC (everything under 2 MiB at the 512 KiB
+default), or 2x `min_chunk_size_bytes` for RepMaxCDC (512 KiB at the default).
 Blobs producing more chunks than `max_chunk_count` are also served whole:
 `SplitBlob` answers `NOT_FOUND` and the client downloads normally.
 

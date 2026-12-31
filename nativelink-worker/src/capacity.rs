@@ -546,6 +546,13 @@ pub const fn memory_is_limited() -> bool {
     false
 }
 
+/// What the keepalive reports free: `free_kb`, the worker's reading, with
+/// the idle persistent workers' memory counted as free, since ending them
+/// gives it back. Nothing without a reading.
+pub fn free_memory_with_idle_kb(free_kb: Option<u64>, idle_kb: u64) -> Option<u64> {
+    free_kb.map(|free_kb| free_kb.saturating_add(idle_kb))
+}
+
 /// What the worker reports on each keepalive. Linux only; elsewhere the
 /// worker reports nothing and is never vetoed.
 #[cfg(target_os = "linux")]

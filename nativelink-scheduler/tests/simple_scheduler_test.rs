@@ -640,6 +640,31 @@ async fn attempt_ended_event_names_a_missing_input() -> Result<(), Error> {
     Ok(())
 }
 
+// A command past its own timeout comes back as a DEADLINE_EXCEEDED result;
+// that is the command's timeout, not the scheduler's sweep.
+#[nativelink_test]
+async fn attempt_ended_event_names_a_command_timeout() -> Result<(), Error> {
+    let (_scheduler, worker_scheduler, worker_id, operation_id, start_event_id, mut rx, _w) =
+        start_one_action_with_origin_events().await?;
+    worker_scheduler
+        .update_action(
+            &worker_id,
+            &operation_id,
+            UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(ActionResult {
+                error: Some(make_err!(Code::DeadlineExceeded, "command timed out")),
+                ..ActionResult::default()
+            })),
+        )
+        .await?;
+    let event = rx.recv().await.unwrap();
+    assert_eq!(event.parent_event_id, start_event_id);
+    assert_eq!(
+        attempt_ended(event).reason,
+        i32::from(AttemptEndReason::CommandTimeout)
+    );
+    Ok(())
+}
+
 // Any other NotFound the worker reports is its own error, not a missing input.
 #[nativelink_test]
 async fn attempt_ended_event_names_other_not_found_a_worker_error() -> Result<(), Error> {

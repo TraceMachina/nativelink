@@ -289,7 +289,8 @@ fn digest() -> DigestInfo {
 }
 
 /// Each attempt gives up a minute after its last byte. The HTTP client does
-/// not retry it itself: the SDK's three attempts and the store's retries do.
+/// not retry it itself, and with retries configured neither does the SDK:
+/// the store's three attempts are all the requests sent.
 #[nativelink_test]
 async fn a_request_with_no_answer_fails_after_a_minute() -> Result<(), Error> {
     let (store, endpoint, _server) = store_and_endpoint(2).await?;
@@ -301,10 +302,10 @@ async fn a_request_with_no_answer_fails_after_a_minute() -> Result<(), Error> {
     assert!(result.is_err());
     let waited = start.elapsed();
     assert!(
-        waited >= Duration::from_mins(9) && waited < Duration::from_secs(570),
+        waited >= Duration::from_mins(3) && waited < Duration::from_mins(4),
         "waited {waited:?}"
     );
-    assert_eq!(endpoint.heads.load(Ordering::SeqCst), 9);
+    assert_eq!(endpoint.heads.load(Ordering::SeqCst), 3);
     Ok(())
 }
 
@@ -705,8 +706,7 @@ async fn store_at_silent_endpoint() -> Result<
 }
 
 /// A request whose connection never opens fails at the store's 15 s connect
-/// timeout, and each of the SDK's three attempts under the store's two fails
-/// the same way.
+/// timeout, and each of the store's two attempts fails the same way.
 #[nativelink_test]
 async fn a_request_whose_connection_never_opens_fails_at_the_connect_timeout() -> Result<(), Error>
 {
@@ -719,7 +719,7 @@ async fn a_request_whose_connection_never_opens_fails_at_the_connect_timeout() -
     assert!(err.to_string().contains("No connection"), "{err}");
     let waited = start.elapsed();
     assert!(
-        waited >= Duration::from_secs(90) && waited < Duration::from_mins(2),
+        waited >= Duration::from_secs(30) && waited < Duration::from_secs(45),
         "waited {waited:?}"
     );
     Ok(())

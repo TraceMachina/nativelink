@@ -834,13 +834,14 @@ impl Execution for ExecutionServer {
         let request = grpc_request.into_inner();
 
         let digest_function = request.digest_function;
+        let span = error_span!("execution_server_execute");
         let result = self
             .inner_execute(request)
-            .instrument(error_span!("execution_server_execute"))
             .with_context(
-                make_ctx_for_hash_func(digest_function)
+                span.in_scope(|| make_ctx_for_hash_func(digest_function))
                     .err_tip(|| "In ExecutionServer::execute")?,
             )
+            .instrument(span)
             .await
             .err_tip(|| "Failed on execute() command")?;
 

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use nativelink_config::cas_server::{
-    CapabilitiesConfig, CasStoreConfig, InstanceName, WithInstanceName,
+    CapabilitiesConfig, CasChunkingParams, CasStoreConfig, InstanceName, WithInstanceName,
 };
 use nativelink_error::{Error, ResultExt};
 use nativelink_proto::build::bazel::remote::execution::v2::capabilities_server::{
@@ -27,7 +27,7 @@ use nativelink_proto::build::bazel::remote::execution::v2::priority_capabilities
 use nativelink_proto::build::bazel::remote::execution::v2::symlink_absolute_path_strategy::Value as SymlinkAbsolutePathStrategy;
 use nativelink_proto::build::bazel::remote::execution::v2::{
     ActionCacheUpdateCapabilities, CacheCapabilities, ExecutionCapabilities, FastCdc2020Params,
-    GetCapabilitiesRequest, PriorityCapabilities, ServerCapabilities, compressor,
+    GetCapabilitiesRequest, PriorityCapabilities, RepMaxCdcParams, ServerCapabilities, compressor,
 };
 use nativelink_proto::build::bazel::semver::SemVer;
 use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
@@ -37,7 +37,7 @@ use tracing::{Level, instrument};
 
 use crate::wire_compression::RemoteCacheCompressionInstances;
 
-const MAX_BATCH_TOTAL_SIZE: i64 = 64 * 1024;
+const DEFAULT_MAX_BATCH_TOTAL_SIZE: i64 = 64 * 1024;
 
 #[derive(Debug, Default)]
 pub struct CapabilitiesServer {
@@ -48,12 +48,15 @@ pub struct CapabilitiesServer {
     // `CacheCapabilities.supported_compressors`. Merging them would leak a fake node
     // property onto the wire.
     remote_cache_compression_instances: RemoteCacheCompressionInstances,
-    chunking_params_for_instance: HashMap<InstanceName, FastCdc2020Params>,
+    chunking_params_for_instance: HashMap<InstanceName, CasChunkingParams>,
     // Whether each instance's Action Cache is read only, mirrored from the AC
     // config so GetCapabilities can report `update_enabled` truthfully. An
     // instance absent here is treated as writable, matching the previous
     // always-true behaviour.
     ac_read_only_for_instance: HashMap<InstanceName, bool>,
+    // Instances that configure their own batch size limit. Others advertise
+    // `DEFAULT_MAX_BATCH_TOTAL_SIZE`.
+    max_batch_total_size_for_instance: HashMap<InstanceName, i64>,
 }
 
 impl CapabilitiesServer {
@@ -67,26 +70,32 @@ impl CapabilitiesServer {
         let mut chunking_params_for_instance = HashMap::new();
         for cas_config in cas_configs {
             if let Some(chunking_config) = &cas_config.experimental_chunking {
-                let avg_chunk_size_bytes = chunking_config
-                    .validated_avg_chunk_size_bytes()
-                    .err_tip(|| {
+                let chunking_params =
+                    chunking_config.validated_chunking_params().err_tip(|| {
                         format!(
                             "In 'experimental_chunking' of instance '{}'",
                             cas_config.instance_name
                         )
                     })?;
-                chunking_params_for_instance.insert(
-                    cas_config.instance_name.clone(),
-                    FastCdc2020Params {
-                        avg_chunk_size_bytes,
-                        seed: 0,
-                    },
-                );
+                chunking_params_for_instance
+                    .insert(cas_config.instance_name.clone(), chunking_params);
             }
         }
 
+        let mut max_batch_total_size_for_instance = HashMap::new();
         let mut supported_node_properties_for_instance = HashMap::new();
         for config in configs {
+            if config.max_batch_total_size_bytes != 0 {
+                let max_batch_total_size = i64::try_from(config.max_batch_total_size_bytes)
+                    .err_tip(|| {
+                        format!(
+                            "'max_batch_total_size_bytes' of instance '{}' is too large",
+                            config.instance_name
+                        )
+                    })?;
+                max_batch_total_size_for_instance
+                    .insert(config.instance_name.clone(), max_batch_total_size);
+            }
             if let Some(remote_execution_cfg) = &config.remote_execution {
                 let scheduler =
                     scheduler_map
@@ -115,6 +124,7 @@ impl CapabilitiesServer {
             remote_cache_compression_instances: remote_cache_compression_instances.clone(),
             chunking_params_for_instance,
             ac_read_only_for_instance: ac_read_only_for_instance.clone(),
+            max_batch_total_size_for_instance,
         })
     }
 
@@ -169,6 +179,25 @@ impl Capabilities for CapabilitiesServer {
         };
 
         let chunking_params = self.chunking_params_for_instance.get(&instance_name);
+        let fast_cdc_2020_params = match chunking_params {
+            Some(&CasChunkingParams::FastCdc2020 {
+                avg_chunk_size_bytes,
+            }) => Some(FastCdc2020Params {
+                avg_chunk_size_bytes,
+                seed: 0,
+            }),
+            _ => None,
+        };
+        let rep_max_cdc_params = match chunking_params {
+            Some(&CasChunkingParams::RepMaxCdc {
+                min_chunk_size_bytes,
+                horizon_size_bytes,
+            }) => Some(RepMaxCdcParams {
+                min_chunk_size_bytes,
+                horizon_size_bytes,
+            }),
+            _ => None,
+        };
         // Report write permission truthfully: an instance whose Action Cache is
         // configured read only cannot accept UpdateActionResult, so clients
         // (e.g. Bazel) should learn that here rather than failing on upload.
@@ -177,6 +206,11 @@ impl Capabilities for CapabilitiesServer {
             .get(&instance_name)
             .copied()
             .unwrap_or(false);
+        let max_batch_total_size_bytes = self
+            .max_batch_total_size_for_instance
+            .get(&instance_name)
+            .copied()
+            .unwrap_or(DEFAULT_MAX_BATCH_TOTAL_SIZE);
         let resp = ServerCapabilities {
             cache_capabilities: Some(CacheCapabilities {
                 digest_functions: vec![
@@ -187,15 +221,15 @@ impl Capabilities for CapabilitiesServer {
                     update_enabled: action_cache_update_enabled,
                 }),
                 cache_priority_capabilities: None,
-                max_batch_total_size_bytes: MAX_BATCH_TOTAL_SIZE,
+                max_batch_total_size_bytes,
                 symlink_absolute_path_strategy: SymlinkAbsolutePathStrategy::Disallowed.into(),
                 supported_compressors: supported_compressors.clone(),
                 supported_batch_update_compressors: supported_compressors,
                 max_cas_blob_size_bytes: 0,
                 split_blob_support: chunking_params.is_some(),
                 splice_blob_support: chunking_params.is_some(),
-                fast_cdc_2020_params: chunking_params.copied(),
-                rep_max_cdc_params: None,
+                fast_cdc_2020_params,
+                rep_max_cdc_params,
             }),
             execution_capabilities,
             deprecated_api_version: None,
@@ -207,7 +241,7 @@ impl Capabilities for CapabilitiesServer {
             }),
             high_api_version: Some(SemVer {
                 major: 2,
-                minor: 3,
+                minor: 12,
                 patch: 0,
                 prerelease: String::new(),
             }),

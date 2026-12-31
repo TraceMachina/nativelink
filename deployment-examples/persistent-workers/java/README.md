@@ -22,7 +22,17 @@ def _javac_worker_impl(ctx):
     )
 ```
 
-NativeLink computes the `WorkerKey` from the executable, startup flags before the
-first `@argfile`, and `requires-worker-protocol`. The first action starts
-`javac_worker --persistent_worker`; later compatible actions send `WorkRequest`
-messages to the same process.
+NativeLink pools the action by the tool's `persistentWorkerKey`, the executable,
+the arguments that are not flagfiles, the environment and
+`requires-worker-protocol`. The first action starts
+`javac_worker --persistent_worker` in an exec root holding its inputs; later
+actions for the same tool send `WorkRequest` messages, with the `@argfile`
+expanded, to the same process.
+
+These keys only take effect remotely when Bazel runs with
+`--experimental_remote_mark_tool_inputs`: Bazel then adds `persistentWorkerKey`
+(a hash of the tool's files) to the remote platform of exactly the actions that
+declare worker support, and NativeLink pools those actions by it, so a changed
+tool always gets a new process. Do not set `supports-workers` as an
+`exec_property` on the execution platform; see
+[Persistent workers](https://docs.nativelink.com/remote-execution/persistent-workers).

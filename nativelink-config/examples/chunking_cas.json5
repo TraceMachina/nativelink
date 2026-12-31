@@ -67,11 +67,20 @@
               // `index_store` must be omitted.
               index_store: "CHUNK_INDEX_STORE",
 
-              // Optional: the average chunk size in bytes advertised to
-              // clients and used for server-side chunking. Must be between
-              // 1 KiB and 1 MiB.
+              // Optional: the chunking function advertised to clients and
+              // used for server-side chunking, "fast_cdc_2020" or
+              // "rep_max_cdc" (Bazel 9.3.0+ / 8.9.0+).
+              // Default: "fast_cdc_2020".
+              chunking_function: "fast_cdc_2020",
+
+              // Optional, FastCDC only: the average chunk size in bytes.
+              // Must be between 1 KiB and 1 MiB.
               // Default: 524288 (512 KiB).
               avg_chunk_size_bytes: 524288,
+
+              // With "rep_max_cdc", drop avg_chunk_size_bytes and optionally
+              // set min_chunk_size_bytes (default 262144, 64 bytes to 8 MiB)
+              // and horizon_size_bytes (default 8 * min_chunk_size_bytes).
 
               // Optional: blobs that would produce more chunks than this
               // are served without chunking.

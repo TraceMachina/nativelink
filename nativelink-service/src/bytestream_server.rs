@@ -55,6 +55,7 @@ use nativelink_util::store_trait::{
 };
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn};
+use opentelemetry::Context;
 use opentelemetry::context::FutureExt;
 use parking_lot::Mutex;
 use tokio::time::sleep;
@@ -1618,7 +1619,9 @@ impl ByteStreamServer {
                     })
                 }
             }
-        })))
+        })
+        // Polled after the handler returns, so it carries the handler's context.
+        .with_context(Context::current())))
     }
 
     async fn inner_query_write_status(
@@ -1746,12 +1749,13 @@ impl ByteStream for ByteStreamServer {
 
         let resp = if wire_compressor == compressor::Value::Identity {
             // Uncompressed path — use the existing streaming read.
+            let span = error_span!("bytestream_read");
             self.inner_read(instance, digest, read_request)
-                .instrument(error_span!("bytestream_read"))
                 .with_context(
-                    make_ctx_for_hash_func(digest_function)
+                    span.in_scope(|| make_ctx_for_hash_func(digest_function))
                         .err_tip(|| "In BytestreamServer::read")?,
                 )
+                .instrument(span)
                 .await
                 .err_tip(|| "In ByteStreamServer::read")
                 .map(|stream| -> Response<Self::ReadStream> {
@@ -1759,12 +1763,13 @@ impl ByteStream for ByteStreamServer {
                 })
         } else {
             // Compressed path — stream the requested raw range through zstd.
+            let span = error_span!("bytestream_read_compressed");
             self.inner_read_compressed(instance, digest, wire_compressor, read_request)
-                .instrument(error_span!("bytestream_read_compressed"))
                 .with_context(
-                    make_ctx_for_hash_func(digest_function)
+                    span.in_scope(|| make_ctx_for_hash_func(digest_function))
                         .err_tip(|| "In BytestreamServer::read_compressed")?,
                 )
+                .instrument(span)
                 .await
                 .err_tip(|| "In ByteStreamServer::read_compressed")
                 .map(|stream| -> Response<Self::ReadStream> {

@@ -1191,6 +1191,32 @@ async fn conditional_insert_preserves_resident_and_cleans_up_replaced_entry() ->
     Ok(())
 }
 
+#[nativelink_test]
+async fn insert_many_if_inserts_only_when_the_condition_holds() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::new(
+        &EvictionPolicy::default(),
+        MockInstantWrapped::default(),
+    );
+    let key1 = DigestInfo::try_new(HASH1, 0)?;
+    let key2 = DigestInfo::try_new(HASH2, 0)?;
+    let value = || BytesWrapper(Bytes::from_static(b"1234"));
+
+    let replaced = map
+        .insert_many_if([(key1, value()), (key2, value())], || false)
+        .await;
+    assert!(replaced.is_empty());
+    assert_eq!(map.size_for_key(&key1).await, None);
+    assert_eq!(map.size_for_key(&key2).await, None);
+
+    let replaced = map
+        .insert_many_if([(key1, value()), (key2, value())], || true)
+        .await;
+    assert!(replaced.is_empty());
+    assert_eq!(map.size_for_key(&key1).await, Some(4));
+    assert_eq!(map.size_for_key(&key2).await, Some(4));
+    Ok(())
+}
+
 // Contract: a read of a fresh, present key must not call `unref()` on
 // any other entry. Regression guard against an earlier implementation
 // that ran the full eviction loop inside `get()` when `should_evict`

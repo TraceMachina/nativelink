@@ -25,3 +25,11 @@ def _tsc_worker_impl(ctx):
 The persistent worker should read one newline-delimited JSON `WorkRequest` from
 `stdin` and emit one newline-delimited JSON `WorkResponse` to `stdout` for each
 action.
+
+These keys only take effect remotely when Bazel runs with
+`--experimental_remote_mark_tool_inputs`: Bazel then adds `persistentWorkerKey`
+(a hash of the tool's files) to the remote platform of exactly the actions that
+declare worker support, and NativeLink pools those actions by it, so a changed
+tool always gets a new process. Do not set `supports-workers` as an
+`exec_property` on the execution platform; see
+[Persistent workers](https://docs.nativelink.com/remote-execution/persistent-workers).
