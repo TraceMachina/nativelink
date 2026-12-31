@@ -53,10 +53,6 @@ impl InstantWrapper for SystemTime {
     }
 }
 
-pub fn default_instant_wrapper() -> impl InstantWrapper {
-    SystemTime::now()
-}
-
 /// Our mocked out instant that we can pass to our `EvictionMap`: a point on
 /// the mock clock, kept as `MockClock::time()` (time since the Unix epoch in
 /// tests that set it). Like `SystemTime`'s, `from_secs` is that second and

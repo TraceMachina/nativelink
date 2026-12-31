@@ -69,15 +69,6 @@ const FIXED_BYTES: u64 = (SHARDS
 /// than a shard's worth of entries.
 pub const SHARDS: usize = 32;
 
-/// Default of `memory_budget_bytes`: about 300k keys.
-pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 128 << 20;
-
-/// Default of `window_days`.
-pub const DEFAULT_WINDOW_DAYS: u64 = 7;
-
-/// Default of `headroom_percent`, the chart's `headroomPercent`.
-pub const DEFAULT_HEADROOM_PERCENT: u64 = 20;
-
 /// What a measurement is filed under, chosen from what the client sent.
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub enum SketchKey {

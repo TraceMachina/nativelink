@@ -81,26 +81,6 @@ impl HealthStatus {
         }
     }
 
-    pub fn new_initializing(
-        component: &(impl HealthStatusIndicator + ?Sized),
-        message: Cow<'static, str>,
-    ) -> Self {
-        Self::Initializing {
-            struct_name: component.struct_name(),
-            message,
-        }
-    }
-
-    pub fn new_warning(
-        component: &(impl HealthStatusIndicator + ?Sized),
-        message: Cow<'static, str>,
-    ) -> Self {
-        Self::Warning {
-            struct_name: component.struct_name(),
-            message,
-        }
-    }
-
     pub fn new_failed(
         component: &(impl HealthStatusIndicator + ?Sized),
         message: Cow<'static, str>,

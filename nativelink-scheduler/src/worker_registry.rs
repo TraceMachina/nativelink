@@ -361,11 +361,6 @@ impl WorkerRegistry {
     ) -> bool {
         self.check_liveness(worker_id, timeout, now).await == WorkerLiveness::Alive
     }
-
-    pub async fn get_worker_last_seen(&self, worker_id: &WorkerId) -> Option<SystemTime> {
-        let workers = self.workers.read().await;
-        workers.get(worker_id).copied()
-    }
 }
 
 pub type SharedWorkerRegistry = Arc<WorkerRegistry>;

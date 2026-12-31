@@ -188,21 +188,6 @@ impl MetricsComponent for AsyncCounterWrapper {
 
 impl AsyncCounterWrapper {
     #[inline]
-    pub fn wrap_fn<'a, T: 'a, E>(
-        &'a self,
-        func: impl FnOnce() -> Result<T, E> + 'a,
-    ) -> Result<T, E> {
-        self.calls.fetch_add(1, Ordering::Acquire);
-        let result = (func)();
-        if result.is_ok() {
-            self.successes.fetch_add(1, Ordering::Acquire);
-        } else {
-            self.failures.fetch_add(1, Ordering::Acquire);
-        }
-        result
-    }
-
-    #[inline]
     pub async fn wrap<'a, T, E, F: Future<Output = Result<T, E>> + 'a>(
         &'a self,
         future: F,
