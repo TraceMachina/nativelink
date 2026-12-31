@@ -34,10 +34,11 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 use nativelink_util::action_messages::{ActionInfo, ActionState, OperationId, WorkerId};
 use nativelink_util::instant_wrapper::InstantWrapper;
 use nativelink_util::metrics::{
-    AgeBuckets, record_awaited_action_orphan, record_executing_ages, record_matching_dispatches,
-    record_matching_first_attempt, record_matching_pass, record_parked_dispatched,
-    record_queue_ages, record_queue_depth, record_sweep_failure, record_unsatisfiable_failed,
-    record_unsatisfiable_queued,
+    AgeBuckets, record_awaited_action_orphan, record_executing_ages,
+    record_matching_contended_shapes, record_matching_contended_skipped,
+    record_matching_dispatches, record_matching_first_attempt, record_matching_pass,
+    record_parked_dispatched, record_queue_ages, record_queue_depth, record_sweep_failure,
+    record_unsatisfiable_failed, record_unsatisfiable_queued,
 };
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, MatchingEngineStateManager,
@@ -457,6 +458,10 @@ impl SimpleScheduler {
 
     pub async fn do_try_match_for_test(&self) -> Result<(), Error> {
         self.do_try_match(true).await
+    }
+
+    pub async fn do_try_match_with_outcome_for_test(&self) -> Result<bool, Error> {
+        self.do_try_match_with_outcome(false).await
     }
 
     /// Runs the abandoned-queue sweep once, as its task does every client
@@ -970,28 +975,65 @@ impl SimpleScheduler {
         /// acquired in queue order; store writes may finish in any order.
         const MAX_DISPATCHES: usize = 32;
         /// After this many consecutive `LostRace` outcomes for the same
-        /// `PropertyShape` in a single pass, skip remaining actions of that
-        /// shape until the next pass so competing scheduler replicas do not
-        /// stampede through the same queue. A single isolated race still
-        /// proceeds so one peer win does not stall this pass.
+        /// `PropertyShape` in a single pass, skip an exponentially growing
+        /// stride of actions of that shape before probing again. In shallow
+        /// bursts this skips the contended head; in deep multi-replica queues
+        /// each replica jumps past peers' claimed prefix in O(log N) probes
+        /// and resumes full-speed dispatch as soon as a probe wins.
         const MAX_CONSECUTIVE_LOST_RACES_PER_SHAPE: usize = 2;
+        const INITIAL_CONTENDED_SKIP_STRIDE: usize = 16;
+        const MAX_CONTENDED_SKIP_STRIDE: usize = 512;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ContentionDecision {
+            Dispatch,
+            Probe,
+            Skip,
+        }
+
+        #[derive(Default)]
+        struct ContentionState {
+            consecutive_lost_races: usize,
+            skip_remaining: usize,
+            stride: usize,
+        }
+
         type DispatchOutcome = (Result<Dispatch, Error>, Arc<PropertyShape>, bool);
         #[derive(Default)]
         struct Dispatches<'a> {
             pending: FuturesUnordered<BoxFuture<'a, DispatchOutcome>>,
             dispatched: u64,
             placement: Placement,
-            consecutive_lost_races: HashMap<Arc<PropertyShape>, usize>,
-            contended: HashSet<Arc<PropertyShape>>,
-            skipped_contended: bool,
+            contention: HashMap<Arc<PropertyShape>, ContentionState>,
+            skipped_contended: u64,
+            contended_transitions: u64,
         }
         impl<'a> Dispatches<'a> {
-            fn is_contended(&self, shape: &PropertyShape) -> bool {
-                self.contended.contains(shape)
+            fn is_backing_off(&self, shape: &PropertyShape) -> bool {
+                self.contention.get(shape).is_some_and(|s| s.stride > 0)
+            }
+
+            fn check_contention(&mut self, shape: &PropertyShape) -> ContentionDecision {
+                let Some(state) = self.contention.get_mut(shape) else {
+                    return ContentionDecision::Dispatch;
+                };
+                if state.stride == 0 {
+                    return ContentionDecision::Dispatch;
+                }
+                if state.skip_remaining > 0 {
+                    state.skip_remaining -= 1;
+                    return ContentionDecision::Skip;
+                }
+                // Schedule the next exponential skip window before dispatching
+                // this single probe so pipelined iterations do not fire a burst
+                // of concurrent probes before the first probe resolves.
+                state.stride = (state.stride * 2).min(MAX_CONTENDED_SKIP_STRIDE);
+                state.skip_remaining = state.stride;
+                ContentionDecision::Probe
             }
 
             const fn note_skipped_contended(&mut self) {
-                self.skipped_contended = true;
+                self.skipped_contended += 1;
             }
 
             fn push(
@@ -1014,10 +1056,7 @@ impl SimpleScheduler {
                 match result {
                     Ok(Dispatch::Sent) => {
                         self.dispatched += 1;
-                        self.consecutive_lost_races.remove(&shape);
-                        // Clear any contended flag set by faster-returning
-                        // `LostRace` completions from the same in-flight window.
-                        self.contended.remove(&shape);
+                        self.contention.remove(&shape);
                         if parked {
                             self.placement.dispatched += 1;
                         }
@@ -1027,13 +1066,14 @@ impl SimpleScheduler {
                         if parked {
                             self.placement.lost_race += 1;
                         }
-                        let streak = self
-                            .consecutive_lost_races
-                            .entry(Arc::clone(&shape))
-                            .or_insert(0);
-                        *streak += 1;
-                        if *streak >= MAX_CONSECUTIVE_LOST_RACES_PER_SHAPE {
-                            self.contended.insert(shape);
+                        let state = self.contention.entry(shape).or_default();
+                        state.consecutive_lost_races += 1;
+                        if state.consecutive_lost_races >= MAX_CONSECUTIVE_LOST_RACES_PER_SHAPE
+                            && state.stride == 0
+                        {
+                            state.stride = INITIAL_CONTENDED_SKIP_STRIDE;
+                            state.skip_remaining = state.stride;
+                            self.contended_transitions += 1;
                         }
                         Ok(())
                     }
@@ -1101,12 +1141,17 @@ impl SimpleScheduler {
                 let has_local_hold = pass_holds
                     .active_holds
                     .contains(&loaded.action_info.inner.unique_qualifier);
-                if blocked.contains(&loaded.shape)
-                    || (dispatches.is_contended(&loaded.shape) && !has_local_hold)
-                {
-                    if dispatches.is_contended(&loaded.shape) && !has_local_hold {
-                        dispatches.note_skipped_contended();
-                    }
+                if blocked.contains(&loaded.shape) {
+                    still_parked.push_back(loaded);
+                    continue;
+                }
+                let decision = if has_local_hold {
+                    ContentionDecision::Dispatch
+                } else {
+                    dispatches.check_contention(&loaded.shape)
+                };
+                if decision == ContentionDecision::Skip {
+                    dispatches.note_skipped_contended();
                     still_parked.push_back(loaded);
                     continue;
                 }
@@ -1130,7 +1175,8 @@ impl SimpleScheduler {
                     .await;
                 result = result.merge(completed);
                 if matches!(outcome, MatchOutcome::Matched(_))
-                    && dispatches.is_contended(&loaded.shape)
+                    && decision == ContentionDecision::Dispatch
+                    && dispatches.is_backing_off(&loaded.shape)
                     && !has_local_hold
                 {
                     drop(reservation);
@@ -1176,7 +1222,6 @@ impl SimpleScheduler {
                 }
             }
             parked.queue = still_parked;
-            *capacity_seen = workers.capacity_generation();
             result
         }
 
@@ -1292,7 +1337,12 @@ impl SimpleScheduler {
             let has_local_hold = pass_holds
                 .active_holds
                 .contains(&loaded.action_info.inner.unique_qualifier);
-            if dispatches.is_contended(&loaded.shape) && !has_local_hold {
+            let mut decision = if has_local_hold {
+                ContentionDecision::Dispatch
+            } else {
+                dispatches.check_contention(&loaded.shape)
+            };
+            if decision == ContentionDecision::Skip {
                 dispatches.note_skipped_contended();
                 if pass_holds
                     .tracked_actions
@@ -1333,8 +1383,9 @@ impl SimpleScheduler {
                     .await;
                 result = result.merge(completed);
                 if matches!(outcome, MatchOutcome::Matched(_))
-                    && dispatches.is_contended(&loaded.shape)
+                    && decision == ContentionDecision::Dispatch
                     && !has_local_hold
+                    && dispatches.is_backing_off(&loaded.shape)
                 {
                     drop(reservation);
                     capacity_seen = workers.capacity_generation();
@@ -1372,7 +1423,12 @@ impl SimpleScheduler {
                     )
                     .await,
                 );
-                if dispatches.is_contended(&loaded.shape) && !has_local_hold {
+                decision = if has_local_hold {
+                    ContentionDecision::Dispatch
+                } else {
+                    dispatches.check_contention(&loaded.shape)
+                };
+                if decision == ContentionDecision::Skip {
                     dispatches.note_skipped_contended();
                     if pass_holds
                         .tracked_actions
@@ -1569,6 +1625,8 @@ impl SimpleScheduler {
             .await;
         record_parked_dispatched(placement.dispatched);
         record_matching_dispatches(dispatches.dispatched);
+        record_matching_contended_skipped(dispatches.skipped_contended);
+        record_matching_contended_shapes(dispatches.contended_transitions);
         if placement.attempted > 0 || parked.cap_dropped > 0 {
             debug!(
                 attempted = placement.attempted,
@@ -1617,7 +1675,8 @@ impl SimpleScheduler {
             );
         }
 
-        let contended_without_dispatch = dispatches.dispatched == 0 && dispatches.skipped_contended;
+        let contended_without_dispatch =
+            dispatches.dispatched == 0 && dispatches.skipped_contended > 0;
         result.map(|()| contended_without_dispatch)
     }
 }
@@ -2168,9 +2227,9 @@ impl SimpleScheduler {
                                 error!(?err, "Error while running do_try_match");
                             }
                             Ok(true) => {
-                                // Brief jittered backoff when every attempted shape was
-                                // contended with zero dispatches, preventing replicas from
-                                // spinning full-queue listings every 1 ms via
+                                // Brief jittered backoff when a pass skipped contended
+                                // actions and made zero dispatches, preventing replicas
+                                // from spinning full-queue listings every 1 ms via
                                 // `worker_change_notify` on dropped reservations.
                                 let jitter_ms = u64::from(
                                     SystemTime::now()

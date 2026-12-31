@@ -6053,6 +6053,273 @@ async fn consecutive_lost_assignments_back_off_contended_shape() -> Result<(), E
 }
 
 #[nativelink_test]
+async fn contended_shape_probes_after_stride_and_recovers_on_sent() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let notify = Arc::new(Notify::new());
+    let listing_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let lost_race_notify = Arc::new(tokio::sync::Semaphore::new(0));
+    let digests: Vec<DigestInfo> = (0u8..20)
+        .map(|i| DigestInfo::new([220 + i; 32], 512))
+        .collect();
+    let (pass_tx, mut pass_rx) = mpsc::unbounded_channel();
+    let (scheduler, _workers) = SimpleScheduler::new_with_callback(
+        &SimpleSpec {
+            supported_platform_properties: Some(HashMap::from([(
+                "cpu_count".to_string(),
+                PropertyType::Minimum,
+            )])),
+            executing_sweep_interval_s: -1,
+            fallback_match_interval_s: -1,
+            worker_match_logging_interval_s: -1,
+            ..Default::default()
+        },
+        GatedQueueDb {
+            inner: ContendedRaceDb {
+                inner: memory_awaited_action_db_factory(0, &notify, MockInstantWrapped::default),
+                contended_digests: HashSet::from([digests[0], digests[1]]),
+                lost_race_gate: None,
+                lost_race_notify: Some(lost_race_notify.clone()),
+                win_gate: None,
+            },
+            gate: gate.clone(),
+            listing_gate: Some(listing_gate.clone()),
+        },
+        move || {
+            let pass_tx = pass_tx.clone();
+            async move {
+                pass_tx.send(()).unwrap();
+            }
+        },
+        notify,
+        MockInstantWrapped::default,
+        None,
+    );
+    let mut worker_rx = setup_new_worker(
+        &scheduler,
+        WorkerId("local-worker".to_string()),
+        PlatformProperties::new(HashMap::from([(
+            "cpu_count".to_string(),
+            PlatformPropertyValue::Minimum(20),
+        )])),
+    )
+    .await?;
+    let mut listeners = Vec::new();
+    for (i, &digest) in digests.iter().enumerate() {
+        listeners.push(
+            setup_action(
+                &scheduler,
+                digest,
+                HashMap::from([("cpu_count".to_string(), "1".to_string())]),
+                make_system_time(i as u64),
+            )
+            .await?,
+        );
+    }
+
+    listing_gate.add_permits(1);
+    // First two actions lose their CAS race and activate the initial skip
+    // stride (16 actions) for cpu_count=1.
+    gate.add_permits(2);
+    tokio::time::timeout(Duration::from_secs(5), lost_race_notify.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+
+    // Release actions 2..=18: 2..=17 (16 actions) are skipped, and action 18
+    // is dispatched as the probe.
+    gate.add_permits(17);
+    let probe_exec = tokio::time::timeout(Duration::from_secs(5), worker_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(start_execute_digest(probe_exec).1, digests[18]);
+
+    // Yield briefly so the pass processes `Dispatch::Sent` for the probe and
+    // clears contention before reading action 19.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), pass_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Action 19 must dispatch immediately instead of being skipped by the
+    // pre-armed next stride, while actions 2..=17 remain queued.
+    let recovered_exec = tokio::time::timeout(Duration::from_secs(5), worker_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(start_execute_digest(recovered_exec).1, digests[19]);
+    assert_eq!(worker_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    for listener in &listeners[2..18] {
+        assert_eq!(listener.as_state().await?.0.stage, ActionStage::Queued);
+    }
+    assert_eq!(
+        listeners[18].as_state().await?.0.stage,
+        ActionStage::Executing
+    );
+    assert_eq!(
+        listeners[19].as_state().await?.0.stage,
+        ActionStage::Executing
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn do_try_match_with_outcome_reports_zero_dispatch_vs_mixed_contended_pass()
+-> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let notify = Arc::new(Notify::new());
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let lost_race_notify = Arc::new(tokio::sync::Semaphore::new(0));
+    let digests = [
+        DigestInfo::new([241; 32], 512),
+        DigestInfo::new([242; 32], 512),
+        DigestInfo::new([243; 32], 512),
+        DigestInfo::new([244; 32], 512),
+        DigestInfo::new([245; 32], 512),
+        DigestInfo::new([246; 32], 512),
+    ];
+    let (bg_started_tx, mut bg_started_rx) = mpsc::unbounded_channel();
+    let (scheduler, _workers) = SimpleScheduler::new_with_callback(
+        &SimpleSpec {
+            supported_platform_properties: Some(HashMap::from([(
+                "cpu_count".to_string(),
+                PropertyType::Minimum,
+            )])),
+            executing_sweep_interval_s: -1,
+            fallback_match_interval_s: -1,
+            worker_match_logging_interval_s: -1,
+            ..Default::default()
+        },
+        GatedQueueDb {
+            inner: ContendedRaceDb {
+                inner: memory_awaited_action_db_factory(0, &notify, MockInstantWrapped::default),
+                contended_digests: HashSet::from([digests[0], digests[1], digests[3], digests[4]]),
+                lost_race_gate: None,
+                lost_race_notify: Some(lost_race_notify.clone()),
+                win_gate: None,
+            },
+            gate: gate.clone(),
+            listing_gate: None,
+        },
+        move || {
+            let bg_started_tx = bg_started_tx.clone();
+            async move {
+                let _ = bg_started_tx.send(());
+                // Park the background loop after the initial empty pass so
+                // this test drives `do_try_match_with_outcome_for_test` directly.
+                std::future::pending::<()>().await;
+            }
+        },
+        notify,
+        MockInstantWrapped::default,
+        None,
+    );
+    let mut worker_rx = setup_new_worker(
+        &scheduler,
+        WorkerId("local-worker".to_string()),
+        PlatformProperties::new(HashMap::from([(
+            "cpu_count".to_string(),
+            PlatformPropertyValue::Minimum(10),
+        )])),
+    )
+    .await?;
+    // Wait for the background task's initial empty pass to park.
+    tokio::time::timeout(Duration::from_secs(5), bg_started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Pass 1 (zero-dispatch contended): 3 actions of cpu_count=1; first two
+    // lose race, third (digests[2]) is skipped -> returns Ok(true).
+    let mut listeners = Vec::new();
+    for (i, &digest) in digests[..3].iter().enumerate() {
+        listeners.push(
+            setup_action(
+                &scheduler,
+                digest,
+                HashMap::from([("cpu_count".to_string(), "1".to_string())]),
+                make_system_time(i as u64 + 10),
+            )
+            .await?,
+        );
+    }
+    let pass1 = tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move { scheduler.do_try_match_with_outcome_for_test().await }
+    });
+    gate.add_permits(2);
+    tokio::time::timeout(Duration::from_secs(5), lost_race_notify.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    gate.add_permits(1);
+    let contended_without_dispatch = tokio::time::timeout(Duration::from_secs(5), pass1)
+        .await
+        .unwrap()
+        .unwrap()?;
+    assert!(contended_without_dispatch);
+    assert_eq!(worker_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    // Pass 2 (mixed contended): enqueue two earlier-timestamped contended
+    // cpu_count=1 actions (digests[3], digests[4]) ahead of digests[2] plus
+    // a cpu_count=2 action (digests[5]). cpu_count=1 loses 2 races and skips
+    // digests[2], while cpu_count=2 dispatches -> returns Ok(false).
+    for (i, &digest) in digests[3..5].iter().enumerate() {
+        listeners.push(
+            setup_action(
+                &scheduler,
+                digest,
+                HashMap::from([("cpu_count".to_string(), "1".to_string())]),
+                make_system_time(i as u64),
+            )
+            .await?,
+        );
+    }
+    listeners.push(
+        setup_action(
+            &scheduler,
+            digests[5],
+            HashMap::from([("cpu_count".to_string(), "2".to_string())]),
+            make_system_time(20),
+        )
+        .await?,
+    );
+    let pass2 = tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move { scheduler.do_try_match_with_outcome_for_test().await }
+    });
+    gate.add_permits(2);
+    tokio::time::timeout(Duration::from_secs(5), lost_race_notify.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    gate.add_permits(2);
+    let contended_without_dispatch = tokio::time::timeout(Duration::from_secs(5), pass2)
+        .await
+        .unwrap()
+        .unwrap()?;
+    assert!(!contended_without_dispatch);
+    assert_eq!(
+        start_execute_digest(worker_rx.try_recv().unwrap()).1,
+        digests[5]
+    );
+    assert_eq!(listeners[2].as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(
+        listeners[5].as_state().await?.0.stage,
+        ActionStage::Executing
+    );
+    Ok(())
+}
+
+#[nativelink_test]
 async fn sent_dispatch_clears_contended_shape_after_out_of_order_lost_races() -> Result<(), Error> {
     MockClock::set_time(Duration::from_secs(NOW_TIME));
     let notify = Arc::new(Notify::new());
