@@ -80,6 +80,74 @@ fn resolved_versions(lock: &str, package: &str) -> Vec<String> {
     versions
 }
 
+/// Returns the sorted names of packages in `Cargo.lock` that declare a direct
+/// dependency on `target` (matching both `"target"` and `"target <ver>"`).
+fn direct_dependents(lock: &str, target: &str) -> Vec<String> {
+    let mut dependents = Vec::new();
+    for block in lock.split("[[package]]") {
+        let mut name = None;
+        let mut in_deps = false;
+        let mut depends_on_target = false;
+        for line in block.lines() {
+            let trimmed = line.trim();
+            if let Some(value) = trimmed.strip_prefix("name = \"") {
+                name = value.strip_suffix('"');
+            } else if trimmed == "dependencies = [" {
+                in_deps = true;
+            } else if in_deps {
+                if trimmed == "]" {
+                    in_deps = false;
+                } else if let Some(dep) = trimmed
+                    .trim_end_matches(',')
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                {
+                    let dep_name = dep.split_whitespace().next().unwrap_or("");
+                    if dep_name == target {
+                        depends_on_target = true;
+                    }
+                }
+            }
+        }
+        if depends_on_target && let Some(name) = name {
+            dependents.push(name.to_owned());
+        }
+    }
+    dependents.sort();
+    dependents.dedup();
+    dependents
+}
+
+#[test]
+fn const_random_is_only_used_by_macro_magic_core() {
+    // MODULE.bazel pins `CONST_RANDOM_SEED` on `const-random-macro` so
+    // `macro_magic_core` compiles deterministically under Bazel action
+    // rewinding. That is safe only while `macro_magic_core` (which uses it
+    // solely for a macro hygiene suffix) is the lone consumer. If a future
+    // dependency pulls in `const-random` for HashDoS resistance (e.g.
+    // `ahash/compile-time-rng`) or nonces, fail loudly instead of silently
+    // compiling it with a hardcoded public seed.
+    let Some(lock) = cargo_lock_contents() else {
+        eprintln!("Cargo.lock is not reachable from this environment; nothing to audit");
+        return;
+    };
+    let const_random_dependents = direct_dependents(&lock, "const-random");
+    assert!(
+        const_random_dependents
+            .iter()
+            .all(|dep| dep == "macro_magic_core"),
+        "Unexpected Cargo.lock dependent(s) on `const-random`: {const_random_dependents:?}. \
+         MODULE.bazel pins CONST_RANDOM_SEED globally on `const-random-macro` for deterministic \
+         Bazel builds; verify no new consumer relies on compile-time randomness for security."
+    );
+    let macro_dependents = direct_dependents(&lock, "const-random-macro");
+    assert!(
+        macro_dependents.iter().all(|dep| dep == "const-random"),
+        "Unexpected Cargo.lock dependent(s) on `const-random-macro`: {macro_dependents:?}. \
+         MODULE.bazel pins CONST_RANDOM_SEED globally on `const-random-macro`."
+    );
+}
+
 #[test]
 fn every_resolved_zstd_crate_is_at_or_above_its_fixed_release() {
     let Some(lock) = cargo_lock_contents() else {
