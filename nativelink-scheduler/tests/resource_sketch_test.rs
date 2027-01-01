@@ -16,8 +16,8 @@ use core::time::Duration;
 
 use nativelink_config::schedulers::SizeClassSpec;
 use nativelink_scheduler::resource_sketch::{
-    Budget, ENTRY_BYTES, Entry, Family, Half, Hist, Observation, Policy, ResourceSketch,
-    SAMPLER_GENERATION, SketchKey, Snapshot,
+    Budget, ENTRY_BYTES, Entry, Family, FleetCeiling, Half, Hist, Observation, Policy,
+    ResourceSketch, SAMPLER_GENERATION, SketchKey, Snapshot,
 };
 use pretty_assertions::assert_eq;
 
@@ -760,4 +760,152 @@ fn a_snapshot_from_before_device_memory_still_loads() {
             "{version}"
         );
     }
+}
+
+#[test]
+fn raw_cpu_headroom_clamps_to_fleet_ceiling_and_recovers_when_larger_worker_joins() {
+    let sketch = ResourceSketch::with_shards(
+        policy(20, vec![]),
+        small_budget(),
+        Duration::from_hours(1),
+        1,
+    );
+    let key = SketchKey::for_attempt(Some("//pkg:proc_macro"), Some("Rustc"), "cmd");
+    // 5155 millicores * 1.20 headroom = 6186 > 6000-millicore worker total.
+    sketch.observe(
+        key.clone(),
+        &Observation {
+            cpu_millicores: Some(5155),
+            now_s: NOW,
+            ..Observation::default()
+        },
+    );
+    let entry = sketch.lookup(&key, NOW).unwrap();
+
+    // Without a known fleet ceiling (e.g. scaled to zero or peers unknown),
+    // the raw headroom-inflated number stands.
+    assert_eq!(sketch.shape(&entry).cpu_count, 6186);
+
+    // With a 6000-millicore fleet ceiling, learned CPU clamps to 6000 so the
+    // action does not brick itself against the fleet it just ran on.
+    sketch.set_fleet_ceiling(FleetCeiling {
+        cpu_count: 6000,
+        memory_kb: 0,
+        disk_kb: 0,
+    });
+    assert_eq!(sketch.shape(&entry).cpu_count, 6000);
+    assert_eq!(sketch.hints(None, 10)[0].shaped.cpu_count, 6000);
+
+    // When a larger worker joins, the raw entry is intact and un-clamps back
+    // to 6186.
+    sketch.set_fleet_ceiling(FleetCeiling {
+        cpu_count: 16_000,
+        memory_kb: 0,
+        disk_kb: 0,
+    });
+    assert_eq!(sketch.shape(&entry).cpu_count, 6186);
+}
+
+#[test]
+fn memory_and_disk_headroom_clamp_only_when_observation_fit_and_not_oom_killed_at_ceiling() {
+    let sketch = ResourceSketch::with_shards(
+        policy(20, vec![]),
+        small_budget(),
+        Duration::from_hours(1),
+        1,
+    );
+    sketch.set_fleet_ceiling(FleetCeiling {
+        cpu_count: 6000,
+        memory_kb: 8_000_000,
+        disk_kb: 10_000_000,
+    });
+
+    // Action succeeded at 7 GB RAM and 9 GB disk on an 8 GB / 10 GB worker:
+    // +20% headroom would ask 8.4 GB / 10.8 GB; clamp to the worker's total.
+    let fit_key = SketchKey::for_attempt(Some("//pkg:fits"), Some("Rustc"), "cmd1");
+    sketch.observe(
+        fit_key.clone(),
+        &Observation {
+            peak_memory_kb: 7_000_000,
+            peak_disk_kb: 9_000_000,
+            now_s: NOW,
+            ..Observation::default()
+        },
+    );
+    let fit = sketch.shape(&sketch.lookup(&fit_key, NOW).unwrap());
+    assert_eq!(fit.memory_kb, 8_000_000);
+    assert_eq!(fit.disk_kb, 10_000_000);
+
+    // Action was OOM-killed at 8 GB (equal to the largest worker): must NOT
+    // clamp back to 8 GB, or it would OOM-loop forever.
+    let oom_key = SketchKey::for_attempt(Some("//pkg:oom"), Some("Rustc"), "cmd2");
+    sketch.observe(
+        oom_key.clone(),
+        &Observation {
+            peak_memory_kb: 7_500_000,
+            killed_at_kb: Some(8_000_000),
+            killed: true,
+            now_s: NOW,
+            ..Observation::default()
+        },
+    );
+    let oom = sketch.shape(&sketch.lookup(&oom_key, NOW).unwrap());
+    assert!(
+        oom.memory_kb > 8_000_000,
+        "OOM kill at fleet ceiling must stay above ceiling: {oom:?}"
+    );
+
+    // Action previously succeeded on a larger (now-offline) 16 GB worker at
+    // 12 GB peak memory: must NOT clamp down to 8 GB.
+    let big_key = SketchKey::for_attempt(Some("//pkg:big"), Some("Rustc"), "cmd3");
+    sketch.observe(
+        big_key.clone(),
+        &Observation {
+            peak_memory_kb: 12_000_000,
+            peak_disk_kb: 15_000_000,
+            now_s: NOW,
+            ..Observation::default()
+        },
+    );
+    let big = sketch.shape(&sketch.lookup(&big_key, NOW).unwrap());
+    assert!(big.memory_kb > 12_000_000, "{big:?}");
+    assert!(big.disk_kb > 15_000_000, "{big:?}");
+}
+
+#[test]
+fn explicit_size_classes_are_not_clamped_to_smaller_connected_workers() {
+    let sketch = ResourceSketch::with_shards(
+        policy(
+            20,
+            vec![
+                class("small", 2000, 4_000_000, 0),
+                class("large", 8000, 16_000_000, 0),
+            ],
+        ),
+        small_budget(),
+        Duration::from_hours(1),
+        1,
+    );
+    // Only small workers are currently connected; the large pool scales from
+    // zero. An action that fits the `large` class must keep 8000 CPU so the
+    // autoscaler sees demand for it.
+    sketch.set_fleet_ceiling(FleetCeiling {
+        cpu_count: 2000,
+        memory_kb: 4_000_000,
+        disk_kb: 0,
+    });
+    let key = SketchKey::for_attempt(Some("//pkg:heavy"), Some("CppLink"), "cmd");
+    sketch.observe(
+        key.clone(),
+        &Observation {
+            cpu_millicores: Some(3000),
+            peak_memory_kb: 6_000_000,
+            now_s: NOW,
+            ..Observation::default()
+        },
+    );
+    let shaped = sketch.shape(&sketch.lookup(&key, NOW).unwrap());
+    assert_eq!(shaped.class.as_deref(), Some("large"));
+    assert_eq!(shaped.cpu_count, 8000);
+    assert_eq!(shaped.memory_kb, 16_000_000);
 }

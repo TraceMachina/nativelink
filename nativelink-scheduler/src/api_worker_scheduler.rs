@@ -567,7 +567,7 @@ use crate::match_outcome::{
     MatchOutcome, PropertyShape, UnsatisfiableReason, explain_unsatisfiable,
 };
 use crate::platform_property_manager::PlatformPropertyManager;
-use crate::resource_sketch::{Observation, ResourceSketch, SketchKey};
+use crate::resource_sketch::{FleetCeiling, Observation, ResourceSketch, SketchKey};
 use crate::simple_scheduler_state_manager::OnWorker;
 use crate::worker::{
     ActionInfoWithProps, DispatchReservation, PendingActionInfoData, TripwireState, Worker,
@@ -1058,6 +1058,11 @@ struct ApiWorkerSchedulerImpl {
     /// about it without waiting for the next periodic exchange.
     local_fleet_change_notify: Arc<Notify>,
 
+    /// Shared resource sketch (when `HistoricalResourceScheduler` learning is
+    /// enabled), kept updated with the fleet's largest worker capacities
+    /// whenever the fleet changes.
+    resource_sketch: Option<Arc<ResourceSketch>>,
+
     /// Whether an action with a given property shape could run on some
     /// connected worker when that worker is idle. `None` means it could. This
     /// depends only on what workers registered with, so it holds until the
@@ -1301,7 +1306,42 @@ impl ApiWorkerSchedulerImpl {
         result
     }
 
+    fn sync_fleet_ceiling(&self) {
+        let Some(sketch) = self.resource_sketch.as_ref() else {
+            return;
+        };
+        // While peer capabilities are unknown on a shared scheduler, a peer
+        // may hold a larger worker than any local one, so clear the ceiling
+        // (no clamping) instead of capping to local workers alone.
+        let Some(peer_fleet) = self.peer_fleet.as_ref() else {
+            sketch.set_fleet_ceiling(FleetCeiling::default());
+            return;
+        };
+        let cpu_prop = sketch.cpu_property_name();
+        let memory_prop = sketch.memory_property_name();
+        let disk_prop = sketch.disk_property_name();
+        let mut ceiling = FleetCeiling::default();
+        let all_workers = self
+            .workers
+            .iter()
+            .map(|(_, w)| &w.total_platform_properties)
+            .chain(peer_fleet.iter());
+        for props in all_workers {
+            if let Some(PlatformPropertyValue::Minimum(value)) = props.properties.get(cpu_prop) {
+                ceiling.cpu_count = ceiling.cpu_count.max(*value);
+            }
+            if let Some(PlatformPropertyValue::Minimum(value)) = props.properties.get(memory_prop) {
+                ceiling.memory_kb = ceiling.memory_kb.max(*value);
+            }
+            if let Some(PlatformPropertyValue::Minimum(value)) = props.properties.get(disk_prop) {
+                ceiling.disk_kb = ceiling.disk_kb.max(*value);
+            }
+        }
+        sketch.set_fleet_ceiling(ceiling);
+    }
+
     fn fleet_changed(&mut self) {
+        self.sync_fleet_ceiling();
         let mut shapes: BTreeSet<PropertyShape> = self
             .workers
             .iter()
@@ -3719,6 +3759,7 @@ impl ApiWorkerScheduler {
                 peer_fleet_known_since: None,
                 peer_fleet_last_refresh: None,
                 local_fleet_change_notify: local_fleet_change_notify.clone(),
+                resource_sketch: resource_sketch.clone(),
                 static_verdicts: HashMap::new(),
                 full_shapes: HashSet::new(),
                 full_shapes_generation: 0,

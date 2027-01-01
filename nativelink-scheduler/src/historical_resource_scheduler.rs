@@ -520,6 +520,11 @@ impl HistoricalResourceScheduler {
             },
             Duration::from_secs(spec.window_days.saturating_mul(86_400)),
         )
+        .with_property_names(
+            spec.cpu_property_name.clone(),
+            spec.memory_property_name.clone(),
+            spec.disk_property_name.clone(),
+        )
     }
 
     /// Wraps `scheduler` with sizing from `sketch`. An empty sketch is
