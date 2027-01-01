@@ -5,9 +5,11 @@ allowBuilds:
   unrs-resolver: false
 
 overrides:
-  # Jest and coverage tooling: GHSA-3g3m-2fjr-6pw4 / GHSA-g3hv-75wg-m249 / GHSA-3924-r96c-gp9w.
-  "glob@>=9.0.0 <14.0.2": "^14.0.6"
-  "minimatch@>=7.0.0 <11.0.10": "^11.0.10"
+  # Jest and coverage tooling (@jest/reporters, jest-config, jest-runtime,
+  # test-exclude): every glob advisory ends below 15.0.14 and every minimatch
+  # advisory below 11.0.25, so lift both past those floors.
+  "glob@>=9.0.0 <15.0.14": "^15.0.14"
+  "minimatch@>=7.0.0 <11.0.25": "^11.0.25"
   # Jest changed-files (execa -> cross-spawn): GHSA-ghv9-86vm-4v8m / GHSA-m6qr-m48x-3xhh / GHSA-w3gc-668g-rf8f.
   "cross-spawn@>=7.0.0 <7.1.1": "^7.1.1"
   katex@>=0.11.0 <0.18.2: ^0.18.2
