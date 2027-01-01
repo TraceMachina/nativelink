@@ -81,6 +81,35 @@ pub enum CloneMethod {
 /// - Filesystem doesn't support hardlinks (Linux/Windows fallback)
 /// - Permission denied
 pub async fn hardlink_directory_tree(src_dir: &Path, dst_dir: &Path) -> Result<CloneMethod, Error> {
+    hardlink_directory_tree_with_guard(src_dir, dst_dir, ()).await
+}
+
+/// Retains a caller's cleanup guard until the filesystem operation stops,
+/// including when the awaiting future is cancelled. Stops between entries
+/// after cancellation; a syscall already in progress is allowed to finish.
+pub async fn hardlink_directory_tree_with_guard<G: Send + 'static>(
+    src_dir: &Path,
+    dst_dir: &Path,
+    guard: G,
+) -> Result<CloneMethod, Error> {
+    let src_dir = src_dir.to_path_buf();
+    let dst_dir = dst_dir.to_path_buf();
+    let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let result = crate::background_spawn!("hardlink_directory_tree", async move {
+        let _guard = guard;
+        materialize_tree(&src_dir, &dst_dir, &cancel).await
+    })
+    .await
+    .err_tip(|| "Hardlink directory task failed")?;
+    drop(cancelled);
+    result
+}
+
+async fn materialize_tree(
+    src_dir: &Path,
+    dst_dir: &Path,
+    cancel: &tokio::sync::oneshot::Sender<()>,
+) -> Result<CloneMethod, Error> {
     error_if!(
         !src_dir.exists(),
         "Source directory does not exist: {}",
@@ -106,18 +135,15 @@ pub async fn hardlink_directory_tree(src_dir: &Path, dst_dir: &Path) -> Result<C
     })?;
     crate::fs::ensure_dir_writable_mode(dst_dir).await?;
 
-    // Recursively hardlink the directory tree
-    hardlink_directory_tree_recursive(src_dir, dst_dir).await?;
-    Ok(CloneMethod::Hardlink)
-}
-
-/// Internal recursive function to hardlink directory contents
-fn hardlink_directory_tree_recursive<'a>(
-    src: &'a Path,
-    dst: &'a Path,
-) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
-    Box::pin(async move {
-        let mut entries = fs::read_dir(src)
+    let mut directories = vec![(src_dir.to_owned(), dst_dir.to_owned())];
+    while let Some((src, dst)) = directories.pop() {
+        if cancel.is_closed() {
+            return Err(make_err!(
+                Code::Cancelled,
+                "Directory materialization cancelled"
+            ));
+        }
+        let mut entries = fs::read_dir(&src)
             .await
             .err_tip(|| format!("Failed to read directory: {}", src.display()))?;
 
@@ -126,6 +152,12 @@ fn hardlink_directory_tree_recursive<'a>(
             .await
             .err_tip(|| format!("Failed to get next entry in: {}", src.display()))?
         {
+            if cancel.is_closed() {
+                return Err(make_err!(
+                    Code::Cancelled,
+                    "Directory materialization cancelled"
+                ));
+            }
             let entry_path = entry.path();
             let file_name = entry.file_name().into_string().map_err(|os_str| {
                 make_err!(
@@ -159,13 +191,12 @@ fn hardlink_directory_tree_recursive<'a>(
                     .await
                     .err_tip(|| format!("Failed to create symlink: {}", dst_path.display()))?;
             } else if metadata.is_dir() {
-                // Create subdirectory and recurse
                 fs::create_dir(&dst_path)
                     .await
                     .err_tip(|| format!("Failed to create directory: {}", dst_path.display()))?;
                 crate::fs::ensure_dir_writable_mode(&dst_path).await?;
 
-                hardlink_directory_tree_recursive(&entry_path, &dst_path).await?;
+                directories.push((entry_path, dst_path));
             } else if metadata.is_file() {
                 // Hardlink the file
                 crate::fs::hard_link(&entry_path, &dst_path)
@@ -179,9 +210,8 @@ fn hardlink_directory_tree_recursive<'a>(
                     })?;
             }
         }
-
-        Ok(())
-    })
+    }
+    Ok(CloneMethod::Hardlink)
 }
 
 /// Locks down a directory tree as an immutable cache entry: every **file** is
