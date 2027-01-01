@@ -1552,7 +1552,10 @@ async fn learned_cpu_headroom_clamps_to_connected_worker_fleet_and_dispatches() 
 
     let (worker_tx, mut worker_rx) = mpsc::channel(8);
     let worker_props = PlatformProperties::new(HashMap::from([
-        ("cpu_count".to_string(), PlatformPropertyValue::Minimum(6000)),
+        (
+            "cpu_count".to_string(),
+            PlatformPropertyValue::Minimum(6000),
+        ),
         (
             "memory_kb".to_string(),
             PlatformPropertyValue::Minimum(8_000_000),
