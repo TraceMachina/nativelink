@@ -20,12 +20,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use mock_instant::thread_local::MockClock;
 use nativelink_config::stores::{
-    EvictionPolicy, ExistenceCacheSpec, FastSlowSpec, MemorySpec, NoopSpec, StoreDirection,
-    StoreSpec, VerifySpec,
+    CompressionAlgorithm, CompressionSpec, EvictionPolicy, ExistenceCacheSpec, FastSlowSpec,
+    Lz4Config, MemorySpec, NoopSpec, StoreDirection, StoreSpec, VerifySpec,
 };
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
+use nativelink_store::compression_store::CompressionStore;
 use nativelink_store::existence_cache_store::ExistenceCacheStore;
 use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_store::memory_store::MemoryStore;
@@ -133,6 +134,84 @@ async fn get_part_caches_if_exact_size_set() -> Result<(), Error> {
         store.exists_in_cache(&digest).await,
         "Expected digest to exist in cache"
     );
+    Ok(())
+}
+
+// Regression test for: https://github.com/TraceMachina/nativelink/issues/3492.
+#[nativelink_test]
+async fn compressed_blob_repeated_cold_reads_keep_stored_size() -> Result<(), Error> {
+    let data = vec![b'a'; 256 * 1024];
+    let digest = DigestInfo::try_new(VALID_HASH1, data.len()).unwrap();
+    let compression_spec = CompressionSpec {
+        backend: StoreSpec::Noop(NoopSpec::default()),
+        compression_algorithm: CompressionAlgorithm::Lz4(Lz4Config::default()),
+    };
+    let slow = MemoryStore::new(&MemorySpec::default());
+    let encoder = CompressionStore::new(&compression_spec, Store::new(slow.clone()))?;
+    encoder.update_oneshot(digest, data.clone().into()).await?;
+    let stored_size = slow.has(digest).await?.unwrap();
+    assert!(stored_size < digest.size_bytes());
+
+    let existence = ExistenceCacheStore::new(
+        &ExistenceCacheSpec {
+            backend: StoreSpec::Noop(NoopSpec::default()),
+            eviction_policy: None,
+            lookup_timeout_seconds: 0,
+        },
+        Store::new(slow),
+    );
+    let fast = MemoryStore::new(&MemorySpec::default());
+    let fast_slow = FastSlowStore::new(
+        &FastSlowSpec {
+            fast: StoreSpec::Noop(NoopSpec::default()),
+            slow: StoreSpec::Noop(NoopSpec::default()),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        Store::new(fast.clone()),
+        Store::new(existence.clone()),
+    );
+    let store = CompressionStore::new(&compression_spec, Store::new(fast_slow))?;
+
+    for _ in 0..2 {
+        assert_eq!(store.get_part_unchunked(digest, 0, None).await?, data);
+        assert!(fast.as_store_driver_pin().remove(digest.into()).await?);
+    }
+    assert_eq!(existence.has(digest).await?, Some(stored_size));
+    Ok(())
+}
+
+#[nativelink_test]
+async fn partial_reads_do_not_replace_or_invent_stored_size() -> Result<(), Error> {
+    let data = b"abcdef";
+    let digest = DigestInfo::try_new(VALID_HASH1, 20).unwrap();
+    let inner = MemoryStore::new(&MemorySpec::default());
+    inner.update_oneshot(digest, data.as_slice().into()).await?;
+    let store = ExistenceCacheStore::new(&existence_spec(), Store::new(inner));
+
+    // A limited read on an uncached key cannot establish the full size.
+    assert_eq!(
+        store.get_part_unchunked(digest, 0, Some(2)).await?,
+        &data[..2]
+    );
+    assert!(!store.exists_in_cache(&digest).await);
+    assert_eq!(store.has(digest).await?, Some(data.len() as u64));
+
+    // A range read must not replace the known size with either the number
+    // of returned bytes or the logical digest size.
+    assert_eq!(store.get_part_unchunked(digest, 2, None).await?, &data[2..]);
+    assert_eq!(store.has(digest).await?, Some(data.len() as u64));
+
+    store.remove_from_cache(&digest).await;
+    assert_eq!(
+        store.get_part_unchunked(digest, 0, None).await?,
+        data.as_slice()
+    );
+    assert!(store.exists_in_cache(&digest).await);
+    assert_eq!(store.has(digest).await?, Some(data.len() as u64));
     Ok(())
 }
 

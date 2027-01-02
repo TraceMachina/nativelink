@@ -191,6 +191,10 @@ a small map of digests, so it can hold far more entries than the store itself.
 This is the highest-leverage wrapper in front of object storage, where every
 existence check is a billed request.
 
+The index records the size exposed by the wrapped store, not necessarily the
+logical digest size. A complete read refreshes that size from the bytes
+returned; a successful partial read leaves the index unchanged.
+
 A `remove` or `remove_cached` through this wrapper drops that local presence
 entry, so the next `has()` asks the backend again, then forwards the call to
 the wrapped store. `removed=true` means a copy below this wrapper was

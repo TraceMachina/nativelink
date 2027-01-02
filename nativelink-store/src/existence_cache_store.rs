@@ -523,18 +523,25 @@ impl<I: InstantWrapper> StoreDriver for ExistenceCacheStore<I> {
     ) -> Result<(), Error> {
         let digest = key.into_digest();
         let epoch = self.removal_epoch.load(Ordering::SeqCst);
+        let bytes_before = writer.get_bytes_written();
         let result = self
             .inner_store
-            .get_part(digest, writer, offset, length)
+            .get_part(digest, &mut *writer, offset, length)
             .await;
         match &result {
-            Ok(()) => {
-                if self.removal_epoch.load(Ordering::SeqCst) == epoch {
-                    let _ = self
-                        .existence_cache
-                        .insert(digest, ExistenceItem(digest.size_bytes()))
-                        .await;
-                }
+            Ok(()) if offset == 0 && length.is_none() => {
+                // A complete read reports the size exposed by the wrapped
+                // store, which can differ from the logical digest size (for
+                // example when storing compressed bytes). A partial read
+                // cannot establish that size, so leave its index entry alone.
+                let size = writer.get_bytes_written() - bytes_before;
+                drop(
+                    self.existence_cache
+                        .insert_many_if([(digest, ExistenceItem(size))], || {
+                            self.removal_epoch.load(Ordering::SeqCst) == epoch
+                        })
+                        .await,
+                );
             }
             // The store below no longer holds a blob we may be vouching
             // for (deleted from the object store, say, which sends no
@@ -549,7 +556,7 @@ impl<I: InstantWrapper> StoreDriver for ExistenceCacheStore<I> {
                     );
                 }
             }
-            Err(_) => {}
+            Ok(()) | Err(_) => {}
         }
         result
     }
