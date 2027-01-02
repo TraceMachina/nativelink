@@ -1051,7 +1051,9 @@ pub struct HistoricalResourceSpec {
     /// every kind of action uses from the usage its workers report, so a
     /// file is only worth having for a fresh fleet that inherits another's
     /// history: the admin API's `/scheduler/{instance}/hints` is this shape.
-    /// A seeded hint stands until the first real sample of its key.
+    /// A seeded hint stands until the first real sample of its key, and is
+    /// reserved exactly what it states: the numbers in a hints file are
+    /// reservations, headroom included, in both modes.
     ///
     /// Supported file shapes:
     /// ```json
@@ -1076,7 +1078,8 @@ pub struct HistoricalResourceSpec {
     pub refresh_interval_s: u64,
 
     /// Headroom over the measured 95th percentile, as a share of it: 20
-    /// reserves 20% more than was measured.
+    /// reserves 20% more than was measured. It is not added to a hint
+    /// seeded from `hints_file`, which is a reservation already.
     /// Default: 20
     #[serde(
         default = "default_historical_resource_headroom_percent",

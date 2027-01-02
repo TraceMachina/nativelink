@@ -386,6 +386,76 @@ fn a_seed_yields_to_the_first_sample_and_never_replaces_one() {
     );
 }
 
+/// A seed is reserved what its hint states, with no headroom: a hint is a
+/// reservation, headroom included. The headroom goes back on with the first
+/// measurement. The numbers are from 2027-01-01: the hints API put 20% on a
+/// proc-macro's 4468 measured millicores, and the scheduler's own 20% on
+/// top of that asked 6434 of a fleet of 6000-millicore workers, where the
+/// action never ran and so was never measured out of its seed.
+#[test]
+fn a_seed_is_reserved_as_stated_and_the_headroom_waits_for_a_measurement() {
+    let sketch = sketch(policy(20, vec![]), small_budget());
+    let key = target("//third_party:derive-where", "Rustc");
+    assert!(sketch.seed(key.clone(), Entry::seeded(5362, 1_000_000, 0, 1, 1)));
+    let entry = sketch.lookup(&key, NOW).unwrap();
+    assert_eq!(
+        sketch.shape(&entry).cpu_count,
+        5362,
+        "not 5362 * 1.2 = 6434"
+    );
+    assert_eq!(sketch.shape(&entry).memory_kb, 1_000_000);
+
+    sketch.observe(
+        key.clone(),
+        &Observation {
+            cpu_millicores: Some(4468),
+            now_s: NOW,
+            ..Observation::default()
+        },
+    );
+    let entry = sketch.lookup(&key, NOW).unwrap();
+    assert_eq!(
+        sketch.shape(&entry).cpu_count,
+        5361,
+        "a measurement gets the headroom (4468 * 1.2, rounded down)"
+    );
+}
+
+/// The admin listing is a hints file: a fleet seeded from another's listing
+/// reserves what that fleet reserved, not the headroom again on each hop.
+#[test]
+fn seeding_from_the_listing_reserves_what_the_listing_says() {
+    let source = sketch(policy(20, vec![]), small_budget());
+    let key = target("//a", "X");
+    source.observe(
+        key.clone(),
+        &Observation {
+            peak_memory_kb: 1_000_000,
+            cpu_millicores: Some(1000),
+            now_s: NOW,
+            ..Observation::default()
+        },
+    );
+    let listed = source.hints(None, 10);
+    let row = listed.iter().find(|row| row.key == key).unwrap();
+    assert_eq!(row.shaped.cpu_count, 1200);
+
+    let mut hops = vec![row.shaped.clone()];
+    for _ in 0..3 {
+        let last = hops.last().unwrap();
+        let next = sketch(policy(20, vec![]), small_budget());
+        next.seed(
+            key.clone(),
+            Entry::seeded(last.cpu_count, last.memory_kb, last.disk_kb, 1, NOW),
+        );
+        hops.push(next.shape(&next.lookup(&key, NOW).unwrap()));
+    }
+    assert!(
+        hops.iter().all(|shaped| *shaped == hops[0]),
+        "every hop reserves the same: {hops:?}"
+    );
+}
+
 /// The budget divides into families and the admin listing shapes every
 /// entry, most recently used first.
 #[test]

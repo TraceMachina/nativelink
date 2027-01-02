@@ -800,7 +800,9 @@ impl HistoricalResourceScheduler {
 
     /// Seeds the sketch from a hints file: one entry per hint, at the
     /// numbers the hint states (its class resolved through the ladder),
-    /// marked seeded so the first real sample replaces it.
+    /// marked seeded so the first real sample replaces it. Until then the
+    /// key is reserved those numbers, as a scheduler that does not learn
+    /// would reserve them: `headroom_percent` goes on measurements only.
     fn seed_from_file(&self, path: &str) {
         let contents = match fs::read_to_string(path) {
             Ok(contents) => contents,
