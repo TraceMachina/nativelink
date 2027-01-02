@@ -311,7 +311,27 @@ impl DigestHasher for DigestHasherImpl {
         }
         let file_path = file_path.as_ref().to_path_buf();
         match self.hash_func_impl {
-            DigestHasherFuncImpl::Sha256(_) => self.hash_file(file).await,
+            DigestHasherFuncImpl::Sha256(mut hasher) => {
+                // Every read of a tokio file is a round trip to the blocking
+                // pool, so read the whole file in one blocking task.
+                let mut reader = file
+                    .as_ref()
+                    .try_clone()
+                    .await
+                    .err_tip(|| "Could not clone file in digest_for_file")?
+                    .into_std()
+                    .await;
+                spawn_blocking!("digest_for_file", move || {
+                    let size = std::io::copy(&mut reader, &mut hasher)
+                        .err_tip(|| "Could not read file in digest_for_file")?;
+                    Result::<_, Error>::Ok((
+                        DigestInfo::new(hasher.finalize().into(), self.hashed_size + size),
+                        file,
+                    ))
+                })
+                .await
+                .err_tip(|| "Could not spawn blocking task in digest_for_file")?
+            }
             DigestHasherFuncImpl::Blake3(mut hasher) => {
                 spawn_blocking!("digest_for_file", move || {
                     hasher.update_mmap(file_path).map_err(|e| {
