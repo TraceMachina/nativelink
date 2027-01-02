@@ -35,7 +35,6 @@ use jiff::Timestamp;
 use nativelink_config::stores::FilesystemSpec;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::MetricsComponent;
-use nativelink_util::background_spawn;
 use nativelink_util::buf_channel::{
     DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair,
 };
@@ -44,12 +43,11 @@ use nativelink_util::evicting_map::{EvictingMap, EvictionSnapshot, LenEntry};
 use nativelink_util::fs::FileSlot;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
 #[cfg(unix)]
-use nativelink_util::spawn_blocking;
-#[cfg(unix)]
 use nativelink_util::store_trait::RemoveItemCallback;
 use nativelink_util::store_trait::{
     RemoveCallback, StoreDriver, StoreKey, StoreKeyBorrow, StoreOptimizations, UploadSizeInfo,
 };
+use nativelink_util::{background_spawn, spawn_blocking};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Take};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -670,9 +668,11 @@ pub fn key_and_generation_from_file_v2(
     Ok((key, generation))
 }
 
-/// The number of files to read the metadata for at the same time when running
-/// `add_files_to_cache`.
-const SIMULTANEOUS_METADATA_READS: usize = 200;
+/// Maximum number of directory entries in each metadata batch.
+const METADATA_BATCH_SIZE: usize = 512;
+
+/// Maximum number of metadata batches processed concurrently.
+const MAX_METADATA_BATCHES_IN_FLIGHT: usize = 16;
 
 type FsEvictingMap<'a, Fe> =
     EvictingMap<StoreKeyBorrow, StoreKey<'a>, Arc<Fe>, SystemTime, RemoveCallbackHolder>;
@@ -743,22 +743,55 @@ async fn add_files_to_cache<Fe: FileEntry>(
         Ok(generation)
     }
 
+    type FileInfo = (String, SystemTime, u64, bool);
+
+    fn read_file_info(entry: &std::fs::DirEntry) -> Result<FileInfo, Error> {
+        let file_name = entry.file_name().into_string().map_err(|name| {
+            make_err!(
+                Code::InvalidArgument,
+                "Invalid filesystem store filename: {name:?}"
+            )
+        })?;
+        let metadata = entry
+            .metadata()
+            .err_tip(|| format!("Failed to get metadata for {}", entry.path().display()))?;
+        // Skip the directories that hold keys for each storage version.
+        let is_file = metadata.is_file()
+            || ![
+                STR_FOLDER_V2,
+                DIGEST_FOLDER_V2,
+                STR_FOLDER_V1,
+                DIGEST_FOLDER_V1,
+            ]
+            .contains(&file_name.as_str());
+        // Using access time is not perfect, but better than random. We do not update the
+        // atime when a file is actually "touched", we rely on whatever the filesystem does
+        // when we read the file (usually update on read).
+        let atime = metadata
+            .accessed()
+            .or_else(|_| metadata.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        Ok((file_name, atime, metadata.len(), is_file))
+    }
+
     async fn read_files(
         folder: Option<&str>,
         shared_context: &SharedContext,
-    ) -> Result<Vec<(String, SystemTime, u64, bool)>, Error> {
+    ) -> Result<Vec<FileInfo>, Error> {
         // Note: In Dec 2024 this is for backwards compatibility with the old
         // way files were stored on disk. Previously all files were in a single
         // folder regardless of the StoreKey type. This allows old versions of
         // nativelink file version to be upgraded at startup time.
         // This logic can be removed once more time has passed.
-        let read_dir = folder.map_or_else(
+        let dir_path = folder.map_or_else(
             || format!("{}/", shared_context.content_path),
             |folder| format!("{}/{folder}/", shared_context.content_path),
         );
 
-        let (_permit, dir_handle) = match fs::read_dir(read_dir).await {
-            Ok(dir_handle) => dir_handle.into_inner(),
+        let opened =
+            fs::call_with_permit(move |permit| Ok((permit, std::fs::read_dir(dir_path)?))).await;
+        let (_permit, dir_handle) = match opened {
+            Ok(dir) => dir,
             Err(err) if err.code == Code::NotFound => return Ok(Vec::new()),
             Err(err) => {
                 return Err(err).err_tip(
@@ -767,41 +800,34 @@ async fn add_files_to_cache<Fe: FileEntry>(
             }
         };
 
-        let read_dir_stream = ReadDirStream::new(dir_handle);
-        read_dir_stream
-            .map(|dir_entry| async move {
-                let dir_entry = dir_entry.unwrap();
-                let file_name = dir_entry.file_name().into_string().unwrap();
-                let metadata = dir_entry
-                    .metadata()
-                    .await
-                    .err_tip(|| "Failed to get metadata in filesystem store")?;
-                // We need to filter out folders - we do not want to try to cache
-                // the per-version key folders.
-                let is_file = metadata.is_file()
-                    || ![
-                        STR_FOLDER_V2,
-                        DIGEST_FOLDER_V2,
-                        STR_FOLDER_V1,
-                        DIGEST_FOLDER_V1,
-                    ]
-                    .contains(&file_name.as_str());
-                // Using access time is not perfect, but better than random. We do not update the
-                // atime when a file is actually "touched", we rely on whatever the filesystem does
-                // when we read the file (usually update on read).
-                let atime = metadata
-                    .accessed()
-                    .or_else(|_| metadata.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                Result::<(String, SystemTime, u64, bool), Error>::Ok((
-                    file_name,
-                    atime,
-                    metadata.len(),
-                    is_file,
-                ))
+        let batches = futures::stream::try_unfold(dir_handle, |mut dir| async move {
+            spawn_blocking!("filesystem_store_read_entries", move || {
+                let batch = dir
+                    .by_ref()
+                    .take(METADATA_BATCH_SIZE)
+                    .collect::<std::io::Result<Vec<_>>>()
+                    .err_tip(|| "Failed to read filesystem store directory entry")?;
+                // Return the iterator so we can collect the next batch while
+                // reading metadata for this one.
+                Ok::<_, Error>((!batch.is_empty()).then_some((batch, dir)))
             })
-            .buffer_unordered(SIMULTANEOUS_METADATA_READS)
-            .try_collect()
+            .await
+            .err_tip(|| "Failed to join filesystem store directory task")?
+        });
+
+        batches
+            .map_ok(|batch| async move {
+                spawn_blocking!("filesystem_store_read_metadata", move || {
+                    batch
+                        .iter()
+                        .map(read_file_info)
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .await
+                .err_tip(|| "Failed to join filesystem store metadata task")?
+            })
+            .try_buffer_unordered(MAX_METADATA_BATCHES_IN_FLIGHT)
+            .try_concat()
             .await
     }
 

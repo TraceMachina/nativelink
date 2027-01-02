@@ -3229,6 +3229,29 @@ async fn generations_assigned_after_upgrade_survive_restart() -> Result<(), Erro
 }
 
 #[nativelink_test]
+async fn startup_loads_full_and_partial_metadata_batches() -> Result<(), Error> {
+    // Two batches of 512 and one extra entry, each with a distinct size.
+    const ENTRIES: usize = 1_025;
+    let spec = FilesystemSpec {
+        content_path: make_temp_path("content_path"),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    };
+    let dir = format!("{}/{STR_FOLDER_V2}", spec.content_path);
+    fs::create_dir_all(&dir).await?;
+    for i in 1..=ENTRIES {
+        std::fs::write(format!("{dir}/key{i}-{i}"), vec![0; i])?;
+    }
+
+    let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+    for i in 1..=ENTRIES {
+        let key = format!("key{i}");
+        assert_eq!(store.has(key.as_str()).await?, Some(i as u64), "{key}");
+    }
+    Ok(())
+}
+
+#[nativelink_test]
 async fn startup_keeps_newest_generation_and_advances_counter() -> Result<(), Error> {
     let content_path = make_temp_path("content_path");
     let temp_path = make_temp_path("temp_path");
