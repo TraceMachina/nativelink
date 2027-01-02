@@ -38,10 +38,11 @@ use nativelink_util::spawn;
 use nativelink_util::store_trait::{
     RemoveCallback, RemoveItemCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
+use nativelink_util::task::JoinHandleDropGuard;
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tokio::sync::RwLock;
-use tokio::time::{interval, sleep};
+use tokio::time::sleep;
 use tracing::{Level, debug, event};
 
 use crate::cas_utils::is_zero_digest;
@@ -70,6 +71,7 @@ where
     sync_interval_seconds: u32,
     last_sync: Arc<AtomicU64>,
     sync_in_progress: Arc<AtomicBool>,
+    _sync_task: JoinHandleDropGuard<()>,
 
     #[metric(help = "Number of cache hits")]
     cache_hits: CounterWithTime,
@@ -153,7 +155,7 @@ where
         sync_interval_seconds: u32,
         now_fn: NowFn,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|weak_self| Self {
             inner_store,
             s3_client,
             bucket: "test-bucket".to_string(),
@@ -168,9 +170,41 @@ where
                     .as_secs(),
             )),
             sync_in_progress: Arc::new(AtomicBool::new(false)),
+            _sync_task: Self::spawn_sync_task(weak_self.clone(), sync_interval_seconds),
             now_fn,
             cache_hits: CounterWithTime::default(),
             cache_misses: CounterWithTime::default(),
+        })
+    }
+
+    /// Starts the task that keeps the index in step with the bucket. The cache
+    /// owns the task and aborts it on drop, so the task must not keep the cache
+    /// alive. An interval of 0 syncs once, at startup.
+    fn spawn_sync_task(
+        weak_self: Weak<Self>,
+        sync_interval_seconds: u32,
+    ) -> JoinHandleDropGuard<()> {
+        spawn!("ontap_s3_existence_cache_sync", async move {
+            // Wait a bit before starting the sync to allow the service to initialize
+            sleep(Duration::from_secs(5)).await;
+
+            loop {
+                let Some(cache) = weak_self.upgrade() else {
+                    return;
+                };
+                event!(Level::INFO, "Starting periodic cache sync");
+                if let Err(e) = cache.run_sync().await {
+                    event!(Level::ERROR, ?e, "Background sync error");
+                } else {
+                    event!(Level::INFO, "Completed periodic cache sync");
+                }
+                drop(cache);
+
+                if sync_interval_seconds == 0 {
+                    return;
+                }
+                sleep(Duration::from_secs(u64::from(sync_interval_seconds))).await;
+            }
         })
     }
 
@@ -295,6 +329,10 @@ where
             HashSet::new()
         };
 
+        // Uploads that finish while the bucket is being listed may be missing
+        // from the listing, so remember what was indexed before it started.
+        let digests_before_listing = self.digests.read().await.clone();
+
         // Get all objects
         let objects = match self.list_objects(Some(client)).await {
             Ok(objects) => objects,
@@ -334,7 +372,10 @@ where
         }
 
         // Update the in-memory cache - this can be done regardless of file write status
-        *self.digests.write().await = new_digests;
+        let mut digests = self.digests.write().await;
+        new_digests.extend(digests.difference(&digests_before_listing).copied());
+        *digests = new_digests;
+        drop(digests);
         self.last_sync.store(current_time, Ordering::SeqCst);
 
         Ok(())
@@ -346,22 +387,29 @@ where
         let inner_store = Store::new((*inner_store).clone());
         let s3_client = create_s3_client(inner_spec).await?;
 
-        let digests = Arc::new(RwLock::new(HashSet::new()));
-        let last_sync = Arc::new(AtomicU64::new(0));
-        let sync_in_progress = Arc::new(AtomicBool::new(false));
+        // Try to load existing cache file
+        let (digests, last_sync) = if let Ok(contents) = fs::read_to_string(&spec.index_path).await
+        {
+            let cache_file = serde_json::from_str::<CacheFile>(&contents)
+                .map_err(|e| make_err!(Code::Internal, "Failed to parse cache file: {}", e))?;
+            (cache_file.digests, cache_file.timestamp)
+        } else {
+            (HashSet::new(), 0)
+        };
 
         // Create the cache instance
-        let cache = Arc::new(Self {
+        let cache = Arc::new_cyclic(|weak_self| Self {
             inner_store,
             s3_client: Arc::new(s3_client),
             bucket: inner_spec.bucket.clone(),
             key_prefix: inner_spec.common.key_prefix.clone(),
             index_path: spec.index_path.clone(),
-            digests: digests.clone(),
+            digests: Arc::new(RwLock::new(digests)),
             sync_interval_seconds: spec.sync_interval_seconds,
-            last_sync: last_sync.clone(),
+            last_sync: Arc::new(AtomicU64::new(last_sync)),
             now_fn,
-            sync_in_progress,
+            sync_in_progress: Arc::new(AtomicBool::new(false)),
+            _sync_task: Self::spawn_sync_task(weak_self.clone(), spec.sync_interval_seconds),
             cache_hits: CounterWithTime::default(),
             cache_misses: CounterWithTime::default(),
         });
@@ -370,45 +418,6 @@ where
         cache
             .inner_store
             .register_remove_callback(Arc::new(OntapS3CacheCallback { cache: other_ref }))?;
-
-        // Try to load existing cache file
-        if let Ok(contents) = fs::read_to_string(&spec.index_path).await {
-            let cache_file = serde_json::from_str::<CacheFile>(&contents)
-                .map_err(|e| make_err!(Code::Internal, "Failed to parse cache file: {}", e))?;
-            *cache.digests.write().await = cache_file.digests;
-            cache
-                .last_sync
-                .store(cache_file.timestamp, Ordering::SeqCst);
-        }
-
-        // Start the background sync task
-        let cache_clone = cache.clone();
-        let _handle = spawn!("ontap_s3_existence_cache_sync", async move {
-            // Wait a bit before starting the sync to allow the service to initialize
-            sleep(Duration::from_secs(5)).await;
-
-            // Run an initial sync if the cache is empty
-            if cache_clone.digests.read().await.is_empty() {
-                event!(Level::INFO, "Running initial cache sync");
-                if let Err(e) = cache_clone.run_sync().await {
-                    event!(Level::ERROR, ?e, "Initial cache sync error");
-                }
-            }
-
-            // Set up periodic background sync
-            let mut interval = interval(Duration::from_secs(u64::from(
-                cache_clone.sync_interval_seconds,
-            )));
-            loop {
-                interval.tick().await;
-                event!(Level::INFO, "Starting periodic cache sync");
-                if let Err(e) = cache_clone.run_sync().await {
-                    event!(Level::ERROR, ?e, "Background sync error");
-                } else {
-                    event!(Level::INFO, "Completed periodic cache sync");
-                }
-            }
-        });
 
         Ok(cache)
     }
