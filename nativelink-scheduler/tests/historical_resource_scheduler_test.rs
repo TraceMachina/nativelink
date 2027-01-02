@@ -214,7 +214,8 @@ async fn an_action_digest_only_hint_seeds_nothing() -> Result<(), Error> {
 
 /// What the workers report is what sizes the next run: an attempt observed
 /// twice is reserved its measured p95 with the headroom, and the seed it
-/// replaced is gone.
+/// replaced is gone. The seed itself is reserved as stated: a hint is a
+/// reservation already, so the headroom goes on measurements only.
 #[nativelink_test]
 async fn a_measured_action_is_sized_from_its_own_samples() -> Result<(), Error> {
     let hints_file = write_hints_file(
@@ -225,7 +226,7 @@ async fn a_measured_action_is_sized_from_its_own_samples() -> Result<(), Error> 
     let (mock_scheduler, scheduler) = make_scheduler_with_spec(&spec);
     let base = make_base_action_info(UNIX_EPOCH, DigestInfo::zero_digest());
 
-    // The seed, with the headroom.
+    // The seed, as the hint states it.
     let properties = properties_after_add(
         &scheduler,
         &mock_scheduler,
@@ -233,7 +234,7 @@ async fn a_measured_action_is_sized_from_its_own_samples() -> Result<(), Error> 
         Some(("//pkg:t", "Genrule")),
     )
     .await?;
-    assert_eq!(properties["memory_kb"], "600000");
+    assert_eq!(properties["memory_kb"], "500000");
 
     // Two attempts land through the worker scheduler's path.
     let key = SketchKey::for_attempt(Some("//pkg:t"), Some("Genrule"), "unused");

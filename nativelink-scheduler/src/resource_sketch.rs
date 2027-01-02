@@ -1002,7 +1002,8 @@ impl Entry {
     }
 
     /// An entry standing in for a hint from a file: one sample at each
-    /// stated number, so the first real sample takes over.
+    /// stated number, so the first real sample takes over. It is reserved
+    /// at those numbers, with no headroom: a hint is a reservation.
     pub fn seeded(cpu: u64, memory_kb: u64, disk_kb: u64, samples: u32, last_seen_s: u64) -> Self {
         let mut entry = Self {
             samples: samples.max(1),
@@ -1097,7 +1098,17 @@ fn smallest_dominating_class(
 }
 
 fn shape_with_ceiling(policy: &Policy, entry: &Entry, ceiling: FleetCeiling) -> Shaped {
-    let headroom = policy.headroom_percent;
+    // A seed stands for a hint, and a hint is already a reservation: it is
+    // what a scheduler that does not learn reserves from the same file,
+    // and what the admin listing exports, its headroom in it. Headroom on
+    // top of that would grow a key's reservation on every export and
+    // reseed, and can lift it past every worker, where the action never
+    // runs, is never measured, and so keeps its seed.
+    let headroom = if entry.seeded {
+        0
+    } else {
+        policy.headroom_percent
+    };
     let mut memory_kb = with_headroom(
         p95_capped(entry.memory_p95_upper(), entry.max_memory_kb()),
         headroom,
