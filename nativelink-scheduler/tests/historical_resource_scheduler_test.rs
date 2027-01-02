@@ -24,7 +24,7 @@ mod utils {
 
 use futures::join;
 use nativelink_config::schedulers::{
-    ColdStartSpec, HistoricalResourceSpec, SchedulerSpec, SimpleSpec, SizeClassSpec,
+    ColdStartSpec, HistoricalResourceSpec, PropertyType, SchedulerSpec, SimpleSpec, SizeClassSpec,
     TimeoutClassSpec,
 };
 use nativelink_config::stores::{MemorySpec, SizePartitioningSpec, StoreSpec};
@@ -36,20 +36,22 @@ use nativelink_scheduler::historical_resource_scheduler::{
     HistoricalResourceScheduler, replica_id, snapshot_key,
 };
 use nativelink_scheduler::mock_scheduler::MockActionScheduler;
-use nativelink_scheduler::resource_sketch::{Observation, SketchKey};
+use nativelink_scheduler::resource_sketch::{FleetCeiling, Observation, SketchKey};
+use nativelink_scheduler::worker::Worker;
 use nativelink_store::memory_store::MemoryStore;
 use nativelink_store::size_partitioning_store::SizePartitioningStore;
 use nativelink_store::store_manager::StoreManager;
-use nativelink_util::action_messages::{ActionStage, ActionState, OperationId};
+use nativelink_util::action_messages::{ActionStage, ActionState, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::operation_state_manager::ClientStateManager;
 use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_to_baggage};
+use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use nativelink_util::store_trait::{Store, StoreKey, StoreLike};
 use opentelemetry::KeyValue;
 use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::{Context, FutureExt as OtelFutureExt};
 use pretty_assertions::assert_eq;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use utils::scheduler_utils::{TokioWatchActionStateResult, make_base_action_info};
 
 fn write_hints_file(contents: &str) -> String {
@@ -1519,5 +1521,127 @@ async fn a_file_hint_states_device_memory() -> Result<(), Error> {
         assert_eq!(properties, stated);
     }
     fs::remove_file(path)?;
+    Ok(())
+}
+
+/// Regression test for raw learned CPU headroom exceeding the largest worker
+/// in the fleet: on a 6000-millicore worker pool with 20% headroom and no
+/// `classes` ladder, observing 5155 millicores would otherwise ask for 6186
+/// millicores and make the action permanently unsatisfiable. With the fleet
+/// ceiling wired from `ApiWorkerScheduler` into `ResourceSketch`, the action
+/// clamps to 6000 millicores and dispatches to the worker.
+#[nativelink_test]
+async fn learned_cpu_headroom_clamps_to_connected_worker_fleet_and_dispatches() -> Result<(), Error>
+{
+    let mut spec = base_spec(String::new(), None);
+    spec.headroom_percent = 20;
+    spec.scheduler = Box::new(SchedulerSpec::Simple(SimpleSpec {
+        supported_platform_properties: Some(HashMap::from([
+            ("cpu_count".to_string(), PropertyType::Minimum),
+            ("memory_kb".to_string(), PropertyType::Minimum),
+            ("disk_kb".to_string(), PropertyType::Minimum),
+        ])),
+        ..SimpleSpec::default()
+    }));
+    let stores = StoreManager::new();
+    let (action_scheduler, worker_scheduler, sketch) =
+        scheduler_factory(&SchedulerSpec::HistoricalResource(spec), &stores, None).await?;
+    let action_scheduler = action_scheduler.unwrap();
+    let worker_scheduler = worker_scheduler.unwrap();
+    let sketch = sketch.unwrap();
+
+    let (worker_tx, mut worker_rx) = mpsc::channel(8);
+    let worker_props = PlatformProperties::new(HashMap::from([
+        (
+            "cpu_count".to_string(),
+            PlatformPropertyValue::Minimum(6000),
+        ),
+        (
+            "memory_kb".to_string(),
+            PlatformPropertyValue::Minimum(8_000_000),
+        ),
+        (
+            "disk_kb".to_string(),
+            PlatformPropertyValue::Minimum(10_000_000),
+        ),
+    ]));
+    worker_scheduler
+        .add_worker(Worker::new(
+            WorkerId("worker-6c".to_string()),
+            worker_props,
+            worker_tx,
+            now_s(),
+            1,
+        ))
+        .await?;
+    // Drain the initial ConnectionResult greeting from add_worker.
+    let greeting = tokio::time::timeout(Duration::from_secs(5), worker_rx.recv())
+        .await
+        .expect("worker greeting")
+        .expect("worker channel open");
+    assert!(
+        matches!(
+            greeting.update,
+            Some(
+                nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_worker::Update::ConnectionResult(_)
+            )
+        ),
+        "expected ConnectionResult, got {greeting:?}"
+    );
+    assert_eq!(
+        sketch.fleet_ceiling(),
+        FleetCeiling {
+            cpu_count: 6000,
+            memory_kb: 8_000_000,
+            disk_kb: 10_000_000,
+        }
+    );
+
+    // 5155 * 1.20 = 6186 > 6000; must clamp to 6000 and dispatch.
+    sketch.observe(
+        SketchKey::for_attempt(Some("//external:thiserror-impl"), Some("Rustc"), "cmd"),
+        &Observation {
+            cpu_millicores: Some(5155),
+            now_s: now_s(),
+            ..Observation::default()
+        },
+    );
+
+    let mut action_info = make_base_action_info(UNIX_EPOCH, DigestInfo::zero_digest());
+    Arc::make_mut(&mut action_info)
+        .platform_properties
+        .insert("cpu_count".to_string(), "1000".to_string());
+    let ctx = Context::current_with_baggage(vec![KeyValue::new(
+        BAZEL_METADATA_KEY,
+        request_metadata_to_baggage(&RequestMetadata {
+            target_id: "//external:thiserror-impl".to_string(),
+            action_mnemonic: "Rustc".to_string(),
+            ..RequestMetadata::default()
+        }),
+    )]);
+    let _result = action_scheduler
+        .add_action(OperationId::default(), action_info)
+        .with_context(ctx)
+        .await?;
+
+    let update = tokio::time::timeout(Duration::from_secs(5), worker_rx.recv())
+        .await
+        .expect("action should dispatch to the 6000-millicore worker instead of stalling")
+        .expect("worker channel open");
+    assert!(
+        matches!(
+            update.update,
+            Some(
+                nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_worker::Update::StartAction(_)
+            )
+        ),
+        "expected StartAction, got {update:?}"
+    );
+
+    // Removing the only worker clears the ceiling back to unknown (0).
+    worker_scheduler
+        .remove_worker(&WorkerId("worker-6c".to_string()))
+        .await?;
+    assert_eq!(sketch.fleet_ceiling(), FleetCeiling::default());
     Ok(())
 }

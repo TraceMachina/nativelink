@@ -27,6 +27,7 @@
 
 use core::hash::{BuildHasher, BuildHasherDefault};
 use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::hash::DefaultHasher;
 use std::sync::{Arc, OnceLock};
@@ -420,6 +421,37 @@ impl Inner {
     }
 }
 
+/// Largest total capacity advertised by any connected worker across the
+/// fleet (local + peers), for each dimension the sketch may shape raw
+/// (without a `classes` ladder). Zero means unknown or no worker advertises
+/// that dimension (for example, a fleet scaled to zero or a shared scheduler
+/// whose peer census is unavailable), in which case no clamping is applied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FleetCeiling {
+    pub cpu_count: u64,
+    pub memory_kb: u64,
+    pub disk_kb: u64,
+}
+
+/// Platform property names the worker scheduler inspects when publishing
+/// [`FleetCeiling`] to a [`ResourceSketch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PropertyNames {
+    cpu: String,
+    memory: String,
+    disk: String,
+}
+
+impl Default for PropertyNames {
+    fn default() -> Self {
+        Self {
+            cpu: "cpu_count".to_string(),
+            memory: "memory_kb".to_string(),
+            disk: "disk_kb".to_string(),
+        }
+    }
+}
+
 /// The sketch: three LRU families per shard, each shard under its own lock
 /// held for O(1) work or one shard's copy, never across an await.
 pub struct ResourceSketch {
@@ -428,6 +460,13 @@ pub struct ResourceSketch {
     policy: Policy,
     window: Duration,
     budget: Budget,
+    property_names: PropertyNames,
+    /// Largest total worker capacity across the known fleet, updated by
+    /// `ApiWorkerScheduler` whenever the fleet changes. Read lock-free on the
+    /// Execute hot path.
+    fleet_ceiling_cpu: AtomicU64,
+    fleet_ceiling_memory_kb: AtomicU64,
+    fleet_ceiling_disk_kb: AtomicU64,
     /// Where each key with large inputs ran, when `worker_affinity` is
     /// configured; set once, before the worker scheduler reads it.
     worker_affinity: OnceLock<Arc<WorkerAffinity>>,
@@ -493,7 +532,54 @@ impl ResourceSketch {
             policy,
             window,
             budget,
+            property_names: PropertyNames::default(),
+            fleet_ceiling_cpu: AtomicU64::new(0),
+            fleet_ceiling_memory_kb: AtomicU64::new(0),
+            fleet_ceiling_disk_kb: AtomicU64::new(0),
             worker_affinity: OnceLock::new(),
+        }
+    }
+
+    /// Configures the platform property names that `ApiWorkerScheduler` reads
+    /// from workers when updating [`FleetCeiling`].
+    #[must_use]
+    pub fn with_property_names(mut self, cpu: String, memory: String, disk: String) -> Self {
+        self.property_names = PropertyNames { cpu, memory, disk };
+        self
+    }
+
+    #[must_use]
+    pub fn cpu_property_name(&self) -> &str {
+        &self.property_names.cpu
+    }
+
+    #[must_use]
+    pub fn memory_property_name(&self) -> &str {
+        &self.property_names.memory
+    }
+
+    #[must_use]
+    pub fn disk_property_name(&self) -> &str {
+        &self.property_names.disk
+    }
+
+    /// Publishes the largest connected worker totals across the known fleet.
+    pub fn set_fleet_ceiling(&self, ceiling: FleetCeiling) {
+        self.fleet_ceiling_cpu
+            .store(ceiling.cpu_count, Ordering::Relaxed);
+        self.fleet_ceiling_memory_kb
+            .store(ceiling.memory_kb, Ordering::Relaxed);
+        self.fleet_ceiling_disk_kb
+            .store(ceiling.disk_kb, Ordering::Relaxed);
+    }
+
+    /// The current fleet ceiling used when shaping raw learned reservations.
+    #[must_use]
+    pub fn fleet_ceiling(&self) -> FleetCeiling {
+        FleetCeiling {
+            cpu_count: self.fleet_ceiling_cpu.load(Ordering::Relaxed),
+            memory_kb: self.fleet_ceiling_memory_kb.load(Ordering::Relaxed),
+            disk_kb: self.fleet_ceiling_disk_kb.load(Ordering::Relaxed),
         }
     }
 
@@ -611,9 +697,11 @@ impl ResourceSketch {
     }
 
     /// The reservation for an entry: `ShapeOne` of the hints producer,
-    /// line for line.
+    /// clamped against the known [`FleetCeiling`] for raw (non-class)
+    /// dimensions so headroom cannot inflate a successful run past the
+    /// largest worker in the fleet.
     pub fn shape(&self, entry: &Entry) -> Shaped {
-        shape(&self.policy, entry)
+        shape_with_ceiling(&self.policy, entry, self.fleet_ceiling())
     }
 
     pub fn stats(&self) -> Stats {
@@ -780,7 +868,7 @@ impl ResourceSketch {
                 for (key, entry) in inner.families[f.index()].iter().take(limit) {
                     rows.push(HintRow {
                         key: key.clone(),
-                        shaped: shape(&self.policy, entry),
+                        shaped: self.shape(entry),
                         samples: entry.samples,
                         last_seen_s: entry.last_seen_s,
                         seeded: entry.seeded,
@@ -1008,7 +1096,7 @@ fn smallest_dominating_class(
     Some(top)
 }
 
-fn shape(policy: &Policy, entry: &Entry) -> Shaped {
+fn shape_with_ceiling(policy: &Policy, entry: &Entry, ceiling: FleetCeiling) -> Shaped {
     let headroom = policy.headroom_percent;
     let mut memory_kb = with_headroom(
         p95_capped(entry.memory_p95_upper(), entry.max_memory_kb()),
@@ -1056,6 +1144,9 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
     }
     let mut class = None;
     let mut gpu_count = 0;
+    let mut cpu_from_class = false;
+    let mut memory_from_class = false;
+    let mut disk_from_class = false;
     if let Some(found) = smallest_dominating_class(
         &policy.classes,
         memory_kb,
@@ -1067,12 +1158,15 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
         class = Some(found.name.clone());
         if found.memory_kb > 0 {
             memory_kb = found.memory_kb;
+            memory_from_class = true;
         }
         if found.cpu_count > 0 {
             cpu = found.cpu_count;
+            cpu_from_class = true;
         }
         if found.disk_kb > 0 {
             disk_kb = found.disk_kb;
+            disk_from_class = true;
         }
         if found.gpu_memory_kb > 0 {
             // A slice, chosen because the action held a device: the slice's
@@ -1080,6 +1174,35 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
             gpu_memory_kb = found.gpu_memory_kb;
             gpu_count = found.gpu_count;
         }
+    }
+    // For dimensions not snapped to an explicitly configured size class,
+    // prevent headroom (or histogram upper-bound rounding) from inflating a
+    // learned hint past the largest connected worker in the fleet and
+    // bricking the action until the window expires. Explicit size classes are
+    // left untouched so scale-from-zero pools still see demand for larger
+    // classes.
+    if !cpu_from_class && ceiling.cpu_count > 0 && cpu > ceiling.cpu_count {
+        // CPU is compressible: an action that ran on the fleet can always run
+        // on the largest worker at its full CPU capacity.
+        cpu = ceiling.cpu_count;
+    }
+    if !memory_from_class
+        && ceiling.memory_kb > 0
+        && memory_kb > ceiling.memory_kb
+        && entry.killed_at_kb < ceiling.memory_kb
+        && entry.max_memory_kb() <= ceiling.memory_kb
+    {
+        // Only clamp memory when the action actually fit within the largest
+        // worker and was not OOM-killed at or above it; otherwise let it stay
+        // unsatisfiable rather than OOM-looping.
+        memory_kb = ceiling.memory_kb;
+    }
+    if !disk_from_class
+        && ceiling.disk_kb > 0
+        && disk_kb > ceiling.disk_kb
+        && entry.max_disk_kb() <= ceiling.disk_kb
+    {
+        disk_kb = ceiling.disk_kb;
     }
     Shaped {
         cpu_count: if policy.reserve_cpu { cpu } else { 0 },
