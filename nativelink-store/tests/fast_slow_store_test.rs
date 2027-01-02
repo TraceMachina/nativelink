@@ -3094,6 +3094,7 @@ fn make_fast_slow_with_gated_commit(
     digest: DigestInfo,
     data: Vec<u8>,
     commit_gate: tokio::sync::oneshot::Receiver<()>,
+    leader_inactivity_timeout_s: usize,
 ) -> Store {
     let slow = Arc::new(InstrumentedSlowStore {
         digest,
@@ -3113,7 +3114,7 @@ fn make_fast_slow_with_gated_commit(
             slow_direction: StoreDirection::default(),
             bypass_dedup_threshold_bytes: 0,
             has_slow_write_wait_timeout_s: 0,
-            leader_inactivity_timeout_s: 1,
+            leader_inactivity_timeout_s,
         },
         Store::new(fast),
         Store::new(slow),
@@ -3132,7 +3133,7 @@ async fn a_slow_commit_within_the_grace_window_survives() -> Result<(), Error> {
         let data = make_random_data(data_len);
         let digest = DigestInfo::try_new(VALID_HASH, data.len()).unwrap();
         let (commit_gate_tx, commit_gate_rx) = tokio::sync::oneshot::channel::<()>();
-        let fast_slow = make_fast_slow_with_gated_commit(digest, data.clone(), commit_gate_rx);
+        let fast_slow = make_fast_slow_with_gated_commit(digest, data.clone(), commit_gate_rx, 1);
 
         let fill_store = fast_slow.clone();
         let fill =
@@ -3166,7 +3167,7 @@ async fn a_wedged_commit_fails_at_the_grace_deadline() -> Result<(), Error> {
     let digest = DigestInfo::try_new(VALID_HASH, data.len()).unwrap();
     // Held open for the whole test: the commit wedges forever.
     let (_commit_gate_tx, commit_gate_rx) = tokio::sync::oneshot::channel::<()>();
-    let fast_slow = make_fast_slow_with_gated_commit(digest, data, commit_gate_rx);
+    let fast_slow = make_fast_slow_with_gated_commit(digest, data, commit_gate_rx, 1);
 
     let fill_store = fast_slow.clone();
     let fill = tokio::spawn(async move { fill_store.get_part_unchunked(digest, 0, None).await });
@@ -3187,6 +3188,46 @@ async fn a_wedged_commit_fails_at_the_grace_deadline() -> Result<(), Error> {
         err.to_string().contains("the fast tier's commit"),
         "the error must name the commit phase, got: {err:?}",
     );
+    Ok(())
+}
+
+/// The reader's EOF belongs to the transfer, not to the fast tier's
+/// backfill: once the slow stream has delivered every byte and its size
+/// checked out, a commit that has not landed yet must not withhold EOF. With
+/// no inactivity bound configured (the default) nothing else bounds that
+/// wait, so a wedged commit would hold the read open until the client's own
+/// deadline.
+#[nativelink_test(start_paused = true)]
+async fn reader_eof_does_not_wait_for_the_fast_tier_commit() -> Result<(), Error> {
+    let data = make_random_data(2048);
+    let digest = DigestInfo::try_new(VALID_HASH, data.len()).unwrap();
+    let (commit_gate_tx, commit_gate_rx) = tokio::sync::oneshot::channel::<()>();
+    // The production default: no cache-fill inactivity bound.
+    let fast_slow = make_fast_slow_with_gated_commit(digest, data.clone(), commit_gate_rx, 0);
+    let (mut writer, mut reader) = make_buf_channel_pair();
+
+    let read_store = fast_slow.clone();
+    let read = tokio::spawn(async move { read_store.get_part(digest, &mut writer, 0, None).await });
+
+    // The slow tier delivered the whole object.
+    assert_eq!(reader.recv().await?, data);
+
+    // The fast tier has every byte and is stuck in its commit. The reader is
+    // owed EOF anyway.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), reader.recv())
+            .await
+            .expect("EOF must not wait for the fast tier's commit")?
+            .is_empty(),
+        "the read must end with an empty buffer",
+    );
+
+    // The fill itself still covers the commit, so it finishes once the commit
+    // does.
+    commit_gate_tx
+        .send(())
+        .expect("the fill must still be waiting on the commit gate");
+    read.await.expect("read task must not panic")?;
     Ok(())
 }
 
