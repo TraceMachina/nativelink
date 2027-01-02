@@ -23,6 +23,7 @@ use memory_stats::memory_stats;
 use nativelink_config::stores::MemorySpec;
 use nativelink_error::{Code, Error, ResultExt};
 use nativelink_macro::nativelink_test;
+use nativelink_store::cas_utils::ZERO_BYTE_DIGESTS;
 use nativelink_store::memory_store::MemoryStore;
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::DigestInfo;
@@ -452,6 +453,51 @@ async fn errors_with_invalid_inputs() -> Result<(), Error> {
         // With an empty store .get() should fail too.
         get_should_fail(store, VALID_HASH1, 1).await;
     }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn zero_digest_writes_skip_the_cache() -> Result<(), Error> {
+    let memory = MemoryStore::new(&MemorySpec::default());
+    let store = Store::new(memory.clone());
+    for digest in ZERO_BYTE_DIGESTS {
+        update_streamed(&store, digest, b"", UploadSizeInfo::MaxSize(8)).await?;
+        store.update_oneshot(digest, Bytes::new()).await?;
+        assert_eq!(memory.len_for_test(), 0);
+    }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn zero_digest_writes_validate_payload_and_declared_size() -> Result<(), Error> {
+    let memory = MemoryStore::new(&MemorySpec::default());
+    let store = Store::new(memory.clone());
+    let digest = ZERO_BYTE_DIGESTS[0];
+    let cases: [(UploadSizeInfo, &'static [u8]); 2] = [
+        (UploadSizeInfo::MaxSize(1), b"x"),
+        (UploadSizeInfo::ExactSize(1), b""),
+    ];
+    for (size_info, payload) in cases {
+        let error = update_streamed(&store, digest, payload, size_info)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, Code::InvalidArgument);
+    }
+
+    let error = store.update_oneshot(digest, "x".into()).await.unwrap_err();
+    assert_eq!(error.code, Code::InvalidArgument);
+    assert_eq!(memory.len_for_test(), 0);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn streamed_empty_write_with_noncanonical_digest_is_cached() -> Result<(), Error> {
+    let memory = MemoryStore::new(&MemorySpec::default());
+    let store = Store::new(memory.clone());
+    let digest = DigestInfo::try_new(VALID_HASH1, 0)?;
+
+    update_streamed(&store, digest, b"", UploadSizeInfo::ExactSize(0)).await?;
+    assert_eq!(memory.len_for_test(), 1);
     Ok(())
 }
 

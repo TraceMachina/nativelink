@@ -151,6 +151,14 @@ impl StoreDriver for MemoryStore {
         mut reader: DropCloserReadHalf,
         size_info: UploadSizeInfo,
     ) -> Result<u64, Error> {
+        // Skip caching empty blobs since reads already handle them directly.
+        if is_zero_digest(key.borrow()) {
+            let size = reader.drain().await?;
+            UploadSizeInfo::ExactSize(0).validate_size(size)?;
+            size_info.validate_size(size)?;
+            return Ok(0);
+        }
+
         // A write whose exact size is at least this store's `max_bytes` can never
         // be usefully cached: the moment it's inserted, eviction drops it, since one
         // entry alone meets the budget. Buffering it into memory first is therefore
@@ -220,6 +228,11 @@ impl StoreDriver for MemoryStore {
     }
 
     async fn update_oneshot(self: Pin<&Self>, key: StoreKey<'_>, data: Bytes) -> Result<(), Error> {
+        if is_zero_digest(key.borrow()) {
+            UploadSizeInfo::ExactSize(0).validate_size(data.len() as u64)?;
+            return Ok(());
+        }
+
         // Fast path: Direct insertion without channel overhead.
         // We still need to copy the data to prevent holding references to larger buffers.
         let final_buffer = if data.is_empty() {
