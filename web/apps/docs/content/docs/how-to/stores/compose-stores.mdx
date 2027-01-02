@@ -351,6 +351,10 @@ copy is correct. A corrupt origin still needs explicit, targeted repair.
 for a short-lived process and the wrong one for anything that must survive a
 restart.
 
+The `memory` store rejects non-empty uploads that use the digest of an empty blob.
+
+<SourceLink file="nativelink-store/src/memory_store.rs" symbol="MemoryStore" />
+
 `grpc` points at another REAPI cache upstream, and can attach `headers` and
 forward selected headers from the incoming request. Use it to front an existing
 cache.
