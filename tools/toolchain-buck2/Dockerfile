@@ -16,9 +16,9 @@
 FROM ubuntu:noble-20250925@sha256:728785b59223d755e3e5c5af178fab1be7031f3522c5ccd7a0b32b80d8248123 AS dependencies
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive \
     apt-get install -y --no-install-recommends \
-        git=1:2.43.0-1ubuntu7.4 \
+        git=1:2.43.0-1ubuntu7.5 \
         ca-certificates=20261130ubuntu0.24.04.1 \
-        curl=8.5.0-2ubuntu10.17 \
+        curl=8.5.0-2ubuntu10.18 \
         python3=3.12.3-0ubuntu2.1 \
         && apt-get clean \
         && rm -rf /var/lib/apt/lists/* \
