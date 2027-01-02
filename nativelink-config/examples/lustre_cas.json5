@@ -1,0 +1,97 @@
+// Example multi-node CAS and Action Cache configuration backed by a shared
+// Lustre parallel filesystem (such as Amazon FSx for Lustre, Azure Managed
+// Lustre, GCP Managed Lustre, or on-prem Lustre).
+//
+// Multiple NativeLink CAS servers or workers can mount the same `/mnt/lustre`
+// volume concurrently when `shared_storage: true` is enabled:
+//   - `filesystem_type: "lustre"` selects 1 MiB read buffers, `fdatasync`
+//     durability (`sync_mode: "data"`), 256-bucket hash-prefix directory
+//     sharding (`directory_sharding_depth: 1`), and tolerant `chmod` handling.
+//   - `shared_storage: true` stores blobs under deterministic content-addressed
+//     paths (`sd2/` and `ss2/`), skips startup directory scans, isolates each
+//     node's temporary files and `.exec` variants under per-instance
+//     subdirectories, and prevents local eviction from deleting shared blobs.
+//   - Manage shared volume capacity externally (for example with Lustre
+//     Robinhood or periodic age-based cleanup).
+{
+  stores: [
+    {
+      name: "CAS_SHARED_LUSTRE",
+      filesystem: {
+        content_path: "/mnt/lustre/nativelink/cas/content",
+        temp_path: "/mnt/lustre/nativelink/cas/tmp",
+        filesystem_type: "lustre",
+        shared_storage: true,
+        max_concurrent_writes: 64,
+        // Bounds only this node's in-memory file index; does not delete blobs
+        // from the shared Lustre mount.
+        eviction_policy: {
+          max_count: 250000,
+        },
+      },
+    },
+    {
+      name: "CAS_MAIN_STORE",
+      verify: {
+        backend: {
+          ref_store: {
+            name: "CAS_SHARED_LUSTRE",
+          },
+        },
+        verify_size: true,
+        verify_hash: true,
+      },
+    },
+    {
+      name: "AC_MAIN_STORE",
+      filesystem: {
+        content_path: "/mnt/lustre/nativelink/ac/content",
+        temp_path: "/mnt/lustre/nativelink/ac/tmp",
+        filesystem_type: "lustre",
+        shared_storage: true,
+        eviction_policy: {
+          max_count: 100000,
+        },
+      },
+    },
+  ],
+  servers: [
+    {
+      name: "public",
+      listener: {
+        http: {
+          socket_address: "0.0.0.0:50051",
+        },
+      },
+      services: {
+        cas: [
+          {
+            instance_name: "main",
+            cas_store: "CAS_MAIN_STORE",
+          },
+        ],
+        ac: [
+          {
+            instance_name: "main",
+            ac_store: "AC_MAIN_STORE",
+          },
+        ],
+        capabilities: [
+          {
+            instance_name: "main",
+          },
+        ],
+        bytestream: [
+          {
+            instance_name: "main",
+            cas_store: "CAS_MAIN_STORE",
+          },
+        ],
+        health: {},
+      },
+    },
+  ],
+  global: {
+    max_open_files: 65536,
+  },
+}

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::fmt;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll};
@@ -417,6 +418,24 @@ pub async fn create_dir_all(path: impl AsRef<Path>) -> Result<(), Error> {
     call_with_permit(move |_| std::fs::create_dir_all(path).map_err(Into::<Error>::into)).await
 }
 
+/// Ensures every directory in `dirs` exists (creating missing ancestors),
+/// amortizing the semaphore acquire and `spawn_blocking` dispatch across the
+/// batch. Existing directories are accepted.
+pub async fn create_dir_all_many(dirs: Vec<PathBuf>) -> Result<(), Error> {
+    if dirs.is_empty() {
+        return Ok(());
+    }
+    call_with_permit(move |_| {
+        for dir in dirs {
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                Error::from(e).append(format!("Could not create directory {}", dir.display()))
+            })?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 pub async fn symlink(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<(), Error> {
     // TODO: add a test for #2051: deadlock with large number of files
     let _permit = get_permit().await?;
@@ -562,6 +581,176 @@ pub async fn exists_many(paths: Vec<PathBuf>) -> Result<Vec<bool>, Error> {
             .collect())
     })
     .await
+}
+
+/// Queries regular-file lengths for many paths under a single permit and a
+/// single `spawn_blocking` dispatch, returning one answer per input in order.
+///
+/// Returns `Some(len)` for each path that resolves to a regular file, and
+/// `None` for any missing path, directory, or inaccessible entry.
+pub async fn metadata_len_many(paths: Vec<PathBuf>) -> Result<Vec<Option<u64>>, Error> {
+    call_with_permit(move |_| {
+        Ok(paths
+            .into_iter()
+            .map(|path| {
+                std::fs::metadata(path)
+                    .ok()
+                    .filter(Metadata::is_file)
+                    .map(|meta| meta.len())
+            })
+            .collect())
+    })
+    .await
+}
+
+/// High-level filesystem family detected for a storage directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum DetectedFilesystem {
+    /// Local block-backed filesystem (`ext4`, `XFS`, `Btrfs`, `ZFS`, `APFS`, `NTFS`, etc.).
+    Local,
+    /// In-memory filesystem (`tmpfs`, `ramfs`).
+    Tmpfs,
+    /// Lustre parallel filesystem (including Amazon `FSx` for Lustre and Azure Managed Lustre).
+    Lustre,
+    /// NFS (`NFSv3`/`NFSv4`, Amazon EFS, GCP Filestore, Azure Files NFS).
+    Nfs,
+    /// `CephFS` distributed filesystem.
+    CephFs,
+    /// IBM Storage Scale (`GPFS`).
+    Gpfs,
+    /// `BeeGFS` parallel filesystem.
+    BeeGfs,
+    /// WEKA (`WekaFS`) parallel filesystem.
+    Weka,
+    /// FUSE, `virtiofs`, or `9p` mount (for example `JuiceFS`, `s3fs`, `gcsfuse`).
+    Fuse,
+    /// SMB / CIFS network share.
+    Smb,
+    /// Unrecognized filesystem type.
+    Unknown,
+}
+
+impl DetectedFilesystem {
+    /// Canonical lowercase identifier matching config `filesystem_type` values.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Tmpfs => "tmpfs",
+            Self::Lustre => "lustre",
+            Self::Nfs => "nfs",
+            Self::CephFs => "cephfs",
+            Self::Gpfs => "gpfs",
+            Self::BeeGfs => "beegfs",
+            Self::Weka => "weka",
+            Self::Fuse => "fuse",
+            Self::Smb => "smb",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for DetectedFilesystem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Metadata returned by [`probe_filesystem`] for a path's underlying mount.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FilesystemInfo {
+    /// Classified filesystem family.
+    pub kind: DetectedFilesystem,
+    /// Raw OS filesystem magic number when reported by the kernel (Linux `statfs::f_type`).
+    pub fs_magic: Option<u64>,
+    /// Fundamental filesystem block size in bytes, if reported.
+    pub block_size: Option<u64>,
+    /// Optimal I/O transfer block size in bytes, if reported.
+    pub optimal_io_size: Option<u64>,
+    /// OS device identifier (`st_dev` on Unix), used to detect cross-device mounts.
+    pub device_id: Option<u64>,
+}
+
+/// Classifies a Linux `statfs(2)` `f_type` filesystem magic value.
+#[must_use]
+pub const fn classify_linux_fs_magic(fs_magic: u64) -> DetectedFilesystem {
+    // Kernel filesystem magic numbers from Linux `uapi/linux/magic.h` and
+    // parallel filesystem client headers. Mask to 32 bits so sign-extended
+    // values from 32-bit platforms match identically.
+    match fs_magic & 0xFFFF_FFFF {
+        // LL_SUPER_MAGIC (Lustre, Amazon FSx for Lustre, Azure/GCP Managed Lustre)
+        0x0BD0_0BD0 => DetectedFilesystem::Lustre,
+        // NFS_SUPER_MAGIC (NFSv3/v4, Amazon EFS, GCP Filestore)
+        0x6969 => DetectedFilesystem::Nfs,
+        // CEPH_SUPER_MAGIC
+        0x00C3_6400 => DetectedFilesystem::CephFs,
+        // GPFS_SUPER_MAGIC ("GPFS" - IBM Storage Scale)
+        0x4750_4653 => DetectedFilesystem::Gpfs,
+        // BEEGFS_MAGIC / FHGFS_MAGIC
+        0x1983_0326 => DetectedFilesystem::BeeGfs,
+        // WEKAFS_MAGIC ("weka" / little-endian variant)
+        0x7765_6B61 | 0x616B_6577 => DetectedFilesystem::Weka,
+        // FUSE_SUPER_MAGIC (includes virtiofs, JuiceFS, s3fs, gcsfuse) and V9FS_MAGIC (9p)
+        0x6573_5546 | 0x0102_1997 => DetectedFilesystem::Fuse,
+        // SMB2_SUPER_MAGIC, CIFS_SUPER_MAGIC, SMB_SUPER_MAGIC
+        0xFE53_4D42 | 0xFF53_4D42 | 0x517B => DetectedFilesystem::Smb,
+        // TMPFS_MAGIC, RAMFS_MAGIC, HUGETLBFS_MAGIC
+        0x0102_1994 | 0x8584_58F6 | 0x9584_58F6 => DetectedFilesystem::Tmpfs,
+        // Local block/container filesystems:
+        // ext2/3/4, XFS, Btrfs, ZFS, OverlayFS, F2FS, JFS, ReiserFS, UFS,
+        // NTFS, NTFS3, bcachefs, EROFS, SquashFS.
+        0xEF53 | 0x5846_5342 | 0x9123_683E | 0x2FC1_2FC1 | 0x794C_7630 | 0xF2F5_2010
+        | 0x3153_464A | 0x5265_4973 | 0x0001_1954 | 0x5346_544E | 0x7366_746E | 0xCA45_1A4E
+        | 0xE0F5_E1E2 | 0x7371_7368 => DetectedFilesystem::Local,
+        _ => DetectedFilesystem::Unknown,
+    }
+}
+
+/// Classifies a macOS `statfs(2)` `f_fstypename` string.
+#[must_use]
+pub fn classify_macos_fstype(fstype_name: &str) -> DetectedFilesystem {
+    let lower = fstype_name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "apfs" | "hfs" | "ufs" | "zfs" | "msdos" | "exfat" | "ntfs" | "udf" | "cd9660" => {
+            DetectedFilesystem::Local
+        }
+        "tmpfs" | "ramfs" => DetectedFilesystem::Tmpfs,
+        "lustre" => DetectedFilesystem::Lustre,
+        "nfs" | "nfs4" => DetectedFilesystem::Nfs,
+        "ceph" | "cephfs" => DetectedFilesystem::CephFs,
+        "gpfs" => DetectedFilesystem::Gpfs,
+        "beegfs" | "fhgfs" => DetectedFilesystem::BeeGfs,
+        "weka" | "wekafs" => DetectedFilesystem::Weka,
+        "smbfs" | "cifs" | "afpfs" => DetectedFilesystem::Smb,
+        s if s.contains("fuse") || s == "virtiofs" || s == "9p" || s == "webdav" => {
+            DetectedFilesystem::Fuse
+        }
+        _ => DetectedFilesystem::Unknown,
+    }
+}
+
+/// Classifies a Windows path string as SMB (UNC share) or local storage.
+#[must_use]
+pub fn classify_windows_path(path: &str) -> DetectedFilesystem {
+    let trimmed = path.trim();
+    if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        return DetectedFilesystem::Smb;
+    }
+    if trimmed.starts_with(r"\\") && !trimmed.starts_with(r"\\?\") && !trimmed.starts_with(r"\\.\")
+    {
+        return DetectedFilesystem::Smb;
+    }
+    DetectedFilesystem::Local
+}
+
+/// Probes the filesystem backing `path` using OS-native primitives (`statfs(2)`
+/// on Linux and macOS, path inspection on Windows).
+pub async fn probe_filesystem(path: impl AsRef<Path>) -> Result<FilesystemInfo, Error> {
+    let path = path.as_ref().to_owned();
+    call_with_permit(move |_| sys::probe_filesystem_sync(&path).map_err(Into::<Error>::into)).await
 }
 
 pub async fn read(path: impl AsRef<Path>) -> Result<Vec<u8>, Error> {

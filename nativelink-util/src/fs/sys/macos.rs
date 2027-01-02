@@ -121,6 +121,38 @@ pub(crate) fn clone_file_blocking(src: &Path, dst: &Path) -> std::io::Result<()>
     }
 }
 
+/// Probes the filesystem backing `path` using macOS `statfs(2)` and `stat(2)`.
+pub(crate) fn probe_filesystem_sync(path: &Path) -> std::io::Result<crate::fs::FilesystemInfo> {
+    let path_c = path_to_cstring(path)?;
+    let mut stat = core::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `path_c` is a NUL-terminated C string and `stat` points to a
+    // valid writable `libc::statfs` buffer.
+    let rc = unsafe { libc::statfs(path_c.as_ptr(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `statfs` returned 0 and initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    let fstype_bytes: Vec<u8> = stat
+        .f_fstypename
+        .iter()
+        .take_while(|&&byte| byte != 0)
+        .map(|&byte| byte.cast_unsigned())
+        .collect();
+    let fstype_name = String::from_utf8_lossy(&fstype_bytes);
+    let block_size = u64::from(stat.f_bsize);
+    let block_size = (block_size > 0).then_some(block_size);
+    let optimal_io_size = u64::try_from(stat.f_iosize).ok().filter(|&v| v > 0);
+    let device_id = std::fs::metadata(path).ok().map(|meta| meta.st_dev());
+    Ok(crate::fs::FilesystemInfo {
+        kind: crate::fs::classify_macos_fstype(&fstype_name),
+        fs_magic: None,
+        block_size,
+        optimal_io_size,
+        device_id,
+    })
+}
+
 /// Blocking `clonefile(src, dst, CLONE_NOFOLLOW)`. `dst` must not exist; the
 /// call is atomic, so a failure leaves no `dst` behind.
 fn clonefile_nofollow(src: &core::ffi::CStr, dst: &core::ffi::CStr) -> std::io::Result<()> {

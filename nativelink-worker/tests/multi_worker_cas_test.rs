@@ -25,7 +25,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use nativelink_config::stores::FilesystemSpec;
+use nativelink_config::stores::{FilesystemSpec, FilesystemType};
 use nativelink_error::Error;
 use nativelink_store::filesystem_store::{FileEntryImpl, FilesystemStore};
 use nativelink_util::common::DigestInfo;
@@ -148,6 +148,72 @@ async fn test_multi_worker_shared_cas_works() -> Result<(), Error> {
     info!("Successfully verified shared CAS works");
 
     // Clean up temp dir
+    drop(std::fs::remove_dir_all(&temp_dir));
+
+    Ok(())
+}
+
+/// Verifies that two independent `FilesystemStore` instances (simulating two
+/// separate worker processes mounting the same parallel filesystem such as
+/// Lustre or NFS) share CAS blobs and executable inputs when `shared_storage`
+/// is enabled.
+#[tokio::test]
+async fn test_multi_worker_shared_storage_independent_instances_work() -> Result<(), Error> {
+    let temp_dir =
+        std::env::temp_dir().join(format!("test-shared-mount-cas-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let shared_cas_path = temp_dir.join("lustre_cas").to_string_lossy().to_string();
+    let shared_temp_path = temp_dir.join("lustre_tmp").to_string_lossy().to_string();
+
+    let spec = FilesystemSpec {
+        content_path: shared_cas_path,
+        temp_path: shared_temp_path,
+        filesystem_type: FilesystemType::Lustre,
+        shared_storage: true,
+        eviction_policy: None,
+        ..Default::default()
+    };
+
+    // Two completely separate store instances, as on separate worker hosts.
+    let worker1_store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+    let worker2_store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+
+    let blob_data = Bytes::from("Shared Lustre CAS blob written by worker 1");
+    let blob_digest = DigestInfo::try_new(
+        "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3",
+        blob_data.len(),
+    )?;
+    let tool_data = Bytes::from("#!/bin/sh\necho ok\n");
+    let tool_digest = DigestInfo::try_new(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        tool_data.len(),
+    )?;
+
+    worker1_store
+        .update_oneshot(blob_digest, blob_data.clone())
+        .await?;
+    worker1_store
+        .update_oneshot(tool_digest, tool_data.clone())
+        .await?;
+
+    assert_eq!(
+        worker2_store.has(blob_digest).await?,
+        Some(blob_data.len() as u64)
+    );
+    assert_eq!(
+        worker2_store
+            .get_part_unchunked(blob_digest, 0, None)
+            .await?,
+        blob_data
+    );
+    let _entry = worker2_store
+        .get_file_entry_for_digest(&blob_digest)
+        .await?;
+    let exec_source = worker2_store.get_executable_source(&tool_digest).await?;
+    assert_eq!(std::fs::read(exec_source.path())?, tool_data.as_ref());
+
+    drop(worker1_store);
+    drop(worker2_store);
     drop(std::fs::remove_dir_all(&temp_dir));
 
     Ok(())

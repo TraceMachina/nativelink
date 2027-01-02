@@ -22,7 +22,9 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use nativelink_error::{Code, ResultExt};
 use nativelink_macro::nativelink_test;
 use nativelink_util::fs::{
-    clone_file, clone_file_many, create_dir_many, exists_many, hard_link_many, remove_dir_all,
+    DetectedFilesystem, classify_linux_fs_magic, classify_macos_fstype, classify_windows_path,
+    clone_file, clone_file_many, create_dir_all_many, create_dir_many, exists_many, hard_link_many,
+    metadata_len_many, probe_filesystem, remove_dir_all,
 };
 
 /// `hard_link_many` trades one `spawn_blocking` dispatch per link for one per
@@ -437,6 +439,184 @@ async fn symlink_creates_file_and_dir_links() -> Result<(), Box<dyn core::error:
     assert!(fs::metadata(&dir_link)?.is_dir());
     assert!(fs::symlink_metadata(&file_link)?.is_symlink());
     assert!(fs::symlink_metadata(&dir_link)?.is_symlink());
+
+    remove_dir_all(&dir).await?;
+    Ok(())
+}
+
+#[test]
+fn classify_linux_fs_magic_recognizes_parallel_network_and_local_filesystems() {
+    assert_eq!(
+        classify_linux_fs_magic(0x0BD0_0BD0),
+        DetectedFilesystem::Lustre
+    );
+    assert_eq!(classify_linux_fs_magic(0x6969), DetectedFilesystem::Nfs);
+    assert_eq!(
+        classify_linux_fs_magic(0x00C3_6400),
+        DetectedFilesystem::CephFs
+    );
+    assert_eq!(
+        classify_linux_fs_magic(0x4750_4653),
+        DetectedFilesystem::Gpfs
+    );
+    assert_eq!(
+        classify_linux_fs_magic(0x1983_0326),
+        DetectedFilesystem::BeeGfs
+    );
+    assert_eq!(
+        classify_linux_fs_magic(0x7765_6B61),
+        DetectedFilesystem::Weka
+    );
+    assert_eq!(
+        classify_linux_fs_magic(0x616B_6577),
+        DetectedFilesystem::Weka
+    );
+    assert_eq!(
+        classify_linux_fs_magic(0x6573_5546),
+        DetectedFilesystem::Fuse
+    );
+    assert_eq!(
+        classify_linux_fs_magic(0x0102_1997),
+        DetectedFilesystem::Fuse
+    );
+    assert_eq!(
+        classify_linux_fs_magic(0xFE53_4D42),
+        DetectedFilesystem::Smb
+    );
+    assert_eq!(
+        classify_linux_fs_magic(0xFF53_4D42),
+        DetectedFilesystem::Smb
+    );
+    // Verify 32-bit sign-extended high-bit magic values classify identically.
+    assert_eq!(
+        classify_linux_fs_magic(0xFFFF_FFFF_FF53_4D42),
+        DetectedFilesystem::Smb
+    );
+    assert_eq!(
+        classify_linux_fs_magic(0x0102_1994),
+        DetectedFilesystem::Tmpfs
+    );
+    assert_eq!(
+        classify_linux_fs_magic(0x8584_58F6),
+        DetectedFilesystem::Tmpfs
+    );
+    for local_magic in [
+        0xEF53,      // ext4
+        0x5846_5342, // XFS
+        0x9123_683E, // Btrfs
+        0x2FC1_2FC1, // ZFS
+        0x794C_7630, // OverlayFS
+        0xF2F5_2010, // F2FS
+    ] {
+        assert_eq!(
+            classify_linux_fs_magic(local_magic),
+            DetectedFilesystem::Local,
+            "magic {local_magic:#x} should classify as local"
+        );
+    }
+    assert_eq!(
+        classify_linux_fs_magic(0xDEAD_BEEF),
+        DetectedFilesystem::Unknown
+    );
+}
+
+#[test]
+fn classify_macos_and_windows_filesystems() {
+    assert_eq!(classify_macos_fstype("apfs"), DetectedFilesystem::Local);
+    assert_eq!(classify_macos_fstype("HFS"), DetectedFilesystem::Local);
+    assert_eq!(classify_macos_fstype("tmpfs"), DetectedFilesystem::Tmpfs);
+    assert_eq!(classify_macos_fstype("lustre"), DetectedFilesystem::Lustre);
+    assert_eq!(classify_macos_fstype("nfs"), DetectedFilesystem::Nfs);
+    assert_eq!(classify_macos_fstype("cephfs"), DetectedFilesystem::CephFs);
+    assert_eq!(classify_macos_fstype("gpfs"), DetectedFilesystem::Gpfs);
+    assert_eq!(classify_macos_fstype("beegfs"), DetectedFilesystem::BeeGfs);
+    assert_eq!(classify_macos_fstype("wekafs"), DetectedFilesystem::Weka);
+    assert_eq!(classify_macos_fstype("smbfs"), DetectedFilesystem::Smb);
+    assert_eq!(classify_macos_fstype("macfuse"), DetectedFilesystem::Fuse);
+    assert_eq!(classify_macos_fstype("virtiofs"), DetectedFilesystem::Fuse);
+    assert_eq!(
+        classify_macos_fstype("mystery"),
+        DetectedFilesystem::Unknown
+    );
+
+    assert_eq!(
+        classify_windows_path(r"C:\nativelink\cas"),
+        DetectedFilesystem::Local
+    );
+    assert_eq!(
+        classify_windows_path(r"\\?\C:\nativelink\cas"),
+        DetectedFilesystem::Local
+    );
+    assert_eq!(
+        classify_windows_path(r"\\.\pipe\nativelink"),
+        DetectedFilesystem::Local
+    );
+    assert_eq!(
+        classify_windows_path(r"\\fileserver\cas"),
+        DetectedFilesystem::Smb
+    );
+    assert_eq!(
+        classify_windows_path(r"\\?\UNC\fileserver\cas"),
+        DetectedFilesystem::Smb
+    );
+
+    assert_eq!(DetectedFilesystem::Lustre.as_str(), "lustre");
+    assert_eq!(format!("{}", DetectedFilesystem::CephFs), "cephfs");
+}
+
+#[nativelink_test]
+async fn probe_filesystem_reports_mounted_temp_dir_and_errors_on_missing()
+-> Result<(), Box<dyn core::error::Error>> {
+    let dir = env::temp_dir().join("probe_filesystem_test");
+    drop(remove_dir_all(&dir).await);
+    fs::create_dir_all(&dir)?;
+
+    let info = probe_filesystem(&dir).await?;
+    assert!(
+        info.block_size.is_some_and(|b| b > 0),
+        "Unix statfs should report a positive block_size: {info:?}"
+    );
+    assert!(
+        info.device_id.is_some(),
+        "Unix stat should report device_id: {info:?}"
+    );
+
+    let err = probe_filesystem(dir.join("does-not-exist"))
+        .await
+        .expect_err("missing path must return an error");
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
+
+    remove_dir_all(&dir).await?;
+    Ok(())
+}
+
+#[nativelink_test]
+async fn metadata_len_many_and_create_dir_all_many() -> Result<(), Box<dyn core::error::Error>> {
+    let dir = env::temp_dir().join("metadata_len_many_test");
+    drop(remove_dir_all(&dir).await);
+
+    create_dir_all_many(vec![dir.join("a/b"), dir.join("c"), dir.join("a/b")]).await?;
+    assert!(fs::metadata(dir.join("a/b"))?.is_dir());
+    assert!(fs::metadata(dir.join("c"))?.is_dir());
+    create_dir_all_many(Vec::new()).await?;
+
+    let small = dir.join("a/b/small");
+    let empty = dir.join("c/empty");
+    fs::write(&small, b"hello world")?;
+    fs::write(&empty, b"")?;
+
+    let lengths = metadata_len_many(vec![
+        small.clone(),
+        dir.join("missing"),
+        dir.join("a/b"),
+        empty.clone(),
+    ])
+    .await?;
+    assert_eq!(lengths, vec![Some(11), None, None, Some(0)]);
+    assert_eq!(
+        metadata_len_many(Vec::new()).await?,
+        Vec::<Option<u64>>::new()
+    );
 
     remove_dir_all(&dir).await?;
     Ok(())

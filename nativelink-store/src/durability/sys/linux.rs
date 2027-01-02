@@ -36,6 +36,14 @@ impl DurabilityBarrierImpl {
     }
 }
 
+pub(in crate::durability) async fn flush_file_data(file: &FileSlot) -> Result<(), Error> {
+    file.as_ref().sync_data().await.map_err(Into::into)
+}
+
 pub(in crate::durability) fn sync_for_publish(file: &std::fs::File) -> std::io::Result<()> {
     file.sync_all()
+}
+
+pub(in crate::durability) fn sync_data_for_publish(file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_data()
 }

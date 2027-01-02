@@ -456,3 +456,16 @@ pub(crate) fn remove_dir_all(path: &Path) -> Result<(), Error> {
 
     remove_recursive(path)
 }
+
+/// Probes the filesystem backing `path` on Windows.
+pub(crate) fn probe_filesystem_sync(path: &Path) -> io::Result<crate::fs::FilesystemInfo> {
+    drop(std::fs::metadata(path)?);
+    let kind = crate::fs::classify_windows_path(&path.to_string_lossy());
+    Ok(crate::fs::FilesystemInfo {
+        kind,
+        fs_magic: None,
+        block_size: None,
+        optimal_io_size: None,
+        device_id: None,
+    })
+}

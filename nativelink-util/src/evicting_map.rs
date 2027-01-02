@@ -705,6 +705,14 @@ where
         while callbacks.next().await.is_some() {}
     }
 
+    /// Returns `true` if `key` is currently resident in the map or pinned by at
+    /// least one active lease, without touching LRU recency or firing eviction.
+    #[must_use]
+    pub fn is_present_or_leased(&self, key: &Q) -> bool {
+        let state = self.state.lock();
+        state.lru.peek(key).is_some() || state.is_leased(key)
+    }
+
     /// Fires the registered remove callbacks for `key` without touching the map.
     /// A store uses this to invalidate downstream listeners (e.g. an
     /// `ExistenceCacheStore`) when a write is rejected outright and never

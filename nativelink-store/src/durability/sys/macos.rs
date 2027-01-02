@@ -52,27 +52,7 @@ impl DurabilityBarrierImpl {
         let Some(coalescer) = &self.coalescer else {
             return file.as_ref().sync_all().await.map_err(Into::into);
         };
-        // Dup the handle so the blocking task owns its own fd: if this future
-        // is cancelled mid-await, the temp file's fd can close and be reused,
-        // and an already-started blocking task must never fsync an unrelated
-        // descriptor.
-        let file_dup = file
-            .as_ref()
-            .try_clone()
-            .await
-            .err_tip(|| "Failed to dup fd for fsync in filesystem store")?
-            .into_std()
-            .await;
-        // Deliberately NOT via `fs::call_with_permit`: the caller's `FileSlot`
-        // already holds an open-file permit, so requiring a second one here
-        // deadlocks when the semaphore is drained (the #2051 regression test
-        // pins at one permit).
-        spawn_blocking!("filesystem_store_fsync", move || {
-            fsync_file(&file_dup)
-                .map_err(|err| Error::from(err).append("fsync failed in filesystem store"))
-        })
-        .await
-        .err_tip(|| "Failed to join fsync task in filesystem store")??;
+        flush_file_data(file).await?;
         coalescer.commit().await
     }
 
@@ -83,9 +63,41 @@ impl DurabilityBarrierImpl {
     }
 }
 
+/// Flushes file data on macOS using plain `fsync(2)` instead of `File::sync_data()`
+/// (which macOS/Rust stdlib maps to an uncoalesced device-wide `F_FULLFSYNC`).
+pub(in crate::durability) async fn flush_file_data(file: &FileSlot) -> Result<(), Error> {
+    // Dup the handle so the blocking task owns its own fd: if this future
+    // is cancelled mid-await, the temp file's fd can close and be reused,
+    // and an already-started blocking task must never fsync an unrelated
+    // descriptor.
+    let file_dup = file
+        .as_ref()
+        .try_clone()
+        .await
+        .err_tip(|| "Failed to dup fd for fsync in filesystem store")?
+        .into_std()
+        .await;
+    // Deliberately NOT via `fs::call_with_permit`: the caller's `FileSlot`
+    // already holds an open-file permit, so requiring a second one here
+    // deadlocks when the semaphore is drained (the #2051 regression test
+    // pins at one permit).
+    spawn_blocking!("filesystem_store_fsync", move || {
+        fsync_file(&file_dup)
+            .map_err(|err| Error::from(err).append("fsync failed in filesystem store"))
+    })
+    .await
+    .err_tip(|| "Failed to join fsync task in filesystem store")?
+}
+
 /// Flushes `file` using plain `fsync(2)` (no multi-ms `F_FULLFSYNC`
 /// device-cache drain), retrying `EINTR`.
 pub(in crate::durability) fn sync_for_publish(file: &std::fs::File) -> std::io::Result<()> {
+    fsync_file(file)
+}
+
+/// Flushes a published file in `ResolvedSyncMode::Data` using plain `fsync(2)`
+/// on macOS (avoiding stdlib's `F_FULLFSYNC` mapping of `sync_data`).
+pub(in crate::durability) fn sync_data_for_publish(file: &std::fs::File) -> std::io::Result<()> {
     fsync_file(file)
 }
 
