@@ -93,6 +93,26 @@ crate.annotation(
     gen_build_script = "on",
 )
 
+# Pin const-random's compile-time seed so `macro_magic_core` (pulled in via
+# `mongodb` -> `nativelink-error`) builds deterministically. Without a fixed
+# seed, every compilation of `macro_magic_core` embeds a fresh `getrandom()`
+# u32 and produces a new crate SVH. Under Bazel remote execution with action
+# rewinding on CAS eviction, rewinding `macro_magic_core` yields an SVH that
+# no longer matches cached downstream crates (`nativelink_error`,
+# `nativelink_config`, `nativelink_util`, etc.), failing downstream `rustc`
+# and `rustdoc` actions with E0463 ("can't find crate for ...").
+#
+# This globally fixes `const_random!()` to a public constant; a `Cargo.lock`
+# audit test in `nativelink-util/tests/dependency_security_test.rs` enforces
+# that `macro_magic_core` remains the only crate depending on `const-random`
+# so no security-sensitive crate can silently inherit a hardcoded seed.
+crate.annotation(
+    crate = "const-random-macro",
+    rustc_env = {
+        "CONST_RANDOM_SEED": "nativelink",
+    },
+)
+
 # Hermetic aws-lc-sys, as recommended by rules_rs (see the `aws-lc` bazel_dep
 # above). The build-script replacement lives in
 # @rules_rs//3rd_party/aws-lc-sys and links the crate against @aws-lc.
